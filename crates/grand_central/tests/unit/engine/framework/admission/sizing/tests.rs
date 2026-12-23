@@ -1,30 +1,55 @@
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
-    Arc,
+    Arc, Weak,
 };
 
+use parking_lot::Mutex;
+use smg_worker::identity::basic::{BasicWorker, Worker};
+
 use super::{
-    super::{LoadLimits, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
+    super::{BookedSlot, LoadLimits, SentTally, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
     DirtyPage, Sizing, NO_SLOT, PAGE_SLOTS,
 };
 use crate::engine::view::WorkerId;
 
 fn stub_load(id: u64) -> Arc<WorkerLoad> {
-    Arc::new(WorkerLoad {
+    let worker: Weak<dyn Worker> = Weak::<BasicWorker>::new();
+    let slot = Arc::new(BookedSlot {
         on: Tally::default(),
-        sent: Tally::default(),
+        sent: SentTally::default(),
+        overlapped: Tally::default(),
+        dup_epoch: AtomicU64::new(0),
+        convert_entered: Tally::default(),
+        convert_exited: Tally::default(),
+        unsent_in_flight: AtomicI64::new(0),
+        has_live_reader: AtomicBool::new(false),
+        tx_active: AtomicU32::new(0),
+        tx_epoch: AtomicU64::new(0),
+        generation: AtomicU64::new(0),
+        owner: Mutex::new(None),
+        worker,
+        slots: Weak::new(),
+        key: (
+            Arc::new((Box::from(""), Box::from(""))),
+            0,
+            (WorkerId(id), 0),
+        ),
+    });
+    Arc::new(WorkerLoad {
+        slot,
         over: AtomicU64::new(UNCOUNTED | UNREPORTED),
+        provisional: AtomicU64::new(0),
         stated: Box::new([]),
         near: Tally::default(),
         restating: AtomicU32::new(0),
         live_worker: None,
-        unsent_in_flight: AtomicI64::new(0),
-        tx_active: AtomicU32::new(0),
-        tx_epoch: AtomicU64::new(0),
         rejudge: AtomicBool::new(false),
         worker: (WorkerId(id), 0, 1),
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
+        restate_drained: AtomicU64::new(0),
+        restate_read: AtomicU64::new(0),
+        restate_published: AtomicU64::new(0),
         room_lock: None,
     })
 }

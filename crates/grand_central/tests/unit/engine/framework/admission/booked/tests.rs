@@ -21,16 +21,32 @@ pub(crate) fn lookups() -> u32 {
     LOOKUPS.with(Cell::get)
 }
 
+fn tables_of(admitted: &Admitted) -> Vec<Arc<Bookings>> {
+    if let Some(active) = admitted.active.get() {
+        if let Some(kept) = active.documents.load().as_deref() {
+            return kept.iter().map(|(_, table, _)| Arc::clone(table)).collect();
+        }
+    }
+    admitted
+        .bookings
+        .get()
+        .map(Arc::clone)
+        .into_iter()
+        .collect()
+}
+
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
-    let Some(bookings) = admitted.bookings.get() else {
-        return 0;
-    };
     let mut parts = 0;
-    for kept in &bookings.0 {
-        let kept = kept.lock();
-        let booked = kept.booked.values();
-        parts += booked.filter(|booking| booking.pools != 0).count();
+    for bookings in tables_of(admitted) {
+        for kept in &bookings.0 {
+            let kept = kept.lock();
+            parts += kept
+                .booked
+                .values()
+                .filter(|booking| booking.pools != 0)
+                .count();
+        }
     }
     parts
 }
@@ -85,9 +101,16 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
 /// A decode call may leave a pair's record with no pool booked until its next event.
 /// No booking record may outlive its pair.
 pub(crate) fn records(admitted: &Admitted) -> usize {
-    admitted.bookings.get().map_or(0, |bookings| {
-        bookings.0.iter().map(|kept| kept.lock().booked.len()).sum()
-    })
+    tables_of(admitted)
+        .into_iter()
+        .flat_map(|bookings| {
+            bookings
+                .0
+                .iter()
+                .map(|kept| kept.lock().booked.len())
+                .collect::<Vec<_>>()
+        })
+        .sum()
 }
 
 /// Capacity in entries must stay zero until the first booking, even on a missed lookup.
@@ -185,6 +208,258 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
     let admitted = spec.engine().admitted().expect("an admission");
     assert!(admitted.bookings.get().is_none());
+}
+
+#[test]
+fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
+
+    use serde_json::json;
+    use smg_worker::{
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        worker::WorkerType,
+    };
+
+    use super::{
+        super::{Since, Tally, WorkerLoad},
+        ActiveBookings, Slots,
+    };
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::view::WorkerId,
+        stages::registry::StageRegistry,
+    };
+
+    let make = |generation: u64, active: &Arc<ActiveBookings>| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        let adm: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        doc.admissions.insert("batch".to_owned(), adm);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let admitted = spec.engine().admitted().expect("admitted");
+        admitted.share_active(Arc::clone(active));
+        admitted.load_limits(0, "model-a").expect("limits")
+    };
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new("http://w0:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        )
+    };
+    let make_since = |limits: &Arc<super::LoadLimits>, slot: &Arc<super::BookedSlot>| {
+        let worker = (WorkerId(1), 0);
+        Arc::new(Since {
+            load_limits: Arc::clone(limits),
+            pool: 0,
+            worker: (worker.0, worker.1, 1),
+            memberships: AtomicUsize::new(1),
+            load: Arc::new(WorkerLoad {
+                slot: Arc::clone(slot),
+                over: AtomicU64::new(0),
+                provisional: AtomicU64::new(0),
+                stated: limits.unstated(1),
+                near: Tally::default(),
+                restating: AtomicU32::new(0),
+                live_worker: None,
+                rejudge: AtomicBool::new(false),
+                worker: (worker.0, worker.1, 1),
+                report_at: AtomicU64::new(0),
+                load_panicked: AtomicBool::new(false),
+                restate_drained: AtomicU64::new(0),
+                restate_read: AtomicU64::new(0),
+                restate_published: AtomicU64::new(0),
+                room_lock: None,
+            }),
+            unobservable: false,
+            sizing_slot: AtomicU32::new(super::super::sizing::NO_SLOT),
+            last_unobservable_in_flight: AtomicI64::new(0),
+        })
+    };
+
+    let active = Arc::new(ActiveBookings::default());
+    let (g2, g1, g0) = (make(2, &active), make(1, &active), make(0, &active));
+    let worker_a = make_worker();
+    let worker_b = make_worker();
+    let worker = (WorkerId(1), 0);
+
+    let claim1 = active.slots.claim(&g1, 0, worker, &worker_a);
+    let slot1 = Arc::clone(&claim1.1);
+    let since1 = make_since(&g1, &slot1);
+    Slots::install(claim1, 1, &since1);
+
+    let claim0 = active.slots.claim(&g0, 0, worker, &worker_a);
+    let slot0 = Arc::clone(&claim0.1);
+    assert!(Arc::ptr_eq(&slot1, &slot0), "gen 0 reuses gen 1's slot");
+    assert_eq!(slot0.generation.load(SeqCst), 1, "gen 1 remains owner");
+    drop(claim0);
+
+    let claim_other = active.slots.claim(&g0, 0, worker, &worker_b);
+    let slot_other = Arc::clone(&claim_other.1);
+    assert!(
+        !Arc::ptr_eq(&slot1, &slot_other),
+        "different registration gets its own slot"
+    );
+    let since_other = make_since(&g0, &slot_other);
+    Slots::install(claim_other, 0, &since_other);
+
+    let claim2 = active.slots.claim(&g2, 0, worker, &worker_a);
+    assert!(
+        Arc::ptr_eq(&slot1, &claim2.1),
+        "lower-generation install did not clobber gen 1's live slot"
+    );
+    drop(claim2);
+}
+
+#[test]
+fn claim_does_not_upgrade_replaced_worker_under_slots_lock() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        },
+        thread,
+    };
+
+    use serde_json::json;
+    use smg_worker::{
+        identity::{
+            basic::{RequestCompletionSink, Worker},
+            builder::BasicWorkerBuilder,
+        },
+        worker::WorkerType,
+    };
+
+    use super::{ActiveBookings, Slots};
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::{records::DecisionClock, view::WorkerId},
+        stages::registry::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct CheckUnlocked {
+        slots: Arc<Slots>,
+        saw_unlocked: Arc<AtomicBool>,
+    }
+
+    impl RequestCompletionSink for CheckUnlocked {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for CheckUnlocked {
+        fn drop(&mut self) {
+            assert!(
+                !self.slots.map.is_locked(),
+                "worker destructor must not run under Slots lock"
+            );
+            self.saw_unlocked.store(true, SeqCst);
+        }
+    }
+
+    let make = |generation: u64, active: &Arc<ActiveBookings>| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        let adm: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        doc.admissions.insert("batch".to_owned(), adm);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
+        admitted.share_active(Arc::clone(active));
+        let limits = admitted.load_limits(0, "model-a").expect("limits");
+        (admitted, limits)
+    };
+
+    let active = Arc::new(ActiveBookings::default());
+    let (admitted1, limits1) = make(1, &active);
+    let (_admitted2, limits2) = make(2, &active);
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://w0:8000")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    let saw_unlocked = Arc::new(AtomicBool::new(false));
+    worker_a.set_completion_sink(Some(Arc::new(CheckUnlocked {
+        slots: Arc::clone(&active.slots),
+        saw_unlocked: Arc::clone(&saw_unlocked),
+    })));
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://w0:8000")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    let id = WorkerId(1);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+    let clock = DecisionClock::new();
+    let _ = admitted1.staffed(
+        &limits1,
+        0,
+        (&list_a, &[id], None),
+        None,
+        &clock,
+        std::time::Instant::now(),
+    );
+    let _keep_since = Arc::clone(
+        &admitted1
+            .senders
+            .load()
+            .get(&(id, 0))
+            .expect("gen 1 sender")[0],
+    );
+    drop((list_a, admitted1, limits1));
+    assert_eq!(Arc::strong_count(&worker_a), 1);
+
+    let done = AtomicBool::new(false);
+    let upgraded = AtomicBool::new(false);
+    let ready = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.wait();
+            for _ in 0..2000 {
+                let claim = active.slots.claim(&limits2, 0, (id, 0), &worker_b);
+                drop(claim);
+                if upgraded.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut held = Some(worker_a);
+        ready.wait();
+        while !done.load(Ordering::Acquire) {
+            if held.as_ref().is_some_and(|w| Arc::strong_count(w) > 1) {
+                upgraded.store(true, Ordering::Release);
+                held = None;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        drop(held);
+    });
+    assert!(
+        !upgraded.load(Ordering::Acquire),
+        "Slots::claim must not upgrade the old worker's Weak under the lock"
+    );
+    assert!(saw_unlocked.load(SeqCst));
 }
 
 #[cfg(feature = "controller")]

@@ -1,0 +1,31 @@
+# Decode load limit of one on sent.requests with after-prefill decode picking;
+# the prefill load limit gates `ahead` briefly so the cell can reload while `ahead` runs prefill.
+apiVersion: smg.policy/v1
+plans:
+  pd-pair: { pairing: lenient, decode: after-prefill }
+profiles:
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+    sent_report_delay_ms: 600000
+admissions:
+  gate:
+    load_limits:
+      prefill:
+        - limit: 2
+          metrics: [{ name: load.running }, { name: sent.requests }]
+      decode:
+        - limit: 1
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }
+    admission: gate

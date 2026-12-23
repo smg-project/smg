@@ -2,7 +2,7 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     fmt,
     marker::PhantomData,
@@ -17,13 +17,13 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
-/// Called lock-free, outside any `WorkerRuntime` mutex, immediately after the atomic load counter
-/// update.
+/// Called lock-free, outside any `WorkerRuntime` mutex, after the atomic load counter update. Inside
+/// [`defer_load_observers`] it runs when the thread's outermost guard drops, even if unregistered since.
 pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
-    /// Called immediately after `load_counter` increased.
+    /// Called after `load_counter` increased (or when [`defer_load_observers`] drains).
     fn on_load_incremented(&self);
 
-    /// Called immediately after `load_counter` decreased.
+    /// Called after `load_counter` decreased (or when [`defer_load_observers`] drains).
     fn on_load_decremented(&self);
 }
 
@@ -43,6 +43,79 @@ impl Drop for LoadObserverGuard {
 }
 
 type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
+type DeferredLoadObservers = (Arc<Box<[LoadObserverEntry]>>, bool);
+
+thread_local! {
+    static LOAD_OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static LOAD_OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_LOAD_OBSERVERS: RefCell<Vec<DeferredLoadObservers>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// RAII handle that defers this thread's [`WorkerLoadObserver`] callbacks until dropped.
+#[derive(Debug)]
+pub struct LoadObserverDeferGuard(PhantomData<*const ()>);
+
+impl Drop for LoadObserverDeferGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let should_drain = LOAD_OBSERVER_DEFER_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0 && LOAD_OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
+        });
+        if should_drain {
+            drain_deferred_load_observers();
+        }
+    }
+}
+
+/// Defers this thread's [`WorkerLoadObserver`] callbacks until the outermost returned guard drops.
+#[must_use]
+#[inline(always)]
+pub fn defer_load_observers() -> LoadObserverDeferGuard {
+    LOAD_OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    LoadObserverDeferGuard(PhantomData)
+}
+
+#[cold]
+#[inline(never)]
+fn defer_load_observer_batch(entries: Arc<Box<[LoadObserverEntry]>>, incremented: bool) {
+    LOAD_OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
+    DEFERRED_LOAD_OBSERVERS.with(|queue| queue.borrow_mut().push((entries, incremented)));
+}
+
+#[cold]
+#[inline(never)]
+fn drain_deferred_load_observers() {
+    loop {
+        LOAD_OBSERVER_HAS_DEFERRED.with(|has| has.set(false));
+        let pending = DEFERRED_LOAD_OBSERVERS.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            if queue.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *queue)
+            }
+        });
+        if pending.is_empty() {
+            return;
+        }
+        for (entries, incremented) in pending {
+            run_load_observer_batch(&entries, incremented);
+        }
+    }
+}
+
+fn run_load_observer_batch(entries: &[LoadObserverEntry], incremented: bool) {
+    for (_, observer) in entries {
+        if incremented {
+            observer.on_load_incremented();
+        } else {
+            observer.on_load_decremented();
+        }
+    }
+}
 
 /// Called synchronously and sequentially (never nested) on the publishing thread, outside any
 /// `WorkerRuntime` or `WorkerRegistry` mutex, after published readiness changes.
@@ -801,8 +874,7 @@ impl Drop for PendingSummary {
 
 #[cfg(test)]
 std::thread_local! {
-    pub(crate) static SUMMARY_HOOK: std::cell::Cell<Option<fn(u8)>> =
-        const { std::cell::Cell::new(None) };
+    pub(crate) static SUMMARY_HOOK: Cell<Option<fn(u8)>> = const { Cell::new(None) };
 }
 
 #[inline(always)]
@@ -815,8 +887,7 @@ pub(crate) fn summary_hook(_point: u8) {
 
 #[cfg(test)]
 std::thread_local! {
-    static OBSERVER_UNLOCK_HOOK: std::cell::Cell<Option<fn()>> =
-        const { std::cell::Cell::new(None) };
+    static OBSERVER_UNLOCK_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
 #[inline(always)]
@@ -2369,7 +2440,8 @@ impl WorkerRuntime {
     }
 
     /// Register an observer called lock-free after every load counter increment or decrement, until
-    /// the returned guard drops.
+    /// the returned guard drops (callbacks queued inside [`defer_load_observers`] still run when
+    /// the outermost guard drops, even if unregistered since).
     #[must_use]
     pub fn register_load_observer(
         self: &Arc<Self>,
@@ -2435,17 +2507,17 @@ impl WorkerRuntime {
     #[cold]
     #[inline(never)]
     fn notify_load_observers_slow(&self, incremented: bool) {
+        if LOAD_OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0) {
+            if let Some(entries) = self.load_observers.load_full() {
+                defer_load_observer_batch(entries, incremented);
+            }
+            return;
+        }
         let snapshot = self.load_observers.load();
         let Some(entries) = snapshot.as_deref() else {
             return;
         };
-        for (_, observer) in entries {
-            if incremented {
-                observer.on_load_incremented();
-            } else {
-                observer.on_load_decremented();
-            }
-        }
+        run_load_observer_batch(entries, incremented);
     }
 
     /// Register an observer called synchronously outside any `WorkerRuntime` or `WorkerRegistry`
@@ -3770,6 +3842,35 @@ pub(crate) mod tests {
         assert!(runtime.try_decrement_load());
         assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
         assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn defer_load_observers_runs_callbacks_after_outermost_guard_drops() {
+        #[derive(Debug, Default)]
+        struct Log(Mutex<Vec<bool>>);
+
+        impl WorkerLoadObserver for Log {
+            fn on_load_incremented(&self) {
+                self.0.lock().push(true);
+            }
+            fn on_load_decremented(&self) {
+                self.0.lock().push(false);
+            }
+        }
+
+        let runtime = Arc::new(WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready));
+        let log = Arc::new(Log::default());
+        let _reg = runtime.register_load_observer(Arc::clone(&log) as Arc<dyn WorkerLoadObserver>);
+
+        let outer = defer_load_observers();
+        let inner = defer_load_observers();
+        runtime.increment_load();
+        assert!(runtime.try_decrement_load());
+        assert!(log.0.lock().is_empty());
+        drop(inner);
+        assert!(log.0.lock().is_empty());
+        drop(outer);
+        assert_eq!(*log.0.lock(), vec![true, false]);
     }
 
     #[test]

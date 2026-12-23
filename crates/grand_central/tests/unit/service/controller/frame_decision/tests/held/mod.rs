@@ -485,7 +485,11 @@ fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
         .expect("above the first document");
     let next = filed(&bed, 2, 1).expect("the store files the lease");
     let next = next.expect("a pick");
-    assert_eq!(booked_on(store), (vec![1.0], 1), "the next document's own");
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0], 2),
+        "the earlier booking survives beside the next document's own"
+    );
 
     let now = Instant::now();
     lifecycle::dispatched(store, &hand, &a_dispatched(earlier.id.0), now).expect("the frame reads");
@@ -699,6 +703,50 @@ fn a_controller_single_dispatch_converts_its_booking_in_place_without_closing_th
     assert!(
         third.pick().is_some(),
         "dispatch converted in place without closing the worker: {third:?}"
+    );
+    lifecycle::released(&bed.0, &hand, &a_released(first.id.0)).expect("the frame reads");
+    lifecycle::released(&bed.0, &hand, &a_released(second.id.0)).expect("the frame reads");
+}
+
+#[test]
+fn a_controller_single_dispatch_across_a_reload_converts_in_place_without_closing_the_worker() {
+    let spec = |generation: u64| {
+        let mut document = PolicySpec::preset("round_robin").expect("preset of this build");
+        document.generation = generation;
+        let load_limits = serde_json::json!({
+            "single": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }]
+        });
+        holding_with(document, load_limits, StageRegistry::builtin())
+    };
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec(1)).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+    let hand = open(&bed.0, GATEWAY);
+
+    let first = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("1/3 under gen 1");
+    bed.0.apply(spec(2)).expect("applies gen 2");
+    let second = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("2/3 under gen 2");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 2));
+
+    let now = Instant::now();
+    lifecycle::dispatched(&bed.0, &hand, &a_dispatched(first.id.0), now).expect("the frame reads");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 1));
+
+    let third = asked(&bed, (3, GATEWAY), None, false);
+    assert!(
+        third.pick().is_some(),
+        "cross-reload dispatch converted in place without closing the worker: {third:?}"
     );
     lifecycle::released(&bed.0, &hand, &a_released(first.id.0)).expect("the frame reads");
     lifecycle::released(&bed.0, &hand, &a_released(second.id.0)).expect("the frame reads");

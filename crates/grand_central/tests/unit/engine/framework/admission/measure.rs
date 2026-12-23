@@ -1038,7 +1038,12 @@ fn fits_retries_when_restate_starts_mid_read() {
     let member_odd = Arc::clone(&member);
     at_the_in_flight_read(move || {
         member_odd.load.restating.fetch_add(1, SeqCst);
-        member_odd.load.on.less(member_odd.load.sent.take());
+        member_odd.load.on.less(
+            member_odd
+                .load
+                .sent
+                .take_locked(&member_odd.load.owner.lock()),
+        );
     });
     assert!(
         !room.load_limits.fits(of(500), FIRST),

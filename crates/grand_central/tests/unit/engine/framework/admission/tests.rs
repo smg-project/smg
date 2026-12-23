@@ -2,7 +2,10 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     rc::Rc,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::Ordering::{Relaxed, SeqCst},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -1225,6 +1228,12 @@ pub(crate) fn clear_set_step() {
 
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_CREDIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_AFTER_CREDIT_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_BEFORE_CREDIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_SENT_ADD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_SENT_TALLY: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_TALLY_ADD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -1232,6 +1241,66 @@ pub(super) fn run_the_rejudge_step() {
     if let Some(step) = AT_THE_REJUDGE.try_with(RefCell::take).ok().flatten() {
         step();
     }
+}
+
+pub(crate) fn run_the_credit_step() {
+    if let Some(step) = AT_THE_CREDIT.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_credit(step: impl FnOnce() + 'static) {
+    AT_THE_CREDIT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn run_the_after_credit_write_step() {
+    if let Some(step) = AT_THE_AFTER_CREDIT_WRITE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_after_credit_write(step: impl FnOnce() + 'static) {
+    AT_THE_AFTER_CREDIT_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn run_the_before_credit_step() {
+    if let Some(step) = AT_THE_BEFORE_CREDIT.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_before_credit(step: impl FnOnce() + 'static) {
+    AT_THE_BEFORE_CREDIT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_sent_add_step() {
+    if let Some(step) = AT_THE_SENT_ADD.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_sent_add(step: impl FnOnce() + 'static) {
+    AT_THE_SENT_ADD.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_sent_tally_step() {
+    if let Some(step) = AT_THE_SENT_TALLY.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_sent_tally(step: impl FnOnce() + 'static) {
+    AT_THE_SENT_TALLY.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_tally_add_step() {
+    if let Some(step) = AT_THE_TALLY_ADD.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_tally_add(step: impl FnOnce() + 'static) {
+    AT_THE_TALLY_ADD.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
@@ -3324,7 +3393,7 @@ fn sweep_preserves_pinned_rank_sender_over_wide_binding() {
                 output: 0,
             },
         );
-        assert_eq!(member_b.load.sent.requests.load(Relaxed), 1);
+        assert_eq!(member_b.load.sent.request_count(), 1);
     }
     drop(live_lists);
 }
@@ -3497,9 +3566,9 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         assert!(admitted.record(key_pin, &lim_pin, part, FIRST, &target));
         dispatch(1);
         assert!(admitted.sent_booked((0, key_pin), FIRST, (id, 2), (part, None)));
-        assert_eq!(member_pin.load.sent.requests.load(Relaxed), 1);
+        assert_eq!(member_pin.load.sent.request_count(), 1);
         assert_eq!(
-            member_wide.load.sent.requests.load(Relaxed),
+            member_wide.load.sent.request_count(),
             1,
             "pinned_first={pinned_first}: booked send on pinned must credit wide admission"
         );
@@ -3509,9 +3578,9 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         assert!(admitted.record(key_wide, &lim_wide, part, FIRST, &target));
         dispatch(2);
         assert!(admitted.sent_booked((0, key_wide), FIRST, (id, 2), (part, None)));
-        assert_eq!(member_wide.load.sent.requests.load(Relaxed), 2);
+        assert_eq!(member_wide.load.sent.request_count(), 2);
         assert_eq!(
-            member_pin.load.sent.requests.load(Relaxed),
+            member_pin.load.sent.request_count(),
             2,
             "pinned_first={pinned_first}: booked send on wide must credit pinned admission"
         );
@@ -3520,8 +3589,8 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         // 3. Unbooked third send hits ceiling 3 on both admissions before any sweep.
         dispatch(3);
         admitted.sent(id, 2, part);
-        assert_eq!(member_pin.load.sent.requests.load(Relaxed), 3);
-        assert_eq!(member_wide.load.sent.requests.load(Relaxed), 3);
+        assert_eq!(member_pin.load.sent.request_count(), 3);
+        assert_eq!(member_wide.load.sent.request_count(), 3);
         assert!(
             !lim_wide.open() && !lim_pin.open(),
             "pinned_first={pinned_first}: both admissions must close at ceiling before sweep"
@@ -3531,8 +3600,8 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         admitted.swept(&clock, now + Duration::from_secs(1));
         assert_eq!(member_wide.load.stated[0].read(), ((3.0, 3.0), 3.0));
         assert_eq!(member_pin.load.stated[0].read(), ((3.0, 3.0), 3.0));
-        assert_eq!(member_wide.load.sent.requests.load(Relaxed), 0);
-        assert_eq!(member_pin.load.sent.requests.load(Relaxed), 0);
+        assert_eq!(member_wide.load.sent.request_count(), 0);
+        assert_eq!(member_pin.load.sent.request_count(), 0);
         assert!(
             !lim_wide.open() && !lim_pin.open(),
             "pinned_first={pinned_first}: both admissions must stay closed after sweep"
@@ -3563,12 +3632,12 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         assert!(admitted.record(key_wide3, &lim_wide, part, FIRST, &target3));
         assert!(admitted.sent_booked((0, key_wide3), FIRST, (id, 3), (part, None)));
         assert_eq!(
-            member_pin3.load.sent.requests.load(Relaxed),
+            member_pin3.load.sent.request_count(),
             1,
             "pinned_first={pinned_first}: surviving pin at rank 3 must still see wide booked sends"
         );
         admitted.sent(id, 2, part);
-        assert_eq!(wide_only.load.sent.requests.load(Relaxed), 2);
+        assert_eq!(wide_only.load.sent.request_count(), 2);
         drop(l_pin3);
         admitted.swept(&clock, now + Duration::from_secs(3));
         assert!(admitted.member_of(&lim_pin, 0, (id, 3)).is_none());
@@ -3943,7 +4012,7 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     assert!(admitted.record(key, &lim_wide, part, FIRST, &target63));
     assert!(admitted.sent_booked((0, key), FIRST, (id, 63), (part, None)));
     assert_eq!(
-        member_pin63.load.sent.requests.load(Relaxed),
+        member_pin63.load.sent.request_count(),
         1,
         "surviving pin 63 must still receive booked sends after batched removal of ranks 1..63"
     );
@@ -4013,7 +4082,7 @@ fn request_room_rejects_oversized_request_during_restate_window() {
         output: 0,
     };
     let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
-    since.sent(part, 0);
+    since.sent_since(0, part, None, super::CreditWindow::NONE);
 
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -4160,13 +4229,15 @@ fn request_room_rejects_oversized_request_after_send_during_restate_window() {
 
     entered.wait();
     assert_eq!(since.load.restating.load(SeqCst) & 1, 1);
-    since.sent(
+    since.sent_since(
+        0,
         Part {
             tokens: 700,
             uncached: 0,
             output: 0,
         },
-        0,
+        None,
+        super::CreditWindow::NONE,
     );
     let overloaded_during = admitted
         .verdicts(&lim, None)
@@ -4555,13 +4626,15 @@ fn request_room_rejects_uncapped_request_while_invalidated_during_restate_window
 
     entered.wait();
     assert_eq!(since.load.restating.load(SeqCst) & 1, 1);
-    since.sent(
+    since.sent_since(
+        0,
         Part {
             tokens: 700,
             uncached: 0,
             output: 0,
         },
-        0,
+        None,
+        super::CreditWindow::NONE,
     );
     let uncapped_during = admitted
         .verdicts(&lim, None)
@@ -4583,6 +4656,66 @@ fn request_room_rejects_uncapped_request_while_invalidated_during_restate_window
         Some(false),
         "after restate publishes fresh room 300, uncapped request fits again"
     );
+}
+
+#[test]
+fn a_drained_fast_path_send_does_not_overstate_overlapped_after_refill() {
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(60_000),
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    }));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 3.0, Some(&sent));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("ttl", (1, 0), vec![rule], COUNT_ONLY, [0]);
+    admitted.share_active(Arc::default());
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let worker = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+
+    let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    let part = Part::default();
+    let turn_before = since.load.restating.load(SeqCst);
+    let mut writes = super::CreditWrites::default();
+    writes.record(sent.credits_id(), 1, 1);
+    let after = admitted.restate_epoch();
+    let window = writes.window(after);
+
+    // Send A lands through `went` under `owner`, then a restate drains A cleanly.
+    since.load.on.add(part, 0);
+    since.went(0, (part, 0), (part, 0), (Some(turn_before), window), || {});
+    admitted.swept(&clock, t0 + Duration::from_millis(1));
+    assert_eq!(since.load.sent.read(), (0, 0, 0));
+    assert_eq!(
+        since.load.overlapped.read(),
+        (0, 0, 0),
+        "drained send A must leave overlapped empty"
+    );
+
+    // Send B lands while a restate is between drain and credit read: both sent and overlapped track it.
+    let window_b = writes.window(admitted.restate_epoch());
+    let mid_epoch = admitted.restate_epoch() + 1;
+    since.load.restating.fetch_add(1, SeqCst);
+    since.load.restate_drained.store(mid_epoch, SeqCst);
+    since.load.on.add(part, 0);
+    since.went(
+        0,
+        (part, 0),
+        (part, 0),
+        (Some(turn_before), window_b),
+        || {},
+    );
+    assert_eq!(since.load.sent.read().0, 1);
+    assert_eq!(
+        since.load.overlapped.read().0,
+        1,
+        "send B overlapping an in-progress credit read enters overlapped"
+    );
+    since.load.restating.fetch_add(1, SeqCst);
 }
 
 fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
@@ -4797,4 +4930,48 @@ fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
         assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
         assert_eq!(&*kept.known[idx].model, name.as_str());
     }
+}
+
+#[test]
+fn sent_tally_publishes_requests_tokens_and_left_coherently_against_readers_and_drains() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    };
+
+    let tally = Arc::new(super::SentTally::default());
+    let owner: Arc<parking_lot::Mutex<Option<super::SlotOwner>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_tally = Arc::clone(&tally);
+    let writer_owner = Arc::clone(&owner);
+    let writer_done = Arc::clone(&done);
+    let writer = thread::spawn(move || {
+        let part = Part {
+            tokens: 2,
+            uncached: 0,
+            output: 0,
+        };
+        for _ in 0..200_000 {
+            let guard = writer_owner.lock();
+            writer_tally.add_locked(&guard, part, 2);
+        }
+        writer_done.store(true, Relaxed);
+    });
+
+    while !done.load(Relaxed) {
+        let (r, t, l) = tally.read();
+        assert!(
+            t == r * 2 && l == r * 2,
+            "SentTally::read observed torn triple ({r}, {t}, {l})"
+        );
+        let guard = owner.lock();
+        let (dr, dt, dl) = tally.take_locked(&guard);
+        drop(guard);
+        assert!(
+            dt == dr * 2 && dl == dr * 2,
+            "SentTally::take observed split drain ({dr}, {dt}, {dl})"
+        );
+    }
+    writer.join().expect("writer joins");
 }

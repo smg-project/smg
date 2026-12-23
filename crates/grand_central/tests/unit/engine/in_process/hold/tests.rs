@@ -60,6 +60,7 @@ mod limits;
 mod order;
 mod owed_wakes;
 mod pushed;
+mod pushed_bookings;
 mod put_out;
 mod put_out_frees;
 mod refusal_block;
@@ -1571,8 +1572,13 @@ async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     let placed = place(Some(first)).expect("its turn came");
     assert_eq!(counted(engine, AdmissionResult::Held), 2);
     engine.sweep(Instant::now());
-    assert_eq!(held(engine).1, 0, "the turn booked nothing");
+    assert_eq!(
+        held(engine).1,
+        1,
+        "only the pre-reload placement is booked; the turn booked nothing"
+    );
     drop((fitted, placed));
+    assert_eq!(held(engine).1, 0);
     engine.sweep(Instant::now());
     assert_eq!(
         engine.turn(second).await,

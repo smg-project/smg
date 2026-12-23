@@ -454,7 +454,7 @@ fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
                 .member_of(&paired.room.load_limits, 1, named);
             let load = &member.expect("a load limit counts the decode").load;
             load.restating.fetch_add(1, SeqCst);
-            load.on.less(load.sent.take());
+            load.on.less(load.sent.take_locked(&load.owner.lock()));
         }
         assert_eq!(paired.put_out(3, DECODES), None, "{under_way}");
     }

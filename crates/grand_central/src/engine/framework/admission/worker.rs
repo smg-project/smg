@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    hint,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
@@ -14,14 +15,16 @@ use std::{
 };
 
 use arc_swap::Guard;
+use parking_lot::MutexGuard;
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
-    uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    uncounted_bit, under, Admitted, BandEntries, CreditWindow, DeferredPayloads, Held, Key,
+    LiveReading, LoadDefer, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, SentTally, Since,
+    SlotOwner, Stated, Tally, Update, NOT_READY, OVER, OVER_MASK, RETIRED, SLACK, UNCOUNTED,
+    UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -29,13 +32,15 @@ use crate::{
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
+    tracking::DispatchCredit,
 };
 
 #[derive(Debug)]
 pub(crate) struct Verdicts<'a> {
     senders: Guard<Arc<Senders>>,
     limits: &'a Arc<LoadLimits>,
-    level: usize,
+    blocked: u64,
+    level: u8,
     pools: u8,
     shut: bool,
 }
@@ -85,10 +90,18 @@ impl Admitted {
         } else {
             limits.filtered_pools
         };
+        let (level, blocked) = match band {
+            None => (0_u8, (UNCOUNTED & !NOT_READY) | OVER),
+            Some(band) => {
+                let level = limits.hold.entries.level_of(band);
+                (level as u8, (UNCOUNTED & !NOT_READY) | (OVER << level))
+            }
+        };
         Verdicts {
             senders: self.senders.load(),
             limits,
-            level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
+            blocked,
+            level,
             pools,
             shut: false,
         }
@@ -161,20 +174,20 @@ impl Verdicts<'_> {
         if self.pools & (1 << pool) == 0 {
             return None;
         }
-        let member = member_among(&self.senders, self.limits, pool, key)?;
-        if member.memberships(key) == 0 {
+        let member = &**member_among(&self.senders, self.limits, pool, key)?;
+        if member.memberships.load(SeqCst) == 0 {
             return None;
         }
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        let mut word = member.load.over.load(SeqCst);
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
         Some(
-            has_room(word, self.level)
-                .then_some((&**member, pool))
+            (word & self.blocked == 0)
+                .then_some((member, pool))
                 .ok_or(()),
         )
     }
@@ -197,7 +210,7 @@ impl WorkerVerdict for RequestVerdicts<'_> {
                 && lim.readings(&member.load).any(|(rule, st)| {
                     rule.pool == pool
                         && !lim.counts_nothing(rule)
-                        && !rule.room_for(self.0.level, st, (self.1, self.2))
+                        && !rule.room_for(usize::from(self.0.level), st, (self.1, self.2))
                 }),
         )
     }
@@ -215,6 +228,20 @@ impl Tally {
         if left != 0 {
             self.left.fetch_add(left, SeqCst);
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn add_past(&self, part: Part, left: i64, near: &Self) -> bool {
+        self.requests.fetch_add(1, SeqCst);
+        #[cfg(test)]
+        super::tests::run_the_tally_add_step();
+        if part.tokens != 0 {
+            self.tokens.fetch_add(i64::from(part.tokens), SeqCst);
+        }
+        if left != 0 {
+            self.left.fetch_add(left, SeqCst);
+        }
+        self.past(near)
     }
 
     pub(super) fn less(&self, (requests, tokens, left): (i64, i64, i64)) {
@@ -264,6 +291,71 @@ impl Tally {
         self.requests.load(SeqCst) >= near.requests.load(SeqCst)
             || self.tokens.load(SeqCst) >= near.tokens.load(SeqCst)
             || self.left.load(SeqCst) >= near.left.load(SeqCst)
+    }
+}
+
+impl SentTally {
+    #[inline(always)]
+    pub(super) fn add_locked(
+        &self,
+        _owner: &MutexGuard<'_, Option<SlotOwner>>,
+        part: Part,
+        left: i64,
+    ) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        self.requests
+            .store(self.requests.load(Relaxed) + 1, Relaxed);
+        self.tokens
+            .store(self.tokens.load(Relaxed) + i64::from(part.tokens), Relaxed);
+        self.left.store(self.left.load(Relaxed) + left, Relaxed);
+        #[cfg(test)]
+        super::tests::run_the_sent_tally_step();
+        self.seq.store(s.wrapping_add(2), SeqCst);
+    }
+
+    pub(super) fn take_locked(
+        &self,
+        _owner: &MutexGuard<'_, Option<SlotOwner>>,
+    ) -> (i64, i64, i64) {
+        let r = self.requests.load(Relaxed);
+        let t = self.tokens.load(Relaxed);
+        let l = self.left.load(Relaxed);
+        if r == 0 && t == 0 && l == 0 {
+            return (0, 0, 0);
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        self.requests.store(0, Relaxed);
+        self.tokens.store(0, Relaxed);
+        self.left.store(0, Relaxed);
+        self.seq.store(s.wrapping_add(2), SeqCst);
+        (r, t, l)
+    }
+
+    #[inline(always)]
+    pub(super) fn read(&self) -> (i64, i64, i64) {
+        loop {
+            let s = self.seq.load(SeqCst);
+            if s & 1 != 0 {
+                hint::spin_loop();
+                continue;
+            }
+            let r = self.requests.load(Relaxed);
+            let t = self.tokens.load(Relaxed);
+            let l = self.left.load(Relaxed);
+            fence(Acquire);
+            if self.seq.load(Relaxed) == s {
+                return (r, t, l);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn request_count(&self) -> i64 {
+        self.read().0
     }
 }
 
@@ -563,9 +655,73 @@ struct RecheckStep {
 }
 
 impl Since {
-    pub(super) fn memberships(&self, (worker, rank): (WorkerId, u16)) -> usize {
+    #[inline(always)]
+    pub(super) fn owns_slot(&self) -> bool {
+        self.load.generation.load(Acquire) == self.load_limits.generation
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn owner_slow(&self) -> Option<Arc<Self>> {
+        self.load
+            .owner
+            .lock()
+            .as_ref()
+            .and_then(|(w, _)| w.upgrade())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejudge_owner(&self, allow_new_marks: bool) {
+        if let Some(owner) = self.owner_slow() {
+            owner.stabilize(true, allow_new_marks);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn recheck_owner(&self) {
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
+            self.rejudge_owner(true);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn recheck_owner_marks(&self) {
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
+            self.rejudge_owner(false);
+        }
+    }
+
+    pub(super) fn rejudge_slot(&self) {
+        self.rejudge_slot_with(true);
+    }
+
+    pub(super) fn recheck_slot(&self) {
+        self.rejudge_slot_with(false);
+    }
+
+    fn rejudge_slot_with(&self, allow_new_marks: bool) {
+        if self.owns_slot() {
+            self.stabilize(true, allow_new_marks);
+            if self.load.generation.load(SeqCst) != self.load_limits.generation {
+                self.rejudge_owner(allow_new_marks);
+            }
+        } else if let Some(owner) = self.owner_slow() {
+            owner.stabilize(true, allow_new_marks);
+            if owner.load.generation.load(SeqCst) != owner.load_limits.generation {
+                owner.rejudge_owner(allow_new_marks);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn covers(&self, (worker, rank): (WorkerId, u16)) -> bool {
         let (id, first, ranks) = self.worker;
-        if id == worker && rank >= first && rank - first < ranks {
+        id == worker && rank >= first && rank - first < ranks
+    }
+
+    pub(super) fn memberships(&self, target: (WorkerId, u16)) -> usize {
+        if self.covers(target) {
             self.memberships.load(SeqCst)
         } else {
             0
@@ -576,22 +732,71 @@ impl Since {
         self.pool == pool && Arc::ptr_eq(&self.load_limits, load_limits)
     }
 
-    #[inline(always)]
-    pub(super) fn picked(&self, part: Part, left: i64) {
-        self.load.on.add(part, left);
-        if self.load.live_worker.is_some() {
-            self.load.add_unsent(1);
-        }
-        if self.unobservable {
-            self.judged_unobservable(part, left);
+    #[cold]
+    #[inline(never)]
+    pub(super) fn picked_slow(&self, part: Part, left: i64) -> Option<Option<Arc<Self>>> {
+        let owner = {
+            let guard = self.load.owner.lock();
+            let (weak, _) = guard.as_ref()?;
+            let Some(owner) = weak.upgrade() else {
+                self.load.on.add(part, left);
+                if self.pool == 0 {
+                    self.load.add_unsent(1);
+                }
+                return Some(None);
+            };
+            owner
+        };
+        if owner.pool == 0 {
+            owner.picked_as_owner::<0>(part, left);
         } else {
-            self.judged();
+            owner.picked_as_owner::<1>(part, left);
+        }
+        Some(Some(owner))
+    }
+
+    #[inline(always)]
+    pub(super) fn picked_as_owner<const POOL: usize>(&self, part: Part, left: i64) {
+        let load = &*self.load;
+        let slot = &*load.slot;
+        let past = slot.on.add_past(part, left, &load.near);
+        if POOL == 0 {
+            load.add_unsent(1);
+        }
+        if load.live_worker.is_some() {
+            self.judged_or_undone(part, left);
+        } else {
+            if past {
+                self.judged_past();
+            } else if load.room_lock.is_some() {
+                let _ = self.publish_request_room();
+            } else {
+                self.mark_sizing_dirty();
+            }
+            if slot.generation.load(SeqCst) != self.load_limits.generation {
+                self.rejudge_owner(true);
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_past(&self) {
+        let newly_set = self.crossed();
+        let has_prov = self.load.provisional.load(SeqCst) != 0;
+        if (newly_set != 0 && self.has_sends()) || has_prov {
+            let _ = self.stabilize(false, true);
+            return;
+        }
+        if self.load.room_lock.is_some() {
+            let _ = self.publish_request_room();
+            return;
+        }
+        self.mark_sizing_dirty();
+    }
+
+    #[inline(never)]
+    fn judged_or_undone(&self, part: Part, left: i64) {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
@@ -613,22 +818,234 @@ impl Since {
             armed: true,
         };
         self.judged();
+        self.recheck_owner();
         rollback.armed = false;
     }
 
     #[inline(always)]
-    pub(super) fn sent(&self, part: Part, left: i64) {
-        self.load.on.add(part, left);
-        self.load.sent.add(part, left);
-        self.judged();
+    pub(super) fn sent_since(
+        &self,
+        rank: u16,
+        part: Part,
+        held: Option<u32>,
+        window: CreditWindow<'_>,
+    ) {
+        if !self.owns_slot() {
+            return self.sent_slow(rank, part, held, window);
+        }
+        self.sent_as_owner(rank, part, held, window);
     }
 
     #[inline(always)]
-    pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64)) {
-        if booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
-            self.moved_by(booked, sent);
+    fn sent_as_owner(&self, rank: u16, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
+        let left = self.left_of(part, held);
+        let covered = {
+            let owner = self.load.owner.lock();
+            if self.load.generation.load(SeqCst) != self.load_limits.generation {
+                drop(owner);
+                return self.sent_slow(rank, part, held, window);
+            }
+            if self.all_dispatch_credits_covered(rank, window) {
+                true
+            } else {
+                let overlap = self.send_may_overlap(rank, window);
+                if overlap {
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                    self.load.overlapped.add(part, left);
+                    self.load.on.add(part, left);
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                } else {
+                    self.load.on.add(part, left);
+                }
+                #[cfg(test)]
+                super::tests::run_the_sent_add_step();
+                self.load.sent.add_locked(&owner, part, left);
+                false
+            }
+        };
+        if covered {
+            self.finish_covered_send();
+            return;
+        }
+        self.judged();
+        self.recheck_owner();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_slow(&self, rank: u16, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
+        if let Some(owner) = self.owner_slow() {
+            owner.sent_as_owner(rank, part, held, window);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_covered_send(&self) {
+        if self.load.load_panicked.load(SeqCst) {
+            self.recheck_marks();
+        }
+        self.load_limits.close(self.pool);
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
+            self.rejudge_owner(false);
+        }
+    }
+
+    #[inline(always)]
+    fn send_may_overlap(&self, rank: u16, window: CreditWindow<'_>) -> bool {
+        if !window.wrote_any() {
+            return false;
+        }
+        let drained = self.load.restate_drained.load(SeqCst);
+        let read = self.load.restate_read.load(SeqCst);
+        let reading_credits = self.load.restating.load(SeqCst) & 1 != 0 && drained > read;
+        let after_writes = window.after != 0 && drained > window.after;
+        let key = (self.worker.0, rank);
+        let direct = self.any_dispatch_credit_written(window);
+        let copied = !direct && self.any_dispatch_credit_copied(key, window);
+        if direct || copied {
+            reading_credits || after_writes || self.stated_may_include(rank, window)
         } else {
-            self.load.sent.add(sent.0, sent.1);
+            false
+        }
+    }
+
+    fn stated_may_include(&self, rank: u16, window: CreditWindow<'_>) -> bool {
+        let offset = rank
+            .checked_sub(self.worker.1)
+            .filter(|&d| d < self.worker.2)
+            .map(usize::from);
+        let key = (self.worker.0, rank);
+        for (rule, stated) in self.load_limits.readings(&self.load) {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            if f64::from_bits(stated.cap.load(SeqCst)).is_infinite() {
+                continue;
+            }
+            let credits = [&rule.sent, &rule.left, &rule.untold];
+            for (slot, credit) in credits.into_iter().enumerate() {
+                let Some(credit) = credit.as_ref() else {
+                    continue;
+                };
+                if let Some((row_id, seq)) = window.seq_of(credit) {
+                    if row_id != 0
+                        && offset.is_some_and(|off| {
+                            let (read_row, read_seq) = stated.credit_seq.load(off, slot);
+                            read_row > row_id || (read_row == row_id && read_seq >= seq)
+                        })
+                    {
+                        return true;
+                    }
+                } else if window.copied_covers(credit, key) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn any_dispatch_credit_written(&self, window: CreditWindow<'_>) -> bool {
+        for (rule, _) in self.load_limits.limits() {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            let credits = [&rule.sent, &rule.left, &rule.untold];
+            if credits
+                .into_iter()
+                .any(|credit| credit.as_ref().is_some_and(|c| window.seq_of(c).is_some()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn any_dispatch_credit_copied(&self, rank: (WorkerId, u16), window: CreditWindow<'_>) -> bool {
+        for (rule, _) in self.load_limits.limits() {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            let credits = [&rule.sent, &rule.left, &rule.untold];
+            if credits.into_iter().any(|credit| {
+                credit
+                    .as_ref()
+                    .is_some_and(|c| window.copied_covers(c, rank))
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn all_dispatch_credits_covered(&self, rank: u16, window: CreditWindow<'_>) -> bool {
+        let published = self.load.restate_published.load(SeqCst);
+        if published == 0 || !window.wrote_any() {
+            return false;
+        }
+        let after_published = window.after != 0 && published > window.after;
+        let settled = published == self.load.restate_drained.load(SeqCst);
+        let offset = rank
+            .checked_sub(self.worker.1)
+            .filter(|&d| d < self.worker.2)
+            .map(usize::from);
+        let key = (self.worker.0, rank);
+        let covers = |credit: &Option<Arc<DispatchCredit>>, stated: &Stated, slot: usize| {
+            credit.as_ref().is_some_and(|c| {
+                if let Some((row_id, seq)) = window.seq_of(c) {
+                    after_published
+                        || (row_id != 0
+                            && offset.is_some_and(|off| {
+                                let (read_row, read_seq) = stated.credit_seq.load(off, slot);
+                                read_row > row_id
+                                    || (settled && read_row == row_id && read_seq >= seq)
+                            }))
+                } else {
+                    window.copied_covers(c, key)
+                }
+            })
+        };
+        let mut any = false;
+        for (rule, stated) in self.load_limits.readings(&self.load) {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            any = true;
+            let whole = rule.terms.sent_requests == 0.0 && rule.terms.sent_tokens == 0.0
+                || covers(&rule.sent, stated, 0);
+            let left = rule.uncached == 0.0 || covers(&rule.left, stated, 1);
+            let untold = covers(&rule.untold, stated, 2);
+            if !((whole && left) || untold) {
+                return false;
+            }
+        }
+        any
+    }
+
+    #[inline(always)]
+    pub(super) fn went(
+        &self,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (turn_before, window): (Option<u32>, CreditWindow<'_>),
+        done: impl FnOnce(),
+    ) {
+        let restate_moved =
+            turn_before.is_some_and(|t| t & 1 != 0 || self.load.restating.load(SeqCst) != t);
+        if restate_moved || booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
+            self.went_slow(rank, booked, sent, (turn_before, window), done);
+        } else {
+            let owner_guard = self.load.owner.lock();
+            if turn_before.is_some_and(|t| self.load.restating.load(SeqCst) != t)
+                || self.load.generation.load(Relaxed) != self.load_limits.generation
+            {
+                self.went_moved_locked(owner_guard, rank, booked, sent, window, done);
+                return;
+            }
+            self.load.sent.add_locked(&owner_guard, sent.0, sent.1);
+            done();
+            drop(owner_guard);
             self.mark_sizing_dirty();
             #[cfg(test)]
             super::tests::run_the_room_step();
@@ -640,21 +1057,176 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn refreshed_room(&self) {
-        if self.load.over.load(SeqCst) & OVER_MASK != 0 {
-            self.rejudged();
+    fn went_moved_locked(
+        &self,
+        owner_guard: MutexGuard<'_, Option<SlotOwner>>,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        window: CreditWindow<'_>,
+        done: impl FnOnce(),
+    ) {
+        let retired = self.went_under_owner(owner_guard, rank, booked, sent, (true, window), done);
+        if retired {
+            self.recheck_slot();
         } else {
-            let _ = self.publish_request_room();
+            self.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
+        }
+    }
+
+    fn went_under_owner(
+        &self,
+        owner_guard: MutexGuard<'_, Option<SlotOwner>>,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (restate_moved, window): (bool, CreditWindow<'_>),
+        done: impl FnOnce(),
+    ) -> bool {
+        let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
+        let mut retired = false;
+        let current = if restate_moved && window.wrote_any() {
+            let current = (self.load.generation.load(SeqCst) != self.load_limits.generation)
+                .then(|| owner_guard.as_ref().and_then(|(w, _)| w.upgrade()))
+                .flatten();
+            let target = current.as_deref().unwrap_or(self);
+            let same_gen = target.load.generation.load(SeqCst) == target.load_limits.generation;
+            if same_gen && target.all_dispatch_credits_covered(rank, window) {
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+                self.load.on.less(one(booked.0, booked.1));
+                done();
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+                retired = true;
+            } else {
+                let overlap = same_gen && target.send_may_overlap(rank, window);
+                if overlap {
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                }
+                if shifted {
+                    let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
+                    self.load.on.shift(tokens, sent.1 - booked.1);
+                }
+                self.load.sent.add_locked(&owner_guard, sent.0, sent.1);
+                if overlap {
+                    self.load.overlapped.add(sent.0, sent.1);
+                }
+                done();
+                if overlap {
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                }
+            }
+            current
+        } else {
+            if shifted {
+                let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
+                self.load.on.shift(tokens, sent.1 - booked.1);
+            }
+            self.load.sent.add_locked(&owner_guard, sent.0, sent.1);
+            done();
+            None
+        };
+        drop(owner_guard);
+        drop(current);
+        retired
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn went_slow(
+        &self,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (turn_before, window): (Option<u32>, CreditWindow<'_>),
+        done: impl FnOnce(),
+    ) {
+        let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
+        let owner_guard = self.load.owner.lock();
+        let restate_moved = turn_before
+            .is_some_and(|t| t & 1 != 0 || self.load.restating.load(SeqCst) != t)
+            || self.load.generation.load(Relaxed) != self.load_limits.generation;
+        let retired = self.went_under_owner(
+            owner_guard,
+            rank,
+            booked,
+            sent,
+            (restate_moved, window),
+            done,
+        );
+        if retired {
+            self.recheck_slot();
+        } else if shifted {
+            self.rejudged();
+            self.recheck_owner();
+        } else {
+            self.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64)) {
-        let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
-        self.load.on.shift(tokens, sent.1 - booked.1);
-        self.load.sent.add(sent.0, sent.1);
-        self.rejudged();
+    pub(super) fn went_slow_locked(
+        &self,
+        owner_guard: MutexGuard<'_, Option<SlotOwner>>,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (restate_moved, window): (bool, CreditWindow<'_>),
+        (release_in_flight, converting): (bool, bool),
+    ) {
+        let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
+        let same_owner = self.load.generation.load(Relaxed) == self.load_limits.generation;
+        let retired = self.went_under_owner(
+            owner_guard,
+            rank,
+            booked,
+            sent,
+            (restate_moved, window),
+            || {
+                if release_in_flight && self.pool == 0 {
+                    self.load.add_unsent(-1);
+                }
+                if converting {
+                    self.load.convert_exited.add(booked.0, booked.1);
+                }
+            },
+        );
+        if retired {
+            self.recheck_slot();
+        } else if shifted {
+            self.rejudged();
+            self.recheck_owner();
+        } else {
+            self.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
+            if !same_owner {
+                self.recheck_owner_marks();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refreshed_room(&self) {
+        if self.load.over.load(SeqCst) & OVER_MASK != 0 {
+            self.rejudged();
+        } else {
+            let _ = self.publish_request_room();
+        }
     }
 
     #[inline(always)]
@@ -669,17 +1241,17 @@ impl Since {
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release_in_flight && self.pool == 0 {
             self.load.add_unsent(-1);
         }
-        self.rejudged();
+        self.rejudge_slot();
     }
 
     /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
     /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release_in_flight && self.pool == 0 {
             self.load.add_unsent(-1);
         }
         self.load_limits.mark_unobservable_stale();
@@ -716,8 +1288,10 @@ impl Since {
     fn judged_with(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+            let has_prov = self.load.provisional.load(SeqCst) != 0;
+            if (newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends())) || has_prov
+            {
+                return self.stabilize(false, true);
             }
         }
         if publish && self.load.room_lock.is_some() {
@@ -753,13 +1327,14 @@ impl Since {
         let mut deferred = DeferredPanics::default();
         let guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
-        loop {
+        let mut panicked = false;
+        let reopened = loop {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
                     self.invalidate_rooms();
                     self.mark_sizing_dirty();
-                    return false;
+                    break false;
                 }
                 continue;
             }
@@ -790,20 +1365,28 @@ impl Since {
                     *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
                 }
             }
+            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                panicked = true;
+            }
             if self.load.restating.load(SeqCst) != turn {
                 continue;
             }
-            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+            if panicked || self.load.load_panicked.load(SeqCst) {
                 drop(guard);
-                return self.stabilize(false);
+                let cleared = self.stabilize(false, false);
+                drop(deferred);
+                return cleared;
             }
             let raised = self.store_rooms(&rooms);
             self.mark_sizing_dirty();
-            return raised
+            break raised
                 && !reads_full
                 && over & (NOT_READY | RETIRED) == 0
                 && limits.resized(self.pool);
-        }
+        };
+        drop(guard);
+        drop(deferred);
+        reopened
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -814,30 +1397,48 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
-        self.crossed_with_pending(None)
+        self.crossed_with_pending(None, u64::MAX)
     }
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>, mask: u64) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
-        let mut marks = 0;
-        let rules = load_limits.readings(&self.load);
-        for (at, (rule, stated)) in rules.enumerate() {
-            if rule.pool != self.pool || !rule.reads_sends() {
-                continue;
-            }
-            // Read the stated part first. A restate drains the tally before publishing it.
-            let turn = self.load.restating.load(SeqCst);
-            let (held, cap) = stated.read();
-            #[cfg(test)]
-            super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held, stated);
-            for level in 0..entries.levels() {
-                if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                    marks |= over_bit(at, level);
+        let mut marks;
+        let mut prov_marks;
+        loop {
+            let was_panicked = self.load.load_panicked.load(SeqCst);
+            marks = 0;
+            prov_marks = 0_u64;
+            let rules = load_limits.readings(&self.load);
+            for (at, (rule, stated)) in rules.enumerate() {
+                if rule.pool != self.pool || !rule.reads_sends() {
+                    continue;
                 }
+                // Read the stated part first. A restate drains the tally before publishing it.
+                let turn = self.load.restating.load(SeqCst);
+                let (held, cap) = stated.read();
+                #[cfg(test)]
+                super::tests::run_the_crossing_step();
+                let reading = rule.live_reading(&self.load, turn, held, stated);
+                for level in 0..entries.levels() {
+                    let bit = over_bit(at, level);
+                    let over = rule.marks(entries, level, cap).0;
+                    if (mask & bit != 0 || reading.added.is_infinite())
+                        && load_limits.reaches(over, reading.held, reading.added)
+                    {
+                        marks |= bit;
+                        if !reading.added.is_infinite()
+                            && !load_limits.reaches(over, reading.held, reading.certain)
+                        {
+                            prov_marks |= bit;
+                        }
+                    }
+                }
+            }
+            if was_panicked || !self.load.load_panicked.load(SeqCst) {
+                break;
             }
         }
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
@@ -867,6 +1468,11 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
+        if newly_set & prov_marks != 0 {
+            self.load
+                .provisional
+                .fetch_or(newly_set & prov_marks, SeqCst);
+        }
         load_limits.moved_over(was, was | marks);
         self.mark_sizing_dirty();
         let should_close = match pending {
@@ -891,7 +1497,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn recheck_marks(&self) -> bool {
+        self.stabilize(true, false)
     }
 
     /// Rechecks an unobservable `candidate.in_flight` member (no `WorkerRuntime`
@@ -902,11 +1514,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false, true);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, true);
         }
         if cleared {
             return true;
@@ -922,14 +1534,16 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool, allow_new_marks: bool) -> bool {
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
-        let live = self.load.live_worker.is_some() || self.has_sends();
+        let live = self.load.live_worker.is_some()
+            || self.has_sends()
+            || self.load.provisional.load(SeqCst) != 0;
         loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
+            let step = self.rejudged_step(notify, allow_new_marks, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
                 break;
@@ -939,10 +1553,17 @@ impl Since {
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
-                recrossed = self.crossed_with_pending(Some(&mut pending));
+                let mask = if allow_new_marks {
+                    u64::MAX
+                } else {
+                    step.cleared
+                };
+                recrossed = self.crossed_with_pending(Some(&mut pending), mask);
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            if !(live || self.load.provisional.load(SeqCst) != 0)
+                || (recrossed == 0 && step.added == 0)
+            {
                 break;
             }
         }
@@ -958,6 +1579,7 @@ impl Since {
     fn rejudged_step(
         &self,
         notify_resized: bool,
+        allow_new_marks: bool,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
     ) -> RecheckStep {
@@ -986,19 +1608,31 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
+            let prov = self.load.provisional.load(SeqCst);
             let mut next = was;
+            let mut add_prov = 0_u64;
+            let mut confirm_prov = 0_u64;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
-            let rules = load_limits.readings(&self.load);
-            for (at, ((rule, stated), row)) in rules.zip(&mut rooms).enumerate() {
+            let rules = load_limits
+                .readings(&self.load)
+                .zip(&mut rooms)
+                .enumerate()
+                .take_while(|_| {
+                    allow_new_marks
+                        || room_guard.is_some()
+                        || was & OVER_MASK != 0
+                        || self.load.load_panicked.load(SeqCst)
+                });
+            for (at, ((rule, stated), row)) in rules {
                 let counts = was & uncounted_bit(at) == 0;
                 let track = stated.room.is_some() && !load_limits.counts_nothing(rule);
                 if rule.pool != self.pool || !counts || (!rule.reads_sends() && !track) {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = if rule.reads_sends() {
-                    rule.live_with(
+                let reading = if rule.reads_sends() {
+                    rule.live_reading_with(
                         &self.load,
                         turn,
                         held,
@@ -1006,29 +1640,49 @@ impl Since {
                         room_guard.is_some().then_some(&mut *deferred),
                     )
                 } else {
-                    (held, 0.0)
+                    LiveReading {
+                        held,
+                        added: 0.0,
+                        certain: 0.0,
+                    }
                 };
-                if cap.is_finite() && added == f64::INFINITY {
+                let mark_new = allow_new_marks || reading.added.is_infinite();
+                if cap.is_finite() && reading.added == f64::INFINITY {
                     reads_full = true;
                 }
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
                     if track && !cap.is_infinite() {
-                        *slot = load_limits.room_of(over, held, added);
+                        *slot = load_limits.room_of(over, reading.held, reading.added);
                     }
                     if !rule.reads_sends() {
                         continue;
                     }
                     let bit = over_bit(at, level);
-                    let overloaded = if was & bit != 0 {
-                        !load_limits.is_back((over, back), held, added, 0.0)
+                    let latched = was & bit != 0 && prov & bit == 0;
+                    let overloaded = if latched {
+                        !load_limits.is_back((over, back), reading.held, reading.added, 0.0)
+                    } else if was & bit != 0 {
+                        load_limits.reaches(over, reading.held, reading.added)
                     } else {
-                        load_limits.reaches(over, held, added)
+                        mark_new && load_limits.reaches(over, reading.held, reading.added)
                     };
                     if overloaded {
                         next |= bit;
+                        let definite = reading.added.is_infinite()
+                            || load_limits.reaches(over, reading.held, reading.certain);
+                        if was & bit == 0 {
+                            if !definite {
+                                add_prov |= bit;
+                            }
+                        } else if prov & bit != 0 && definite {
+                            confirm_prov |= bit;
+                        }
                     } else {
                         next &= !bit;
+                        if prov & bit != 0 {
+                            confirm_prov |= bit;
+                        }
                     }
                 }
             }
@@ -1048,9 +1702,16 @@ impl Since {
                 }
             }
             if next == was {
-                if self.load.load_panicked.load(SeqCst) {
+                if confirm_prov != 0 {
                     let now = self.load.over.load(SeqCst);
                     if now != was {
+                        continue;
+                    }
+                    self.load.provisional.fetch_and(!confirm_prov, SeqCst);
+                }
+                if self.load.load_panicked.load(SeqCst) {
+                    let now = self.load.over.load(SeqCst);
+                    if !panicked_before || now != was {
                         continue;
                     }
                 }
@@ -1073,6 +1734,13 @@ impl Since {
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
+                    if added & add_prov != 0 {
+                        self.load.provisional.fetch_or(added & add_prov, SeqCst);
+                    }
+                    let drop_prov = cleared | confirm_prov;
+                    if drop_prov != 0 {
+                        self.load.provisional.fetch_and(!drop_prov, SeqCst);
+                    }
                     let mid = was | next;
                     if added != 0 && pending.apply_closing(was, mid) {
                         load_limits.close(self.pool);
@@ -1098,18 +1766,34 @@ impl Since {
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
     /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
-    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
+    pub(super) fn restated(
+        &self,
+        read: u64,
+        is: u64,
+        (add_prov, drop_prov): (u64, u64),
+    ) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    let add = add_prov & !moved;
+                    if add != 0 {
+                        self.load.provisional.fetch_or(add, SeqCst);
+                    }
+                    let drop = (drop_prov | (was & !next)) & !moved;
+                    if drop != 0 {
+                        self.load.provisional.fetch_and(!drop, SeqCst);
+                    }
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
                         gained = self.load_limits.moved(self.pool, was, next);
+                        if next & !was & self.load_limits.queue_rules != 0 {
+                            self.load_limits.close(self.pool);
+                        }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
@@ -1129,26 +1813,35 @@ impl Since {
     pub(super) fn reactivate(&self) {
         let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        self.load.provisional.store(0, SeqCst);
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
             stated.sends.store(0.0_f64.to_bits(), SeqCst);
             stated.reported.store(0.0_f64.to_bits(), SeqCst);
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+            stated.credit_seq.clear();
             if let Some(room) = stated.room.as_deref() {
                 for slot in room {
                     slot.store(f64::INFINITY.to_bits(), Release);
                 }
             }
         }
+        self.load.rejudge.store(false, SeqCst);
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
+        self.load.restate_drained.store(0, SeqCst);
+        self.load.restate_read.store(0, SeqCst);
+        self.load.restate_published.store(0, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
         self.memberships.store(2, SeqCst);
     }
 
     /// A booking can outlive the worker. A retired member does not count unless reactivated.
-    pub(super) fn gone(&self) {
+    pub(super) fn gone(&self, keep_parked: bool) {
+        if let Some(slots) = self.load.slot.slots.upgrade() {
+            slots.retire(&self.load.slot, self.load_limits.generation, keep_parked);
+        }
         self.memberships.store(0, SeqCst);
         let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
         if slot != super::sizing::NO_SLOT {

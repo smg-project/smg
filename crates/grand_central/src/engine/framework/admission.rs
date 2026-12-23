@@ -23,7 +23,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{
+        defer_load_observers, LoadObserverDeferGuard, LoadObserverGuard, WorkerLoadObserver,
+    },
 };
 
 use super::{
@@ -140,6 +142,16 @@ impl Part {
 /// Sequential consistency ensures at least one side sees the other's write.
 #[derive(Debug, Default)]
 struct Tally {
+    requests: AtomicI64,
+    tokens: AtomicI64,
+    left: AtomicI64,
+}
+
+/// Sent tallies since the last restate; mutated only under `BookedSlot::owner` with `seq`
+/// bracketing writes so readers see coherent triples and drains never split a send.
+#[derive(Debug, Default)]
+struct SentTally {
+    seq: AtomicU64,
     requests: AtomicI64,
     tokens: AtomicI64,
     left: AtomicI64,
@@ -282,7 +294,7 @@ impl LoadLimitRule {
         ];
         // A starting record, which no engine stated, ends no send.
         let stated = report.filter(|(stated, _)| stated.row.source != SignalSource::None);
-        for (sent, whole, left) in counts {
+        for (slot, (sent, whole, left)) in counts.into_iter().enumerate() {
             let Some(sent) = sent else {
                 continue;
             };
@@ -298,13 +310,14 @@ impl LoadLimitRule {
                 load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
                 ..Candidate::default()
             };
-            for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
+            for (offset, rank) in (ranks.0..ranks.0.saturating_add(ranks.1)).enumerate() {
                 row.dp_rank = rank;
-                let counted = if ends {
-                    pass.flying(&row)
+                let (counted, seq) = if ends {
+                    pass.flying_with_seq(&row)
                 } else {
-                    pass.counts(&row)
+                    pass.counts_with_seq(&row)
                 };
+                stated_out.credit_seq.store(offset, slot, seq);
                 if whole {
                     self.terms.add_sent(&mut used, counted);
                     self.terms.add_sent(&mut sends, counted);
@@ -416,7 +429,12 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
-    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+    fn live_units_split(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
         if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
             return None;
         }
@@ -434,11 +452,122 @@ impl LoadLimitRule {
             return None;
         }
         let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
+        let cred = [s.0 + u.0, s.1 + u.1, rem];
+        let unsent = [
+            (on.0 - sent.0).max(0) as f64,
+            (on.1 - sent.1).max(0) as f64,
+            (on.2 - sent.2).max(0) as f64,
+        ];
+        Some((cred, unsent))
+    }
+
+    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+        let (cred, unsent) = self.live_units_split(load, turn, sends)?;
         Some([
-            s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
-            s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
-            rem + (on.2 - sent.2).max(0) as f64,
+            cred[0] + unsent[0],
+            cred[1] + unsent[1],
+            cred[2] + unsent[2],
         ])
+    }
+
+    fn certain_on(&self, on: (i64, i64, i64), dup: (i64, i64, i64), in_f: f64, sends: f64) -> f64 {
+        let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
+        if added.is_infinite() || !self.reads_dispatch_credits() || sends <= 0.0 || dup == (0, 0, 0)
+        {
+            return added;
+        }
+        let on_dc = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, 0.0]);
+        if on_dc <= 0.0 {
+            return added;
+        }
+        let dup = self
+            .weighed_units([
+                dup.0.clamp(0, on.0.max(0)) as f64,
+                dup.1.clamp(0, on.1.max(0)) as f64,
+                dup.2.clamp(0, on.2.max(0)) as f64,
+                0.0,
+            ])
+            .min(sends);
+        (on_dc - dup).max(0.0) + self.weighed_units([0.0, 0.0, 0.0, in_f])
+    }
+
+    fn live_reading(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+    ) -> LiveReading {
+        self.live_reading_with(load, turn, held, stated, None)
+    }
+
+    fn live_reading_with(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+        deferred: Option<&mut worker::DeferredPanics>,
+    ) -> LiveReading {
+        let cx0 = if self.reads_dispatch_credits() {
+            load.convert_exited.read()
+        } else {
+            (0, 0, 0)
+        };
+        let Some((cred, unsent)) = self.live_units_split(load, turn, held.1) else {
+            let (on, dup) = load.read_on_and_dup();
+            let in_f = if self.terms.in_flight == 0.0 {
+                0.0
+            } else {
+                let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+                live_count(load.read_in_flight(mode))
+            };
+            let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
+            let certain = self.certain_on(on, dup, in_f, held.1);
+            return LiveReading {
+                held,
+                added,
+                certain,
+            };
+        };
+        let in_f = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+            live_count(load.read_in_flight(mode))
+        };
+        let added = self.weighed_units([
+            cred[0] + unsent[0],
+            cred[1] + unsent[1],
+            cred[2] + unsent[2],
+            in_f,
+        ]);
+        let certain = if added.is_infinite() {
+            f64::INFINITY
+        } else {
+            let ce1 = load.convert_entered.read();
+            let conv = (
+                (ce1.0 - cx0.0).max(0),
+                (ce1.1 - cx0.1).max(0),
+                (ce1.2 - cx0.2).max(0),
+            );
+            if conv == (0, 0, 0) {
+                added
+            } else {
+                let dup = |i: usize, cap: i64| cred[i].min(unsent[i]).min(cap as f64);
+                self.weighed_units([
+                    cred[0] + unsent[0] - dup(0, conv.0),
+                    cred[1] + unsent[1] - dup(1, conv.1),
+                    cred[2] + unsent[2] - dup(2, conv.2),
+                    in_f,
+                ])
+            }
+        };
+        LiveReading {
+            held: (stated.reported(), 0.0),
+            added,
+            certain,
+        }
     }
 
     fn live(
@@ -472,8 +601,10 @@ impl LoadLimitRule {
             let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
             live_count(load.read_in_flight(mode))
         };
-        let added = self.weighed_units([r, t, l, in_f]);
-        ((stated.reported(), 0.0), added)
+        (
+            (stated.reported(), 0.0),
+            self.weighed_units([r, t, l, in_f]),
+        )
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -504,6 +635,183 @@ impl LoadLimitRule {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LiveReading {
+    held: (f64, f64),
+    added: f64,
+    certain: f64,
+}
+
+/// Per-dispatch record of `(credits_id, row_id, write_seq)` tuples written to shared
+/// `DispatchCredit` tables; single-table dispatches store inline without allocating.
+#[derive(Default)]
+pub(crate) struct CreditWrites {
+    first: (u64, u64, u64),
+    #[expect(
+        clippy::box_collection,
+        reason = "keep single-credit stack footprint at 32 bytes; multi-credit overflow is cold"
+    )]
+    rest: Option<Box<Vec<(u64, u64, u64)>>>,
+}
+
+impl CreditWrites {
+    #[inline(always)]
+    pub(crate) fn record(&mut self, id: u64, row_id: u64, seq: u64) {
+        if self.first.1 == 0 {
+            self.first = (id, row_id, seq);
+            return;
+        }
+        self.record_slow(id, row_id, seq);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_slow(&mut self, id: u64, row_id: u64, seq: u64) {
+        if self.first.0 == id && self.first.1 == row_id {
+            self.first.2 = self.first.2.min(seq);
+            return;
+        }
+        let rest = self.rest.get_or_insert_with(Default::default);
+        for (cur, cur_row, cur_seq) in rest.iter_mut() {
+            if *cur == id && *cur_row == row_id {
+                *cur_seq = (*cur_seq).min(seq);
+                return;
+            }
+        }
+        rest.push((id, row_id, seq));
+    }
+
+    fn seq_of_id(&self, id: u64) -> Option<(u64, u64)> {
+        if self.first.1 == 0 {
+            return None;
+        }
+        if self.first.0 == id {
+            return Some((self.first.1, self.first.2));
+        }
+        self.rest
+            .as_deref()?
+            .iter()
+            .find_map(|&(cur, row_id, seq)| (cur == id).then_some((row_id, seq)))
+    }
+
+    fn seq_of(&self, credit: &DispatchCredit) -> Option<(u64, u64)> {
+        credit.shared_seq(|id| self.seq_of_id(id))
+    }
+
+    fn copied_covers(&self, credit: &DispatchCredit, rank: (WorkerId, u16)) -> bool {
+        let first = (self.first.1 != 0).then_some(self.first);
+        let rest = self.rest.as_deref().map_or(&[][..], Vec::as_slice);
+        credit.copied_covers(rank, first, rest)
+    }
+
+    #[inline(always)]
+    pub(crate) fn window(&self, after: u64) -> CreditWindow<'_> {
+        CreditWindow {
+            after,
+            writes: Some(self),
+        }
+    }
+}
+
+/// Credit-write bracket for one dispatch: `after` is read lazily from `Slots::restate_epoch`
+/// when a slow-path or fallback consumer checks overlap/coverage after credit writes finish,
+/// and `writes` records `(credits_id, row_id, write_seq)`.
+#[derive(Clone, Copy)]
+pub(crate) struct CreditWindow<'a> {
+    pub(crate) after: u64,
+    writes: Option<&'a CreditWrites>,
+}
+
+impl CreditWindow<'_> {
+    #[inline(always)]
+    pub(super) fn wrote_any(&self) -> bool {
+        self.writes.is_some_and(|w| w.first.1 != 0)
+    }
+
+    #[inline(always)]
+    pub(super) fn seq_of(&self, credit: &DispatchCredit) -> Option<(u64, u64)> {
+        self.writes?.seq_of(credit)
+    }
+
+    #[inline(always)]
+    pub(super) fn copied_covers(&self, credit: &DispatchCredit, rank: (WorkerId, u16)) -> bool {
+        self.writes
+            .is_some_and(|writes| writes.copied_covers(credit, rank))
+    }
+}
+
+#[cfg(test)]
+impl CreditWindow<'static> {
+    pub(crate) const NONE: Self = Self {
+        after: 0,
+        writes: None,
+    };
+}
+
+#[derive(Debug)]
+enum ReadSeq {
+    One([(AtomicU64, AtomicU64); 3]),
+    Wide(Box<[[(AtomicU64, AtomicU64); 3]]>),
+}
+
+impl ReadSeq {
+    fn new(ranks: u16) -> Self {
+        let zeros = || {
+            [
+                (AtomicU64::new(0), AtomicU64::new(0)),
+                (AtomicU64::new(0), AtomicU64::new(0)),
+                (AtomicU64::new(0), AtomicU64::new(0)),
+            ]
+        };
+        if ranks <= 1 {
+            Self::One(zeros())
+        } else {
+            Self::Wide((0..ranks).map(|_| zeros()).collect())
+        }
+    }
+
+    #[inline(always)]
+    fn store(&self, offset: usize, slot: usize, (row_id, seq): (u64, u64)) {
+        match self {
+            Self::One(row) if offset == 0 => {
+                row[slot].0.store(row_id, SeqCst);
+                row[slot].1.store(seq, SeqCst);
+            }
+            Self::Wide(rows) => {
+                if let Some(row) = rows.get(offset) {
+                    row[slot].0.store(row_id, SeqCst);
+                    row[slot].1.store(seq, SeqCst);
+                }
+            }
+            Self::One(_) => {}
+        }
+    }
+
+    #[inline(always)]
+    fn load(&self, offset: usize, slot: usize) -> (u64, u64) {
+        match self {
+            Self::One(row) if offset == 0 => (row[slot].0.load(SeqCst), row[slot].1.load(SeqCst)),
+            Self::Wide(rows) => rows.get(offset).map_or((0, 0), |row| {
+                (row[slot].0.load(SeqCst), row[slot].1.load(SeqCst))
+            }),
+            Self::One(_) => (0, 0),
+        }
+    }
+
+    fn clear(&self) {
+        let zero = |row: &[(AtomicU64, AtomicU64); 3]| {
+            for (row_id, seq) in row {
+                row_id.store(0, SeqCst);
+                seq.store(0, SeqCst);
+            }
+        };
+        match self {
+            Self::One(row) => zero(row),
+            Self::Wide(rows) => rows.iter().for_each(zero),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
@@ -523,6 +831,8 @@ struct Stated {
     reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
+    /// Per-rank `RankCredit` write sequence sampled atomically with `[sent, left, untold]`.
+    credit_seq: ReadSeq,
     room: Option<Box<[AtomicU64]>>,
     before_end: Option<Box<put_out::Restated>>,
 }
@@ -636,6 +946,7 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
+    /// `.1`: marked or waiting members, plus one per slot lost; only `!= 0` means anything.
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
     sized_ends: bool,
@@ -648,6 +959,10 @@ pub(crate) struct LoadLimits {
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
+    family: Arc<(Box<str>, Box<str>)>,
+    generation: u64,
+    slots: Arc<booked::Slots>,
+    admitted: Weak<Admitted>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -669,6 +984,7 @@ impl LoadLimits {
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
+        (generation, slots, admitted): (u64, &Arc<booked::Slots>, Weak<Admitted>),
     ) -> Self {
         let every = hold.entries.every_level();
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -728,6 +1044,10 @@ impl LoadLimits {
             hold,
             share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
+            family: Arc::new((name.into(), of.0.into())),
+            generation,
+            slots: Arc::clone(slots),
+            admitted,
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -1011,7 +1331,7 @@ impl LoadLimits {
         false
     }
 
-    fn unstated(&self) -> Box<[Stated]> {
+    fn unstated(&self, ranks: u16) -> Box<[Stated]> {
         let levels = self.hold.entries.levels();
         let inf = || AtomicU64::new(f64::INFINITY.to_bits());
         let unstated = |rule: &LoadLimitRule| Stated {
@@ -1019,6 +1339,7 @@ impl LoadLimits {
             sends: AtomicU64::new(0.0_f64.to_bits()),
             reported: AtomicU64::new(0.0_f64.to_bits()),
             cap: inf(),
+            credit_seq: ReadSeq::new(ranks),
             room: rule
                 .reads_request()
                 .then(|| (0..levels).map(|_| inf()).collect()),
@@ -1079,30 +1400,54 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
+/// Current slot member and its `owes` handle so takeover marks the superseded document.
+type SlotOwner = (Weak<Since>, Weak<(AtomicBool, AtomicI32)>);
+
+/// Shared tallies for `(admission, model, pool, worker, rank)`; `owner` is a leaf lock.
+#[derive(Debug)]
+struct BookedSlot {
+    /// Unsent picks plus sends since the last restate.
+    on: Tally,
+    /// Only the owning `generation` drains `sent` at restate; unsent picks stay in `on`.
+    sent: SentTally,
+    /// Subset of `sent` whose credit may already appear in `stated.sends`; drained with `sent`.
+    overlapped: Tally,
+    /// Odd while updating `on`, `overlapped`, or `convert_exited` together under `owner`.
+    dup_epoch: AtomicU64,
+    /// Monotonic own-booking conversions entered (`dispatch_booked`) and exited (`went`/drop).
+    convert_entered: Tally,
+    convert_exited: Tally,
+    /// Picks add one until the primary guard takes over, the request sends or it ends.
+    unsent_in_flight: AtomicI64,
+    has_live_reader: AtomicBool,
+    tx_active: AtomicU32,
+    tx_epoch: AtomicU64,
+    generation: AtomicU64,
+    /// `None`: retired, so late picks drop. Dead `Weak`: owner dropped, so late picks still count.
+    owner: Mutex<Option<SlotOwner>>,
+    worker: Weak<dyn Worker>,
+    slots: Weak<booked::Slots>,
+    key: booked::SlotKey,
+}
+
 /// One membership's counters. A waiting ticket and a listing may observe
 /// them without keeping the worker or its admission alive.
 #[derive(Debug)]
 struct WorkerLoad {
-    /// Unsent picks plus sends since the last restate.
-    on: Tally,
-    /// Restating removes sends from both tallies. Unsent picks stay because reports
-    /// cannot include them.
-    sent: Tally,
+    slot: Arc<BookedSlot>,
     /// Restates publish all marks and exclusions together. Picks and sends can set marks,
     /// releases may clear them. Only published transitions move the signed free counts.
     over: AtomicU64,
+    /// Subset of `over` set during an overlapping booking conversion; rechecked against ceilings.
+    provisional: AtomicU64,
     stated: Box<[Stated]>,
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
     near: Tally,
-    /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
+    /// Odd while a restate holds sends in neither [`BookedSlot::on`] nor what it states.
     restating: AtomicU32,
     /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
-    /// Picks add one until the primary guard takes over, the request sends or it ends.
-    unsent_in_flight: AtomicI64,
-    tx_active: AtomicU32,
-    tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
     worker: (WorkerId, u16, u16),
@@ -1110,15 +1455,79 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+    /// Start epoch (`Slots::next_restate`) of this member's latest restate, stored under
+    /// `slot.owner` once that restate drained `sent`.
+    restate_drained: AtomicU64,
+    /// The same epoch, stored outside `slot.owner` once that restate published its `stated`
+    /// credit reads: odd `restating` with `restate_drained > restate_read` lies between the two.
+    restate_read: AtomicU64,
+    /// Start epoch of the latest finished restate that stated every dispatch-credit rule of this
+    /// pool: its stated sends hold any send whose credits were written before that start.
+    restate_published: AtomicU64,
     room_lock: Option<Box<Mutex<()>>>,
 }
 
-type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
+impl WorkerLoad {
+    fn drain_sent(&self, generation: u64, restate_epoch: u64) {
+        let owner = self.slot.owner.lock();
+        if self.slot.generation.load(SeqCst) == generation {
+            let drained = self.slot.sent.take_locked(&owner);
+            if self.slot.overlapped.requests.load(SeqCst) != 0 {
+                self.slot.dup_epoch.fetch_add(1, SeqCst);
+                self.slot.on.less(drained);
+                let _ = self.slot.overlapped.take();
+                self.slot.dup_epoch.fetch_add(1, SeqCst);
+            } else {
+                self.slot.on.less(drained);
+            }
+        }
+        self.restate_drained.store(restate_epoch, SeqCst);
+    }
+
+    #[inline(always)]
+    fn read_on_and_dup(&self) -> ((i64, i64, i64), (i64, i64, i64)) {
+        loop {
+            let ep = self.slot.dup_epoch.load(SeqCst);
+            if ep & 1 != 0 {
+                hint::spin_loop();
+                continue;
+            }
+            let on = self.slot.on.read();
+            let ov = if self.slot.overlapped.requests.load(SeqCst) == 0 {
+                (0, 0, 0)
+            } else {
+                self.slot.overlapped.read()
+            };
+            let cv = if self.slot.convert_entered.requests.load(SeqCst)
+                == self.slot.convert_exited.requests.load(SeqCst)
+            {
+                (0, 0, 0)
+            } else {
+                let ce = self.slot.convert_entered.read();
+                let cx = self.slot.convert_exited.read();
+                (
+                    (ce.0 - cx.0).max(0),
+                    (ce.1 - cx.1).max(0),
+                    (ce.2 - cx.2).max(0),
+                )
+            };
+            if self.slot.dup_epoch.load(SeqCst) == ep {
+                return (on, (ov.0 + cv.0, ov.1 + cv.1, ov.2 + cv.2));
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for WorkerLoad {
+    type Target = BookedSlot;
+
+    #[inline(always)]
+    fn deref(&self) -> &BookedSlot {
+        &self.slot
+    }
+}
 
 thread_local! {
-    static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
-    static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1136,6 +1545,8 @@ impl Drop for DecrementObserverGuard {
     }
 }
 
+/// Deferred decrements check this when they drain: open it outside any
+/// [`defer_in_flight_observers`] scope.
 pub(crate) fn suppress_in_flight_decrement(wake_id: usize) -> DecrementObserverGuard {
     IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow_mut().push(wake_id));
     DecrementObserverGuard(wake_id)
@@ -1145,62 +1556,11 @@ fn in_flight_decrement_suppressed(wake_id: usize) -> bool {
     IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow().contains(&wake_id))
 }
 
-pub(super) struct ObserverDeferGuard;
-
-impl Drop for ObserverDeferGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let should_drain = OBSERVER_DEFER_DEPTH.with(|depth| {
-            let next = depth.get().saturating_sub(1);
-            depth.set(next);
-            next == 0 && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
-        });
-        if should_drain {
-            drain_deferred_in_flight_observers();
-        }
-    }
-}
-
 /// Defer this thread's load observers until the outermost guard drops. Open before locks
 /// and [`InFlightTx`] and drop after both. Draining mid-transfer can spin in `in_flight`.
 #[inline(always)]
-pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
-    OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-    ObserverDeferGuard
-}
-
-#[inline(always)]
-fn observer_deferred() -> bool {
-    OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0)
-}
-
-#[cold]
-#[inline(never)]
-fn defer_in_flight_observer(since: Weak<Since>, wake: Option<InFlightWake>, incremented: bool) {
-    OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
-    DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| queue.borrow_mut().push((since, wake, incremented)));
-}
-
-#[cold]
-#[inline(never)]
-fn drain_deferred_in_flight_observers() {
-    loop {
-        OBSERVER_HAS_DEFERRED.with(|has| has.set(false));
-        let pending = DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| {
-            let mut queue = queue.borrow_mut();
-            if queue.is_empty() {
-                Vec::new()
-            } else {
-                std::mem::take(&mut *queue)
-            }
-        });
-        if pending.is_empty() {
-            return;
-        }
-        for (since, wake, incremented) in pending {
-            run_observer_event(&since, wake.as_ref(), incremented);
-        }
-    }
+pub(super) fn defer_in_flight_observers() -> LoadObserverDeferGuard {
+    defer_load_observers()
 }
 
 fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: bool) {
@@ -1296,6 +1656,16 @@ impl WorkerLoad {
 
     #[inline(always)]
     pub(super) fn add_unsent(&self, by: i64) {
+        if self.has_live_reader.load(Relaxed) {
+            self.add_unsent_tx(by);
+        } else {
+            self.unsent_in_flight.fetch_add(by, SeqCst);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_unsent_tx(&self, by: i64) {
         let _tx = self.begin_in_flight_tx();
         self.unsent_in_flight.fetch_add(by, SeqCst);
     }
@@ -1549,7 +1919,7 @@ impl AheadState {
             }
         };
         if ended {
-            self.0.member.rejudged();
+            self.0.member.rejudge_slot();
         }
     }
 }
@@ -1576,28 +1946,10 @@ struct InFlightMemberObserver {
 
 impl WorkerLoadObserver for InFlightMemberObserver {
     fn on_load_incremented(&self) {
-        if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), true);
-            return;
-        }
         run_observer_event(&self.since, self.wake.as_ref(), true);
     }
 
     fn on_load_decremented(&self) {
-        if self
-            .wake
-            .as_ref()
-            .is_some_and(|w| in_flight_decrement_suppressed(w.id))
-        {
-            if let Some(since) = self.since.upgrade() {
-                since.mark_sizing_dirty();
-            }
-            return;
-        }
-        if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), false);
-            return;
-        }
         run_observer_event(&self.since, self.wake.as_ref(), false);
     }
 }
@@ -1970,6 +2322,8 @@ impl Held {
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
+            let prov = load.provisional.load(SeqCst);
+            let restate_epoch = load_limits.slots.next_restate();
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.row.source != SignalSource::None)
@@ -1994,10 +2348,13 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            load.drain_sent(load_limits.generation, restate_epoch);
             #[cfg(test)]
             tests::look::run_the_look_step();
             let mut is = if ready { 0 } else { NOT_READY };
+            let mut all_dc_counted = ready;
+            let mut provisional_add = 0_u64;
+            let mut provisional_drop = 0_u64;
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let mut prev_parts = [None; put_out::RULES];
             let mut to_warn = 0_u8;
@@ -2018,6 +2375,9 @@ impl Held {
                     stated,
                 );
                 let Some((used, cap, sends)) = *part else {
+                    if rule.reads_dispatch_credits() {
+                        all_dc_counted = false;
+                    }
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
@@ -2040,6 +2400,7 @@ impl Held {
             }
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
+            load.restate_read.store(restate_epoch, SeqCst);
             let mut freed_sized_room = false;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
@@ -2050,7 +2411,7 @@ impl Held {
                 #[cfg(test)]
                 tests::run_the_set_step();
                 // Read after publication to catch picks and sends that saw the old values.
-                let on = load.on.read();
+                let (on, dup) = load.read_on_and_dup();
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
                 } else {
@@ -2069,12 +2430,13 @@ impl Held {
                     }
                     live
                 };
-                let added = rule.weighed_units([
-                    on.0 as f64,
-                    on.1 as f64,
-                    on.2 as f64,
-                    live_count(in_flight),
-                ]);
+                let in_f = if rule.terms.in_flight == 0.0 {
+                    0.0
+                } else {
+                    live_count(in_flight)
+                };
+                let added = rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
+                let certain = rule.certain_on(on, dup, in_f, sends);
                 let sized_rule = rule.reads_sends() || rule.reads_request();
                 if ready && sized_pool && sized_rule && at < prev_parts.len() {
                     let new_total = used + added;
@@ -2108,13 +2470,23 @@ impl Held {
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
-                    let overloaded = if was & bit != 0 {
+                    let latched = was & bit != 0 && prov & bit == 0;
+                    let overloaded = if latched {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)
                     };
                     if overloaded {
                         is |= bit;
+                        if !latched {
+                            if load_limits.reaches(over, held, certain) {
+                                provisional_drop |= prov & bit;
+                            } else {
+                                provisional_add |= bit;
+                            }
+                        }
+                    } else if prov & bit != 0 {
+                        provisional_drop |= bit;
                     }
                 }
             }
@@ -2136,7 +2508,10 @@ impl Held {
                     load_limits.readings(load).zip(&member.parts).enumerate()
                 {
                     if finite_in_flight(rule, part) {
-                        is |= entries.every_level() * over_bit(at, 0);
+                        let bits = entries.every_level() * over_bit(at, 0);
+                        is |= bits;
+                        provisional_drop |= prov & bits;
+                        provisional_add &= !bits;
                         if at < rooms.len() {
                             rooms[at].fill(f64::NEG_INFINITY);
                         }
@@ -2155,19 +2530,21 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is);
+            let (mut cleared, mut gained) =
+                since.restated(was, is, (provisional_add, provisional_drop));
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
+                || provisional_add != 0
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                cleared |= since.stabilize(!recheck && !reads_full);
+                cleared |= since.stabilize(!recheck && !reads_full, true);
             }
             // Reconcile if load_panicked latched after the check above (in restated or recheck).
             if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
                 record_panicked(&mut member.last_in_flight);
-                let late_cleared = since.stabilize(false);
+                let late_cleared = since.stabilize(false, true);
                 let over = load.over.load(SeqCst);
                 cleared = late_cleared || (cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
                 let queue_rules = load_limits.queue_rules;
@@ -2186,6 +2563,9 @@ impl Held {
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
+            }
+            if all_dc_counted {
+                load.restate_published.store(restate_epoch, SeqCst);
             }
             if (cleared
                 || gained
@@ -2249,7 +2629,7 @@ impl Held {
         let mut reopened = false;
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
-            member.since.gone();
+            member.since.gone(false);
             let _ = self.join(&member.load_limits, member.pool, key, wake, None);
         }
         (old.worker, reopened)
@@ -2305,21 +2685,25 @@ impl Held {
             let (since, resumed_key) = match resumed {
                 Some((since, pk)) => (since, Some(pk)),
                 None => {
+                    let claim =
+                        load_limits
+                            .slots
+                            .claim(load_limits, pool, (id, first), &self.worker);
                     let load = Arc::new(WorkerLoad {
-                        on: Tally::default(),
-                        sent: Tally::default(),
+                        slot: Arc::clone(&claim.1),
                         over: AtomicU64::new(UNCOUNTED | UNREPORTED),
-                        stated: load_limits.unstated(),
+                        provisional: AtomicU64::new(0),
+                        stated: load_limits.unstated(self.ranks),
                         near: Tally::default(),
                         restating: AtomicU32::new(0),
                         live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
-                        unsent_in_flight: AtomicI64::new(0),
-                        tx_active: AtomicU32::new(0),
-                        tx_epoch: AtomicU64::new(0),
                         rejudge: AtomicBool::new(false),
                         worker: (id, first, self.ranks),
                         report_at: AtomicU64::new(0),
                         load_panicked: AtomicBool::new(false),
+                        restate_drained: AtomicU64::new(0),
+                        restate_read: AtomicU64::new(0),
+                        restate_published: AtomicU64::new(0),
                         room_lock: load_limits.reads_request().then(Box::default),
                     });
                     load.near.state((i64::MAX, i64::MAX, i64::MAX));
@@ -2333,6 +2717,7 @@ impl Held {
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
                     });
+                    booked::Slots::install(claim, load_limits.generation, &since);
                     (since, None)
                 }
             };
@@ -2345,6 +2730,9 @@ impl Held {
             });
             if resumed_key.is_some() {
                 since.reactivate();
+                load_limits
+                    .slots
+                    .reinstall(&since.load.slot, load_limits.generation, &since);
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 let slot = sizing.register(&since.load, unobservable);
@@ -2891,6 +3279,8 @@ pub(crate) struct Admitted {
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
     generation: u64,
+    superseded: AtomicBool,
+    self_weak: OnceLock<Weak<Self>>,
     active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::LazyBookings,
@@ -2898,7 +3288,6 @@ pub(crate) struct Admitted {
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
     reads_sends: bool,
-    takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
     listed: ArcSwap<ListedSet>,
@@ -2915,6 +3304,7 @@ pub(crate) struct Admitted {
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
+    /// `.1`: marked or waiting members, plus one per slot lost; only `!= 0` means anything.
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
 }
@@ -2939,13 +3329,14 @@ impl Admitted {
             senders: ArcSwap::default(),
             kept: Mutex::default(),
             generation: 0,
+            superseded: AtomicBool::new(false),
+            self_weak: OnceLock::new(),
             active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
             reads_sends: false,
-            takes_ends: false,
             reads_in_flight: false,
             reads_window: false,
             listed: ArcSwap::default(),
@@ -3189,9 +3580,6 @@ impl Admitted {
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
-        self.takes_ends |= rules
-            .iter()
-            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
         self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.reads_window |= rules
             .iter()
@@ -3319,6 +3707,11 @@ impl Admitted {
                     self.first.get_or_init(FirstPass::default),
                 ),
                 (model, own),
+                (
+                    self.generation,
+                    &self.active.get_or_init(Arc::default).slots,
+                    self.self_weak.get().cloned().unwrap_or_default(),
+                ),
             )
         };
         let load_limits = Arc::new_cyclic(made);
@@ -3808,8 +4201,9 @@ impl Admitted {
                     if member.unobservable {
                         unindex_unobservable(unobservable, number, *key);
                     }
-                    member.since.gone();
-                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
+                    let parked_lists = expired_lists.get(&(number, member.pool, *key));
+                    member.since.gone(parked_lists.is_some());
+                    if let Some(lists) = parked_lists {
                         for list in lists {
                             parked.insert(
                                 (number, member.pool, *key, list_addr(list.as_ptr())),
@@ -4134,53 +4528,150 @@ impl Admitted {
         (reopened_for_waiters | self.takes_owed(), faults)
     }
 
-    /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
-    /// the [`Senders`] table through the additions.
-    pub(crate) fn sent(&self, worker: WorkerId, rank: u16, part: Part) {
-        self.sent_as(worker, rank, part, None, None);
+    #[inline(always)]
+    pub(crate) fn restate_epoch(&self) -> u64 {
+        self.active
+            .get()
+            .map_or(0, |active| active.slots.restate_epoch())
     }
 
+    pub(super) fn mark_superseded(&self) {
+        if !self.superseded.swap(true, SeqCst) {
+            self.owes.1.fetch_add(1, SeqCst);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_superseded(&self) -> bool {
+        self.superseded.load(Acquire)
+    }
+
+    /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
+    /// the [`Senders`] table through the additions.
+    #[cfg(test)]
+    pub(crate) fn sent(&self, worker: WorkerId, rank: u16, part: Part) {
+        self.sent_credited(worker, rank, part, None, CreditWindow::NONE);
+    }
+
+    #[cfg(test)]
     pub(crate) fn sent_left(&self, worker: WorkerId, rank: u16, part: Part, held: u32) {
-        self.sent_as(worker, rank, part, Some(held), None);
+        self.sent_credited(worker, rank, part, Some(held), CreditWindow::NONE);
+    }
+
+    pub(crate) fn sent_credited(
+        &self,
+        worker: WorkerId,
+        rank: u16,
+        part: Part,
+        held: Option<u32>,
+        window: CreditWindow<'_>,
+    ) {
+        if self.is_superseded() {
+            self.sent_as_superseded((worker, rank), (part, held), window);
+        } else {
+            let _ = Self::sent_in(
+                &self.senders,
+                (worker, rank),
+                (part, held),
+                None,
+                None,
+                window,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_as_superseded(
+        &self,
+        rank: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+        window: CreditWindow<'_>,
+    ) {
+        let seen = self
+            .active
+            .get()
+            .and_then(|active| active.current_admitted())
+            .filter(|(generation, _)| *generation != self.generation)
+            .and_then(|(_, current)| {
+                Self::sent_in(&current.senders, rank, sent, None, None, window)
+            });
+        let _ = Self::sent_in(&self.senders, rank, sent, None, seen.as_deref(), window);
     }
 
     #[cold]
     #[inline(never)]
     fn sent_beside(
         &self,
-        (worker, rank): (WorkerId, u16),
+        rank: (WorkerId, u16),
         part: Part,
         held: Option<u32>,
-        booked: &Arc<Since>,
+        booked: &Since,
+        window: CreditWindow<'_>,
     ) {
-        self.sent_as(worker, rank, part, held, Some(booked));
-    }
-
-    #[inline(always)]
-    fn sent_as(
-        &self,
-        worker: WorkerId,
-        rank: u16,
-        part: Part,
-        held: Option<u32>,
-        but: Option<&Arc<Since>>,
-    ) {
-        if let Some(pools) = self.senders.load().get(&(worker, rank)) {
-            let part = Part {
-                tokens: SendSize::stated(part.tokens).tokens(),
-                ..part
-            };
-            #[cfg(test)]
-            tests::run_the_set_step();
-            for since in &**pools {
-                if but.is_some_and(|but| Arc::ptr_eq(but, since)) {
-                    continue;
+        let sent = (part, held);
+        if let Some((generation, current)) = self
+            .active
+            .get()
+            .filter(|_| self.is_superseded())
+            .and_then(|active| active.current_admitted())
+        {
+            if generation != self.generation {
+                let seen = Self::sent_in(&current.senders, rank, sent, Some(booked), None, window);
+                if booked.load_limits.generation != generation {
+                    if let Some(owner_doc) = booked.load_limits.admitted.upgrade() {
+                        let _ = Self::sent_in(
+                            &owner_doc.senders,
+                            rank,
+                            sent,
+                            Some(booked),
+                            seen.as_deref(),
+                            window,
+                        );
+                    }
                 }
-                since.sent(part, since.left_of(part, held));
+                return;
             }
+        }
+        if booked.load_limits.generation == self.generation {
+            let _ = Self::sent_in(&self.senders, rank, sent, Some(booked), None, window);
+        } else if let Some(owner_doc) = booked.load_limits.admitted.upgrade() {
+            let _ = Self::sent_in(&owner_doc.senders, rank, sent, Some(booked), None, window);
         }
     }
 
+    #[inline(always)]
+    fn sent_in(
+        senders: &ArcSwap<Senders>,
+        rank: (WorkerId, u16),
+        (part, held): (Part, Option<u32>),
+        but: Option<&Since>,
+        skip: Option<&[Arc<Since>]>,
+        window: CreditWindow<'_>,
+    ) -> Option<Arc<[Arc<Since>]>> {
+        let map = senders.load();
+        let pools = map.get(&rank)?;
+        let part = Part {
+            tokens: SendSize::stated(part.tokens).tokens(),
+            ..part
+        };
+        #[cfg(test)]
+        tests::run_the_set_step();
+        for since in &**pools {
+            if but.is_some_and(|but| Arc::ptr_eq(&but.load.slot, &since.load.slot))
+                || skip.is_some_and(|seen| {
+                    seen.iter()
+                        .any(|s| Arc::ptr_eq(&s.load.slot, &since.load.slot))
+                })
+            {
+                continue;
+            }
+            since.sent_since(rank.1, part, held, window);
+        }
+        Some(Arc::clone(pools))
+    }
+
+    #[cfg(test)]
     pub(crate) fn dispatched_untold(
         &self,
         lease: &crate::tracking::Lease,
@@ -4189,13 +4680,48 @@ impl Admitted {
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
     ) {
+        self.dispatched_untold_into(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            &mut |_, _, _| {},
+        );
+    }
+
+    pub(crate) fn dispatched_untold_into(
+        &self,
+        lease: &crate::tracking::Lease,
+        target: &crate::engine::Target,
+        side: crate::tracking::Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        on_write: &mut impl FnMut(u64, u64, u64),
+    ) {
         let pool = usize::from(side == crate::tracking::Side::Decode);
         let since = since_decision_micros;
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             if count.ahead(lease) {
-                count.dispatched_from::<true>((0, 0), lease, target, side, since, present);
+                count.dispatched_from_into::<true>(
+                    (0, 0),
+                    lease,
+                    target,
+                    side,
+                    since,
+                    present,
+                    on_write,
+                );
             } else {
-                count.dispatched(lease, target, side, since, present);
+                count.dispatched_from_into::<false>(
+                    (0, 0),
+                    lease,
+                    target,
+                    side,
+                    since,
+                    present,
+                    on_write,
+                );
             }
         }
     }
@@ -4215,7 +4741,7 @@ impl Admitted {
 
     #[inline(always)]
     pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
-        if self.takes_ends && self.owes.1.load(SeqCst) != 0 {
+        if self.owes.1.load(SeqCst) != 0 {
             self.rejudge_ended(rank);
         }
     }
@@ -4223,32 +4749,67 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
-        if let Some(members) = self.senders.load().get(&rank) {
-            for since in &**members {
-                if !since.load_limits.takes_ends {
-                    continue;
-                }
-                let over = since.load.over.load(SeqCst);
-                if over & OVER_MASK != 0
-                    || since.load.restating.load(SeqCst) & 1 != 0
-                    || since.load.load_panicked.load(SeqCst)
-                {
-                    since.rejudged();
-                    continue;
-                }
-                if since.load_limits.reads_request() {
-                    since.publish_request_room();
-                    if since.load.load_panicked.load(SeqCst) {
-                        since.rejudged();
-                        continue;
-                    }
-                }
-                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
-                    since.mark_sizing_dirty();
-                    since.load_limits.resized(since.pool);
-                }
+        let mut seen = None;
+        if let Some((generation, current)) = self
+            .active
+            .get()
+            .filter(|_| self.is_superseded())
+            .and_then(|active| active.current_admitted())
+        {
+            if generation != self.generation && current.owes.1.load(SeqCst) != 0 {
+                seen = Self::rejudge_ended_in(&current.senders, rank, None);
             }
         }
+        if self.owes.1.load(SeqCst) != 0 {
+            let _ = Self::rejudge_ended_in(&self.senders, rank, seen.as_deref());
+        }
+    }
+
+    fn rejudge_ended_in(
+        senders: &ArcSwap<Senders>,
+        rank: (WorkerId, u16),
+        skip: Option<&[Arc<Since>]>,
+    ) -> Option<Arc<[Arc<Since>]>> {
+        let map = senders.load();
+        let members = map.get(&rank)?;
+        for since in &**members {
+            if skip.is_some_and(|seen| {
+                seen.iter()
+                    .any(|s| Arc::ptr_eq(&s.load.slot, &since.load.slot))
+            }) {
+                continue;
+            }
+            let owner = (!since.owns_slot()).then(|| since.owner_slow());
+            let Some(since) = owner.as_ref().map_or(Some(&**since), Option::as_deref) else {
+                continue;
+            };
+            if !since.load_limits.takes_ends {
+                continue;
+            }
+            let over = since.load.over.load(SeqCst);
+            if over & OVER_MASK != 0
+                || since.load.restating.load(SeqCst) & 1 != 0
+                || since.load.load_panicked.load(SeqCst)
+            {
+                since.rejudged();
+                since.recheck_owner();
+                continue;
+            }
+            if since.load_limits.reads_request() {
+                since.publish_request_room();
+                since.recheck_owner();
+                if since.load.load_panicked.load(SeqCst) {
+                    since.rejudged();
+                    since.recheck_owner();
+                    continue;
+                }
+            }
+            if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                since.mark_sizing_dirty();
+                since.load_limits.resized(since.pool);
+            }
+        }
+        Some(Arc::clone(members))
     }
 
     pub(crate) fn membership(&self, change: &crate::tracking::Membership<'_>) {
@@ -4544,8 +5105,12 @@ fn member_among<'s>(
     pool: usize,
     picked: (WorkerId, u16),
 ) -> Option<&'s Arc<Since>> {
-    senders
-        .get(&picked)?
+    let members = senders.get(&picked)?;
+    let first = members.first()?;
+    if first.stands_in(load_limits, pool) {
+        return Some(first);
+    }
+    members[1..]
         .iter()
         .find(|member| member.stands_in(load_limits, pool))
 }
@@ -4591,7 +5156,9 @@ impl Engine {
                 }
             }
         }
-        self.admitted = Some(Arc::new(admitted));
+        let admitted = Arc::new(admitted);
+        let _ = admitted.self_weak.set(Arc::downgrade(&admitted));
+        self.admitted = Some(admitted);
         self.count_sends();
     }
 
@@ -4738,10 +5305,11 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_room_step, clear_set_step,
+    at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_room_step,
+    at_the_sent_add, at_the_sent_tally, at_the_tally_add, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
-    on_set_step,
+    on_set_step, run_the_after_credit_write_step, run_the_before_credit_step, run_the_credit_step,
 };
 
 #[cfg(test)]

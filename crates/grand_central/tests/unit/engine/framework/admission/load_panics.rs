@@ -1761,8 +1761,10 @@ fn double_counted_request_room() -> (Arc<Room>, Arc<Since>, Instant, [WorkerLoad
     };
 
     assert!(room.pick(10, 0, tok(100)));
-    let (g0, _, _) = room.admitted.pair_primary_guard(
-        Some(Key::Seed(10)),
+    let (g0, _, _) = Admitted::pair_primary_guard(
+        Some(&room.admitted),
+        None,
+        Some((0, Key::Seed(10))),
         Some((room.ids[0], 0)),
         false,
         || Placed::from(Arc::clone(&room.workers[0])).guard(None),
@@ -1777,11 +1779,14 @@ fn double_counted_request_room() -> (Arc<Room>, Arc<Since>, Instant, [WorkerLoad
     ));
 
     assert!(room.pick(1, 0, tok(300)));
-    let (g1, _, _) =
-        room.admitted
-            .pair_primary_guard(Some(Key::Seed(1)), Some((room.ids[0], 0)), false, || {
-                Placed::from(Arc::clone(&room.workers[0])).guard(None)
-            });
+    let (g1, _, _) = Admitted::pair_primary_guard(
+        Some(&room.admitted),
+        None,
+        Some((0, Key::Seed(1))),
+        Some((room.ids[0], 0)),
+        false,
+        || Placed::from(Arc::clone(&room.workers[0])).guard(None),
+    );
     let l1 = lease_of(300, start + Duration::from_millis(2));
     tally.dispatched(&l1, &target, Side::Single, 0, || true);
     assert!(room.pick(2, 0, tok(0)));

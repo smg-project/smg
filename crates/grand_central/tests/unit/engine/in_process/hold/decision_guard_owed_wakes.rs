@@ -287,10 +287,9 @@ async fn told_apart_abandoned_and_released_catch_panicking_wakers() {
         .apply(validated(&single_spec(2)))
         .expect("applies gen 2");
     assert_eq!(engine.in_force().spec.generation(), 2);
-    drop(place(engine, &members, -100, 0, None).expect("gen 2 staffs its pool"));
     first.sent(Side::Single);
-    assert_eq!(held(engine), (vec![1.0], 0));
     let (t1, mut turn1) = hold_panicking(engine, &members, -100, 0);
+    assert_eq!(held(engine), (vec![1.0], 0));
     drop(first);
     assert_eq!(engine.unheard(), 1);
     redeem(engine, &members, -100, 0, t1, &mut turn1);
@@ -301,10 +300,9 @@ async fn told_apart_abandoned_and_released_catch_panicking_wakers() {
         .apply(validated(&single_spec(3)))
         .expect("applies gen 3");
     assert_eq!(engine.in_force().spec.generation(), 3);
-    drop(place(engine, &members, -100, 0, None).expect("gen 3 staffs its pool"));
     second.sent(Side::Single);
-    assert_eq!(held(engine), (vec![1.0], 0));
     let (t2, mut turn2) = hold_panicking(engine, &members, -100, 0);
+    assert_eq!(held(engine), (vec![1.0], 0));
     second
         .lease_mut()
         .expect("leased guard")

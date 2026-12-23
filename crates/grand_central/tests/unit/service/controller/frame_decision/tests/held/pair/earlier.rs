@@ -83,7 +83,7 @@ fn a_decode_call_behind_a_later_document_ends_the_decodes_part_of_its_pair_there
     assert!(issued.is_some(), "the call issues the side");
     assert_eq!(
         own(&earlier),
-        (vec![1.0, 0.0], 0),
-        "the call's issue ended the decodes' part"
+        (vec![0.0, 1.0], 0),
+        "the call's issue ended the booking while gen 2 counted the send"
     );
 }

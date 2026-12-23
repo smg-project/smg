@@ -67,7 +67,7 @@ Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
 A word of a lease issued under an earlier document is told by one rule, in a gateway's own process and on a controller: the stages kept since the lease's document hear it where they name it (`Lifecycle::hears`), every count of sends in force takes a dispatch, the session table hears it, and a stage built since hears nothing.
-A part its request booked on an admission's load limits ends in the lease's own document, which the engine reaches by the lease's generation while that document lives or still holds a booking: a dispatch ends it there with no send, and the document in force counts no booking of an earlier one.
+A part its request booked on an admission's load limits counts under the document in force through a shared slot owned by the newest member, and its words reach the lease's own table while that document lives or still holds a booking: a dispatch across a reload converts the booking in place on the owner.
 A pair's decode was counted where its side was issued, by the counts then in force, and its dispatch enters none (section 6).
 Either host keeps one session table for its engine's life, so a lease's word reaches the table its claim was made in.
 On a controller the document in force at a word is the one its store's standing world holds, and a lease of a generation above it tells no stage (section 10.2).

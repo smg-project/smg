@@ -5,7 +5,7 @@ use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
-            AtomicU64,
+            AtomicBool, AtomicI64, AtomicU32, AtomicU64,
             Ordering::{Relaxed, SeqCst},
         },
         Arc, OnceLock, Weak,
@@ -13,8 +13,9 @@ use std::{
 };
 
 use arc_swap::{ArcSwapOption, Guard};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
+use smg_worker::identity::basic::Worker;
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
@@ -24,8 +25,9 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, BookedSlot, CreditWindow, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule,
+    LoadLimits, Part, Senders, Since, WorkerLoad, BEFORE_COUNT, OVER_MASK, REVISION, UNLISTED,
+    WAITS,
 };
 use crate::{
     engine::{
@@ -603,20 +605,25 @@ impl Booking {
     }
 
     #[inline(always)]
-    fn put(
+    fn put<const POOL: usize>(
         &mut self,
         senders: &Senders,
         load_limits: &Arc<LoadLimits>,
-        pool: usize,
         named: (WorkerId, u16),
     ) {
-        let Some(member) = member_among(senders, load_limits, pool, named) else {
+        let Some(member) = member_among(senders, load_limits, POOL, named) else {
             return;
         };
-        member.picked(self.part, self.left_in(pool));
-        if let Some(on) = self.on.get_mut(pool) {
-            *on = Some(Arc::clone(member));
-        }
+        let left = if POOL == 0 { self.left } else { 0 };
+        let kept = if member.owns_slot() {
+            member.picked_as_owner::<POOL>(self.part, left);
+            Arc::clone(member)
+        } else if let Some(owner) = member.picked_slow(self.part, left) {
+            owner.unwrap_or_else(|| Arc::clone(member))
+        } else {
+            return;
+        };
+        self.on[POOL] = Some(kept);
     }
 
     fn take_pools(&mut self, pools: u8) -> (u8, bool) {
@@ -697,22 +704,17 @@ impl Booking {
         }
     }
 
-    /// Only the original member can convert a booking. On a miss the caller counts
-    /// the send on every current member, including a worker that rejoined.
+    /// Converts on the slot's owner if it matches `went` and belongs to `generation` or newer.
     #[inline(always)]
     fn sent(
         &mut self,
-        same_gen: bool,
-        pool: u8,
+        admitted: &Admitted,
+        (pool, at): (u8, usize),
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
-        beside: impl FnOnce(&Arc<Since>),
+        (turn_before, writes): (Option<u32>, &super::CreditWrites),
+        converting: bool,
     ) -> bool {
-        if self.pools & pool == 0 {
-            return false;
-        }
-        self.pools &= !pool;
-        let at = usize::from(pool == DECODES);
         let release_in_flight = if pool == FIRST_POOL {
             match self.in_flight.take() {
                 None => true,
@@ -722,26 +724,154 @@ impl Booking {
         } else {
             false
         };
-        let Some(member) = self.on.get(at).and_then(Option::as_ref) else {
+        let member = self.on[at].take();
+        if self.on[1 - at].is_some() {
+            drop(self.on[1 - at].take());
+        }
+        let Some(member) = member else {
             return false;
         };
-        let left = self.left_in(at);
-        let memberships = if same_gen {
-            member.memberships(went)
-        } else {
-            0
-        };
+        let booked_part = self.part;
+        let left = if at == 0 { self.left } else { 0 };
+        let generation = admitted.generation;
+        let superseded = admitted.is_superseded();
+        if member.load_limits.generation != generation {
+            let window = writes.window(admitted.restate_epoch());
+            return Self::sent_taken_over(
+                admitted,
+                &member,
+                (booked_part, left, release_in_flight, converting),
+                (generation, superseded, went),
+                (part, held),
+                window,
+            );
+        }
+        let load = &*member.load;
+        let slot = &*load.slot;
+        let owner_guard = slot.owner.lock();
+        if slot.generation.load(Relaxed) != generation {
+            drop(owner_guard);
+            let window = writes.window(admitted.restate_epoch());
+            return Self::sent_taken_over(
+                admitted,
+                &member,
+                (booked_part, left, release_in_flight, converting),
+                (generation, superseded, went),
+                (part, held),
+                window,
+            );
+        }
+        let memberships = member.memberships(went);
         if memberships == 0 {
-            member.unpicked(self.part, left, release_in_flight);
-            return false;
+            drop(owner_guard);
+            return Self::sent_missed(&member, booked_part, left, release_in_flight, converting);
         }
-        member.went((self.part, left), (part, member.left_of(part, held)));
-        if release_in_flight && member.load.live_worker.is_some() {
+        let sent_left = member.left_of(part, held);
+        let shifted = booked_part.tokens != part.tokens || left != sent_left;
+        let restate_moved =
+            turn_before.is_some_and(|t| t & 1 != 0 || load.restating.load(SeqCst) != t);
+        if !restate_moved && !shifted {
+            slot.sent.add_locked(&owner_guard, part, sent_left);
+            if release_in_flight && member.pool == 0 {
+                load.add_unsent(-1);
+            }
+            if converting {
+                slot.convert_exited.add(booked_part, left);
+            }
+            drop(owner_guard);
+            member.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if load.room_lock.is_some() && member.load_limits.takes_ends {
+                member.refreshed_room();
+            }
+        } else {
+            let window = writes.window(admitted.restate_epoch());
+            member.went_slow_locked(
+                owner_guard,
+                went.1,
+                (booked_part, left),
+                (part, sent_left),
+                (restate_moved, window),
+                (release_in_flight, converting),
+            );
+        }
+        if (release_in_flight && load.live_worker.is_some())
+            || load.over.load(SeqCst) & OVER_MASK != 0
+        {
+            member.recheck_marks();
+            member.recheck_owner_marks();
+        }
+        if memberships > 1 || superseded {
+            let window = writes.window(admitted.restate_epoch());
+            admitted.sent_beside(went, part, held, &member, window);
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_missed(
+        member: &Since,
+        booked_part: Part,
+        left: i64,
+        release_in_flight: bool,
+        converting: bool,
+    ) -> bool {
+        member.load.on.less(one(booked_part, left));
+        if release_in_flight && member.pool == 0 {
             member.load.add_unsent(-1);
-            member.rejudged();
         }
-        if memberships > 1 {
-            beside(member);
+        if converting {
+            member.load.convert_exited.add(booked_part, left);
+        }
+        member.rejudge_slot();
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_taken_over(
+        admitted: &Admitted,
+        member: &Since,
+        (booked_part, left, release_in_flight, converting): (Part, i64, bool, bool),
+        (generation, superseded, went): (u64, bool, (WorkerId, u16)),
+        (part, held): (Part, Option<u32>),
+        window: CreditWindow<'_>,
+    ) -> bool {
+        let drop_unsent = release_in_flight && member.pool == 0;
+        let owner = member
+            .owner_slow()
+            .filter(|o| o.load_limits.generation >= generation);
+        let memberships = owner.as_ref().map_or(0, |o| o.memberships(went));
+        let Some(owner) = owner.filter(|_| memberships != 0) else {
+            if drop_unsent {
+                member.load.add_unsent(-1);
+            }
+            member.load.on.less(one(booked_part, left));
+            if converting {
+                member.load.convert_exited.add(booked_part, left);
+            }
+            member.rejudge_slot();
+            return false;
+        };
+        owner.went(
+            went.1,
+            (booked_part, left),
+            (part, owner.left_of(part, held)),
+            (Some(1), window),
+            || {
+                if drop_unsent {
+                    member.load.add_unsent(-1);
+                }
+                if converting {
+                    member.load.convert_exited.add(booked_part, left);
+                }
+            },
+        );
+        owner.recheck_slot();
+        if memberships > 1 || superseded || owner.load_limits.generation != generation {
+            admitted.sent_beside(went, part, held, &owner, window);
         }
         true
     }
@@ -865,14 +995,155 @@ impl Standing {
     }
 }
 
-pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>)>;
+pub(super) type SlotKey = (Arc<(Box<str>, Box<str>)>, usize, super::Key);
+type SlotMap = (FxHashMap<SlotKey, Weak<BookedSlot>>, usize);
 
-/// Retained booking tables by generation, published whole so readers take no lock.
+/// Lock order: `Slots::map` -> `BookedSlot::owner`.
+#[derive(Debug)]
+pub(super) struct Slots {
+    map: Mutex<SlotMap>,
+    restate_clock: AtomicU64,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            map: Mutex::default(),
+            restate_clock: AtomicU64::new(1),
+        }
+    }
+}
+
+pub(super) type SlotClaim<'a> = (MutexGuard<'a, SlotMap>, Arc<BookedSlot>, Option<SlotKey>);
+
+impl Slots {
+    #[inline(always)]
+    pub(super) fn restate_epoch(&self) -> u64 {
+        self.restate_clock.load(SeqCst)
+    }
+
+    pub(super) fn next_restate(&self) -> u64 {
+        self.restate_clock.fetch_add(1, SeqCst) + 1
+    }
+
+    pub(super) fn claim<'a>(
+        self: &'a Arc<Self>,
+        limits: &LoadLimits,
+        pool: usize,
+        worker_key: super::Key,
+        worker: &Arc<dyn Worker>,
+    ) -> SlotClaim<'a> {
+        let mut guard = self.map.lock();
+        let key = (Arc::clone(&limits.family), pool, worker_key);
+        if let Some(slot) = guard.0.get(&key).and_then(Weak::upgrade) {
+            if slot.worker.ptr_eq(&Arc::downgrade(worker))
+                && slot.generation.load(SeqCst) != limits.generation
+            {
+                return (guard, slot, None);
+            }
+        }
+        if guard.0.len() >= guard.1 {
+            guard.0.retain(|_, slot| slot.strong_count() != 0);
+            guard.1 = 2 * guard.0.len() + 16;
+        }
+        let slot = Arc::new(BookedSlot {
+            on: super::Tally::default(),
+            sent: super::SentTally::default(),
+            overlapped: super::Tally::default(),
+            dup_epoch: AtomicU64::new(0),
+            convert_entered: super::Tally::default(),
+            convert_exited: super::Tally::default(),
+            unsent_in_flight: AtomicI64::new(0),
+            has_live_reader: AtomicBool::new(false),
+            tx_active: AtomicU32::new(0),
+            tx_epoch: AtomicU64::new(0),
+            generation: AtomicU64::new(limits.generation),
+            owner: Mutex::new(None),
+            worker: Arc::downgrade(worker),
+            slots: Arc::downgrade(self),
+            key: key.clone(),
+        });
+        (guard, slot, Some(key))
+    }
+
+    pub(super) fn install((mut guard, slot, key): SlotClaim<'_>, of: u64, since: &Arc<Since>) {
+        if since.load.live_worker.is_some() {
+            slot.has_live_reader.store(true, SeqCst);
+        }
+        let mut owner = slot.owner.lock();
+        let entry = (
+            Arc::downgrade(since),
+            Arc::downgrade(&since.load_limits.owes),
+        );
+        if let Some(key) = key {
+            *owner = Some(entry);
+            let live = guard.0.get(&key).and_then(Weak::upgrade);
+            if !live.is_some_and(|l| l.generation.load(SeqCst) > of) {
+                guard.0.insert(key, Arc::downgrade(&slot));
+            }
+        } else if of > slot.generation.load(SeqCst) {
+            if let Some(owes) = owner.replace(entry).and_then(|(_, o)| o.upgrade()) {
+                owes.1.fetch_add(1, SeqCst);
+            }
+            slot.generation.store(of, SeqCst);
+        } else if of < slot.generation.load(SeqCst) {
+            since.load_limits.owes.1.fetch_add(1, SeqCst);
+        }
+    }
+
+    pub(super) fn reinstall(&self, slot: &Arc<BookedSlot>, of: u64, since: &Arc<Since>) {
+        if since.load.live_worker.is_some() {
+            slot.has_live_reader.store(true, SeqCst);
+        }
+        let mut guard = self.map.lock();
+        let mut owner = slot.owner.lock();
+        let current = slot.generation.load(SeqCst);
+        if current == of {
+            *owner = Some((
+                Arc::downgrade(since),
+                Arc::downgrade(&since.load_limits.owes),
+            ));
+            let live = guard.0.get(&slot.key).and_then(Weak::upgrade);
+            if !live.is_some_and(|l| l.generation.load(SeqCst) > of) {
+                guard.0.insert(slot.key.clone(), Arc::downgrade(slot));
+            }
+        } else if of < current {
+            since.load_limits.owes.1.fetch_add(1, SeqCst);
+        }
+    }
+
+    pub(super) fn retire(&self, slot: &BookedSlot, generation: u64, keep_parked: bool) {
+        let (map, _) = &mut *self.map.lock();
+        let mut owner = slot.owner.lock();
+        if slot.generation.load(SeqCst) == generation {
+            *owner = None;
+            if !keep_parked
+                && map
+                    .get(&slot.key)
+                    .is_some_and(|e| std::ptr::eq(e.as_ptr(), slot))
+            {
+                map.remove(&slot.key);
+            }
+        }
+    }
+}
+
+pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>, Weak<Admitted>)>;
+
+#[derive(Debug)]
+struct CurrentDocument {
+    generation: u64,
+    admitted: Weak<Admitted>,
+}
+
+/// Retained booking tables, read without locks, and the slots every document's members share.
 /// Keeps holding documents' tables before their first booking and orphaned tables while
 /// records remain; `None` means no retained tables. Writer: `keep_bookings` under `telling`.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveBookings {
     documents: ArcSwapOption<KeptBookings>,
+    current: ArcSwapOption<CurrentDocument>,
+    pub(super) slots: Arc<Slots>,
 }
 
 impl ActiveBookings {
@@ -885,6 +1156,29 @@ impl ActiveBookings {
             .store((!next.is_empty()).then(|| Arc::new(next)));
     }
 
+    pub(in crate::engine) fn set_current(&self, generation: u64, admitted: Option<&Arc<Admitted>>) {
+        let next = admitted.map(|on| {
+            Arc::new(CurrentDocument {
+                generation,
+                admitted: Arc::downgrade(on),
+            })
+        });
+        let prev = self.current.swap(next);
+        if let Some(prev) = prev.as_deref().filter(|p| p.generation != generation) {
+            if let Some(old) = prev.admitted.upgrade() {
+                old.mark_superseded();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn current_admitted(&self) -> Option<(u64, Arc<Admitted>)> {
+        let cur = self.current.load();
+        let cur = cur.as_deref()?;
+        Some((cur.generation, cur.admitted.upgrade()?))
+    }
+
     #[cold]
     #[inline(never)]
     pub(in crate::engine) fn of(&self, generation: u64) -> Option<Arc<Bookings>> {
@@ -892,7 +1186,20 @@ impl ActiveBookings {
         tests::looked_up();
         let kept = self.documents.load();
         let mut rows = kept.as_deref()?.iter().rev();
-        rows.find_map(|(g, t)| (*g == generation).then(|| Arc::clone(t)))
+        rows.find_map(|(g, t, _)| (*g == generation).then(|| Arc::clone(t)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn of_pinned(
+        &self,
+        generation: u64,
+    ) -> Option<(Arc<Bookings>, Option<Arc<Admitted>>)> {
+        #[cfg(test)]
+        tests::looked_up();
+        let kept = self.documents.load();
+        let mut rows = kept.as_deref()?.iter().rev();
+        rows.find_map(|(g, t, a)| (*g == generation).then(|| (Arc::clone(t), a.upgrade())))
     }
 }
 
@@ -1057,7 +1364,7 @@ impl Admitted {
     /// A request's placing call picked its workers: its `part` goes on
     /// the workers that `picked` names in `pools` of `load_limits`, and
     /// stands there under `key`, so that the words of its request's lease
-    /// end it ([`Self::unbook`], [`Self::sent_booked`]). The answer is
+    /// end it ([`Self::unbook`], [`Self::dispatch_booked`]). The answer is
     /// whether it is kept: no, where a booking stands under the key
     /// already, as under a host that states one seed for two requests.
     /// Nothing is put on a worker then.
@@ -1116,11 +1423,11 @@ impl Admitted {
         };
         let senders = self.senders.load();
         if pools & FIRST_POOL != 0 {
-            booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
+            booking.put::<0>(&senders, load_limits, (picked.id, picked.dp_rank));
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
             let decode = (pair.decode_id, pair.decode_dp_rank);
-            booking.put(&senders, load_limits, 1, decode);
+            booking.put::<1>(&senders, load_limits, decode);
         }
         booking
     }
@@ -1146,37 +1453,133 @@ impl Admitted {
         [first, second]
     }
 
+    /// Claims a standing booking ahead of dispatch credit publication, runs `publish` to record
+    /// dispatch credits, and converts the booking on `went`. Falls back to unbooked notification
+    /// when no matching booking stands.
+    #[inline(always)]
+    pub(crate) fn dispatch_booked(
+        &self,
+        key: Option<BookingKey>,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+        publish: impl FnOnce(&mut super::CreditWrites),
+    ) {
+        let _ = self.dispatch_booked_inner::<true>(key, pool, went, sent, publish);
+    }
+
+    #[inline(always)]
+    fn dispatch_booked_inner<const FALLBACK: bool>(
+        &self,
+        key: Option<BookingKey>,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+        publish: impl FnOnce(&mut super::CreditWrites),
+    ) -> bool {
+        let mut writes = super::CreditWrites::default();
+        let mut booking = None;
+        if let Some((generation, key)) = key {
+            if pool != 0 {
+                let same = generation == self.generation;
+                let other = (!same).then(|| self.active.get()?.of(generation)).flatten();
+                let own = same.then(|| self.bookings.get().map(Arc::as_ref)).flatten();
+                if let Some(table) = own.or(other.as_deref()) {
+                    let mut kept = table.of(key).lock();
+                    if let Some(mut record) = kept.record_of(key) {
+                        let cur = record.get_mut();
+                        if cur.pools & pool != 0 {
+                            booking = Some(if cur.pools & !pool == 0 {
+                                record.remove()
+                            } else {
+                                cur.split_pool(pool)
+                            });
+                        }
+                    }
+                    drop(kept);
+                }
+            }
+        }
+        let at = usize::from(pool == DECODES);
+        let (converting, turn) = match booking
+            .as_ref()
+            .and_then(|b| Some((b, b.on.get(at)?.as_ref()?)))
+        {
+            Some((b, member)) => {
+                let turn = member.load.restating.load(SeqCst);
+                member.load.convert_entered.add(b.part, b.left_in(at));
+                (true, turn)
+            }
+            None => (false, 0),
+        };
+        struct Rollback<'a> {
+            booking: &'a mut Option<Booking>,
+            at: usize,
+            converting: bool,
+        }
+        impl Drop for Rollback<'_> {
+            #[cold]
+            fn drop(&mut self) {
+                if let Some(booking) = self.booking.as_mut() {
+                    if booking.pools != 0 {
+                        let pools = booking.pools;
+                        booking.ends_without_rejudge(pools);
+                    }
+                    if self.converting {
+                        if let Some(member) = booking.on.get(self.at).and_then(Option::as_ref) {
+                            member
+                                .load
+                                .convert_exited
+                                .add(booking.part, booking.left_in(self.at));
+                        }
+                    }
+                }
+            }
+        }
+        let guard = Rollback {
+            booking: &mut booking,
+            at,
+            converting,
+        };
+        publish(&mut writes);
+        std::mem::forget(guard);
+        #[cfg(test)]
+        super::run_the_credit_step();
+        let (hit, empty) = match booking.as_mut() {
+            Some(b) => {
+                let hit = b.sent(
+                    self,
+                    (pool, at),
+                    went,
+                    sent,
+                    (converting.then_some(turn), &writes),
+                    converting,
+                );
+                (hit, b.in_flight.is_none())
+            }
+            None => (false, true),
+        };
+        if empty {
+            std::mem::forget(booking);
+        }
+        if !hit && FALLBACK {
+            let window = writes.window(self.restate_epoch());
+            self.sent_credited(went.0, went.1, sent.0, sent.1, window);
+        }
+        hit
+    }
+
     /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
     /// its worker.
+    #[cfg(test)]
     pub(crate) fn sent_booked(
         &self,
-        (generation, key): BookingKey,
+        key: BookingKey,
         pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
-        if pool == 0 {
-            return false;
-        }
-        let same = generation == self.generation;
-        let other = (!same).then(|| self.active.get()?.of(generation)).flatten();
-        let own = same.then(|| self.bookings.get().map(Arc::as_ref)).flatten();
-        let Some(table) = own.or(other.as_deref()) else {
-            return false;
-        };
-        let mut kept = table.of(key).lock();
-        let Some(mut record) = kept.record_of(key) else {
-            return false;
-        };
-        let booking = record.get_mut();
-        let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
-        let mut booking = if booking.pools & !pool == 0 {
-            record.remove()
-        } else {
-            booking.split_pool(pool)
-        };
-        drop(kept);
-        booking.sent(same, pool, went, sent, beside)
+        self.dispatch_booked_inner::<false>(Some(key), pool, went, sent, |_| {})
     }
 
     /// The decodes' part of the booking under `key` books on to its
@@ -1542,28 +1945,38 @@ impl Admitted {
     }
 
     pub(crate) fn pair_primary_guard<R>(
-        &self,
-        key: Option<Key>,
+        admitted: Option<&Self>,
+        active: Option<&ActiveBookings>,
+        key: Option<BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<super::AheadState>, bool) {
-        if !self.reads_in_flight {
-            return (make_guard(), None, false);
-        }
-        if let Some(key) = key {
+        let judge = |worker, but| {
+            admitted
+                .filter(|a| a.reads_in_flight())
+                .is_some_and(|a| a.judge_in_flight(worker, but))
+        };
+        let other = key
+            .filter(|(g, _)| admitted.is_none_or(|a| *g != a.generation))
+            .and_then(|(g, _)| active?.of_pinned(g));
+        let table = key.and_then(|(g, k)| {
+            let own = admitted
+                .filter(|a| g == a.generation)
+                .and_then(|a| a.bookings.get().map(Arc::as_ref));
+            Some((own.or_else(|| other.as_ref().map(|(t, _)| &**t))?, k))
+        });
+        if let Some((table, key)) = table {
             let _defer = super::defer_in_flight_observers();
-            let mut kept = self.bookings.of(key).lock();
+            let mut kept = table.of(key).lock();
             let paired = kept
                 .booked
                 .get_mut(&key)
                 .filter(|booking| booking.pools & FIRST_POOL != 0)
                 .and_then(|booking| {
                     let member = booking.on[0].clone()?;
-                    member
-                        .load
-                        .live_worker
-                        .is_some()
+                    target
+                        .is_none_or(|t| member.covers(t))
                         .then_some((booking, member))
                 });
             if let Some((booking, member)) = paired {
@@ -1583,7 +1996,7 @@ impl Admitted {
                         });
                         drop(kept);
                         drop(_defer);
-                        let reopened = self.judge_in_flight(worker, Some(&member));
+                        let reopened = judge(worker, Some(&member));
                         return (guard, state, reopened);
                     }
                     Some(super::UnsentInFlight::Ahead(state)) => {
@@ -1612,7 +2025,7 @@ impl Admitted {
                         }
                         drop(kept);
                         drop(_defer);
-                        let reopened = self.judge_in_flight(worker, took_unit.then_some(&member));
+                        let reopened = judge(worker, took_unit.then_some(&member));
                         return (guard, result_state, reopened);
                     }
                     Some(super::UnsentInFlight::Taken) => {}
@@ -1621,7 +2034,7 @@ impl Admitted {
             }
         }
         let guard = make_guard();
-        let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
+        let reopened = target.is_some_and(|worker| judge(worker, None));
         (guard, None, reopened)
     }
 
@@ -1635,7 +2048,7 @@ impl Admitted {
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
                 if since.load.live_worker.is_some()
-                    && !but.is_some_and(|but| Arc::ptr_eq(but, since))
+                    && !but.is_some_and(|but| Arc::ptr_eq(&but.load.slot, &since.load.slot))
                 {
                     reopened |= since.judged();
                 }

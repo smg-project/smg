@@ -152,6 +152,26 @@ async fn a_prefill_load_dropped_unsent_leaves_its_pair_counted_until_its_release
 
 #[test]
 fn a_pair_under_no_limit_on_requests_in_flight_takes_a_plain_load() {
+    let mut unbooked = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    unbooked.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let plain_engine = counting_hosted(&unbooked);
+    let plain_sides = Sides::one_prefill();
+    let plain_pair = PlacedPair::by_engine(
+        plain_engine
+            .place(&plain_sides.request(true))
+            .expect("room"),
+        Stated::nothing(),
+    )
+    .expect("pair");
+    let (worker, unsent, _) = plain_pair.prefill.unsent();
+    let mut unsent = unsent.expect("prefill owes send");
+    let load = unsent.ahead(worker, Some("key"));
+    assert!(
+        load.kept().is_none(),
+        "nothing of the engine's rides on an unbooked prefill ahead of its send"
+    );
+    drop((unsent.sent(load), plain_pair.decode));
+
     let load_limits =
         json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -159,10 +179,6 @@ fn a_pair_under_no_limit_on_requests_in_flight_takes_a_plain_load() {
     let sides = Sides::one_prefill();
     let (worker, mut unsent, _decode) = pair(engine, &sides, None).expect("room");
     let load = unsent.ahead(worker, Some("key"));
-    assert!(
-        load.kept().is_none(),
-        "nothing of the engine's rides on it ahead of its send"
-    );
     assert_eq!(held(engine), (vec![1.0], 1), "its booking stands");
     let load = unsent.sent(load);
     assert_eq!(held(engine), (vec![1.0], 0), "its send is read once");

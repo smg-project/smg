@@ -717,3 +717,57 @@ fn a_ticket_waiting_on_decodes_has_its_turn_when_a_controllers_decode_call_unboo
         "the ticket has its turn behind the controller decode call"
     );
 }
+
+#[test]
+fn a_controller_pair_dispatch_and_delayed_decode_across_a_reload_convert_in_place() {
+    let spec = |generation: u64| {
+        let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets of this build");
+        document.generation = generation;
+        let load_limits = serde_json::json!({
+            "prefill": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+            "decode": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        });
+        holding_with(document, load_limits, StageRegistry::builtin())
+    };
+
+    let bed = one_each_bed(spec(1));
+    let (store, hand, now) = (&bed.0, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    store.apply(spec(2)).expect("applies gen 2");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    assert_eq!(booked_on(store), (vec![2.0, 2.0], 2));
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("the frame reads");
+    assert_eq!(booked_on(store).0[0], 2.0);
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "cross-reload prefill dispatch converted in place without closing prefill worker: {third:?}"
+    );
+
+    let bed = one_each_bed(spec(1));
+    let (store, objects, hand, now) = (&bed.0, &bed.1, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("prefill dispatched before reload");
+    store.apply(spec(2)).expect("applies gen 2");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    assert_eq!(booked_on(store).0[1], 2.0);
+    let call = at_call(1, first.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    assert!(issued.is_some(), "cross-reload delayed decode issues");
+    assert_eq!(booked_on(store).0[1], 2.0);
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "cross-reload issue_decode converted in place without closing decode worker: {third:?}"
+    );
+}

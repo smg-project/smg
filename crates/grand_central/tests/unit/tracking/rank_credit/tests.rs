@@ -11,6 +11,10 @@ thread_local! {
     static BETWEEN_OLDEST: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_INSERT_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static BEFORE_LOCK_LANES: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    #[cfg(feature = "in-process")]
+    static AFTER_COUNTS_READ: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    #[cfg(feature = "in-process")]
+    static BEFORE_HELD_ADD: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn pause_between_oldest_updates() {
@@ -29,6 +33,30 @@ pub(super) fn pause_before_lock_lanes() {
     if let Some(hook) = BEFORE_LOCK_LANES.with(Cell::take) {
         hook();
     }
+}
+
+#[cfg(feature = "in-process")]
+pub(super) fn pause_after_counts_read() {
+    if let Some(hook) = AFTER_COUNTS_READ.with(Cell::take) {
+        hook();
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn at_the_after_counts_read(hook: impl FnOnce() + 'static) {
+    AFTER_COUNTS_READ.with(|slot| slot.set(Some(Box::new(hook))));
+}
+
+#[cfg(feature = "in-process")]
+pub(super) fn pause_before_held_add() {
+    if let Some(hook) = BEFORE_HELD_ADD.with(Cell::take) {
+        hook();
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn at_the_before_held_add(hook: impl FnOnce() + 'static) {
+    BEFORE_HELD_ADD.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
 #[cfg(feature = "controller")]

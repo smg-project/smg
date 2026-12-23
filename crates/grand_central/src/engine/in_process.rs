@@ -99,7 +99,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, AheadState, FirstPass},
+        admission::{booked, Admitted, AheadState, FirstPass},
         limits::Charged,
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
@@ -729,10 +729,12 @@ impl InProcess {
     /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty
     /// tables of gone documents. Single writer: startup, then each apply under `telling`.
     fn keep_bookings(&self, document: &InForce) {
-        let admitted = document.spec.engine().admitted().filter(|on| on.holds());
         let Some(active) = self.bookings.get() else {
             return;
         };
+        let in_force = document.spec.engine().admitted();
+        active.set_current(document.spec.generation(), in_force);
+        let admitted = in_force.filter(|on| on.holds());
         let kept = active.load();
         if admitted.is_none() && kept.is_none() {
             return;
@@ -741,7 +743,7 @@ impl InProcess {
         tests::run_keeping_admitted();
         let live = kept.as_deref().into_iter().flatten();
         let live = live
-            .filter(|(g, table)| {
+            .filter(|(g, table, _)| {
                 // Count > 1 means Admitted still owns its clone (or a reader holds one briefly).
                 let alive = Arc::strong_count(table) > 1;
                 let survives = !alive && table.has_bookings();
@@ -751,7 +753,13 @@ impl InProcess {
                 alive || survives
             })
             .cloned();
-        let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
+        let added = admitted.map(|on| {
+            (
+                document.spec.generation(),
+                on.shared_bookings(),
+                Arc::downgrade(on),
+            )
+        });
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
         active.keep(next);
@@ -913,25 +921,27 @@ impl InProcess {
     /// No live count read may see a partial transfer.
     pub(crate) fn pair_primary_guard<R>(
         &self,
-        key: Option<booked::Key>,
+        key: Option<booked::BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<AheadState>) {
-        if !self.reads_in_flight.load(Ordering::Acquire) {
+        if !self.reads_in_flight.load(Ordering::Acquire) && key.is_none() {
             return (make_guard(), None);
         }
         let document = self.in_force();
-        let Some(admitted) = document
-            .spec
-            .engine()
-            .admitted()
-            .filter(|admitted| admitted.reads_in_flight())
-        else {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_none_or(|admitted| !admitted.reads_in_flight()) && key.is_none() {
             return (make_guard(), None);
-        };
-        let (guard, state, reopened) =
-            admitted.pair_primary_guard(key, target, is_ahead, make_guard);
+        }
+        let (guard, state, reopened) = Admitted::pair_primary_guard(
+            admitted.map(|a| &**a),
+            self.bookings.get().map(Arc::as_ref),
+            key,
+            target,
+            is_ahead,
+            make_guard,
+        );
         if reopened {
             self.word_caught(|| self.wake_owed(&document));
         }
@@ -1019,6 +1029,13 @@ impl InProcess {
     }
 
     fn in_flight_released_at(&self, document: &InForce, worker: WorkerId, rank: u16) {
+        let current;
+        let document = if document.applied == self.applied.load(Ordering::Acquire) {
+            document
+        } else {
+            current = self.in_force();
+            &*current
+        };
         let Some(admitted) = document
             .spec
             .engine()

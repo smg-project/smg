@@ -7512,6 +7512,9 @@ impl Engine {
             let mut since = stood.map(|stood| stood.ends_since());
             match stood {
                 Some(stood) if Arc::ptr_eq(credit, stood) => {}
+                #[cfg(feature = "in-process")]
+                Some(stood) => credit.succeed_arc(stood),
+                #[cfg(not(feature = "in-process"))]
                 Some(stood) => credit.succeed(stood),
                 #[cfg(feature = "in-process")]
                 None => since = self.copy_before(standing, credit, &mut told),
