@@ -138,7 +138,8 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
                 .unwrap()
                 .get_template("chat")
                 .unwrap()
-                .source();
+                .source()
+                .to_owned();
             assert!(
                 compiled.contains("| list)"),
                 "{name}: compiled template fell back to unlowered source: {compiled}"
@@ -172,7 +173,8 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         .unwrap()
         .get_template("chat")
         .unwrap()
-        .source();
+        .source()
+        .to_owned();
     assert!(
         pre_macro_compiled.contains("(messages[1:] | list)"),
         "pre-set macro must compile with rewrite: {pre_macro_compiled}"
@@ -687,7 +689,8 @@ fn ast_kinds_and_binding_targets_fail_closed() {
                 .unwrap()
                 .get_template("chat")
                 .unwrap()
-                .source();
+                .source()
+                .to_owned();
             assert!(
                 compiled.contains("| list)"),
                 "{name}: compiled template fell back to unlowered source: {compiled}"
