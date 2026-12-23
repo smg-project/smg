@@ -13,13 +13,12 @@ use super::{roster::EngineRoster, subscription::SubscriptionKind};
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
 pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
-pub(super) type DrainedMember = (Arc<dyn Worker>, u64);
+pub(super) type DrainedMember = (Arc<dyn Worker>, u64, Arc<AtomicBool>);
 
 pub(super) struct DrainedActive {
     pub abort: tokio::task::AbortHandle,
     pub kind: SubscriptionKind,
     pub roster: Weak<ArcSwap<EngineRoster>>,
-    pub connected: Arc<AtomicBool>,
     pub drained_members: Arc<OnceLock<Vec<DrainedMember>>>,
     pub done: watch::Receiver<()>,
 }
@@ -29,6 +28,8 @@ pub(super) struct Member {
     pub runtime: Option<Weak<WorkerRuntime>>,
     pub unavailable: Option<metrics::Gauge>,
     pub live: DeliveryGate,
+    /// Set once a stream connects or delivers a load record to this membership.
+    pub connected: Arc<AtomicBool>,
     pub model_id: String,
     pub kind: SubscriptionKind,
     pub refused: bool,
@@ -37,8 +38,9 @@ pub(super) struct Member {
 
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
-pub(super) type DrainedSlot<T> = (String, T, Vec<Arc<dyn Worker>>, bool);
-type DrainingMember = (usize, Weak<dyn Worker>);
+pub(super) type MemberConn = (Arc<dyn Worker>, Arc<AtomicBool>);
+pub(super) type DrainedSlot<T> = (String, T, Vec<MemberConn>, bool);
+type DrainingMember = (usize, Weak<dyn Worker>, Arc<AtomicBool>);
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
@@ -239,11 +241,11 @@ impl<T> Slots<T> {
             let members: Vec<_> = slot
                 .members
                 .into_values()
-                .filter_map(|m| m.worker.upgrade())
+                .filter_map(|m| Some((m.worker.upgrade()?, m.connected)))
                 .collect();
             let was_active = active(&task);
             if was_active {
-                for worker in &members {
+                for (worker, _) in &members {
                     gens.bump(worker);
                 }
             }
@@ -253,20 +255,15 @@ impl<T> Slots<T> {
         out
     }
 
-    pub(super) fn mark_draining(
-        &mut self,
-        id: u64,
-        members: &[Arc<dyn Worker>],
-        active: DrainedActive,
-    ) {
+    pub(super) fn mark_draining(&mut self, id: u64, members: &[MemberConn], active: DrainedActive) {
         let mut tracked = Vec::with_capacity(members.len());
-        for worker in members {
+        for (worker, connected) in members {
             let addr = Arc::as_ptr(worker).addr();
             *self.draining_workers.entry(addr).or_insert(0) += 1;
-            tracked.push((addr, Arc::downgrade(worker)));
+            tracked.push((addr, Arc::downgrade(worker), Arc::clone(connected)));
         }
         if let Some((prev, _)) = self.draining_by_task.insert(id, (tracked, active)) {
-            for (addr, _) in prev {
+            for (addr, _, _) in prev {
                 self.decrement_draining(addr);
             }
         }
@@ -280,14 +277,14 @@ impl<T> Slots<T> {
         self.draining_by_task.get(&id).map(|(_, active)| active)
     }
 
-    pub(super) fn finish_draining(&mut self, id: u64, bump_gens: bool) -> Option<DrainedActive> {
+    pub(super) fn finish_draining(&mut self, id: u64) -> Option<DrainedActive> {
         let (tracked, active) = self.draining_by_task.remove(&id)?;
-        for &(addr, _) in &tracked {
+        for &(addr, _, _) in &tracked {
             self.decrement_draining(addr);
         }
-        if bump_gens {
-            let mut gens = self.join_gens.lock();
-            for (_, weak) in tracked {
+        let mut gens = self.join_gens.lock();
+        for (_, weak, connected) in tracked {
+            if connected.load(Ordering::SeqCst) {
                 if let Some(worker) = weak.upgrade() {
                     gens.mark_connected_drained(&worker);
                 }
@@ -350,6 +347,7 @@ impl<T> Slots<T> {
             unavailable: (kind == SubscriptionKind::Events)
                 .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
             live: Arc::new(parking_lot::RwLock::new(true)),
+            connected: Arc::new(AtomicBool::new(false)),
             model_id,
             kind,
             refused: false,
@@ -426,6 +424,15 @@ impl<T> Slots<T> {
             .filter(|m| !m.refused)
             .filter_map(|member| member.worker.upgrade().filter(held));
         live.collect()
+    }
+
+    pub(super) fn workers_with_connected(&self, key: &str, held: Held<'_>) -> Vec<MemberConn> {
+        let slot = self.engines.get(key);
+        let members = slot.into_iter().flat_map(|slot| slot.members.values());
+        members
+            .filter(|m| !m.refused)
+            .filter_map(|m| Some((m.worker.upgrade().filter(held)?, Arc::clone(&m.connected))))
+            .collect()
     }
 
     pub(super) fn events_members(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {

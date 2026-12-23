@@ -23,7 +23,7 @@ use tracing::{debug, error, info};
 use super::{
     port::KvEventSink,
     roster::EngineRoster,
-    slots::{DrainedActive, DrainedMember, JoinGens, Member, Slots},
+    slots::{DrainedActive, DrainedMember, JoinGens, Member, MemberConn, Slots},
     subscription::{Backoff, KvEventFeed, PushedLoadSink, Rounds, SubscriptionKind},
 };
 use crate::{
@@ -184,6 +184,8 @@ pub struct KvEventCollector<H: KvEventHost> {
     #[cfg(test)]
     after_done_open: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    before_roster_store: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     before_roster_count: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_lift_turn: LiftGate,
@@ -257,32 +259,11 @@ struct Reservation {
     retiring: Vec<PendingRetire>,
     /// Previous `Events` roster retained until `removed_count` finishes and lifts this reservation.
     _retained: Option<Arc<EngineRoster>>,
-    /// Whether the retired subscription reached `Subscribed::Stream` before `begin_removal`.
-    was_connected: bool,
     /// Restart joiner kept out of the old roster; retained strongly through sink purge.
     pending_upgrade: Option<Arc<dyn Worker>>,
-    /// Unconnected members and their `load_record_seq` saved at drain so later cleanup still
-    /// retires inherited stalls without clearing newer deliveries.
+    /// Members and their `load_record_seq` saved at drain so later cleanup still retires
+    /// inherited stalls of unconnected memberships without clearing newer deliveries.
     drained_members: Vec<DrainedMember>,
-}
-
-/// Members no stream will reach after a stop: all of them if the old stream never connected, else
-/// only the upgrade joiner, which the restart in `apply_worker_stream` keeps out of the old roster.
-fn unconnected_members(
-    was_connected: bool,
-    pending_upgrade: Option<&Arc<dyn Worker>>,
-    members: Vec<Arc<dyn Worker>>,
-) -> Vec<Arc<dyn Worker>> {
-    if !was_connected {
-        return members;
-    }
-    let Some(u) = pending_upgrade else {
-        return Vec::new();
-    };
-    members
-        .into_iter()
-        .filter(|w| std::ptr::addr_eq(Arc::as_ptr(u), Arc::as_ptr(w)))
-        .collect()
 }
 
 /// Tracks the state of a slot's live subscription.
@@ -307,15 +288,22 @@ struct WorkerSubscription {
     unavailable: metrics::Gauge,
     /// Set with `SeqCst` when the task starts its open turn, pairing with `stopped` in `stop`/`Drop`.
     started: Arc<AtomicBool>,
-    /// Set with `SeqCst` when the task reaches `Subscribed::Stream`.
-    connected: Arc<AtomicBool>,
-    /// Live members and their `load_record_seq` when `stop`/`Drop` drained this slot as `Active`,
-    /// so unconnected cleanup retires inherited stalls without clearing newer deliveries.
+    /// Live members, `load_record_seq`, and per-membership `connected` flags when `stop`/`Drop`
+    /// drained this slot as `Active`.
     drained_members: Arc<OnceLock<Vec<DrainedMember>>>,
     /// Set under the slot lock, where a removal's first turn reads it.
     ended: bool,
     /// Waiting for index capacity with no live loads fallback stream.
     streamless: bool,
+}
+
+#[cfg(test)]
+impl WorkerSubscription {
+    fn mark_connected(&self) {
+        if let Some(roster) = self.roster.upgrade() {
+            roster.load().mark_connected();
+        }
+    }
 }
 
 /// Ids for [`WorkerSubscription`]s, unique within the process.
@@ -369,12 +357,12 @@ fn worker_load_seq(worker: &Arc<dyn Worker>) -> u64 {
     worker.runtime_state().map_or(0, |s| s.load_record_seq())
 }
 
-fn snapshot_load_seqs(members: Vec<Arc<dyn Worker>>) -> Vec<DrainedMember> {
+fn snapshot_load_seqs(members: Vec<MemberConn>) -> Vec<DrainedMember> {
     members
         .into_iter()
-        .map(|worker| {
+        .map(|(worker, connected)| {
             let seq = worker_load_seq(&worker);
-            (worker, seq)
+            (worker, seq, connected)
         })
         .collect()
 }
@@ -424,8 +412,10 @@ fn retire_drained_unjoined(
     registry: &OnceLock<Weak<dyn WorkerLookup>>,
     members: &[DrainedMember],
 ) {
-    for (worker, load_seq) in members {
-        retire_worker_if_unjoined(handles, registry, worker, None, Some(*load_seq), None);
+    for (worker, load_seq, connected) in members {
+        if !connected.load(Ordering::SeqCst) {
+            retire_worker_if_unjoined(handles, registry, worker, None, Some(*load_seq), None);
+        }
     }
 }
 
@@ -483,6 +473,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             runtime,
             #[cfg(test)]
             after_done_open: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            before_roster_store: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_roster_count: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -857,6 +849,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             retire_on_drop.worker = None;
             if let Some(old) = replaced {
+                if swap && old.connected.load(Ordering::SeqCst) {
+                    if let Some(cur) = handles.member(&key, &url) {
+                        cur.connected.store(true, Ordering::SeqCst);
+                    }
+                }
                 Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
             }
             if let Some((roster, active_kind, carrier_rt, streamless)) = roster {
@@ -867,19 +864,28 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         Metrics::init_kv_event_series(&url);
                     }
                     self.has_waiting.store(true, Ordering::SeqCst);
+                    // Hold `avail_lock` across enrollment and roster publish so an in-place
+                    // resync signalled by `enroll_member_checked` cannot reconnect before the
+                    // newcomer enters `roster`.
+                    let _g = self.avail_lock.lock();
                     let enroll = self.host.enroll_member_checked(&key, worker, &model_id);
                     restart = enroll == MemberEnroll::Resync;
                     handles.set_waiting(&key, &url, enroll == MemberEnroll::Full);
                     self.has_waiting
                         .store(handles.any_waiting(), Ordering::Release);
-                }
-                if !restart {
-                    let _g = self.avail_lock.lock();
-                    roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
-                    if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_roster_store.lock().take() {
+                        hook();
+                    }
+                    if !restart {
+                        roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
                         let rt = carrier_rt.as_ref().and_then(Weak::upgrade);
                         Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()), false);
                     }
+                    drop(_g);
+                } else if !restart {
+                    let _g = self.avail_lock.lock();
+                    roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
                     drop(_g);
                 }
                 #[cfg(test)]
@@ -1113,7 +1119,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 || Arc::new(parking_lot::RwLock::new(true)),
                 |m| Arc::clone(&m.live),
             );
-            (w, g, gate)
+            let connected = member.map_or_else(
+                || Arc::new(AtomicBool::new(false)),
+                |m| Arc::clone(&m.connected),
+            );
+            (w, g, gate, connected)
         }))
         .with_retained(handles.events_members(key, &|w| !Self::still_held(start, w)))
     }
@@ -1187,8 +1197,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let reached = Arc::downgrade(&roster);
         let started = Arc::new(AtomicBool::new(false));
         let task_started = Arc::clone(&started);
-        let connected = Arc::new(AtomicBool::new(false));
-        let task_connected_arc = Arc::clone(&connected);
         let drained_members = Arc::new(OnceLock::new());
         let task_drained = Arc::clone(&drained_members);
 
@@ -1209,7 +1217,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let (task_sinks, task_reg) = (&sinks, &registry);
             let (task_freed, task_stopped, task_waiting) = (&freed_places, &stopped, &has_waiting);
             let (skipped, mut shutdown_rx) = (AtomicBool::new(false), shutdown_rx);
-            let (task_skipped, task_connected) = (&skipped, task_connected_arc.as_ref());
+            let task_skipped = &skipped;
             let task_roster = &roster;
             #[cfg(test)]
             let task_before_lift_turn = &before_lift_turn;
@@ -1280,7 +1288,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         &mut backoff,
                         say_freed,
                         task_avail.as_ref(),
-                        task_connected,
                     );
                     if let Some(freed) = refused {
                         let place = Self::open_at_a_freed_place(
@@ -1460,10 +1467,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     #[cfg(test)]
                     before_lift_turn: &before_lift_turn,
                 };
-                let drained =
-                    (!task_connected_arc.load(Ordering::SeqCst)).then_some(&*task_drained);
                 let refused = skipped.into_inner().then(|| writer.url());
-                Self::lift_turn(&start, key, id, panicked, drained, refused).await;
+                Self::lift_turn(&start, key, id, panicked, &task_drained, refused).await;
             }
             // The task's last write is made: the worker may go.
             drop(writer);
@@ -1486,7 +1491,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 join_error,
                 unavailable,
                 started,
-                connected,
                 drained_members,
                 ended: false,
                 streamless: false,
@@ -1611,7 +1615,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         key: &str,
         id: u64,
         panicked: bool,
-        drained_unconnected: Option<&OnceLock<Vec<DrainedMember>>>,
+        drained: &OnceLock<Vec<DrainedMember>>,
         refused: Option<&str>,
     ) {
         let mut handles = start.slots.lock().await;
@@ -1642,14 +1646,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Self::lift_reservation(&mut handles, start, key, id);
             }
             _ => {
-                handles.finish_draining(id, drained_unconnected.is_none());
-                // Never connected, and drained as `Active` by `stop`/`Drop`: retire inherited
-                // stalls unless a newer load delivery arrived since drain.
-                if let Some(members) = drained_unconnected
-                    .filter(|_| start.stopped.load(Ordering::Relaxed))
-                    .and_then(OnceLock::get)
-                {
-                    retire_drained_unjoined(&handles, start.registry, members);
+                handles.finish_draining(id);
+                // Retire inherited stalls of memberships that never connected on this drained
+                // task unless a newer load delivery arrived since drain.
+                if start.stopped.load(Ordering::Relaxed) {
+                    if let Some(members) = drained.get() {
+                        retire_drained_unjoined(&handles, start.registry, members);
+                    }
                 }
             }
         }
@@ -1729,10 +1732,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
         if start.stopped.load(Ordering::Relaxed) {
             let mut members = held.drained_members;
             if members.is_empty() {
-                let filed = handles.workers(key, &|w| Self::still_held(start, w));
-                let unconnected =
-                    unconnected_members(held.was_connected, held.pending_upgrade.as_ref(), filed);
-                for w in &unconnected {
+                let unconnected: Vec<_> = handles
+                    .workers_with_connected(key, &|w| Self::still_held(start, w))
+                    .into_iter()
+                    .filter(|(_, c)| !c.load(Ordering::SeqCst))
+                    .collect();
+                for (w, _) in &unconnected {
                     handles.leave(key, w.url());
                 }
                 members = snapshot_load_seqs(unconnected);
@@ -2080,7 +2085,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     };
                     roster.swap(Arc::new(next))
                 });
-                let was_connected = sub.connected.load(Ordering::SeqCst);
                 if sub.ended || sub.done.has_changed().is_err() {
                     Self::subscription_gone(
                         handles,
@@ -2108,7 +2112,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         departing: Vec::new(),
                         retiring: Vec::new(),
                         _retained: retained.filter(|_| sub.kind == SubscriptionKind::Events),
-                        was_connected,
                         pending_upgrade: None,
                         drained_members: Vec::new(),
                     }),
@@ -2189,7 +2192,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             abort: sub.handle.abort_handle(),
                             kind: sub.kind,
                             roster: sub.roster.clone(),
-                            connected: Arc::clone(&sub.connected),
                             drained_members: Arc::clone(&sub.drained_members),
                             done: sub.done.clone(),
                         },
@@ -2197,9 +2199,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
                 let _ = sub.drained_members.set(snapshot_load_seqs(members));
             } else if let Slot::Removing(res) = &mut slot {
-                let unconnected =
-                    unconnected_members(res.was_connected, res.pending_upgrade.as_ref(), members);
-                res.drained_members.extend(snapshot_load_seqs(unconnected));
+                res.drained_members.extend(snapshot_load_seqs(members));
             }
             drained.push((key, slot, was_live));
         }
@@ -2232,17 +2232,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         registry: &OnceLock<Weak<dyn WorkerLookup>>,
         id: u64,
     ) {
-        let Some(connected) = handles
-            .draining_active(id)
-            .map(|active| active.connected.load(Ordering::SeqCst))
-        else {
-            return;
-        };
-        if let Some(active) = handles.finish_draining(id, connected) {
-            if !connected {
-                if let Some(members) = active.drained_members.get() {
-                    retire_drained_unjoined(handles, registry, members);
-                }
+        if let Some(active) = handles.finish_draining(id) {
+            if let Some(members) = active.drained_members.get() {
+                retire_drained_unjoined(handles, registry, members);
             }
         }
     }
@@ -2252,9 +2244,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         registry: &OnceLock<Weak<dyn WorkerLookup>>,
         load_sink: &OnceLock<Weak<dyn PushedLoadSink>>,
     ) {
-        let mut unconnected_drained = Vec::new();
+        let mut drained_sets = Vec::new();
         for id in handles.draining_ids() {
-            let connected = {
+            {
                 let Some(active) = handles.draining_active(id) else {
                     continue;
                 };
@@ -2265,15 +2257,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 } else {
                     Self::abort_and_clear_roster(&active.abort, active.kind, &active.roster);
                 }
-                active.connected.load(Ordering::SeqCst)
-            };
-            if let Some(active) = handles.finish_draining(id, connected) {
-                if !connected {
-                    unconnected_drained.push(active.drained_members);
-                }
+            }
+            if let Some(active) = handles.finish_draining(id) {
+                drained_sets.push(active.drained_members);
             }
         }
-        for drained in unconnected_drained {
+        for drained in drained_sets {
             if let Some(members) = drained.get() {
                 retire_drained_unjoined(handles, registry, members);
             }
@@ -2284,15 +2273,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let _ = sub.shutdown_tx.send(());
                     Self::abort_and_clear_roster(&sub.handle.abort_handle(), sub.kind, &sub.roster);
                     if let Some(members) = sub.drained_members.get() {
-                        if sub.connected.load(Ordering::SeqCst) {
-                            if !sub.ended {
-                                for (worker, _) in members {
+                        if !sub.ended {
+                            for (worker, _, connected) in members {
+                                if connected.load(Ordering::SeqCst) {
                                     handles.mark_connected_drained(worker);
                                 }
                             }
-                        } else {
-                            retire_drained_unjoined(handles, registry, members);
                         }
+                        retire_drained_unjoined(handles, registry, members);
                     }
                 }
                 Slot::Removing(res) => {
@@ -2384,9 +2372,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 };
                 if was_live || join_err {
                     let mut handles = self.worker_handles.lock().await;
-                    let connected = sub.connected.load(Ordering::SeqCst);
-                    handles.finish_draining(sub.id, connected);
-                    if join_err && !connected {
+                    handles.finish_draining(sub.id);
+                    if join_err {
                         if let Some(members) = sub.drained_members.get() {
                             retire_drained_unjoined(&handles, &self.worker_registry, members);
                         }
@@ -2785,7 +2772,6 @@ mod tests {
                         departing: Vec::new(),
                         retiring: Vec::new(),
                         _retained: None,
-                        was_connected: false,
                         pending_upgrade: None,
                         drained_members: Vec::new(),
                     }),
@@ -3494,7 +3480,6 @@ mod tests {
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
-                connected: Arc::default(),
                 drained_members: Arc::default(),
                 ended: true,
                 streamless: false,
@@ -3569,7 +3554,6 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
-                    was_connected: false,
                     pending_upgrade: None,
                     drained_members: Vec::new(),
                 }),
@@ -3604,7 +3588,7 @@ mod tests {
             url,
             old,
             false,
-            None,
+            &OnceLock::new(),
             None,
         )
         .await;
@@ -3834,7 +3818,6 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
-                was_connected: false,
                 pending_upgrade: None,
                 drained_members: Vec::new(),
             }),
@@ -5861,7 +5844,6 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
-                was_connected: false,
                 pending_upgrade: None,
                 drained_members: Vec::new(),
             }),
@@ -5926,7 +5908,6 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
-                was_connected: false,
                 pending_upgrade: None,
                 drained_members: Vec::new(),
             }),
@@ -6006,7 +5987,6 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
-                    was_connected: false,
                     pending_upgrade: None,
                     drained_members: Vec::new(),
                 }),
@@ -6076,7 +6056,6 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
-                    was_connected: false,
                     pending_upgrade: None,
                     drained_members: Vec::new(),
                 }),
@@ -6285,7 +6264,6 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
-                    was_connected: false,
                     pending_upgrade: None,
                     drained_members: Vec::new(),
                 }),
@@ -6489,7 +6467,6 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
-                    was_connected: false,
                     pending_upgrade: None,
                     drained_members: Vec::new(),
                 }),
@@ -6545,7 +6522,7 @@ mod tests {
                     &loads_key_task,
                     loads_id,
                     false,
-                    None,
+                    &OnceLock::new(),
                     None,
                 )
                 .await;
@@ -6568,7 +6545,6 @@ mod tests {
                         join_error: metrics::Counter::noop(),
                         unavailable: metrics::Gauge::noop(),
                         started: Arc::new(AtomicBool::new(true)),
-                        connected: Arc::default(),
                         drained_members: Arc::default(),
                         ended: false,
                         streamless: false,
@@ -6709,7 +6685,6 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
-                    was_connected: false,
                     pending_upgrade: None,
                     drained_members: Vec::new(),
                 }),
@@ -6823,7 +6798,6 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
-                was_connected: false,
                 pending_upgrade: None,
                 drained_members: Vec::new(),
             }),
@@ -7583,7 +7557,7 @@ mod tests {
                 &loads_key_task,
                 loads_id,
                 false,
-                None,
+                &OnceLock::new(),
                 None,
             )
             .await;
@@ -7606,7 +7580,6 @@ mod tests {
                     join_error: metrics::Counter::noop(),
                     unavailable: metrics::Gauge::noop(),
                     started: Arc::new(AtomicBool::new(true)),
-                    connected: Arc::default(),
                     drained_members: Arc::default(),
                     ended: false,
                     streamless: false,
@@ -8060,7 +8033,7 @@ mod tests {
                 &loads_key_task,
                 loads_id,
                 false,
-                None,
+                &OnceLock::new(),
                 None,
             )
             .await;
@@ -8068,6 +8041,9 @@ mod tests {
         });
         {
             let mut handles = collector.worker_handles.lock().await;
+            if let Some(m) = handles.member(&shared, rank0.url()) {
+                m.connected.store(true, Ordering::SeqCst);
+            }
             handles.insert(
                 shared.clone(),
                 Slot::Active(WorkerSubscription {
@@ -8083,7 +8059,6 @@ mod tests {
                     join_error: metrics::Counter::noop(),
                     unavailable: metrics::Gauge::noop(),
                     started: Arc::new(AtomicBool::new(true)),
-                    connected: Arc::new(AtomicBool::new(true)),
                     drained_members: Arc::default(),
                     ended: false,
                     streamless: false,
@@ -8125,6 +8100,7 @@ mod tests {
             rank2_join.as_mut().poll(&mut cx).is_ready(),
             "rank 2 initial join must succeed and advance join_gen to 1"
         );
+        loads_roster_obs.load().mark_connected();
 
         for (rank, worker) in [(1i32, &rank1), (2i32, &rank2)] {
             monitor.apply_pushed_load(worker, rank, &stalled_load, Instant::now());
@@ -8293,7 +8269,7 @@ mod tests {
             opened.await;
             if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get(worker.url())
             {
-                sub.connected.store(true, Ordering::SeqCst);
+                sub.mark_connected();
             }
         }
         worker_c.set_status(WorkerStatus::Ready);
@@ -8818,7 +8794,6 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
-                was_connected: false,
                 pending_upgrade: None,
                 drained_members: Vec::new(),
             }),
@@ -8840,7 +8815,7 @@ mod tests {
             .await
             .get(KvEventCollector::<NotifyHost>::slot_key(&ranked))
         {
-            sub.connected.store(true, Ordering::SeqCst);
+            sub.mark_connected();
         }
         monitor3.apply_pushed_load(&ranked, 0, &stalled_load, Instant::now());
         monitor3.flush_pushed_for_test();
@@ -9104,7 +9079,7 @@ mod tests {
             .await
             .get(connected_w.url())
         {
-            sub.connected.store(true, Ordering::SeqCst);
+            sub.mark_connected();
         }
         monitor3.apply_pushed_load(&connected_w, 0, &stalled_load, Instant::now());
         monitor3.flush_pushed_for_test();
@@ -9270,33 +9245,40 @@ mod tests {
                 &loads_key_task,
                 loads_id,
                 false,
-                None,
+                &OnceLock::new(),
                 None,
             )
             .await;
             drop(loads_done_tx);
         });
-        collector.worker_handles.lock().await.insert(
-            shared.clone(),
-            Slot::Active(WorkerSubscription {
-                id: loads_id,
-                handle: loads_handle,
-                model_id: "m".to_string(),
-                kind: SubscriptionKind::Loads,
-                worker_url: rank0.url().to_string(),
-                roster: loads_roster_weak,
-                runtime: rank0.runtime_state().as_ref().map(Arc::downgrade),
-                shutdown_tx: loads_shutdown_tx,
-                done: loads_done_rx,
-                join_error: metrics::Counter::noop(),
-                unavailable: metrics::Gauge::noop(),
-                started: Arc::new(AtomicBool::new(true)),
-                connected: Arc::new(AtomicBool::new(true)),
-                drained_members: Arc::default(),
-                ended: false,
-                streamless: false,
-            }),
-        );
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            for url in [rank0.url(), rank1.url()] {
+                if let Some(m) = handles.member(&shared, url) {
+                    m.connected.store(true, Ordering::SeqCst);
+                }
+            }
+            handles.insert(
+                shared.clone(),
+                Slot::Active(WorkerSubscription {
+                    id: loads_id,
+                    handle: loads_handle,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Loads,
+                    worker_url: rank0.url().to_string(),
+                    roster: loads_roster_weak,
+                    runtime: rank0.runtime_state().as_ref().map(Arc::downgrade),
+                    shutdown_tx: loads_shutdown_tx,
+                    done: loads_done_rx,
+                    join_error: metrics::Counter::noop(),
+                    unavailable: metrics::Gauge::noop(),
+                    started: Arc::new(AtomicBool::new(true)),
+                    drained_members: Arc::default(),
+                    ended: false,
+                    streamless: false,
+                }),
+            );
+        }
 
         monitor.apply_pushed_load(&rank1, 1, &retry_load, Instant::now());
         monitor.flush_pushed_for_test();
@@ -9578,7 +9560,7 @@ mod tests {
             .await;
         opened.await;
         if let Some(Slot::Active(sub)) = collector2.worker_handles.lock().await.get(w2.url()) {
-            sub.connected.store(true, Ordering::SeqCst);
+            sub.mark_connected();
         }
         monitor2.apply_pushed_load(&w2, 0, &stalled_load, Instant::now());
         monitor2.flush_pushed_for_test();
@@ -9835,14 +9817,14 @@ mod tests {
             let handles = collector2.worker_handles.lock().await;
             let da = match handles.get(wa.url()) {
                 Some(Slot::Active(sub)) => {
-                    sub.connected.store(true, Ordering::SeqCst);
+                    sub.mark_connected();
                     sub.done.clone()
                 }
                 _ => panic!("expected active Events slot for wa"),
             };
             let db = match handles.get(wb.url()) {
                 Some(Slot::Active(sub)) => {
-                    sub.connected.store(true, Ordering::SeqCst);
+                    sub.mark_connected();
                     sub.done.clone()
                 }
                 _ => panic!("expected active Events slot for wb"),
@@ -9935,7 +9917,7 @@ mod tests {
             .await;
         opened.await;
         if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get(w_conn.url()) {
-            sub.connected.store(true, Ordering::SeqCst);
+            sub.mark_connected();
         }
         monitor.apply_pushed_load(&w_conn, 0, &stalled_load, Instant::now());
         monitor.apply_pushed_load(&w_unstarted, 0, &stalled_load, Instant::now());
@@ -10005,7 +9987,7 @@ mod tests {
             .await;
         opened2.await;
         if let Some(Slot::Active(sub)) = collector2.worker_handles.lock().await.get(w2.url()) {
-            sub.connected.store(true, Ordering::SeqCst);
+            sub.mark_connected();
         }
         monitor2.apply_pushed_load(&w2, 0, &stalled_load, Instant::now());
         monitor2.apply_pushed_load(&w_fresh, 0, &stalled_load, Instant::now());
@@ -10522,33 +10504,38 @@ mod tests {
                     &loads_key_task,
                     loads_id,
                     false,
-                    None,
+                    &OnceLock::new(),
                     None,
                 )
                 .await;
                 drop(loads_done_tx);
             });
-            collector.worker_handles.lock().await.insert(
-                shared.clone(),
-                Slot::Active(WorkerSubscription {
-                    id: loads_id,
-                    handle: loads_handle,
-                    model_id: "m".to_string(),
-                    kind: SubscriptionKind::Loads,
-                    worker_url: rank0.url().to_string(),
-                    roster: loads_roster_weak,
-                    runtime: rank0.runtime_state().as_ref().map(Arc::downgrade),
-                    shutdown_tx: loads_shutdown_tx,
-                    done: loads_done_rx,
-                    join_error: metrics::Counter::noop(),
-                    unavailable: metrics::Gauge::noop(),
-                    started: Arc::new(AtomicBool::new(true)),
-                    connected: Arc::new(AtomicBool::new(true)),
-                    drained_members: Arc::default(),
-                    ended: false,
-                    streamless: false,
-                }),
-            );
+            {
+                let mut handles = collector.worker_handles.lock().await;
+                if let Some(m) = handles.member(&shared, rank0.url()) {
+                    m.connected.store(true, Ordering::SeqCst);
+                }
+                handles.insert(
+                    shared.clone(),
+                    Slot::Active(WorkerSubscription {
+                        id: loads_id,
+                        handle: loads_handle,
+                        model_id: "m".to_string(),
+                        kind: SubscriptionKind::Loads,
+                        worker_url: rank0.url().to_string(),
+                        roster: loads_roster_weak,
+                        runtime: rank0.runtime_state().as_ref().map(Arc::downgrade),
+                        shutdown_tx: loads_shutdown_tx,
+                        done: loads_done_rx,
+                        join_error: metrics::Counter::noop(),
+                        unavailable: metrics::Gauge::noop(),
+                        started: Arc::new(AtomicBool::new(true)),
+                        drained_members: Arc::default(),
+                        ended: false,
+                        streamless: false,
+                    }),
+                );
+            }
             (
                 host,
                 collector,
@@ -10683,7 +10670,7 @@ mod tests {
 
             if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get(&shared) {
                 sub.started.store(true, Ordering::SeqCst);
-                sub.connected.store(true, Ordering::SeqCst);
+                sub.mark_connected();
             } else {
                 panic!("expected respawned active slot");
             }

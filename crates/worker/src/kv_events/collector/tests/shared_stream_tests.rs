@@ -1,7 +1,12 @@
 //! The collector's cases of the stream that several workers share: the rank
 //! workers of one engine that ask for its load records.
 
-use std::{any::Any, collections::HashMap, sync::atomic::AtomicUsize, time::Instant};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    sync::atomic::AtomicUsize,
+    time::Instant,
+};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -18,7 +23,9 @@ use crate::{
         basic::{StallReason, WorkerMetadata},
         error::WorkerResult,
     },
-    kv_events::stats::KvBatchDisposition,
+    kv_events::{port::ResyncWatch, stats::KvBatchDisposition},
+    load::monitor::WorkerMonitor,
+    registry::Generation,
     test_support::{no_health_check, Script, ScriptedEngine},
     worker::{ProfileOptions, WorkerLoadResponse, WorkerStatus},
 };
@@ -1073,8 +1080,15 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
             has_waiting: &has_waiting,
             before_lift_turn: &before_lift_turn,
         };
-        KvEventCollector::<RecordingHost>::lift_turn(&start, &task_key, id, false, None, None)
-            .await;
+        KvEventCollector::<RecordingHost>::lift_turn(
+            &start,
+            &task_key,
+            id,
+            false,
+            &OnceLock::new(),
+            None,
+        )
+        .await;
         drop(done_tx);
     });
     {
@@ -1095,7 +1109,6 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
-                connected: Arc::default(),
                 drained_members: Arc::default(),
                 ended: false,
                 streamless: false,
@@ -1171,7 +1184,6 @@ async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
-                connected: Arc::default(),
                 drained_members: Arc::default(),
                 ended: false,
                 streamless: false,
@@ -1241,7 +1253,6 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
-                connected: Arc::default(),
                 drained_members: Arc::default(),
                 ended: false,
                 streamless: false,
@@ -1308,7 +1319,6 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
-                connected: Arc::default(),
                 drained_members: Arc::default(),
                 ended: false,
                 streamless: false,
@@ -4165,7 +4175,7 @@ async fn shared_loads_restart_blocked_in_engine_connection_retires_stall_on_stop
             &loads_key_task,
             loads_id,
             false,
-            None,
+            &OnceLock::new(),
             None,
         )
         .await;
@@ -4186,7 +4196,6 @@ async fn shared_loads_restart_blocked_in_engine_connection_retires_stall_on_stop
             join_error: metrics::Counter::noop(),
             unavailable: metrics::Gauge::noop(),
             started: Arc::new(AtomicBool::new(true)),
-            connected: Arc::default(),
             drained_members: Arc::default(),
             ended: false,
             streamless: false,
@@ -4541,6 +4550,7 @@ struct LiveEventsEngine(Arc<LiveEventsState>);
 struct LiveEventsState {
     streams: parking_lot::Mutex<Vec<mpsc::UnboundedSender<KvEventBatch>>>,
     opened: tokio::sync::Notify,
+    opened_count: AtomicUsize,
 }
 
 impl LiveEventsEngine {
@@ -4554,6 +4564,25 @@ impl LiveEventsEngine {
                 .dp_config(rank, size)
                 .build(),
         )
+    }
+
+    fn opened_count(&self) -> usize {
+        self.0.opened_count.load(Ordering::SeqCst)
+    }
+
+    fn close_streams(&self) {
+        self.0.streams.lock().clear();
+    }
+
+    fn send_kv_batch(&self, dp_rank: i32, sequence_number: u64) {
+        let batch = KvEventBatch {
+            sequence_number,
+            dp_rank: Some(dp_rank),
+            ..Default::default()
+        };
+        for tx in self.0.streams.lock().iter() {
+            let _ = tx.send(batch.clone());
+        }
     }
 
     fn send_load(&self, dp_rank: i32, load: EngineLoad) {
@@ -4614,6 +4643,7 @@ impl tonic::server::ServerStreamingService<crate::common_proto::SubscribeKvEvent
         Box::pin(async move {
             let (tx, rx) = mpsc::unbounded_channel();
             state.streams.lock().push(tx);
+            state.opened_count.fetch_add(1, Ordering::SeqCst);
             state.opened.notify_waiters();
             let stream = futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|batch| (Ok(batch), rx))
@@ -5696,4 +5726,635 @@ fn events_member_join_initializes_degraded_gauge_before_enrollment() {
             collector.stop().await;
         });
     });
+}
+
+type TakeResyncGate = (usize, oneshot::Sender<()>, sync_mpsc::Receiver<()>);
+
+struct InPlaceResyncSink {
+    seen_ranks: parking_lot::Mutex<HashSet<u16>>,
+    resync_tx: watch::Sender<u64>,
+    resync_applied: AtomicU64,
+    take_calls: AtomicUsize,
+    take_gate: parking_lot::Mutex<Option<TakeResyncGate>>,
+}
+
+impl Default for InPlaceResyncSink {
+    fn default() -> Self {
+        Self {
+            seen_ranks: parking_lot::Mutex::default(),
+            resync_tx: watch::channel(0).0,
+            resync_applied: AtomicU64::new(0),
+            take_calls: AtomicUsize::new(0),
+            take_gate: parking_lot::Mutex::new(None),
+        }
+    }
+}
+
+impl InPlaceResyncSink {
+    fn seen(&self, rank: u16) -> bool {
+        self.seen_ranks.lock().contains(&rank)
+    }
+
+    fn arm_take_gate(
+        &self,
+        call: usize,
+        entered: oneshot::Sender<()>,
+        release: sync_mpsc::Receiver<()>,
+    ) {
+        *self.take_gate.lock() = Some((call, entered, release));
+    }
+}
+
+impl KvEventSink for InPlaceResyncSink {
+    type Batch = KvEventBatch;
+    type Id = ();
+
+    fn admit(&self, (): (), rank: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+        self.seen_ranks.lock().insert(rank);
+        BatchOutcome::Applied
+    }
+
+    fn reconnected(&self, (): ()) {}
+    fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+    fn take_resync(&self, (): ()) -> Option<ResyncWatch> {
+        let call = self.take_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let gate = {
+            let mut slot = self.take_gate.lock();
+            slot.as_ref()
+                .is_some_and(|(target, _, _)| *target == call)
+                .then(|| slot.take())
+                .flatten()
+        };
+        if let Some((_, entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        let requested = *self.resync_tx.borrow();
+        let applied = self.resync_applied.swap(requested, Ordering::SeqCst);
+        Some(ResyncWatch {
+            changes: self.resync_tx.subscribe(),
+            applied: requested,
+            resynced: applied != requested,
+        })
+    }
+
+    fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+        None
+    }
+
+    fn removed(&self, (): ()) {}
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+    fn set_block_size(&self, _: &str, _: u32) {}
+}
+
+#[derive(Default)]
+struct InPlaceResyncHost {
+    sink: Arc<InPlaceResyncSink>,
+}
+
+impl KvEventHost for InPlaceResyncHost {
+    type Sink = InPlaceResyncSink;
+    type Ticket = ();
+
+    fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+    fn enroll_member_checked(&self, _: &str, worker: &Arc<dyn Worker>, _: &str) -> MemberEnroll {
+        if let Some(rank) = worker.dp_rank().and_then(|r| u16::try_from(r).ok()) {
+            if self.sink.seen(rank) {
+                self.sink
+                    .resync_tx
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+            }
+        }
+        MemberEnroll::Attached
+    }
+
+    fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<InPlaceResyncSink>> {
+        Some((Arc::clone(&self.sink), ()))
+    }
+
+    fn model_left(&self, _: &str) {}
+}
+
+struct RecordingMonitorSink<G: Generation> {
+    monitor: Arc<WorkerMonitor<G>>,
+    connected: parking_lot::Mutex<Vec<String>>,
+}
+
+impl<G: Generation> RecordingMonitorSink<G> {
+    fn new(monitor: Arc<WorkerMonitor<G>>) -> Self {
+        Self {
+            monitor,
+            connected: parking_lot::Mutex::default(),
+        }
+    }
+
+    fn connected_count(&self, url: &str) -> usize {
+        self.connected
+            .lock()
+            .iter()
+            .filter(|u| u.as_str() == url)
+            .count()
+    }
+}
+
+impl<G: Generation> PushedLoadSink for RecordingMonitorSink<G> {
+    fn push_load(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        received_at: Instant,
+    ) {
+        self.monitor
+            .apply_pushed_load(worker, dp_rank, record, received_at);
+    }
+
+    fn push_load_sent_by(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        received_at: Instant,
+        sent_by: Instant,
+    ) {
+        self.monitor
+            .apply_pushed_load_sent_by(worker, dp_rank, record, received_at, sent_by);
+    }
+
+    fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+        self.connected.lock().push(worker.url().to_string());
+        self.monitor.reset_pushed_verification(worker);
+    }
+
+    fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+        self.monitor.retire_pushed_loads(worker);
+    }
+
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, expected_seq: Option<u64>) {
+        self.monitor.retire_pushed_loads_if(worker, expected_seq);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_backoff_in_place_resync_retires_unconnected_rank_only() {
+    use crate::{health::liveness, test_support::LoadReaders};
+
+    let stalled_load = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(120_000),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+    let poll_and_sweep = |worker: &Arc<dyn Worker>, rt: &Arc<WorkerRuntime>| {
+        liveness::on_load_poll(worker, Some(rt), 0);
+        liveness::sweep_with(
+            worker,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+    };
+
+    for (idx, use_drop) in [false, true].into_iter().enumerate() {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(InPlaceResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base = format!("grpc://127.0.0.1:{}", 120 + idx);
+        let rank0 = engine.rank(&base, 0, 2);
+        let rank1 = engine.rank(&base, 1, 2);
+        for w in [&rank0, &rank1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        wait_until("rank 0 subscribed", || engine.opened_count() >= 1).await;
+        engine.send_load(0, stalled_load.clone());
+        let rt0 = rank0.runtime_state().expect("rt0");
+        wait_until("rank 0 received fresh Wedged stall", || {
+            monitor.flush_pushed_for_test();
+            rt0.engine_stalled()
+        })
+        .await;
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+
+        engine.send_kv_batch(1, 1);
+        wait_until("stream observed rank 1", || host.sink.seen(1)).await;
+
+        engine.close_streams();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            engine.opened_count(),
+            1,
+            "stream must remain in backoff before reconnect"
+        );
+
+        monitor.apply_pushed_load(&rank1, 1, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt1 = rank1.runtime_state().expect("rt1");
+        assert!(rt1.engine_stalled() && rank1.stall_reason() == Some(StallReason::Wedged));
+
+        collector
+            .on_worker_added(&rank1, SubscriptionKind::Events)
+            .await;
+        assert_eq!(
+            *host.sink.resync_tx.borrow(),
+            1,
+            "seen rank 1 must trigger in-place resync while returning Attached"
+        );
+        {
+            let handles = collector.worker_handles.lock().await;
+            assert!(
+                matches!(handles.get(&base), Some(Slot::Active(_))),
+                "in-place resync keeps slot Active (no pending_upgrade)"
+            );
+        }
+        assert_eq!(engine.opened_count(), 1);
+
+        if use_drop {
+            drop(collector);
+        } else {
+            collector.stop().await;
+            collector
+                .retire_unstarted_stalls_async(&[Arc::clone(&rank0), Arc::clone(&rank1)])
+                .await;
+        }
+
+        assert!(
+            !rt1.engine_stalled(),
+            "unconnected rank 1 enrolled during backoff must retire inherited stall (drop={use_drop})"
+        );
+        poll_and_sweep(&rank1, &rt1);
+        assert_eq!(
+            rank1.stall_reason(),
+            None,
+            "fallback polls must not preserve rank 1's inherited Wedged veto (drop={use_drop})"
+        );
+        assert!(
+            rt0.engine_stalled(),
+            "connected rank 0's Wedged stall must survive shutdown (drop={use_drop})"
+        );
+        poll_and_sweep(&rank0, &rt0);
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+    }
+
+    {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(InPlaceResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let sink = Arc::new(RecordingMonitorSink::new(Arc::clone(&monitor)));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let base = "grpc://127.0.0.1:122";
+        let rank0 = engine.rank(base, 0, 2);
+        let rank1 = engine.rank(base, 1, 2);
+        for w in [&rank0, &rank1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        wait_until("rank 0 subscribed", || engine.opened_count() >= 1).await;
+        engine.send_load(0, stalled_load.clone());
+        let rt0 = rank0.runtime_state().expect("rt0");
+        wait_until("rank 0 stalled", || {
+            monitor.flush_pushed_for_test();
+            rt0.engine_stalled()
+        })
+        .await;
+        engine.send_kv_batch(1, 1);
+        wait_until("rank 1 observed", || host.sink.seen(1)).await;
+
+        engine.close_streams();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        monitor.apply_pushed_load(&rank1, 1, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt1 = rank1.runtime_state().expect("rt1");
+        collector
+            .on_worker_added(&rank1, SubscriptionKind::Events)
+            .await;
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        wait_until("reconnected with rank 1", || {
+            engine.opened_count() >= 2 && sink.connected_count(rank1.url()) >= 1
+        })
+        .await;
+
+        collector.stop().await;
+        for (worker, rt) in [(&rank0, &rt0), (&rank1, &rt1)] {
+            assert!(rt.engine_stalled(), "reconnected rank must keep stall");
+            poll_and_sweep(worker, rt);
+            assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        }
+    }
+
+    {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(InPlaceResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base = "grpc://127.0.0.1:123";
+        let rank0 = engine.rank(base, 0, 2);
+        let rank1 = engine.rank(base, 1, 2);
+        for w in [&rank0, &rank1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        wait_until("rank 0 open", || engine.opened_count() >= 1).await;
+        collector
+            .on_worker_added(&rank1, SubscriptionKind::Events)
+            .await;
+        assert_eq!(
+            engine.opened_count(),
+            1,
+            "unseen rank 1 stays on the open stream without reconnect"
+        );
+
+        engine.send_load(1, stalled_load);
+        let rt1 = rank1.runtime_state().expect("rt1");
+        wait_until("rank 1 received fresh stall on open stream", || {
+            monitor.flush_pushed_for_test();
+            rt1.engine_stalled()
+        })
+        .await;
+        collector.stop().await;
+        assert!(
+            rt1.engine_stalled(),
+            "fresh stall delivered on already-open stream must survive stop()"
+        );
+        poll_and_sweep(&rank1, &rt1);
+        assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_place_resync_reconnect_waits_for_roster_publication() {
+    use crate::test_support::LoadReaders;
+
+    struct ReleaseOnDrop(Option<sync_mpsc::Sender<()>>);
+    impl ReleaseOnDrop {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    let stalled_load = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(120_000),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+
+    {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(InPlaceResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let sink = Arc::new(RecordingMonitorSink::new(Arc::clone(&monitor)));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let base = "grpc://127.0.0.1:124";
+        let rank0 = engine.rank(base, 0, 2);
+        let rank1 = engine.rank(base, 1, 2);
+        for w in [&rank0, &rank1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .on_worker_added(&rank0, SubscriptionKind::Events)
+            .await;
+        wait_until("stream #1 open", || {
+            engine.opened_count() >= 1 && sink.connected_count(rank0.url()) >= 1
+        })
+        .await;
+
+        engine.send_kv_batch(1, 1);
+        wait_until("rank 1 seen", || host.sink.seen(1)).await;
+
+        let (enrolled_tx, enrolled_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let mut guard = ReleaseOnDrop(Some(release_tx));
+        *collector.before_roster_store.lock() = Some(Box::new(move || {
+            tokio::task::block_in_place(|| {
+                let _ = enrolled_tx.send(());
+                let _ = release_rx.recv();
+            });
+        }));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test enrollment task awaited before test exit"
+        )]
+        let add_rank1 = tokio::spawn({
+            let collector = Arc::clone(&collector);
+            let rank1 = Arc::clone(&rank1);
+            async move {
+                collector
+                    .on_worker_added(&rank1, SubscriptionKind::Events)
+                    .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), enrolled_rx)
+            .await
+            .expect("enroll_member_checked completed and paused before roster.store")
+            .expect("enrolled sender alive");
+        assert_eq!(*host.sink.resync_tx.borrow(), 1);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            engine.opened_count(),
+            1,
+            "reader must not reconnect on in-place resync before newcomer is visible in sub.roster"
+        );
+
+        guard.release();
+        tokio::time::timeout(Duration::from_secs(5), add_rank1)
+            .await
+            .expect("on_worker_added finished")
+            .expect("on_worker_added task ok");
+
+        wait_until(
+            "stream #2 reconnected and reset rank 1 verification",
+            || engine.opened_count() >= 2 && sink.connected_count(rank1.url()) >= 1,
+        )
+        .await;
+
+        engine.send_load(1, stalled_load.clone());
+        let rt1 = rank1.runtime_state().expect("rt1");
+        wait_until(
+            "rank 1 received first load/stall report after resync",
+            || {
+                monitor.flush_pushed_for_test();
+                rt1.engine_stalled()
+            },
+        )
+        .await;
+        assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+        collector.stop().await;
+    }
+
+    {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(InPlaceResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let sink = Arc::new(RecordingMonitorSink::new(Arc::clone(&monitor)));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let base = "grpc://127.0.0.1:125";
+        let rank0 = engine.rank(base, 0, 2);
+        let rank1 = engine.rank(base, 1, 2);
+        for w in [&rank0, &rank1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .on_worker_added(&rank0, SubscriptionKind::Events)
+            .await;
+        wait_until("stream #1 open", || engine.opened_count() >= 1).await;
+        engine.send_kv_batch(1, 1);
+        wait_until("rank 1 seen", || host.sink.seen(1)).await;
+
+        let (take_entered_tx, take_entered_rx) = oneshot::channel();
+        let (take_release_tx, take_release_rx) = sync_mpsc::channel();
+        let mut take_guard = ReleaseOnDrop(Some(take_release_tx));
+        host.sink.arm_take_gate(2, take_entered_tx, take_release_rx);
+        engine.close_streams();
+        tokio::time::timeout(Duration::from_secs(5), take_entered_rx)
+            .await
+            .expect("reader entered take_resync #2 after backoff")
+            .expect("take_entered sender alive");
+
+        let (enrolled_tx, enrolled_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let mut store_guard = ReleaseOnDrop(Some(release_tx));
+        *collector.before_roster_store.lock() = Some(Box::new(move || {
+            tokio::task::block_in_place(|| {
+                let _ = enrolled_tx.send(());
+                let _ = release_rx.recv();
+            });
+        }));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test enrollment task awaited before test exit"
+        )]
+        let add_rank1 = tokio::spawn({
+            let collector = Arc::clone(&collector);
+            let rank1 = Arc::clone(&rank1);
+            async move {
+                collector
+                    .on_worker_added(&rank1, SubscriptionKind::Events)
+                    .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), enrolled_rx)
+            .await
+            .expect("enroll_member_checked paused before roster.store")
+            .expect("enrolled sender alive");
+        take_guard.release();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            engine.opened_count(),
+            1,
+            "concurrent reconnect after take_resync must wait for roster publication"
+        );
+
+        store_guard.release();
+        tokio::time::timeout(Duration::from_secs(5), add_rank1)
+            .await
+            .expect("on_worker_added finished")
+            .expect("on_worker_added task ok");
+
+        wait_until(
+            "stream #2 reconnected and reset rank 1 verification",
+            || engine.opened_count() >= 2 && sink.connected_count(rank1.url()) >= 1,
+        )
+        .await;
+
+        engine.send_load(1, stalled_load);
+        let rt1 = rank1.runtime_state().expect("rt1");
+        wait_until(
+            "rank 1 received first load/stall report after reconnect",
+            || {
+                monitor.flush_pushed_for_test();
+                rt1.engine_stalled()
+            },
+        )
+        .await;
+        assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+        collector.stop().await;
+    }
 }

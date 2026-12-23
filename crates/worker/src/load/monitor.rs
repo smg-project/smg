@@ -3862,6 +3862,9 @@ struct PollOrder {
     run: u64,
     retired: u64,
     last: FxHashMap<usize, PollCompletions>,
+    /// Handles whose pushed file an eviction dropped while they stayed registered; their next
+    /// accepted retirement fences in-flight polls. Any other path dropping a current pusher's
+    /// file outside `retire_pushed_loads_if` must record it here too so fallback polls stay fenced.
     evicted_pushers: FxHashMap<usize, Weak<dyn Worker>>,
     delivering: Option<ThreadId>,
     resets_behind: Vec<Option<Vec<Arc<dyn Worker>>>>,

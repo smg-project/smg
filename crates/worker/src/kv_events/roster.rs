@@ -1,6 +1,9 @@
 #[cfg(test)]
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[cfg(test)]
 use arc_swap::ArcSwap;
@@ -25,6 +28,8 @@ pub(super) struct EngineRoster {
     /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
     gauges: Vec<Option<metrics::Gauge>>,
     gates: Vec<DeliveryGate>,
+    /// Paired 1:1 with `all`: set when a stream connects or delivers a load record to `all[i]`.
+    connected: Vec<Arc<AtomicBool>>,
     /// Filed `Events` members no longer held by the registry, retained until purged.
     retained: Vec<Arc<dyn Worker>>,
     #[cfg(test)]
@@ -33,14 +38,22 @@ pub(super) struct EngineRoster {
 
 impl EngineRoster {
     pub(super) fn from_entries<'a>(
-        entries: impl IntoIterator<Item = (&'a Arc<dyn Worker>, Option<metrics::Gauge>, DeliveryGate)>,
+        entries: impl IntoIterator<
+            Item = (
+                &'a Arc<dyn Worker>,
+                Option<metrics::Gauge>,
+                DeliveryGate,
+                Arc<AtomicBool>,
+            ),
+        >,
     ) -> Self {
         let mut roster = Self::default();
-        for (worker, gauge, gate) in entries {
+        for (worker, gauge, gate, connected) in entries {
             let idx = roster.all.len();
             roster.all.push(Arc::clone(worker));
             roster.gauges.push(gauge);
             roster.gates.push(gate);
+            roster.connected.push(connected);
             match worker.dp_rank() {
                 Some(rank) if rank < DENSE_RANK_CAP => {
                     if roster.by_rank.len() <= rank {
@@ -113,9 +126,35 @@ impl EngineRoster {
         false
     }
 
+    pub(super) fn mark_connected(&self) {
+        for (gate, connected) in self.gates.iter().zip(&self.connected) {
+            if *gate.read() {
+                connected.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
     /// Unpinned members receive every non-negative rank.
     pub(super) fn for_rank(&self, dp_rank: i32, mut visit: impl FnMut(&Arc<dyn Worker>)) -> bool {
+        self.visit_rank(dp_rank, false, &mut visit)
+    }
+
+    /// Like [`Self::for_rank`], marking each live visited membership connected before `visit`.
+    pub(super) fn for_rank_connected(
+        &self,
+        dp_rank: i32,
+        mut visit: impl FnMut(&Arc<dyn Worker>),
+    ) -> bool {
+        self.visit_rank(dp_rank, true, &mut visit)
+    }
+
+    fn visit_rank(
+        &self,
+        dp_rank: i32,
+        mark_connected: bool,
+        visit: &mut impl FnMut(&Arc<dyn Worker>),
+    ) -> bool {
         #[cfg(test)]
         if let Some((_, entered, release)) = self.take_deliver_pause(dp_rank) {
             let _ = entered.send(());
@@ -128,6 +167,9 @@ impl EngineRoster {
         let mut deliver = |idx: usize| {
             let live = self.gates[idx].read();
             if *live {
+                if mark_connected {
+                    self.connected[idx].store(true, Ordering::SeqCst);
+                }
                 visit(&self.all[idx]);
                 hit = true;
             }
@@ -169,6 +211,7 @@ mod tests {
                     w,
                     Some(Metrics::kv_events_unavailable_gauge(w.url())),
                     Arc::new(parking_lot::RwLock::new(true)),
+                    Arc::new(super::AtomicBool::new(false)),
                 )
             }))
         }

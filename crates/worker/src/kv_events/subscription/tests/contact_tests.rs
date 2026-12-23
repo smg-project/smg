@@ -50,7 +50,6 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         load_sink: None,
         wake: None,
         avail: &parking_lot::Mutex::new(()),
-        connected: &AtomicBool::new(false),
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -93,7 +92,6 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         load_sink: None,
         wake: None,
         avail: &parking_lot::Mutex::new(()),
-        connected: &AtomicBool::new(false),
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let _ = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -188,7 +186,6 @@ async fn purged_roster_and_signalled_shutdown_suppress_contact_and_run_sink_clea
     let _ = shutdown_tx.send(());
     let mut backoff = Backoff::new();
     let avail = parking_lot::Mutex::new(());
-    let connected = AtomicBool::new(true);
     let _ = Rounds::subscription_loop(
         Arc::clone(&worker),
         worker.url().to_string(),
@@ -200,7 +197,6 @@ async fn purged_roster_and_signalled_shutdown_suppress_contact_and_run_sink_clea
         &mut backoff,
         |_| {},
         &avail,
-        &connected,
     )
     .await;
     assert!(
