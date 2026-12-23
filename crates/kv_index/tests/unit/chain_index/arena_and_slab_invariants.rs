@@ -86,7 +86,7 @@ fn run_confirm_rejects_inflight_completed_and_reincarnated_versions() {
 
 #[test]
 fn apply_stored_child_table_grow_waits_for_inflight_claims() {
-    const MAX_WAIT_YIELDS: usize = 200_000;
+    const MAX_WAIT_YIELDS: usize = 10_000_000;
 
     let index = ChainIndex::with_max_workers(8);
     let w0 = index.intern_worker("w0").expect("w0");
@@ -115,6 +115,16 @@ fn apply_stored_child_table_grow_waits_for_inflight_claims() {
     assert_eq!(index.arena.table_live(old_table), MIN_TABLE_SLOTS);
     assert_eq!(parent_writer.inflight.load(Ordering::Acquire), 0);
 
+    let branch2_key = index.child_key(1, branch2[1].0);
+    let old_words = index.arena.words(old_table + 2, 2 * MIN_TABLE_SLOTS);
+    let branch2_slot = (0..MIN_TABLE_SLOTS)
+        .find(|&slot| old_words[2 * slot].load(Ordering::Acquire) == branch2_key)
+        .expect("branch2 slot");
+    let branch2_entry = old_words[2 * branch2_slot + 1].load(Ordering::Acquire);
+    assert_ne!(branch2_entry, 0);
+    assert_ne!(branch2_entry, TOMB);
+
+    let worker_started = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let branch3_blocks = blocks_of(&branch3);
     let mut timed_out = false;
@@ -123,10 +133,24 @@ fn apply_stored_child_table_grow_waits_for_inflight_claims() {
     let mut observed_done = false;
     let store_result = std::thread::scope(|scope| {
         let reset_inflight = ResetInflightOnDrop::acquire(&parent_writer.inflight);
+        // Simulate an in-flight table_claim: head reserved, run word and counts unpublished.
+        old_words[2 * branch2_slot + 1].store(0, Ordering::Release);
+        index
+            .arena
+            .word(old_table)
+            .fetch_sub(1 << 32, Ordering::Relaxed);
+        index
+            .arena
+            .word(old_table + 1)
+            .fetch_sub(1, Ordering::Relaxed);
         let worker = scope.spawn(|| {
             let _done = SetDoneOnDrop(&done);
+            worker_started.store(true, Ordering::Release);
             index.apply_stored(w0, &branch3_blocks, None, &mut map0)
         });
+        while !worker_started.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         let mut yields = 0usize;
         while parent.version.load(Ordering::Acquire) == v0 && !done.load(Ordering::Acquire) {
             if yields >= MAX_WAIT_YIELDS {
@@ -147,6 +171,17 @@ fn apply_stored_child_table_grow_waits_for_inflight_claims() {
                 std::thread::yield_now();
             }
         }
+        if !timed_out && !observed_done && observed_children == old_table {
+            old_words[2 * branch2_slot + 1].store(branch2_entry, Ordering::Release);
+            index
+                .arena
+                .word(old_table)
+                .fetch_add(1 << 32, Ordering::Relaxed);
+            index
+                .arena
+                .word(old_table + 1)
+                .fetch_add(1, Ordering::Relaxed);
+        }
         drop(reset_inflight);
         worker.join()
     });
@@ -163,6 +198,10 @@ fn apply_stored_child_table_grow_waits_for_inflight_claims() {
     assert_ne!(new_table, old_table);
     assert_eq!(index.arena.table_slots(new_table), 4);
     assert_eq!(index.arena.table_live(new_table), 3);
+    assert_eq!(
+        index.arena.table_find(new_table, branch2_key),
+        Some((branch2_entry as u32, (branch2_entry >> 32) as u32))
+    );
     assert_eq!(scores(&index, &branch1), vec![(w0, 2)]);
     assert_eq!(scores(&index, &branch2), vec![(w0, 2)]);
     assert_eq!(scores(&index, &branch3), vec![(w0, 2)]);
@@ -571,6 +610,8 @@ fn word_arena_bump_fits_exact_chunk_and_directory_boundaries() {
 fn walk_from_caps_oversized_partial_table_without_panicking() {
     let index = ChainIndex::with_max_workers(8);
     let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
     let mut map = ChainBlockMap::default();
     let chain = [content(141, 0), content(141, 1)];
     index
@@ -582,17 +623,22 @@ fn walk_from_caps_oversized_partial_table_without_panicking() {
         .arena
         .alloc_partials(2 * MAX_PARTIAL)
         .expect("oversized partials");
-    for _ in 0..=MAX_PARTIAL {
+    for _ in 0..MAX_PARTIAL - 1 {
         assert!(index.arena.partial_put(oversized, w0, 1));
     }
+    assert!(index.arena.partial_put(oversized, w1, 1));
+    assert!(index.arena.partial_put(oversized, w2, 1));
 
     let run = index.slab.run(run_id);
     run.begin_update();
     run.partials.store(oversized, Ordering::Relaxed);
     run.end_update();
 
-    assert_eq!(scores(&index, &chain), vec![(w0, 2)]);
-    assert_eq!(index.find_matches(&chain, true).scores.get(&w0), Some(&1));
+    assert_eq!(scores(&index, &chain), vec![(w0, 2), (w1, 1)]);
+    let early = index.find_matches(&chain, true);
+    let mut early_scores: Vec<(u32, u32)> = early.scores.into_iter().collect();
+    early_scores.sort_unstable();
+    assert_eq!(early_scores, vec![(w0, 1), (w1, 1)]);
 }
 
 #[test]
