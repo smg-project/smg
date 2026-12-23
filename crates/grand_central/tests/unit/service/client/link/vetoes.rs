@@ -169,15 +169,13 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
             .expect("a veto the seated session takes");
     }
     let (_controller, session) = mpsc::unbounded_channel();
-    let (request, _) = mpsc::unbounded_channel();
     let (_decide, decisions) = mpsc::unbounded_channel();
     let started = link.shared.start(
         seat.session(),
         welcome(1, Duration::ZERO),
         WELCOME_TERM,
         UnboundedReceiverStream::new(session),
-        vec![(request, UnboundedReceiverStream::new(decisions))],
-        None,
+        UnboundedReceiverStream::new(decisions),
     );
     assert!(started.is_some());
     assert!(link.shared.state().line.is_empty());

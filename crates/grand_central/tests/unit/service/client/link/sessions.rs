@@ -79,7 +79,6 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
 
     let seat = seated(&link);
     let (controller, session) = mpsc::unbounded_channel();
-    let (request, _) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
     let readers = link
         .shared
@@ -88,8 +87,7 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
             welcome(1, GRACE),
             WELCOME_TERM,
             UnboundedReceiverStream::new(session),
-            vec![(request, UnboundedReceiverStream::new(decisions))],
-            None,
+            UnboundedReceiverStream::new(decisions),
         )
         .expect("the seated session starts");
     drop(seat);
@@ -663,7 +661,14 @@ impl LaneSession {
 fn start_lanes(shared: &Arc<Shared>, lanes: usize, window: u32, base_term: u64) -> LaneSession {
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (controller, session) = mpsc::unbounded_channel();
-    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let (req0_tx, req0_rx) = mpsc::unbounded_channel();
+    let (ans0_tx, ans0_rx) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(
+        stub(Endpoint::from_static(NOWHERE)),
+        LEADER_TERM,
+        report,
+        req0_tx,
+    );
     let number = seat.session();
     let first = shared.hello(GATEWAY, floor, 3);
     let reports = Box::pin(shared.session_frames(number, first, reports));
@@ -671,27 +676,32 @@ fn start_lanes(shared: &Arc<Shared>, lanes: usize, window: u32, base_term: u64) 
     told.protocol = 3;
     told.max_decide_streams = if lanes > 1 { 256 } else { 1 };
     shared.welcomed(number, base_term, Some(0), &[]);
-    let mut req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>> = Vec::new();
-    let mut answer_txs = Vec::new();
-    let mut decides = Vec::new();
-    for _ in 0..lanes {
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
-        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
-        answer_txs.push(ans_tx);
-        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
-    }
-    let readers = shared
+    let mut req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>> =
+        vec![Box::pin(shared.decide_requests(number, req0_rx))];
+    let mut answer_txs = vec![ans0_tx];
+    let mut readers = shared
         .start(
             number,
             told,
             base_term,
             UnboundedReceiverStream::new(session),
-            decides,
-            None,
+            UnboundedReceiverStream::new(ans0_rx),
         )
-        .expect("session starts");
+        .expect("session starts")
+        .into_iter()
+        .collect::<Vec<_>>();
     drop(seat);
+    let mut extra = Vec::new();
+    for _ in 1..lanes {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        extra.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    if !extra.is_empty() {
+        readers.extend(shared.attach_lanes(number, None, extra));
+    }
     LaneSession {
         number,
         reports,
@@ -1507,7 +1517,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
     s0.end().await;
     advance(DISPATCH_TTL).await;
     assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
-    assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS + 1);
 
     send_queue_reply(
         &link,
@@ -1519,9 +1529,9 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
     )
     .await;
     assert_eq!(shared.state().unfiled_ids.len(), TURNS);
-    assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS + 2);
 
-    for (i, chunk) in (1..=u64::try_from(5 * TURNS).expect("cap fits u64"))
+    for (i, chunk) in (1..=u64::try_from(5 * TURNS + 2).expect("cap fits u64"))
         .collect::<Vec<_>>()
         .chunks(TURNS)
         .enumerate()
@@ -1534,7 +1544,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         );
     }
     assert!(link.stands());
-    assert_eq!(shared.state().turned.len(), 5 * TURNS);
+    assert_eq!(shared.state().turned.len(), 5 * TURNS + 2);
 
     read_turns(shared, s1.number, WELCOME_TERM + 20, vec![99_999]);
     assert!(!link.stands());
@@ -1587,7 +1597,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
     .await;
     assert_eq!(shared.state().unfiled_ids.len(), TURNS);
     assert!(shared.state().unfiled_until.is_some());
-    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_500);
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_501);
 
     read_turns(
         shared,
@@ -1607,7 +1617,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         9_002,
     )
     .await;
-    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_500);
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_502);
 
     advance(standing_expiry.saturating_duration_since(Instant::now())).await;
     {
@@ -1749,10 +1759,16 @@ async fn four_to_one_fallback_after_five_second_optional_dial_timeout_preserves_
     let shared = &link.shared;
     let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
 
-    // Seat closes the 4-lane session before Welcome + stalled optional dial elapse > 5s.
+    // Seat closes the 4-lane session before Welcome + slow dial elapse > 5s.
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (controller, session) = mpsc::unbounded_channel();
-    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(
+        stub(Endpoint::from_static(NOWHERE)),
+        LEADER_TERM,
+        report,
+        req_tx,
+    );
     let number = seat.session();
     let first = shared.hello(GATEWAY, floor, 3);
     let _reports = Box::pin(shared.session_frames(number, first, reports));
@@ -1764,7 +1780,6 @@ async fn four_to_one_fallback_after_five_second_optional_dial_timeout_preserves_
     told.protocol = 3;
     told.max_decide_streams = 1;
     shared.welcomed(number, WELCOME_TERM + 10, Some(0), &[]);
-    let (req_tx, req_rx) = mpsc::unbounded_channel();
     let (ans_tx, ans_rx) = mpsc::unbounded_channel();
     let _req_stream = Box::pin(shared.decide_requests(number, req_rx));
     let readers = shared
@@ -1773,8 +1788,7 @@ async fn four_to_one_fallback_after_five_second_optional_dial_timeout_preserves_
             told,
             WELCOME_TERM + 10,
             UnboundedReceiverStream::new(session),
-            vec![(req_tx, UnboundedReceiverStream::new(ans_rx))],
-            None,
+            UnboundedReceiverStream::new(ans_rx),
         )
         .expect("1-lane fallback starts");
     drop(seat);
@@ -1964,20 +1978,14 @@ impl StreamingService<GatewayFrame> for CaptureSession {
 
 enum DialBehavior {
     Normal,
-    Barrier {
-        extra_seen: Arc<Notify>,
-    },
     PrimaryFailsExtraStalls,
-    PrimaryStallsExtraRedirect(&'static str),
-    SlowPrimaryExtraStalls {
-        primary_seen: Arc<Notify>,
-        release_primary: Arc<Notify>,
+    SlowExtra {
         extra_seen: Arc<Notify>,
+        release_extra: Arc<Notify>,
         frames: mpsc::UnboundedSender<GatewayFrame>,
     },
     LimitedPermits {
         cap: usize,
-        extra_seen: Arc<Notify>,
         before_primary_reserved: Arc<AtomicUsize>,
     },
 }
@@ -1985,9 +1993,34 @@ enum DialBehavior {
 struct MockServer {
     address: SocketAddr,
     conns: Arc<AtomicUsize>,
+    leader_calls: Arc<AtomicUsize>,
     decides: Arc<AtomicUsize>,
     watches: Arc<AtomicUsize>,
     _serving: JoinSet<Result<(), tonic::transport::Error>>,
+}
+
+async fn wait_lanes(link: &Link, target: usize) {
+    within(async {
+        while link
+            .shared
+            .state()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.lanes.len() < target)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+async fn wait_count(counter: &AtomicUsize, target: usize) {
+    within(async {
+        while counter.load(Ordering::SeqCst) < target {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 async fn start_stream_limited_server(
@@ -2038,38 +2071,29 @@ async fn start_dial_server(
 
     let decides_route = Arc::clone(&decides);
     let watches_route = Arc::clone(&watches);
+    let leaders_route = Arc::clone(&leader_calls);
     let router = Router::new().fallback(move |request: HttpRequest| {
         let decides = Arc::clone(&decides_route);
         let watches = Arc::clone(&watches_route);
-        let leader_calls = Arc::clone(&leader_calls);
+        let leader_calls = Arc::clone(&leaders_route);
         let behavior = Arc::clone(&behavior);
         async move {
             let path = request.uri().path();
             if path.ends_with("/Leader") {
                 let turn = leader_calls.fetch_add(1, Ordering::SeqCst);
-                let mut info = leader_for(turn);
+                let info = leader_for(turn);
                 if turn > 0 {
                     match behavior.as_ref() {
-                        DialBehavior::Barrier { extra_seen } => extra_seen.notify_one(),
                         DialBehavior::PrimaryFailsExtraStalls => std::future::pending::<()>().await,
-                        DialBehavior::PrimaryStallsExtraRedirect(addr) => {
-                            info = LeaderInfo {
-                                controller_id: "ctrl-2".to_owned(),
-                                is_leader: false,
-                                address: (*addr).to_owned(),
-                                term: WELCOME_TERM + 1,
-                                protocol_max: 3,
-                                ..LeaderInfo::default()
-                            };
-                        }
-                        DialBehavior::SlowPrimaryExtraStalls { extra_seen, .. } => {
+                        DialBehavior::SlowExtra {
+                            extra_seen,
+                            release_extra,
+                            ..
+                        } => {
                             extra_seen.notify_one();
-                            std::future::pending::<()>().await;
+                            release_extra.notified().await;
                         }
-                        DialBehavior::LimitedPermits { extra_seen, .. } => {
-                            extra_seen.notify_one();
-                        }
-                        DialBehavior::Normal => {}
+                        DialBehavior::LimitedPermits { .. } | DialBehavior::Normal => {}
                     }
                 }
                 return Grpc::new(tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default())
@@ -2087,7 +2111,7 @@ async fn start_dial_server(
                     frame: Some(controller_frame::Frame::Welcome(told)),
                     ..ControllerFrame::default()
                 };
-                if let DialBehavior::SlowPrimaryExtraStalls { frames, .. } = behavior.as_ref() {
+                if let DialBehavior::SlowExtra { frames, .. } = behavior.as_ref() {
                     return Grpc::new(
                         tonic_prost::ProstCodec::<ControllerFrame, GatewayFrame>::default(),
                     )
@@ -2113,32 +2137,17 @@ async fn start_dial_server(
                     .expect("lane fits u64");
                 if lane == 1 {
                     match behavior.as_ref() {
-                        DialBehavior::Barrier { extra_seen } => extra_seen.notified().await,
                         DialBehavior::PrimaryFailsExtraStalls => {
                             return Status::unavailable("primary down").into_http::<Body>();
                         }
-                        DialBehavior::PrimaryStallsExtraRedirect(_) => {
-                            std::future::pending::<()>().await;
-                        }
-                        DialBehavior::SlowPrimaryExtraStalls {
-                            primary_seen,
-                            release_primary,
-                            ..
-                        } => {
-                            primary_seen.notify_one();
-                            release_primary.notified().await;
-                        }
                         DialBehavior::LimitedPermits {
-                            extra_seen,
                             before_primary_reserved,
                             ..
                         } => {
-                            extra_seen.notified().await;
-                            tokio::time::sleep(Duration::from_millis(25)).await;
                             before_primary_reserved
                                 .store(decides.load(Ordering::SeqCst), Ordering::SeqCst);
                         }
-                        DialBehavior::Normal => {}
+                        DialBehavior::SlowExtra { .. } | DialBehavior::Normal => {}
                     }
                 }
                 if let DialBehavior::LimitedPermits { cap, .. } = behavior.as_ref() {
@@ -2177,6 +2186,7 @@ async fn start_dial_server(
     MockServer {
         address,
         conns,
+        leader_calls,
         decides,
         watches,
         _serving: serving,
@@ -2208,6 +2218,7 @@ async fn five_stream_http2_limit_does_not_starve_watch_workers_or_readiness() {
         }
     })
     .await;
+    wait_lanes(keeper.link(), 4).await;
 
     assert!(keeper.has_first_snapshot());
     assert!(keeper.link().stands());
@@ -2272,6 +2283,8 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let link = Link::connect(endpoint, GATEWAY)
         .await
         .expect("fallback on standby");
+    wait_count(&stepped_down.leader_calls, 2).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         link.shared.state().open.as_ref().expect("open").lanes.len(),
         1
@@ -2290,6 +2303,8 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let link = Link::connect(endpoint, GATEWAY)
         .await
         .expect("fallback on different controller");
+    wait_count(&split.leader_calls, 2).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         link.shared.state().open.as_ref().expect("open").lanes.len(),
         1
@@ -2312,6 +2327,8 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let link = Link::connect(endpoint, GATEWAY)
         .await
         .expect("fallback on lower-term extra peer");
+    wait_count(&stale_extra.leader_calls, 2).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         link.shared.state().open.as_ref().expect("open").lanes.len(),
         1
@@ -2329,6 +2346,7 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let link = Link::connect(endpoint, GATEWAY)
         .await
         .expect("anonymous controller opens all lanes");
+    wait_lanes(&link, 4).await;
     assert_eq!(
         link.shared.state().open.as_ref().expect("open").lanes.len(),
         4
@@ -2338,7 +2356,7 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
 }
 
 #[tokio::test]
-async fn extra_decide_higher_term_persists_floor_and_aborts_stale_dial() {
+async fn extra_decide_higher_term_persists_floor_and_ends_stale_session() {
     let redirect = start_stream_limited_server(5, "ctrl-1", 256, |turn| {
         if turn == 0 {
             LeaderInfo {
@@ -2362,16 +2380,20 @@ async fn extra_decide_higher_term_persists_floor_and_aborts_stale_dial() {
     .await;
     let endpoint = Endpoint::from_shared(format!("http://{}", redirect.address)).expect("URI");
     let link = Link::idle();
-    let err = within(link.redial(endpoint, GATEWAY))
+    within(link.redial(endpoint, GATEWAY))
         .await
-        .expect_err("term-5 redirect fails stale term-4 dial");
+        .expect("primary starts before background extra dial checks term");
+    within(link.closed()).await;
     assert!(
-        matches!(err, Error::NotLeader(ref addr) if addr == "127.0.0.1:9999"),
-        "{err:?}"
+        matches!(
+            link.ended().as_deref(),
+            Some(Error::NotLeader(addr)) if addr == "127.0.0.1:9999"
+        ),
+        "{:?}",
+        link.ended()
     );
     assert_eq!(link.term_floor(), WELCOME_TERM + 1);
     assert!(!link.stands());
-    assert!(poll(pin!(link.closed())).is_ready());
     assert!(redirect.decides.load(Ordering::SeqCst) <= 1);
 
     let reelected = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
@@ -2389,20 +2411,24 @@ async fn extra_decide_higher_term_persists_floor_and_aborts_stale_dial() {
     .await;
     let endpoint = Endpoint::from_shared(format!("http://{}", reelected.address)).expect("URI");
     let link = Link::idle();
-    let err = within(link.redial(endpoint, GATEWAY))
+    within(link.redial(endpoint, GATEWAY))
         .await
-        .expect_err("same-controller newer term fails stale dial");
+        .expect("primary starts before background extra dial checks reelected term");
+    within(link.closed()).await;
     assert!(
-        matches!(err, Error::NotLeader(ref addr) if addr == "127.0.0.1:9998"),
-        "{err:?}"
+        matches!(
+            link.ended().as_deref(),
+            Some(Error::NotLeader(addr)) if addr == "127.0.0.1:9998"
+        ),
+        "{:?}",
+        link.ended()
     );
     assert_eq!(link.term_floor(), WELCOME_TERM + 1);
     assert!(!link.stands());
-    assert!(poll(pin!(link.closed())).is_ready());
 }
 
 #[tokio::test]
-async fn concurrent_primary_and_extra_decide_dial_opens_and_cancels_together() {
+async fn primary_failure_does_not_dial_extra_and_redial_cancels_in_flight_expansion() {
     let leader = |_: usize| LeaderInfo {
         controller_id: "ctrl-1".to_owned(),
         is_leader: true,
@@ -2410,28 +2436,6 @@ async fn concurrent_primary_and_extra_decide_dial_opens_and_cancels_together() {
         protocol_max: 3,
         ..LeaderInfo::default()
     };
-
-    let barrier = start_dial_server(
-        5,
-        "ctrl-1",
-        256,
-        leader,
-        DialBehavior::Barrier {
-            extra_seen: Arc::new(Notify::new()),
-        },
-    )
-    .await;
-    let endpoint = Endpoint::from_shared(format!("http://{}", barrier.address)).expect("URI");
-    let link = Link::idle();
-    within(link.redial(endpoint, GATEWAY))
-        .await
-        .expect("primary and extra open concurrently");
-    assert_eq!(
-        link.shared.state().open.as_ref().expect("open").lanes.len(),
-        4
-    );
-    assert_eq!(barrier.conns.load(Ordering::SeqCst), 2);
-    assert_eq!(barrier.decides.load(Ordering::SeqCst), 4);
 
     let primary_fail = start_dial_server(
         5,
@@ -2445,159 +2449,146 @@ async fn concurrent_primary_and_extra_decide_dial_opens_and_cancels_together() {
     let link = Link::idle();
     let err = within(link.redial(endpoint, GATEWAY))
         .await
-        .expect_err("primary failure cancels stalled extra");
+        .expect_err("primary failure returns without spawning extra dial");
     assert!(matches!(err, Error::Status(_)), "{err:?}");
+    assert_eq!(primary_fail.leader_calls.load(Ordering::SeqCst), 1);
     assert!(!link.stands());
     assert!(poll(pin!(link.closed())).is_ready());
 
-    let extra_redirect = start_dial_server(
+    let extra_seen = Arc::new(Notify::new());
+    let release_extra = Arc::new(Notify::new());
+    let (frames_tx, _frames_rx) = mpsc::unbounded_channel();
+    let slow_server = start_dial_server(
         5,
         "ctrl-1",
         256,
         leader,
-        DialBehavior::PrimaryStallsExtraRedirect("127.0.0.1:9997"),
+        DialBehavior::SlowExtra {
+            extra_seen: Arc::clone(&extra_seen),
+            release_extra: Arc::clone(&release_extra),
+            frames: frames_tx,
+        },
     )
     .await;
-    let endpoint =
-        Endpoint::from_shared(format!("http://{}", extra_redirect.address)).expect("URI");
+    let single_server = start_stream_limited_server(5, "ctrl-1", 1, leader).await;
+
     let link = Link::idle();
-    let err = within(link.redial(endpoint, GATEWAY))
+    let ep1 = Endpoint::from_shared(format!("http://{}", slow_server.address)).expect("URI");
+    within(link.redial(ep1, GATEWAY))
         .await
-        .expect_err("extra term-5 redirect cancels stalled primary");
+        .expect("primary starts immediately");
+    within(extra_seen.notified()).await;
+
+    let ep2 = Endpoint::from_shared(format!("http://{}", single_server.address)).expect("URI");
+    within(link.redial(ep2, GATEWAY))
+        .await
+        .expect("redial replaces session and cancels in-flight expansion");
+    release_extra.notify_one();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_failover_sends_nine_point_five_second_completion_and_still_expands_lanes() {
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    peer.end_session().await;
+    link.queue_frame(completed(1));
+    advance(Duration::from_millis(9_500)).await;
+    tokio::time::resume();
+
+    let extra_seen = Arc::new(Notify::new());
+    let release_extra = Arc::new(Notify::new());
+    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    let server = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        |_| LeaderInfo {
+            controller_id: "ctrl-1".to_owned(),
+            is_leader: true,
+            term: WELCOME_TERM,
+            protocol_max: 3,
+            ..LeaderInfo::default()
+        },
+        DialBehavior::SlowExtra {
+            extra_seen: Arc::clone(&extra_seen),
+            release_extra: Arc::clone(&release_extra),
+            frames: frames_tx,
+        },
+    )
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
+    within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect("redial starts primary immediately without waiting for extra connection");
+    assert!(link.stands());
+
+    let first = within(frames_rx.recv()).await.expect("hello frame");
+    assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
+    let report = within(frames_rx.recv()).await.expect("completion frame");
+    assert_eq!(report.frame, Some(completed(1)));
+
+    within(extra_seen.notified()).await;
+    release_extra.notify_one();
+    wait_lanes(&link, 4).await;
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        4
+    );
+    assert_eq!(server.decides.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn stalled_extra_connection_does_not_delay_held_ticket_wakeup_or_turn() {
+    let link = Link::idle();
+    let waiter = Waiter::for_test((Instant::now() + Duration::from_secs(1)).into_std());
+    link.file_waiter(42, &waiter);
+
+    let extra_seen = Arc::new(Notify::new());
+    let release_extra = Arc::new(Notify::new());
+    let (frames_tx, _frames_rx) = mpsc::unbounded_channel();
+    let server = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        |_| LeaderInfo {
+            controller_id: "ctrl-1".to_owned(),
+            is_leader: true,
+            term: WELCOME_TERM,
+            protocol_max: 3,
+            ..LeaderInfo::default()
+        },
+        DialBehavior::SlowExtra {
+            extra_seen: Arc::clone(&extra_seen),
+            release_extra: Arc::clone(&release_extra),
+            frames: frames_tx,
+        },
+    )
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
+    let started = Instant::now();
+    within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect("primary starts while extra Leader is stalled");
     assert!(
-        matches!(err, Error::NotLeader(ref addr) if addr == "127.0.0.1:9997"),
-        "{err:?}"
+        started.elapsed() < Duration::from_millis(500),
+        "primary redial must not block on stalled extra Leader"
     );
-    assert_eq!(link.term_floor(), WELCOME_TERM + 1);
-    assert!(!link.stands());
-    assert!(poll(pin!(link.closed())).is_ready());
-}
-
-#[tokio::test(start_paused = true)]
-async fn concurrent_primary_and_extra_decide_dial_keeps_completion_within_grace() {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    peer.end_session().await;
-    link.queue_frame(completed(1));
-    advance(Duration::from_secs(2)).await;
-    tokio::time::resume();
-
-    let primary_seen = Arc::new(Notify::new());
-    let release_primary = Arc::new(Notify::new());
-    let extra_seen = Arc::new(Notify::new());
-    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
-    let server = start_dial_server(
-        5,
-        "ctrl-1",
-        256,
-        |_| LeaderInfo {
-            controller_id: "ctrl-1".to_owned(),
-            is_leader: true,
-            term: WELCOME_TERM,
-            protocol_max: 3,
-            ..LeaderInfo::default()
-        },
-        DialBehavior::SlowPrimaryExtraStalls {
-            primary_seen: Arc::clone(&primary_seen),
-            release_primary: Arc::clone(&release_primary),
-            extra_seen: Arc::clone(&extra_seen),
-            frames: frames_tx,
-        },
-    )
-    .await;
-    let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
-    let dial_link = link.clone();
-    let mut dial = JoinSet::new();
-    dial.spawn(async move { dial_link.redial(endpoint, GATEWAY).await });
-
-    within(primary_seen.notified()).await;
-    within(extra_seen.notified()).await;
-
-    tokio::time::pause();
-    advance(Duration::from_secs(4)).await;
-    tokio::time::resume();
-    release_primary.notify_one();
-
-    within(dial.join_next())
-        .await
-        .expect("dial task joined")
-        .expect("dial task did not panic")
-        .expect("redial degrades cleanly to one lane under one deadline");
     assert!(link.stands());
-    assert_eq!(
-        link.shared.state().open.as_ref().expect("open").lanes.len(),
-        1
+    assert!(
+        !waiter.mark_turned(),
+        "asks_again must wake filed waiter immediately upon primary start"
     );
-
-    let first = within(frames_rx.recv()).await.expect("hello frame");
-    assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
-    let report = within(frames_rx.recv()).await.expect("completion frame");
-    assert_eq!(report.frame, Some(completed(1)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn stalled_extra_connection_preserves_six_second_old_completion_when_primary_opens_immediately(
-) {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    peer.end_session().await;
-    link.queue_frame(completed(1));
-    advance(Duration::from_secs(6)).await;
-    tokio::time::resume();
-
-    let primary_seen = Arc::new(Notify::new());
-    let release_primary = Arc::new(Notify::new());
-    release_primary.notify_one();
-    let extra_seen = Arc::new(Notify::new());
-    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
-    let server = start_dial_server(
-        5,
-        "ctrl-1",
-        256,
-        |_| LeaderInfo {
-            controller_id: "ctrl-1".to_owned(),
-            is_leader: true,
-            term: WELCOME_TERM,
-            protocol_max: 3,
-            ..LeaderInfo::default()
-        },
-        DialBehavior::SlowPrimaryExtraStalls {
-            primary_seen: Arc::clone(&primary_seen),
-            release_primary: Arc::clone(&release_primary),
-            extra_seen: Arc::clone(&extra_seen),
-            frames: frames_tx,
-        },
-    )
-    .await;
-    let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
-    let dial_link = link.clone();
-    let mut dial = JoinSet::new();
-    dial.spawn(async move { dial_link.redial(endpoint, GATEWAY).await });
-
-    within(primary_seen.notified()).await;
-    within(extra_seen.notified()).await;
-
-    tokio::time::pause();
-    advance(Duration::from_secs(3)).await;
-    tokio::time::resume();
-
-    within(dial.join_next())
+    let (dec, _) = within(link.ask(request(1), WAIT))
         .await
-        .expect("dial task joined")
-        .expect("dial task did not panic")
-        .expect("redial gives up on stalled extra before completion grace expires");
-    assert!(link.stands());
-    assert_eq!(
-        link.shared.state().open.as_ref().expect("open").lanes.len(),
-        1
-    );
-
-    let first = within(frames_rx.recv()).await.expect("hello frame");
-    assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
-    let report = within(frames_rx.recv()).await.expect("completion frame");
-    assert_eq!(report.frame, Some(completed(1)));
+        .expect("primary lane answers asks while extra dial is stalled");
+    assert_eq!(dec.leases[0].id, 1);
+    within(extra_seen.notified()).await;
 }
 
 #[tokio::test]
@@ -2619,7 +2610,6 @@ async fn primary_decide_reserves_permit_before_optional_extra_decide_streams() {
             leader,
             DialBehavior::LimitedPermits {
                 cap,
-                extra_seen: Arc::new(Notify::new()),
                 before_primary_reserved: Arc::clone(&seen_before),
             },
         )
@@ -2630,6 +2620,12 @@ async fn primary_decide_reserves_permit_before_optional_extra_decide_streams() {
             .await
             .expect("dial succeeds without extras stealing primary permit");
         assert_eq!(seen_before.load(Ordering::SeqCst), 1);
+        if expected_lanes > 1 {
+            wait_lanes(&link, expected_lanes).await;
+        } else {
+            wait_count(&server.decides, 4).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(link.stands());
         {
             let state = link.shared.state();
@@ -2642,4 +2638,221 @@ async fn primary_decide_reserves_permit_before_optional_extra_decide_streams() {
             .expect("ask answered");
         assert!(!dec.leases.is_empty());
     }
+}
+
+fn request_u32(id: u32) -> DecideRequest {
+    DecideRequest {
+        request_id: id.to_be_bytes().to_vec(),
+        ..DecideRequest::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_unanswered_queue_replies_retain_turn_capacity_past_dispatch_ttl() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let waiter = Waiter::for_test((Instant::now() + Duration::from_secs(60)).into_std());
+    shared.file_waiter(999_001, &waiter);
+
+    let mut pending = Vec::with_capacity(1_025);
+    for id in 1..=1_025u32 {
+        pending.push(
+            shared
+                .begin(request_u32(id), None, 0)
+                .expect("unanswered ask queued on 4-lane session"),
+        );
+    }
+
+    let mut s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
+    s0.end().await;
+    drop(pending);
+    let hello = within(s1.reports.next()).await.expect("hello sent");
+    let Some(gateway_frame::Frame::Hello(body)) = hello.frame else {
+        panic!("expected Hello frame, got {hello:?}");
+    };
+    assert!(!body.resume, "filed waiter keeps Hello.resume false");
+
+    // Advance past DISPATCH_TTL so granted-turn prev_windows expires while lost unanswered
+    // requests with 30-second waits can still receive their first turns.
+    advance(DISPATCH_TTL + Duration::from_secs(1)).await;
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 1_025);
+
+    for (i, chunk) in (1..=2_049u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s1.number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), TURNS + 1_025);
+
+    read_turns(shared, s1.number, WELCOME_TERM + 20, vec![99_999]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    s1.end().await;
+
+    // Without holds_nothing, lost capacity expires after LOST_TICKET_KEPT.
+    let s2 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 30);
+    advance(LOST_TICKET_KEPT).await;
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS);
+    s2.end().await;
+
+    // With holds_nothing (no filed/unfiled tickets, no leases/pins), a welcomed Hello clears lost
+    // capacity immediately.
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let mut pending = Vec::with_capacity(1_025);
+    for id in 1..=1_025u32 {
+        pending.push(
+            shared
+                .begin(request_u32(id), None, 0)
+                .expect("unanswered ask queued"),
+        );
+    }
+    let mut s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
+    s0.end().await;
+    drop(pending);
+    let hello = within(s1.reports.next()).await.expect("hello sent");
+    let Some(gateway_frame::Frame::Hello(body)) = hello.frame else {
+        panic!("expected Hello frame, got {hello:?}");
+    };
+    assert!(body.resume && body.lease_count == 0 && body.pin_count == 0);
+    advance(DISPATCH_TTL).await;
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS);
+    s1.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_quick_four_lane_disconnects_accumulate_replay_allowances_up_to_unanswered() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let waiter = Waiter::for_test((Instant::now() + Duration::from_secs(60)).into_std());
+    shared.file_waiter(999_001, &waiter);
+
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let mut p0 = Vec::with_capacity(3_072);
+    for id in 1..=3_072u32 {
+        p0.push(shared.begin(request_u32(id), None, 0).expect("s0 ask"));
+    }
+    advance(Duration::from_secs(1)).await;
+
+    let s1 = start_lanes(shared, 4, 1_024, WELCOME_TERM + 10);
+    s0.end().await;
+    drop(p0);
+    let mut p1 = Vec::with_capacity(3_072);
+    for id in 10_001..=13_072u32 {
+        p1.push(shared.begin(request_u32(id), None, 0).expect("s1 ask"));
+    }
+    advance(Duration::from_secs(1)).await;
+
+    let s2 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 20);
+    s1.end().await;
+    drop(p1);
+
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 8 * TURNS);
+    for (i, chunk) in (1..=6_144u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s2.number,
+            WELCOME_TERM + 20 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 6_144);
+    s2.end().await;
+
+    // Pure granted-turn replay windows also accumulate across two quick disconnects and cap at
+    // UNANSWERED.
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    advance(Duration::from_secs(1)).await;
+    let s1 = start_lanes(shared, 4, 1_024, WELCOME_TERM + 10);
+    s0.end().await;
+    advance(Duration::from_secs(1)).await;
+    let s2 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 20);
+    s1.end().await;
+    assert_eq!(shared.state().turn_limit(Instant::now()), 9 * TURNS);
+    for (i, chunk) in (1..=6_144u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s2.number,
+            WELCOME_TERM + 20 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 6_144);
+
+    // Additional quick disconnects saturate at UNANSWERED and never grow unbounded.
+    let mut prev_s = s2;
+    for step in 0..20u64 {
+        let next = start_lanes(shared, 4, 1_024, WELCOME_TERM + 40 + step);
+        prev_s.end().await;
+        prev_s = next;
+    }
+    assert_eq!(shared.state().turn_limit(Instant::now()), UNANSWERED);
+    assert!(shared.state().prev_windows.len() <= UNANSWERED / TURNS);
+    prev_s.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfiled_evictions_counted_separately_from_retained_ids_up_to_unanswered() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let now = Instant::now();
+    let expiry = now + TICKET_KEPT + Duration::from_secs(30);
+    {
+        let mut state = shared.state();
+        for id in 1..=4_224u64 {
+            state.answered(id, expiry, now);
+        }
+        assert_eq!(state.unfiled_ids.len(), 4 * TURNS);
+        assert_eq!(state.unfiled_until.map(|(n, _)| n), Some(128));
+        assert_eq!(state.turn_limit(now), 8_320);
+    }
+
+    for (i, chunk) in (1..=8_320u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s0.number,
+            WELCOME_TERM + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 8_320);
+
+    read_turns(shared, s0.number, WELCOME_TERM + 20, vec![99_999]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    s0.end().await;
+
+    // Live eviction counter and turn_limit stay bounded by UNANSWERED.
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let now = Instant::now();
+    let expiry = now + TICKET_KEPT + Duration::from_secs(30);
+    {
+        let mut state = shared.state();
+        for id in 1..=25_000u64 {
+            state.answered(id, expiry, now);
+        }
+        assert_eq!(state.unfiled_until.map(|(n, _)| n), Some(UNANSWERED));
+        assert_eq!(state.turn_limit(now), UNANSWERED);
+    }
+    s0.end().await;
 }

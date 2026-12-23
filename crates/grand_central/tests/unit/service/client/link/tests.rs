@@ -136,24 +136,21 @@ impl Peer {
         let (controller, session) = mpsc::unbounded_channel();
         let (decide, decisions) = mpsc::unbounded_channel();
         let shared = &link.shared;
-        let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report);
+        let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
         let number = seat.session();
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
         shared.welcomed(number, WELCOME_TERM.max(floor), gateways, &told.hashing);
-        let readers: [JoinHandle<()>; 2] = shared
+        let readers = shared
             .start(
                 number,
                 told,
                 WELCOME_TERM.max(floor),
                 UnboundedReceiverStream::new(session),
-                vec![(request, UnboundedReceiverStream::new(decisions))],
-                None,
+                UnboundedReceiverStream::new(decisions),
             )
-            .expect("the seated session starts")
-            .try_into()
-            .expect("controller and decide");
+            .expect("the seated session starts");
         drop(seat);
         Self {
             link,
@@ -181,23 +178,25 @@ impl Peer {
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let shared = &self.link.shared;
-        let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+        let (seat, floor) = shared.seat(
+            stub(Endpoint::from_static(NOWHERE)),
+            LEADER_TERM,
+            report,
+            request,
+        );
         let number = seat.session();
         let told = welcome(window, GRACE);
         let first = shared.hello(GATEWAY, floor, told.protocol);
         let _reports = shared.session_frames(number, first, reports);
         let _requests = shared.decide_requests(number, requests);
         shared.welcomed(number, WELCOME_TERM.max(floor), Some(0), &told.hashing);
-        shared
-            .start(
-                number,
-                told,
-                WELCOME_TERM.max(floor),
-                UnboundedReceiverStream::new(session),
-                vec![(request, UnboundedReceiverStream::new(decisions))],
-                None,
-            )
-            .map(|r| r.try_into().expect("controller and decide"))
+        shared.start(
+            number,
+            told,
+            WELCOME_TERM.max(floor),
+            UnboundedReceiverStream::new(session),
+            UnboundedReceiverStream::new(decisions),
+        )
     }
 
     pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
@@ -473,9 +472,10 @@ fn stub(endpoint: Endpoint) -> Stub {
 
 fn seated(link: &Link) -> SessionPlace<'_> {
     let (report, _) = mpsc::channel(FRAME_QUEUE);
+    let (request, _) = mpsc::unbounded_channel();
     let endpoint = Endpoint::from_static(NOWHERE);
     let shared = &link.shared;
-    let (seat, _) = shared.seat(stub(endpoint), LEADER_TERM, report);
+    let (seat, _) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
     seat
 }
 
@@ -1585,9 +1585,10 @@ fn opening_under(
     offered: u32,
 ) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (request, _) = mpsc::unbounded_channel();
     let endpoint = Endpoint::from_static(NOWHERE);
     let shared = &link.shared;
-    let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report);
+    let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
     let first = shared.hello(GATEWAY, floor, offered);
     let frames = Box::pin(shared.session_frames(seat.session(), first, reports));
     (seat, frames)

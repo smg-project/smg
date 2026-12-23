@@ -31,8 +31,8 @@ use tracing::warn;
 use super::{
     catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecideLane, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued,
-    State, Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
+    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, State,
+    Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
     TICKET_KEPT, WINDOW_GRAIN,
 };
 use crate::{
@@ -47,7 +47,6 @@ use crate::{
     service::{
         client::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
-            ANSWER_WAIT,
         },
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
@@ -242,7 +241,9 @@ impl Shared {
                 gone_ids: FxHashMap::default(),
                 gone_seq: 0,
                 roomless: BTreeSet::new(),
-                prev_window: None,
+                prev_windows: VecDeque::new(),
+                lost_tickets: VecDeque::new(),
+                hello_clears_tickets: false,
             }),
             current_session,
             dialing: AsyncMutex::new(()),
@@ -410,33 +411,12 @@ impl Shared {
         Self::session_is_current(&self.current_session, session)
     }
 
-    pub(super) fn raise_floor(&self, floor: u64) {
-        let mut state = self.state.lock();
-        state.floor = state.floor.max(floor);
-    }
-
-    pub(super) fn extra_deadline(&self, now: Instant) -> Instant {
-        let state = self.state.lock();
-        let grace = Duration::from_millis(u64::from(state.welcome.grace_period_ms));
-        if grace.is_zero() {
-            return now + ANSWER_WAIT;
-        }
-        let earliest = state.line.iter().filter_map(|(m, f, _)| {
-            matches!(f, gateway_frame::Frame::Completed(_))
-                .then(|| m.checked_add(grace)?.checked_duration_since(now))
-                .flatten()
-                .filter(|left| !left.is_zero())
-        });
-        let margin = Duration::from_secs(1).min(grace / 2);
-        let cap = earliest.min().unwrap_or(grace).saturating_sub(margin);
-        now + cap.min(ANSWER_WAIT)
-    }
-
     pub(super) fn seat(
         &self,
         stub: Stub,
         floor: u64,
         reports: mpsc::Sender<Queued>,
+        requests: mpsc::UnboundedSender<DecideRequest>,
     ) -> (SessionPlace<'_>, u64) {
         let (stop, stopped) = watch::channel(());
         let mut state = self.state.lock();
@@ -448,12 +428,17 @@ impl Shared {
         state.floor = state.floor.max(floor);
         state.session += 1;
         state.stopped = stopped;
+        state.hello_clears_tickets = false;
+        let lane = super::DecideLane {
+            requests,
+            credit: 0,
+        };
         state.seated = Some(Open {
             stub,
             extra_stub: None,
             reports,
             unread: None,
-            lanes: Vec::new(),
+            lanes: vec![lane],
             pending: FxHashMap::default(),
             _stop: stop,
             retired: Marks::default(),
@@ -551,13 +536,8 @@ impl Shared {
         welcome: Welcome,
         term: u64,
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
-        decides: Vec<(
-            mpsc::UnboundedSender<DecideRequest>,
-            impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
-        )>,
-        extra_stub: Option<Stub>,
-    ) -> Option<Vec<JoinHandle<()>>> {
-        let (senders, decisions): (Vec<_>, Vec<_>) = decides.into_iter().unzip();
+        decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
+    ) -> Option<[JoinHandle<()>; 2]> {
         let mut wakes = Wakes::default();
         let mut retired = Marks::default();
         let (stopped, line, welcome) = {
@@ -566,7 +546,6 @@ impl Shared {
                 return None;
             }
             let mut open = state.seated.take()?;
-            open.extra_stub = extra_stub;
             let grace = Duration::from_millis(u64::from(state.welcome.grace_period_ms));
             let mut line = mem::take(&mut state.line);
             while let Some((made, frame, single)) = line.pop_front() {
@@ -582,15 +561,10 @@ impl Shared {
                 }
                 state.left(lease, &mut retired);
             }
-            let mut credit = 0;
             if term >= state.floor {
                 state.floor = term;
-                credit = welcome.decide_window;
+                open.lanes[0].credit = welcome.decide_window;
             }
-            open.lanes = senders
-                .into_iter()
-                .map(|requests| DecideLane { requests, credit })
-                .collect();
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
@@ -616,14 +590,131 @@ impl Shared {
         if let Some(panic) = first {
             Arc::clone(self).fail_on_panic(session, Some(welcome), panic);
         }
-        let mut readers = Vec::with_capacity(1 + decisions.len());
-        let (s0, ctl) = (stopped.clone(), Self::read_session);
-        readers.push(self.reader(session, s0, controller, ctl, SESSION_ENDED, Some(welcome)));
-        for (lane, stream) in decisions.into_iter().enumerate() {
-            let read = move |sh: &Self, ses, f| sh.read_decide_lane(ses, lane, f);
-            readers.push(self.reader(session, stopped.clone(), stream, read, DECIDE_ENDED, None));
+        Some([
+            self.reader(
+                session,
+                stopped.clone(),
+                controller,
+                Self::read_session,
+                SESSION_ENDED,
+                Some(welcome),
+            ),
+            self.reader(
+                session,
+                stopped,
+                decisions,
+                Self::read_decide,
+                DECIDE_ENDED,
+                None,
+            ),
+        ])
+    }
+
+    pub(super) fn attach_lanes<S: Stream<Item = Result<DecideAnswer, Status>> + Send + 'static>(
+        self: &Arc<Self>,
+        session: u64,
+        extra_stub: Option<Stub>,
+        decides: Vec<(mpsc::UnboundedSender<DecideRequest>, S)>,
+    ) -> Vec<JoinHandle<()>> {
+        let (senders, decisions): (Vec<_>, Vec<_>) = decides.into_iter().unzip();
+        let mut wakes = Wakes::default();
+        let attached = {
+            let mut s = self.state.lock();
+            let (ok, credit) = (s.session == session, s.welcome.decide_window);
+            match s.open.as_mut().filter(|_| ok) {
+                Some(open) => {
+                    let base = open.lanes.len();
+                    open.extra_stub = extra_stub;
+                    let lane = |requests| super::DecideLane { requests, credit };
+                    open.lanes.extend(senders.into_iter().map(lane));
+                    s.has_room(&mut wakes);
+                    Ok((base, s.stopped.clone()))
+                }
+                None => Err((extra_stub, senders)),
+            }
+        };
+        let Ok((base, stopped)) = attached else {
+            return Vec::new();
+        };
+        if let Some(panic) = wakes.flush() {
+            Arc::clone(self).fail_on_panic(session, None, panic);
         }
-        Some(readers)
+        let spawn = |(i, st)| {
+            let read = move |sh: &Self, ses, f| sh.read_decide_lane(ses, base + i, f);
+            self.reader(session, stopped.clone(), st, read, DECIDE_ENDED, None)
+        };
+        decisions.into_iter().enumerate().map(spawn).collect()
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a dropped link or closed session wakes stopped, and the task holds only a weak link"
+    )]
+    pub(super) fn expand_decides(
+        self: &Arc<Self>,
+        session: u64,
+        extra: usize,
+        (ep, gw, cid, term): (tonic::transport::Endpoint, Option<String>, String, u64),
+    ) {
+        use crate::service::client;
+        let (weak, mut stopped) = (Arc::downgrade(self), self.stopped());
+        let current = Arc::clone(&self.current_session);
+        let work = async move {
+            let deadline = Instant::now() + client::ANSWER_WAIT;
+            let left = || deadline.saturating_duration_since(Instant::now());
+            let dial = async {
+                let p = gw.as_deref().map(client::Principal::of).transpose()?;
+                let p = p.unwrap_or(client::Principal(None));
+                let ch = ep.connect().await.map_err(Error::Connect)?;
+                let mut stub = client::GrandCentralClient::with_interceptor(ch, p);
+                let l = client::ask_leader(&mut stub, left()).await?;
+                if l.term > term {
+                    if let Some(sh) = weak.upgrade() {
+                        let mut s = sh.state.lock();
+                        s.floor = s.floor.max(l.term);
+                        Self::end(s, session, Error::NotLeader(l.address));
+                    }
+                    return Ok(None);
+                }
+                let same = cid.is_empty() || (l.is_leader && l.controller_id == cid);
+                if l.term != term || !same {
+                    return Err(Error::NotLeader(l.address));
+                }
+                Ok::<_, Error>(Some(stub))
+            };
+            let res = client::answered("the decide stream's open", left(), dial).await;
+            let stub = match res.and_then(|r| r) {
+                Ok(Some(stub)) => stub,
+                Ok(None) => return,
+                Err(why) => {
+                    warn!(%why, "keeping one decide stream; extra decide connection failed");
+                    return;
+                }
+            };
+            let open = || {
+                let (mut s, (req, q)) = (stub.clone(), mpsc::unbounded_channel());
+                let cur = Arc::clone(&current);
+                let ok = move |r| Self::session_is_current(&cur, session).then_some(r);
+                let reqs = UnboundedReceiverStream::new(q).map_while(ok);
+                async move { Ok((req, s.decide(reqs).await?.into_inner())) }
+            };
+            match super::open_decides(extra, left(), open).await {
+                Ok(lanes) if !lanes.is_empty() => {
+                    if let Some(sh) = weak.upgrade() {
+                        drop(sh.attach_lanes(session, Some(stub), lanes));
+                    }
+                }
+                Ok(_) => warn!("keeping one decide stream; controller capped extra decide streams"),
+                Err(why) => warn!(%why, "keeping one decide stream; extra decide streams failed"),
+            }
+        };
+        drop(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {}
+                () = work => {}
+            }
+        }));
     }
 
     pub(super) fn welcome(&self) -> Arc<Welcome> {
@@ -1232,7 +1323,6 @@ impl Shared {
         self.state.lock().waits(lease)
     }
 
-    #[cfg(test)]
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
         self.read_decide_lane(session, 0, frame);
     }

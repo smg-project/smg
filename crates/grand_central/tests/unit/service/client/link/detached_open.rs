@@ -172,9 +172,13 @@ async fn seat_redial_over_open_contains_pending_and_stop_panics_and_unseats_new_
 
     let err = catch_unwind(AssertUnwindSafe(|| {
         let (report, _reports) = mpsc::channel(FRAME_QUEUE);
-        let _ = link
-            .shared
-            .seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+        let (request_tx, _request_rx) = mpsc::unbounded_channel();
+        let _ = link.shared.seat(
+            stub(Endpoint::from_static(NOWHERE)),
+            LEADER_TERM,
+            report,
+            request_tx,
+        );
     }))
     .expect_err("first panic from replaced session must resume");
 
@@ -232,9 +236,13 @@ async fn seat_over_both_open_and_seated_contains_second_open_panic_and_unseats_n
 
     let err = catch_unwind(AssertUnwindSafe(|| {
         let (report, _reports) = mpsc::channel(FRAME_QUEUE);
-        let _ = link
-            .shared
-            .seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+        let (request_tx, _request_rx) = mpsc::unbounded_channel();
+        let _ = link.shared.seat(
+            stub(Endpoint::from_static(NOWHERE)),
+            LEADER_TERM,
+            report,
+            request_tx,
+        );
     }))
     .expect_err("first panic across replaced open and seated sessions must resume");
 
@@ -305,19 +313,12 @@ async fn unseat_during_unwind_contains_panicking_waker() {
     let link = Link::idle();
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (request_tx, request_rx) = mpsc::unbounded_channel();
-    let (seat, floor) = link
-        .shared
-        .seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-    link.shared
-        .state()
-        .seated
-        .as_mut()
-        .expect("seated")
-        .lanes
-        .push(DecideLane {
-            requests: request_tx,
-            credit: 0,
-        });
+    let (seat, floor) = link.shared.seat(
+        stub(Endpoint::from_static(NOWHERE)),
+        LEADER_TERM,
+        report,
+        request_tx,
+    );
     let first = link.shared.hello(GATEWAY, floor, 0);
     let _frames = Box::pin(link.shared.session_frames(seat.session(), first, reports));
     let mut requests = Box::pin(link.shared.decide_requests(seat.session(), request_rx));
@@ -398,19 +399,12 @@ async fn veto_full_queue_on_seated_session_contains_requests_and_stop_panics() {
     let link = Link::idle();
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (request_tx, request_rx) = mpsc::unbounded_channel();
-    let (seat, floor) = link
-        .shared
-        .seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-    link.shared
-        .state()
-        .seated
-        .as_mut()
-        .expect("seated")
-        .lanes
-        .push(DecideLane {
-            requests: request_tx,
-            credit: 0,
-        });
+    let (seat, floor) = link.shared.seat(
+        stub(Endpoint::from_static(NOWHERE)),
+        LEADER_TERM,
+        report,
+        request_tx,
+    );
     let first = link.shared.hello(GATEWAY, floor, 0);
     let _frames = Box::pin(link.shared.session_frames(seat.session(), first, reports));
     let mut requests = Box::pin(link.shared.decide_requests(seat.session(), request_rx));
