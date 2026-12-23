@@ -50,24 +50,39 @@ impl SseKeepAlive {
         }
     }
 
-    /// A body under a `Content-Length` header must not grow past it, so such a response gets no
-    /// keep-alive.
-    pub(crate) fn apply(self, mut response: Response, messages: bool) -> Response {
-        let Some(interval) = self.interval else {
-            return response;
-        };
-        if !is_event_stream(&response)
+    fn eligible(self, response: &Response, messages: bool) -> Option<(Duration, Bytes)> {
+        let interval = self.interval?;
+        if !is_event_stream(response)
             || response.headers().contains_key(CONTENT_LENGTH)
             || response.body().size_hint().exact().is_some()
         {
-            return response;
+            return None;
         }
         let frame = Bytes::from_static(if messages { MESSAGES_PING } else { COMMENT });
+        Some((interval, frame))
+    }
+
+    /// A body under a `Content-Length` header must not grow past it, so such a response gets no
+    /// keep-alive.
+    pub(crate) fn apply(self, mut response: Response, messages: bool) -> Response {
+        let Some((interval, frame)) = self.eligible(&response, messages) else {
+            return response;
+        };
         BodyDuties::hand(&mut response, |duties| {
             duties.keep_alive = Some(KeepAlive::new(interval, frame));
         });
         response
     }
+}
+
+tokio::task_local! {
+    static ACTIVE_KEEP_ALIVE: (SseKeepAlive, bool);
+}
+
+pub(crate) fn pending_for(response: &Response) -> Option<(Duration, Bytes)> {
+    ACTIVE_KEEP_ALIVE
+        .try_with(|&(keep_alive, messages)| keep_alive.eligible(response, messages))
+        .ok()?
 }
 
 fn is_event_stream(response: &Response) -> bool {
@@ -154,7 +169,8 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let response = std::task::ready!(this.inner.poll(cx))?;
+        let response = std::task::ready!(ACTIVE_KEEP_ALIVE
+            .sync_scope((*this.keep_alive, *this.messages), || this.inner.poll(cx),))?;
         Poll::Ready(Ok(this.keep_alive.apply(response, *this.messages)))
     }
 }

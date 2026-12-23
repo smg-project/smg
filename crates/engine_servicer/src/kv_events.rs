@@ -9,11 +9,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::poll_fn,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -146,6 +148,7 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
+    #[cfg(not(feature = "test-util"))]
     pub(crate) fn for_publisher(
         kv_events_endpoint: &str,
         replay_endpoint: Option<&str>,
@@ -158,7 +161,15 @@ impl RelayConfig {
         )
     }
 
-    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+    /// Build a relay config from a base publisher endpoint and contiguous rank count.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
+    #[cfg(feature = "test-util")]
+    pub fn for_publisher(endpoint: &str, replay: Option<&str>, topic: &str, ranks: u32) -> Self {
+        Self::from_sources(rank_sources(endpoint, replay, ranks), topic)
+    }
+
+    fn build_from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self {
             sources,
             topic: topic.to_string(),
@@ -170,6 +181,19 @@ impl RelayConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         }
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
+    }
+
+    /// Build a relay config from explicit per-rank publisher and replay sources.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
+    #[cfg(feature = "test-util")]
+    pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
     }
 
     fn label(&self) -> &str {
@@ -557,35 +581,76 @@ pub(crate) fn install_handshake_relay(
     }
 }
 
-pub(crate) struct LoadSample {
-    pub(crate) record: common::EngineLoad,
-    pub(crate) sampled_at: Option<Instant>,
-    pub(crate) measured_at: Option<tokio::time::Instant>,
+mod load_source {
+    use super::*;
+
+    /// One load measurement for a data-parallel rank together with its sampling timestamps.
+    pub struct LoadSample {
+        pub(crate) record: common::EngineLoad,
+        pub(crate) sampled_at: Option<Instant>,
+        pub(crate) measured_at: Option<tokio::time::Instant>,
+    }
+
+    /// Supplies per-rank engine load snapshots and receives live-batch progress notifications.
+    pub trait LoadSource: Send + Sync {
+        /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
+        /// relay's to set.
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
+
+        /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            self.load(dp_rank).map(|record| match record.dp_rank_count {
+                Some(0) => LoadSample::unmeasured(record),
+                _ => LoadSample::measured_now(record),
+            })
+        }
+
+        /// Turns `true` once the engine is gone for good: `subscribe` then refuses and open streams
+        /// end with `UNAVAILABLE`. Each stream asks once, so a `None` leaves it no death signal.
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            None
+        }
+
+        /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
+        /// snapshot chunk or a `load_only` batch.
+        fn note_engine_progress(&self) {}
+    }
 }
 
+#[cfg(not(feature = "test-util"))]
+pub(crate) use load_source::{LoadSample, LoadSource};
+#[cfg(feature = "test-util")]
+pub use load_source::{LoadSample, LoadSource};
+
 impl LoadSample {
-    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+    /// Build a load sample stamped as measured now on Tokio's clock.
+    pub fn measured_now(record: common::EngineLoad) -> Self {
         Self {
             record,
             sampled_at: None,
             measured_at: Some(tokio::time::Instant::now()),
         }
     }
-}
 
-pub(crate) trait LoadSource: Send + Sync {
-    /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
-    /// relay's to set.
-    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
-
-    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
-    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-        self.load(dp_rank).map(LoadSample::measured_now)
+    /// Build an unmeasured placeholder load sample (`dp_rank_count = Some(0)`) that accrues no queue
+    /// age.
+    pub fn unmeasured(mut record: common::EngineLoad) -> Self {
+        record.dp_rank_count = Some(0);
+        Self::new(record, None, None)
     }
 
-    /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
-    /// snapshot chunk or a `load_only` batch.
-    fn note_engine_progress(&self) {}
+    /// Build a load sample with explicit sampling and measurement timestamps.
+    pub fn new(
+        record: common::EngineLoad,
+        sampled_at: Option<Instant>,
+        measured_at: Option<tokio::time::Instant>,
+    ) -> Self {
+        Self {
+            record,
+            sampled_at,
+            measured_at,
+        }
+    }
 }
 
 pub(crate) trait RankLoads: Send + Sync {
@@ -639,15 +704,33 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     }
 }
 
+/// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
+/// and stamping the next queued batch under HTTP/2 backpressure. Production servicers always
+/// install `LoadFromState`, so replay and snapshot bursts flush per batch rather than coalescing
+/// up to tonic's 32 KiB threshold.
+pub(crate) async fn yield_for_flush() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 fn ceil_millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
 /// outlives the state's last strong holder by nothing it should keep): the
-/// state's [`RankLoads::rank_load`] with the engine link's output silence,
-/// step reporting and prefill backlog on the record, the same way on every
-/// wire.
+/// state's [`RankLoads::rank_load_with_status`] with the engine link's output
+/// silence, step reporting and prefill backlog on the record, the same way on
+/// every wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
@@ -675,6 +758,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             sampled_at: reported.map(|sample| sample.received_at),
             measured_at: reported.map(|sample| sample.measured_at),
         })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.0.upgrade()?.engine_link().closed()
     }
 
     fn note_engine_progress(&self) {
@@ -1193,19 +1280,27 @@ impl RelayCore {
 }
 
 impl GlobalState {
-    fn lose_range(&mut self, record: &mut RankRecord, dp_rank: Option<i32>, from: u64, to: u64) {
+    fn lose_range(
+        &mut self,
+        record: &mut RankRecord,
+        dp_rank: Option<i32>,
+        from: u64,
+        to: u64,
+    ) -> bool {
         if to < from {
-            return;
+            return false;
         }
         let lost = (to - from).saturating_add(1);
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
         record.counts.gap_batches_lost += lost;
-        if lost > GAP_CLEAR_THRESHOLD {
+        let cleared = lost > GAP_CLEAR_THRESHOLD;
+        if cleared {
             self.state.clear_rank(dp_rank);
         }
         self.snapshot_build = Weak::new();
+        cleared
     }
 }
 
@@ -1286,6 +1381,24 @@ fn relay_down(endpoint: &str, error: &str) -> Status {
     ))
 }
 
+pub(crate) fn engine_not_alive() -> Status {
+    Status::unavailable("engine is not alive")
+}
+
+pub(crate) fn is_engine_dead(closed: Option<&watch::Receiver<bool>>) -> bool {
+    closed.is_some_and(|rx| *rx.borrow())
+}
+
+pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = closed.as_mut() {
+        if rx.wait_for(|&dead| dead).await.is_ok() {
+            return;
+        }
+        *closed = None;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1329,6 +1442,63 @@ impl LiveBatch {
     }
 }
 
+/// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
+/// check so a concurrent `set` wakes them; `set` ignores a send error (no open subscriber).
+struct LoadSourceSlot {
+    source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
+    installed: watch::Sender<()>,
+}
+
+impl LoadSourceSlot {
+    fn new() -> Self {
+        Self {
+            source: OnceLock::new(),
+            installed: watch::channel(()).0,
+        }
+    }
+
+    fn get(&self) -> Option<&Arc<dyn LoadSource>> {
+        self.source.get().map(|(source, _)| source)
+    }
+
+    fn installed_at(&self) -> Option<tokio::time::Instant> {
+        self.source.get().map(|(_, at)| *at)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.installed.subscribe()
+    }
+
+    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
+        let at = tokio::time::Instant::now();
+        let ok = self.source.set((source, at)).is_ok();
+        if ok {
+            self.installed.send_replace(());
+        }
+        ok
+    }
+}
+
+struct RevocableLoadSource(Arc<dyn LoadSource>, Arc<AtomicBool>);
+
+impl LoadSource for RevocableLoadSource {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load(dp_rank))?
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_sample(dp_rank))?
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn note_engine_progress(&self) {
+        let _ = (!self.1.load(Ordering::Acquire)).then(|| self.0.note_engine_progress());
+    }
+}
+
 /// One engine's KV-event relay: the publisher subscriptions (one per rank), their histories and the
 /// live channel its subscribers read.
 pub struct KvEventRelay {
@@ -1337,7 +1507,8 @@ pub struct KvEventRelay {
     live: broadcast::Sender<Live>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
-    load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    load_source: Arc<LoadSourceSlot>,
+    load_revoked: Arc<AtomicBool>,
 }
 
 impl Drop for KvEventRelay {
@@ -1372,11 +1543,21 @@ impl Drop for KvEventRelay {
 impl KvEventRelay {
     /// A config without any source is a caller bug.
     pub fn new(config: RelayConfig) -> Arc<Self> {
+        Self::new_with_capacity(config, live_channel_capacity())
+    }
+
+    /// Create a relay with a custom live broadcast channel capacity; panics if `capacity` is `0`.
+    #[cfg(feature = "test-util")]
+    pub fn with_live_channel_capacity(config: RelayConfig, capacity: usize) -> Arc<Self> {
+        Self::new_with_capacity(config, capacity)
+    }
+
+    fn new_with_capacity(config: RelayConfig, live_capacity: usize) -> Arc<Self> {
         assert!(
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
         );
-        let (live, _) = broadcast::channel(live_channel_capacity());
+        let (live, _) = broadcast::channel(live_capacity);
         let shared = Arc::new(RelayCore::new(
             config.sources.len(),
             config.history_batches,
@@ -1393,12 +1574,34 @@ impl KvEventRelay {
             live,
             tasks: Mutex::new(Vec::new()),
             prime_requests,
-            load_source: Arc::new(OnceLock::new()),
+            load_source: Arc::new(LoadSourceSlot::new()),
+            load_revoked: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    #[cfg(all(test, not(feature = "test-util")))]
     pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
+    }
+
+    /// Install the relay's load source once; returns `true` if installed or `false` if already set.
+    #[cfg(feature = "test-util")]
+    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        self.load_source.set(source)
+    }
+
+    pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
+    }
+
+    pub(crate) fn revoke_load_source(&self) {
+        self.load_revoked.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_source.get()?.load(dp_rank)
     }
 
     pub(crate) fn for_publisher(
@@ -1516,6 +1719,12 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        let source_installed = self.load_source.subscribe();
+        let initial_source = self.load_source.get();
+        let engine_closed = initial_source.and_then(|source| source.engine_closed());
+        if is_engine_dead(engine_closed.as_ref()) {
+            return Err(engine_not_alive());
+        }
         self.start();
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
@@ -1719,7 +1928,10 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source: self.load_source.get().cloned(),
+            source: Arc::clone(&self.load_source),
+            source_installed,
+            engine_closed,
+            engine_closed_checked: initial_source.is_some(),
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -1730,10 +1942,13 @@ impl KvEventRelay {
                 .iter()
                 .map(|_| RankClock::new())
                 .collect(),
-            next_tick: tokio::time::Instant::now() + self.config.load_tick,
+            subscribed_at: tokio::time::Instant::now(),
+            next_tick: None,
             due: VecDeque::new(),
+            prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1962,24 +2177,33 @@ struct Subscriber {
     shared: Arc<RelayCore>,
     endpoint: String,
     done: bool,
-    source: Option<Arc<dyn LoadSource>>,
+    source: Arc<LoadSourceSlot>,
+    source_installed: watch::Receiver<()>,
+    engine_closed: Option<watch::Receiver<bool>>,
+    engine_closed_checked: bool,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
     heartbeat_backoff: Duration,
     /// A rank's `load_only` batch repeats the rank's last sequence in `sent`.
     clocks: Vec<RankClock>,
+    subscribed_at: tokio::time::Instant,
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
-    next_tick: tokio::time::Instant,
+    next_tick: Option<tokio::time::Instant>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
+    /// Alternates biased `select!` order after each due-heartbeat round so slow subscribers still
+    /// observe queued live KV events/failures while overdue heartbeats cannot be starved.
+    prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
+    yield_before_next: bool,
 }
 
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
     Tick,
+    EngineDead,
 }
 
 enum RefillRefused {
@@ -2014,11 +2238,12 @@ impl Subscriber {
             }
         }
         add_queue_age(&mut batch, measured_at);
+        self.yield_before_next = batch.load.is_some();
         batch
     }
 
     fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
-        self.source.as_ref()?.load_sample(rank)
+        self.source.get()?.load_sample(rank)
     }
 
     fn record(
@@ -2088,22 +2313,64 @@ impl Subscriber {
         }
     }
 
+    fn refresh_engine_closed(&mut self) {
+        if !self.engine_closed_checked {
+            if let Some(source) = self.source.get() {
+                self.engine_closed = source.engine_closed();
+                self.engine_closed_checked = true;
+            }
+        }
+    }
+
+    fn fail_engine_dead(&mut self) -> Item {
+        self.due.clear();
+        self.done = true;
+        Err(engine_not_alive())
+    }
+
+    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+        let batch = self.stamped(batch);
+        self.refresh_engine_closed();
+        if is_engine_dead(self.engine_closed.as_ref()) {
+            return self.fail_engine_dead();
+        }
+        Ok(batch)
+    }
+
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
+        if self.yield_before_next {
+            self.yield_before_next = false;
+            yield_for_flush().await;
+        }
         loop {
+            self.refresh_engine_closed();
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(self.fail_engine_dead());
+            }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
+                self.yield_before_next = batch.load.is_some();
                 return Some(Ok(batch));
             }
             match &mut self.snapshot {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
-                        Ok(outcome) => outcome.clone(),
-                        Err(_) => None,
+                    let outcome = tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => {
+                            return Some(self.fail_engine_dead());
+                        }
+                        Ok(()) = self.source_installed.changed(), if !self.engine_closed_checked => {
+                            continue;
+                        }
+                        waited = built.wait_for(Option::is_some) => match waited {
+                            Ok(outcome) => outcome.clone(),
+                            Err(_) => None,
+                        }
                     };
                     let chunks = match outcome {
                         Some(Ok(chunks)) => chunks,
@@ -2137,7 +2404,7 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                        return Some(self.emit(chunk));
                     }
                     self.snapshot = SnapshotPhase::None;
                 }
@@ -2148,23 +2415,45 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                self.prefer_live = false;
+                return Some(self.emit(batch));
             }
-            let waited = if self.source.is_some() {
-                let next_tick = self.next_tick;
-                tokio::select! {
-                    received = self.rx.recv() => Waited::Live(received),
-                    () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+            let waited = if let Some(installed_at) = self.source.installed_at() {
+                self.refresh_engine_closed();
+                if is_engine_dead(self.engine_closed.as_ref()) {
+                    return Some(self.fail_engine_dead());
+                }
+                let first = self.subscribed_at.max(installed_at) + self.load_tick;
+                let next_tick = *self.next_tick.get_or_insert(first);
+                if self.prefer_live {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        received = self.rx.recv() => Waited::Live(received),
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                        received = self.rx.recv() => Waited::Live(received),
+                    }
                 }
             } else {
-                Waited::Live(self.rx.recv().await)
+                tokio::select! {
+                    received = self.rx.recv() => Waited::Live(received),
+                    Ok(()) = self.source_installed.changed() => continue,
+                }
             };
             let received = match waited {
+                Waited::EngineDead => return Some(self.fail_engine_dead()),
                 Waited::Tick => {
                     // The next tick a whole period from this one, whatever
                     // batches arrive meanwhile.
-                    self.next_tick = tokio::time::Instant::now() + self.load_tick;
+                    self.next_tick = Some(tokio::time::Instant::now() + self.load_tick);
                     self.queue_due_records();
+                    self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
                     continue;
                 }
                 Waited::Live(received) => received,
@@ -2188,7 +2477,8 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    self.prefer_live = false;
+                    return Some(self.emit(batch));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
@@ -2280,7 +2570,7 @@ async fn run(
     shared: Arc<RelayCore>,
     live: broadcast::Sender<Live>,
     prime_request: Arc<Notify>,
-    load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    load_source: Arc<LoadSourceSlot>,
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
@@ -2457,7 +2747,7 @@ struct Relaying<'a> {
     shared: &'a RelayCore,
     live: &'a broadcast::Sender<Live>,
     normalizer: Normalizer,
-    progress: &'a OnceLock<Arc<dyn LoadSource>>,
+    progress: &'a LoadSourceSlot,
     event_ids: (u64, u64),
 }
 
@@ -2689,16 +2979,18 @@ impl Relaying<'_> {
                 };
                 // The publishers count from 0 (vLLM, SGLang) or 1 (the mock engine).
                 unknown_before = if head <= 1 { 0 } else { head };
-                {
+                let cleared = {
                     let mut global = self.shared.global();
                     let mut record = self.rank();
                     if record.cursor.is_some() {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    if unknown_before > 0 {
-                        global.lose_range(&mut record, Some(self.source.rank), 0, head - 1);
-                    }
+                    unknown_before > 0
+                        && global.lose_range(&mut record, Some(self.source.rank), 0, head - 1)
+                };
+                if cleared {
+                    self.normalizer.clear_gap_blocks(Some(self.source.rank));
                 }
                 first = Some(head);
                 expected = head;
@@ -2834,9 +3126,15 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        let mut global = self.shared.global();
-        let mut record = self.rank();
-        global.lose_range(&mut record, Some(self.source.rank), from, to);
+        let dp_rank = Some(self.source.rank);
+        let cleared = {
+            let mut global = self.shared.global();
+            let mut record = self.rank();
+            global.lose_range(&mut record, dp_rank, from, to)
+        };
+        if cleared {
+            self.normalizer.clear_gap_blocks(dp_rank);
+        }
     }
 }
 

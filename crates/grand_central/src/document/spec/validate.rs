@@ -134,9 +134,7 @@ fn check_header_outside(
     stock: &[&str],
     denied: &[&str],
 ) -> Result<(), SpecError> {
-    let token =
-        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || !name.bytes().all(token) {
+    if !super::RefusalSpec::is_header_name(name) {
         return Err(SpecError::BadField {
             path,
             value: name.to_string(),
@@ -659,7 +657,7 @@ fn check_header_match(
     })
 }
 
-fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
+pub(super) fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     let mut listed = view.headers.iter().zip(0..=u8::MAX);
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
@@ -1138,8 +1136,6 @@ fn check_keys_alike(document: &PolicySpec, beside: &BesideAPair<'_>) -> Result<(
 const KEY_BY_ESTIMATE: &str = "a key chosen by a request's estimated uncached tokens";
 const RING_BY_ESTIMATE: &str =
     "a reading of a hash ring chosen by a request's estimated uncached tokens";
-const NAME_BESIDE_AN_ESTIMATE: &str =
-    "a profile that a request names where its estimated uncached tokens choose its binding";
 
 fn check_estimated_alike(
     document: &PolicySpec,
@@ -1149,13 +1145,6 @@ fn check_estimated_alike(
     rings: &[Option<RingRead>],
 ) -> Result<(), SpecError> {
     let specs = &document.bindings;
-    let named = |at: usize, binding: &BindingSpec| {
-        let allowed = binding.profile_override == Override::Allowed;
-        allowed.then(|| SpecError::NotInBuild {
-            path: format!("bindings[{at}].override"),
-            what: NAME_BESIDE_AN_ESTIMATE,
-        })
-    };
     let ring = |name: &str| {
         let place = positions.get(name).copied()?;
         Some((place, rings.get(usize::from(place))?.as_ref()?))
@@ -1177,9 +1166,6 @@ fn check_estimated_alike(
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
         };
-        if let Some(refused) = named(first, earlier) {
-            return Err(refused);
-        }
         let own = sources.of_binding(earlier);
         let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
         if most != u32::MAX && beside.leaves_to_none(first) {
@@ -1191,9 +1177,6 @@ fn check_estimated_alike(
         for (second, later) in behind {
             if !beside.share_a_request(first, second) {
                 continue;
-            }
-            if let Some(refused) = named(second, later) {
-                return Err(refused);
             }
             let at = At::new(format!("bindings[{second}]"));
             let differs = |path, what| {

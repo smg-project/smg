@@ -12,7 +12,7 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 |---|---|
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states; no-tenant requests and tenants past 65,536 each share one default-sized fallback budget. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
 
 The target design also adds a block `refusal` and a queue's `preemptible`.
@@ -30,7 +30,7 @@ An admission's fields:
 | `load_limits` | Each role has its own limits. Every binding that names this admission must serve those roles. | At least one limit per listed role, at most six in all. | None |
 | `load_limits.<role>[].limit` | The most for one worker, in the units of `metrics`. | A number from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running` for the worker's own running window. A worker that states no window always has capacity. | Required |
 | `load_limits.<role>[].metrics` | The worker values measured against the limit, summed as in `has-room`. | A list of one metric or more. One worker's sum reads at most 1e27, over every ceiling. | Required |
-| `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `sent.uncached_tokens`, or `signal.<name>`. | No `request.` or other `candidate.` name. No name twice in one load limit. | Required |
+| `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `sent.uncached_tokens`, `signal.<name>`, `request.prompt_tokens`, or `request.max_output_tokens`. | No other `candidate.` or `request.` name. No name twice in one load limit; request metrics need a worker metric or signal limit. | Required |
 | `load_limits.<role>[].metrics[].multiplier` | What one unit of the value counts. | Above 0, at most 1e15. | 1 |
 | `load_limits.<role>[].headroom_percent` | The percent of the limit kept free: what is left is the worker's ceiling. | A whole number from 0 to 99. | 0 |
 | `load_limits.<role>[].reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again. | A whole number from 1 to 100. | 90 |

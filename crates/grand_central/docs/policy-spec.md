@@ -544,8 +544,7 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
 With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.
@@ -597,7 +596,7 @@ admissions:                          # at most 16
           timeout_ms:                # required; the longest that a ticket of the queue waits
           limit_percent: 100         # the percent of each worker's ceiling the queue's bands may fill
           starvation_threshold_ms:   # unset = no ageing
-          order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
+          order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
           preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
@@ -620,7 +619,7 @@ A load limit reads each worker of one pool as the filter `has-room` reads one wo
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), or `signal.<name>`. No `request.` or other `candidate.` name, and no name twice. | Required |
+| `metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. Above 0, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. What is left is the worker's ceiling. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -668,8 +667,9 @@ An overload refusal under `has-capacity` uses the refusing profile's block.
 
 The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions and reached profiles the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
-A controller rejects a spec that sets a block on a bound admission or reached profile.
+On bound admissions and reached profiles both the gateway and the standalone controller reject `x-smg-*`, `x-request-id`, `request-id`, `traceparent`, `tracestate` and `access-control-*` headers, and the gateway strips them from remote answers.
+The standalone controller accepts `refusal` blocks and sends them on `Decision.refusal`.
+Older controllers omit that field and the gateway falls back to default status and headers.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
 It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
@@ -685,11 +685,11 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `limit_percent` | The percent of each worker's ceiling under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
-| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
+| `order` | Which waiting ticket of a band goes next: `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
 | `preemptible` | How far a put-out reaches into the queue's own placed requests: `never`, `before_first_byte` or `always`. | `never` |
 
-- `metrics` names no value of a request, and no `candidate.` name other than `candidate.in_flight`.
+- `metrics` names no `candidate.` name other than `candidate.in_flight`, and pairs `request.prompt_tokens` or `request.max_output_tokens` with at least one worker metric or signal limit.
   Every multiplier is above zero, and a signal's value under zero counts as zero: a worker's load is a sum of parts that are not negative.
 
 - A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
@@ -829,8 +829,14 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A ticket stands in no line where it was filed while the queue said another order, or ahead of a waiting one behind a controller's change of leader.
   While such a ticket is the queue's earliest, the ring gives no turn.
 
-- No ticket passes one that waited the queue's `starvation_threshold_ms`, so past that age the queue is `fifo` again.
-  So a queue that says `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` states a threshold, and the validator refuses one that states none.
+- Under `smallest-first`, after each aged or half-timeout turn at a queue's head, up to 3 smaller tickets may go before the next arrival-order turn.
+  Where a higher queue waits or arrives, only tickets that also reached `starvation_threshold_ms` may interleave ahead of it.
+
+- Under `first-fit`, `best-fit` and `tenant-fair`, no ticket passes one that waited half of its queue's `timeout_ms`, rounded up to a whole millisecond.
+  Past that age those orders go by arrival until that ticket leaves.
+
+- `starvation_threshold_ms` is optional under every order.
+  It promotes ahead of higher bands, and under `smallest-first` also starts the 1:3 interleaving inside the queue.
 
 - Except for a starved ticket, no lower queue goes where no ticket of the highest waiting queue fits.
   A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
@@ -855,7 +861,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
 - The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
-  On eviction the gateway returns 503 before sending headers or ends the body without a data frame if headers have gone out.
+  On eviction before the first data frame, the gateway holds the 200 head back and answers 503 `policy_preempted`.
 
 - A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
   If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
@@ -889,7 +895,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
 - A limit states one amount at least, of the six.
-  A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
+  Under a limit by tenant, no-tenant requests share one default fallback budget, and tenants past 65,536 share another.
+  Named tenant overrides apply to neither fallback budget.
 
 - A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#kinds-of-tokens) says what each kind is.
 
@@ -1301,20 +1308,17 @@ In a host's own process the field stands on a binding of any plan: `single`, `pd
 There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
-Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings.
+Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings, beside `override: allowed` too.
 No frame carries an estimate, so the controller takes one where it decides the frame.
 It reads the frame's block hashes in its cache-event index over the model's workers (for pairs and `epd`, the prefill list).
 
 - A pair's decode that is decided after its prefill takes no new estimate: it reuses the estimate stored from the pair's first call.
 
 - A frame is made where no estimate is taken.
-  Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
+  Its key and its places on a hash ring are read off the binding that its whole prompt finds.
 
 - So two bindings that the estimate tells apart read the same key sources, and their profiles read a hash ring alike or not at all.
   The controller refuses a spec where they differ, by the later binding's `sessions` or `profile`.
-
-- Neither of two such bindings says `override: allowed`.
-  The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
 
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
   Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.

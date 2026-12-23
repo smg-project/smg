@@ -37,6 +37,9 @@ pub(crate) struct LoadedHistory {
     pub input_item_indices: Vec<Option<usize>>,
 }
 
+pub(crate) const CONVERSATION_NOT_FOUND_CODE: &str = "conversation_not_found";
+pub(crate) const ITEM_NOT_FOUND_CODE: &str = "item_not_found";
+
 /// A cut window begins at its first turn boundary (a client message, or a call with its output).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
 
@@ -392,7 +395,7 @@ async fn conversation_items(
         })?;
     if !conversation.is_some_and(|conversation| conversation.is_visible_to(tenant)) {
         return Err(error::not_found(
-            "conversation_not_found",
+            CONVERSATION_NOT_FOUND_CODE,
             format!(
                 "Conversation '{conversation_id}' not found. Please create the conversation first using the conversations API."
             ),
@@ -528,7 +531,7 @@ async fn resolve_item_references(
         }
         let Some(candidate) = at.and_then(|at| held.as_ref()?.items.get(at)) else {
             return Err(error::not_found(
-                "item_not_found",
+                ITEM_NOT_FOUND_CODE,
                 format!("Item with id '{id}' not found."),
             ));
         };

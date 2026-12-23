@@ -47,7 +47,7 @@ use super::{
 use crate::{
     document::{
         spec::{AppliedSpec, DecodePick},
-        KeySource,
+        SessionSource,
     },
     engine::{
         decision::{
@@ -61,6 +61,7 @@ use crate::{
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
+        selection::SelectionClass,
         sticky_sessions::SessionVerdict,
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
@@ -85,18 +86,17 @@ impl<'a> Made<'_, 'a> {
         } else {
             let whole = keys.session.filter(|_| spec.hands_keys_whole());
             let own = whole.and_then(|derived| match derived.source {
-                KeySource::Header(name) => derived.key.plain.map(|text| (name, text)),
-                KeySource::Rid => None,
+                SessionSource::Header(Some(at)) => derived.key.plain.map(|text| (at, text)),
+                SessionSource::Header(None) | SessionSource::Rid => None,
             });
+            // Two arms, so the inlined `shown` sees a literal `None` and drops its `own` check.
             let made = match own {
                 None => self
                     .headers
-                    .get_or_init(|| shown(spec, request.headers, |_| None)),
-                Some((from, text)) => self.headers.get_or_init(move || {
-                    shown(spec, request.headers, move |name| {
-                        super::short_eq::outlined(from, name).then_some(text)
-                    })
-                }),
+                    .get_or_init(|| shown(spec, request.headers, None)),
+                Some(own) => self
+                    .headers
+                    .get_or_init(move || shown(spec, request.headers, Some(own))),
             };
             made.as_slice()
         };
@@ -219,7 +219,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_by_lookup(request.model, request.phase()) else {
             return false;
         };
-        let session = sources.session(&ByKeptName::of(request), request.request_id);
+        let session = sources.session_found(&ByKeptName::of(request), request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()
@@ -779,6 +779,34 @@ const _: () = assert!(
         && (SingleFirst::Drawn as u8) < (SingleFirst::Owing as u8)
 );
 
+thread_local! {
+    /// Armed by [`InProcess::with_selection`] across one synchronous placing call.
+    static SELECTION: Cell<Option<Option<SelectionClass>>> = const { Cell::new(None) };
+}
+
+struct SelectionScope(Option<Option<SelectionClass>>);
+
+impl SelectionScope {
+    #[inline]
+    fn arm() -> Self {
+        Self(SELECTION.replace(Some(None)))
+    }
+}
+
+impl Drop for SelectionScope {
+    fn drop(&mut self) {
+        SELECTION.set(self.0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn note_selection(decision: &Decision) {
+    if SELECTION.get().is_some() {
+        SELECTION.set(Some(decision.pick().and_then(Pick::selection)));
+    }
+}
+
 impl InProcess {
     /// Places one request: decides it, and answers the worker it goes to as a [`Placement`] its
     /// caller keeps with the request.
@@ -864,6 +892,22 @@ impl InProcess {
             Some(asked) => match asked.never {},
             None => (self.place(request), None),
         }
+    }
+
+    /// Runs one synchronous placing call on this thread and returns its placement with the
+    /// accepted cache-aware [`SelectionClass`] of a classified single first-target pick, if any.
+    #[inline]
+    pub fn with_selection<'a>(
+        placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<SelectionClass>) {
+        let _guard = SelectionScope::arm();
+        let placed = placing();
+        let class = placed
+            .as_ref()
+            .is_ok_and(|placement| placement.decode.is_none() && placement.overlap.of != 0)
+            .then(|| SELECTION.get().flatten())
+            .flatten();
+        (placed, class)
     }
 }
 
