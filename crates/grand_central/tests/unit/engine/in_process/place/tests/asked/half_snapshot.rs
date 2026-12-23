@@ -1509,3 +1509,252 @@ async fn paused_mooncake_prefill_kv_handoff_relabel_does_not_retain_stale_predec
     );
     drop(refreshed_p0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn stalled_single_row_kv_engine_id_relabel_excludes_outgoing_decode() {
+    use crate::store::MembershipChange;
+
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0_u32, 1][..]]);
+    let mut peer = Peer::speaking(8, 2);
+    peer.read_hello().await;
+    let host = Host::stating(paired(), 4, &peer, |at, stated| {
+        stated.role = if at < 2 { Role::Prefill } else { Role::Decode };
+        if at == 2 {
+            stated
+                .labels
+                .insert("kv_connector".to_owned(), "MooncakeConnector".to_owned());
+            stated
+                .labels
+                .insert("kv_engine_id".to_owned(), "engine-1".to_owned());
+        }
+    });
+    let (p0, d0, d1) = (host.rows[0], host.rows[2], host.rows[3]);
+    let old_d0 = Arc::clone(&host.workers[2]);
+    let old_d1 = Arc::clone(&host.workers[3]);
+    let d0_obj = host.objects.object(d0).expect("d0 obj");
+    let mut relabel_d0 = host.objects.row_of(&d0_obj).expect("d0 row");
+    relabel_d0.revision += 1;
+    relabel_d0
+        .facts
+        .labels
+        .insert("kv_engine_id".to_owned(), "engine-2".to_owned());
+
+    let init_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("init gen");
+    let init_prefills = pool_of(&host.objects, &init_gen, Role::Prefill);
+    let init_decodes = pool_of(&host.objects, &init_gen, Role::Decode);
+    let init_lists = PairLists::of(init_prefills.lent(), init_decodes.lent(), &classes, &Open);
+    let init_req = PairHost::request(ID, init_lists);
+    let (_, asked_pair) = host
+        .asked(&mut peer, &init_req, pairs_of(&[(p0, d0), (p0, d1)]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let next_epoch = store.epoch() + 1;
+    let (chosen_decode, gave_up) = thread::scope(|scope| {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let old_d0_lock = Arc::clone(&old_d0);
+        let blocker = scope.spawn(move || {
+            let ran = objects.registry().with_current_worker(&old_d0_lock, || {
+                locked_tx.send(()).expect("locked old_d0");
+                release_rx.recv().expect("release old_d0");
+            });
+            assert_eq!(ran, Some(()));
+        });
+        locked_rx
+            .recv()
+            .expect("blocker holds old_d0 mutation lock");
+
+        let writer = scope.spawn(move || {
+            assert!(objects.follow_at(
+                store,
+                Position { seq: 10, term: 2 },
+                next_epoch,
+                MembershipChange::Relabelled { id: d0 },
+                Some(relabel_d0),
+            ));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while objects
+            .object_of(d0)
+            .is_none_or(|cur| Arc::ptr_eq(&cur, &old_d0))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "follow_at did not install new_d0 in holder before stalling on registry write"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !objects.leaving(),
+            "single-row Relabelled leaves leaving=false"
+        );
+        assert!(
+            objects.previous_object_of(d0).is_none(),
+            "incompatible kv_engine_id relabel clears dispatch-compatible previous"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &objects.registry().get(&d0_obj).expect("registry d0"),
+                &old_d0
+            ),
+            "registry write must still be stalled on old_d0"
+        );
+
+        let (placed, gave_up) = asked_pair.place_saying(&init_req);
+        let mut placed = placed.expect("falls back to current alternate d1");
+        let chosen = Arc::clone(placed.decode.as_ref().expect("chosen decode"));
+        placed.sent(Side::Prefill);
+        placed.sent(Side::Decode);
+
+        release_tx.send(()).expect("unblock registry write");
+        blocker.join().expect("blocker finished");
+        writer.join().expect("writer finished");
+        (chosen, gave_up)
+    });
+
+    assert_eq!(gave_up, None);
+    assert!(
+        !Arc::ptr_eq(&chosen_decode, &old_d0),
+        "stalled single-row KV engine-ID relabel must never select outgoing old_d0"
+    );
+    assert!(Arc::ptr_eq(&chosen_decode, &old_d1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_in_place_relabel_adding_dp_size_one_keeps_predecessors_without_funneling() {
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let (id_a, id_b, id_c) = (host.rows[0], host.rows[1], host.rows[2]);
+    let old_a = Arc::clone(&host.workers[0]);
+    let old_c = Arc::clone(&host.workers[2]);
+
+    let row_of = |id| {
+        host.objects
+            .row_of(&host.objects.object(id).expect("obj"))
+            .expect("row")
+    };
+    let mut row_a = row_of(id_a);
+    row_a.revision += 1;
+    row_a
+        .facts
+        .labels
+        .insert("dp_size".to_owned(), "1".to_owned());
+    let mut row_b = row_of(id_b);
+    row_b.revision += 1;
+    row_b
+        .facts
+        .labels
+        .insert("dp_size".to_owned(), "1".to_owned());
+    let row_c = row_of(id_c);
+
+    let cut = StoreCheckpoint {
+        at: Position { seq: 10, term: 2 },
+        epoch: 10,
+        rows: vec![row_a, row_b, row_c],
+    };
+
+    let (_, asked_mid) = host
+        .asked(&mut peer, &host.request(), pick_of(&[id_a, id_b, id_c]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (prev_a, prev_b, chosen, gave_up) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 2 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx
+            .recv()
+            .expect("reconcile paused after adding dp_size=1 to A and B");
+
+        let prev_a = objects.previous_object_of(id_a).is_some();
+        let prev_b = objects.previous_object_of(id_b).is_some();
+        let mid_gen = objects.registry().model_generation(MODEL).expect("mid gen");
+        let mid_list = pool_of(objects, &mid_gen, Role::Single);
+        let mid_req = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(mid_list.lent()))
+        };
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let mut placed = placed.expect("primary A resolved on mid-reconcile list");
+        let worker = Arc::clone(&placed.worker);
+        placed.sent(Side::Single);
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (prev_a, prev_b, worker, gave_up)
+    });
+
+    assert!(
+        prev_a,
+        "adding dp_size=1 to width-1 worker A keeps predecessor"
+    );
+    assert!(
+        prev_b,
+        "adding dp_size=1 to width-1 worker B keeps predecessor"
+    );
+    assert_eq!(gave_up, None);
+    assert!(
+        Arc::ptr_eq(&chosen, &old_a) && !Arc::ptr_eq(&chosen, &old_c),
+        "adding dp_size=1 must dispatch primary A rather than funneling onto C"
+    );
+
+    // Changing effective dp_size label from 1 to 2 or invalid 0 must discard predecessor.
+    let mut row_a2 = row_of(id_a);
+    row_a2.revision += 1;
+    row_a2
+        .facts
+        .labels
+        .insert("dp_size".to_owned(), "2".to_owned());
+    let keep_a = host.objects.object_of(id_a).expect("standing a");
+    assert!(host.objects.watch_from(
+        &host.store,
+        StoreCheckpoint {
+            at: Position { seq: 11, term: 2 },
+            epoch: 11,
+            rows: vec![row_a2, row_of(id_b), row_of(id_c)],
+        },
+    ));
+    assert!(
+        host.objects.previous_object_of(id_a).is_none(),
+        "effective dp_size change 1 -> 2 must not retain predecessor"
+    );
+    drop(keep_a);
+
+    let mut row_b0 = row_of(id_b);
+    row_b0.revision += 1;
+    row_b0
+        .facts
+        .labels
+        .insert("dp_size".to_owned(), "0".to_owned());
+    let keep_b = host.objects.object_of(id_b).expect("standing b");
+    assert!(host.objects.watch_from(
+        &host.store,
+        StoreCheckpoint {
+            at: Position { seq: 12, term: 2 },
+            epoch: 12,
+            rows: vec![row_of(id_a), row_b0, row_of(id_c)],
+        },
+    ));
+    assert!(
+        host.objects.previous_object_of(id_b).is_none(),
+        "invalid dp_size=0 label must not retain predecessor"
+    );
+    drop(keep_b);
+}

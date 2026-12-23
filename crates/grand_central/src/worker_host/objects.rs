@@ -23,6 +23,8 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
+#[cfg(all(feature = "in-process", feature = "follower"))]
+use smg_worker::worker::WorkerSpec;
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -120,6 +122,8 @@ struct Laid {
     since: Arc<Since>,
     #[cfg(all(feature = "in-process", feature = "follower"))]
     previous: Option<Weak<dyn Worker>>,
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    outgoing: Option<Weak<dyn Worker>>,
     #[cfg(feature = "in-process")]
     stated: Stated,
 }
@@ -142,6 +146,15 @@ fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowR
     let old_spec = &old_meta.spec;
     let new_spec = &new_meta.spec;
     let kv_engine_id = |worker: &dyn Worker| worker.kv_engine_id().filter(|id| !id.is_empty());
+    let effective_dp_size = |spec: &WorkerSpec| -> Option<usize> {
+        if let Some(dp_size) = spec.dp_size {
+            return Some(dp_size);
+        }
+        match spec.labels.get("dp_size") {
+            None => Some(1),
+            Some(raw) => raw.parse::<usize>().ok().filter(|&v| v > 0),
+        }
+    };
     engine_of(old.object.as_ref()) == engine_of(new_object)
         && old_meta.base_url() == new_meta.base_url()
         && old_spec.worker_type == new_spec.worker_type
@@ -154,7 +167,7 @@ fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowR
         && old_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
             == new_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
         && kv_engine_id(old.object.as_ref()) == kv_engine_id(new_object)
-        && old_spec.labels.get("dp_size") == new_spec.labels.get("dp_size")
+        && effective_dp_size(old_spec) == effective_dp_size(new_spec)
         && old_meta.http2() == new_meta.http2()
         && old.object.api_key() == new_object.api_key()
         && old_spec.provider == new_spec.provider
@@ -973,6 +986,16 @@ impl<G: Generation> Objects<G> {
             .and_then(|(_, laid)| laid.previous.as_ref()?.upgrade())
     }
 
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    pub(crate) fn is_outgoing_object_of(&self, row: WorkerId, worker: &Arc<dyn Worker>) -> bool {
+        let held = self.held.read();
+        held.objects.get(&row).is_some_and(|(_, laid)| {
+            laid.outgoing.as_ref().is_some_and(|weak| {
+                weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
+            })
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.held.read().objects.len()
     }
@@ -1272,6 +1295,12 @@ impl<G: Generation> Objects<G> {
             // stands under the id: its count answers until that write.
             let old_count = entries.rows.get(&id).map(|standing| &standing.count);
             #[cfg(all(feature = "in-process", feature = "follower"))]
+            let outgoing = entries
+                .rows
+                .get(&id)
+                .filter(|old| !Arc::ptr_eq(&old.object, &object))
+                .map(|old| Arc::downgrade(&old.object));
+            #[cfg(all(feature = "in-process", feature = "follower"))]
             let previous = entries
                 .objects
                 .get(&row.id)
@@ -1288,6 +1317,8 @@ impl<G: Generation> Objects<G> {
                 since,
                 #[cfg(all(feature = "in-process", feature = "follower"))]
                 previous,
+                #[cfg(all(feature = "in-process", feature = "follower"))]
+                outgoing,
                 #[cfg(feature = "in-process")]
                 stated,
             };
@@ -1362,6 +1393,8 @@ impl<G: Generation> Objects<G> {
             object,
             #[cfg(all(feature = "in-process", feature = "follower"))]
             previous: None,
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            outgoing: None,
             #[cfg(feature = "in-process")]
             stated,
         };

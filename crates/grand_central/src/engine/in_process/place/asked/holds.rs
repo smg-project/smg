@@ -2,7 +2,11 @@
 //! follower lifts it, so the controller can keep shedding a request only that worker could serve
 //! even if the breaker allows an earlier trial.
 
-use std::{iter, ptr, sync::Arc, time::Duration};
+use std::{
+    iter, ptr,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
@@ -164,7 +168,7 @@ fn object_in<G: Generation>(
 }
 
 /// Decode handles are verified by pointer identity after prefill, so require a registry-current
-/// handle in the lent list without accepting a stale predecessor.
+/// handle in the lent list without accepting a stale or outgoing predecessor.
 pub(super) fn current_object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
@@ -172,18 +176,20 @@ pub(super) fn current_object_in<G: Generation>(
 ) -> Option<(Arc<dyn Worker>, usize)> {
     let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
     let own = objects.object_of(row)?;
-    let listed = objects.registry().get(&objects.object(row)?)?;
-    if Arc::ptr_eq(&listed, &own) {
-        let at = place(&own)?;
-        return Some((own, at));
+    let current_own = own
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|w| !w.superseded.load(Ordering::Acquire));
+    if current_own {
+        if let Some(at) = place(&own) {
+            return Some((own, at));
+        }
     }
     if objects.leaving() {
         return None;
     }
-    if objects
-        .previous_object_of(row)
-        .is_some_and(|prev| Arc::ptr_eq(&prev, &listed))
-    {
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    if objects.is_outgoing_object_of(row, &listed) {
         return None;
     }
     let at = place(&listed)?;

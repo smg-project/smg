@@ -2224,6 +2224,10 @@ impl WorkerRuntime {
         self.status_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn bump_status_epoch(&self) {
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn cache_trace_epochs_valid(&self) -> bool {
         self.cache_trace_epochs_valid.load(Ordering::Acquire)
     }

@@ -2815,8 +2815,21 @@ fn atomic_alias_handoff_to_deferred_target_never_exposes_old_target_workers() {
         );
         assert_eq!(x_hook2.len(), 1);
         assert!(
-            Arc::ptr_eq(&x_hook2[0], &new_a_check),
-            "at before_atomic_empty_remove, alias x must resolve to incoming generation [new_a]"
+            Arc::ptr_eq(&x_hook2[0], &old_a) || Arc::ptr_eq(&x_hook2[0], &new_a_check),
+            "at before_atomic_empty_remove, alias x must resolve to a worker serving x"
+        );
+        let canonical = registry
+            .resolve_model_alias("x")
+            .expect("at before_atomic_empty_remove, alias x must still resolve");
+        let by_canonical = registry.get_by_model(&canonical);
+        assert!(
+            !by_canonical.iter().any(|w| Arc::ptr_eq(w, &old_b)),
+            "at before_atomic_empty_remove, resolve_model_alias + get_by_model must never return old B"
+        );
+        assert_eq!(by_canonical.len(), 1);
+        assert!(
+            Arc::ptr_eq(&by_canonical[0], &old_a) || Arc::ptr_eq(&by_canonical[0], &new_a_check),
+            "resolve_model_alias + get_by_model must resolve to a worker serving x"
         );
         assert!(
             registry.get_by_model("y").is_empty(),
@@ -2837,4 +2850,67 @@ fn atomic_alias_handoff_to_deferred_target_never_exposes_old_target_workers() {
     assert!(Arc::ptr_eq(&p_after[0], &new_b_check));
     assert!(registry.get_by_model("m").is_empty());
     assert!(registry.get_by_model("y").is_empty());
+
+    // Mutual swap between two deferred models: neither direct nor router-style lookup exposes old target.
+    let swap_reg = StdArc::new(WorkerRegistry::<Members>::new());
+    let sw_old_a = worker_with_model_aliases(
+        "http://swap-handoff-a:8000",
+        "m",
+        &["x"],
+        WorkerType::Regular,
+    );
+    let sw_old_b = worker_with_model_aliases(
+        "http://swap-handoff-b:8000",
+        "n",
+        &["y"],
+        WorkerType::Regular,
+    );
+    let sw_id_a = swap_reg.register(Arc::clone(&sw_old_a)).expect("reg a");
+    let sw_id_b = swap_reg.register(Arc::clone(&sw_old_b)).expect("reg b");
+    let (sr_tx, sr_rx) = mpsc::channel();
+    let (sg_tx, sg_rx) = mpsc::channel();
+    swap_reg
+        .transition_test_hooks
+        .lock()
+        .before_atomic_empty_remove = Some((sr_tx, sg_rx));
+    let sw_new_a = worker_with_model_aliases(
+        "http://swap-handoff-a:8000",
+        "m",
+        &["y"],
+        WorkerType::Regular,
+    );
+    let sw_new_b = worker_with_model_aliases(
+        "http://swap-handoff-b:8000",
+        "n",
+        &["x"],
+        WorkerType::Regular,
+    );
+    let sw_new_a_check = Arc::clone(&sw_new_a);
+    let sw_new_b_check = Arc::clone(&sw_new_b);
+    let sw_writer = StdArc::clone(&swap_reg);
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            sw_writer.batch_membership_atomic(2, || {
+                assert!(sw_writer.replace(&sw_id_a, sw_new_a));
+                assert!(sw_writer.replace(&sw_id_b, sw_new_b));
+            });
+        });
+        sr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused during mutual deferred swap");
+        let x_target = swap_reg.resolve_model_alias("x");
+        let x_via_router = swap_reg.get_by_model(x_target.as_deref().unwrap_or("x"));
+        assert!(
+            !x_via_router.iter().any(|w| Arc::ptr_eq(w, &sw_old_b)),
+            "mutual deferred swap must never expose old B via resolve_model_alias + get_by_model"
+        );
+        assert_eq!(x_via_router.len(), 1);
+        assert!(Arc::ptr_eq(&x_via_router[0], &sw_new_b_check));
+        sg_tx.send(()).expect("resume swap");
+        batch.join().expect("swap finished");
+    });
+    assert_eq!(swap_reg.resolve_model_alias("x").as_deref(), Some("n"));
+    assert_eq!(swap_reg.resolve_model_alias("y").as_deref(), Some("m"));
+    assert!(Arc::ptr_eq(&swap_reg.get_by_model("x")[0], &sw_new_b_check));
+    assert!(Arc::ptr_eq(&swap_reg.get_by_model("y")[0], &sw_new_a_check));
 }
