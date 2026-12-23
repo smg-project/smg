@@ -585,10 +585,8 @@ impl DecisionSlots {
                 watched(index, &told, move || decider.run(&jobs)).map(|_running| queue)
             })
             .collect::<io::Result<_>>()?;
-        let counts = Arc::clone(&reads.counts);
-        reads.store.count_asked_again(move |ended| {
-            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
-        });
+        let (c, s) = (Arc::clone(&reads.counts), &reads.store);
+        s.count_asked_again(move |e| _ = c.again[usize::from(e)].fetch_add(1, Ordering::Relaxed));
         Ok(Self {
             queues,
             told,
@@ -690,7 +688,7 @@ struct Deciding {
 impl Deciding {
     fn run(mut self, jobs: &Receiver<Queued>) {
         loop {
-            let (job, submitted) = match jobs.try_recv() {
+            let (job, stamp) = match jobs.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
@@ -711,9 +709,8 @@ impl Deciding {
                 received,
                 answers,
             } = job;
-            let prev = MemoryStore::set_submit_stamp(submitted);
+            let _ = MemoryStore::set_submit_stamp(stamp);
             let answer = self.answer(request, gateway, received);
-            MemoryStore::set_submit_stamp(prev);
             if let Err(refused) = answers.try_send(answer) {
                 self.reads.counts.record_unsent(&refused);
                 self.unsent(gateway, refused.into_inner());
@@ -737,10 +734,10 @@ impl Deciding {
         })
     }
 
-    fn wait_by<J>(
+    fn wait_by(
         &mut self,
-        mut receive: impl FnMut(Option<Duration>) -> Result<J, RecvTimeoutError>,
-    ) -> Option<J> {
+        mut receive: impl FnMut(Option<Duration>) -> Result<Queued, RecvTimeoutError>,
+    ) -> Option<Queued> {
         let mut found = self.look();
         let mut period = LOOK_FLOOR;
         loop {
@@ -840,7 +837,6 @@ impl Deciding {
         // here.
         let would_refuse = in_process::take_would_refuse();
         let caught = mem::take(&mut self.caught);
-        let retry_after = self.retry_after.take();
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
         let mut selection = None;
@@ -875,7 +871,7 @@ impl Deciding {
                 }
                 let mut frame = self.reads.busy(request.into_id(), reason);
                 if let Some(proto::decide_answer::Answer::Busy(busy)) = &mut frame.answer {
-                    busy.retry_after_micros = retry_after;
+                    busy.retry_after_micros = self.retry_after.take();
                 }
                 wire::Decided::Frame(frame)
             }
@@ -932,7 +928,7 @@ impl Deciding {
             ..
         } = &self.reads;
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
-        let mut retry_refused = Ok(());
+        let mut may_decide = true;
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -943,7 +939,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => retry_refused = self.asked_again(request, gateway),
+                    None => may_decide = store.asked_again(gateway, fingerprint(request.id())),
                 }
             }
         }
@@ -952,15 +948,8 @@ impl Deciding {
         }
         let taken = DecisionCall::at(request, gateway, term, received, now);
         let answer = (term, taken.ok_or(Reason::BudgetGoneOnArrival)?);
-        retry_refused.inspect_err(|_| self.retry_after.set(ABANDON_RETRY_AFTER_MICROS))?;
-        Ok(answer)
-    }
-
-    #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) -> Result<(), Reason> {
-        let store = &self.reads.store;
-        let ended = store.asked_again(gateway, fingerprint(request.id()));
-        ended.then_some(()).ok_or(Reason::Unspecified)
+        let _ = (!may_decide).then(|| self.retry_after.set(ABANDON_RETRY_AFTER_MICROS));
+        may_decide.then_some(answer).ok_or(Reason::Unspecified)
     }
 
     #[cold]

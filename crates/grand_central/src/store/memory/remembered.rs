@@ -1,10 +1,10 @@
 //! Leases a file remembers past their dispatch deadline, so a late dispatch is counted.
 
-use std::{collections::VecDeque, mem, sync::Arc, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{note_w, FileWaiters, FirstSaid, Key};
+use super::{note_w, FileWaiters, FirstSaid, Key, WAIT_EXPIRED, WAIT_LIVE};
 #[cfg(feature = "controller")]
 use crate::engine::framework::admission::booked::KeptOffer;
 use crate::{
@@ -51,9 +51,9 @@ struct Tables {
 impl Tables {
     fn remove(&mut self, key: &Key) -> Option<Box<Kept>> {
         let kept = self.leases.remove(key)?;
+        let k = kept.waiting;
+        note_w(self.waiters.as_deref(), &kept.sides.record, k, false);
         self.seqs.remove(key);
-        let w = self.waiters.as_deref();
-        note_w(w, &kept.sides.record, kept.waiting, false);
         #[cfg(feature = "controller")]
         if !self.offers.is_empty() {
             self.offers.remove(key);
@@ -61,15 +61,16 @@ impl Tables {
         Some(kept)
     }
 
-    fn put(&mut self, key: Key, kept: Kept, w: Option<&Arc<FileWaiters>>, seq: u64) {
-        if let Some(w) = w.filter(|_| kept.waiting != 0) {
-            self.waiters.get_or_insert_with(|| Arc::clone(w));
-            note_w(Some(w), &kept.sides.record, kept.waiting, true);
-        }
-        self.seqs.remove(&key);
-        self.seqs.extend((seq > 0).then_some((key, seq)));
-        if let Some(k) = self.leases.insert(key, Box::new(kept)) {
-            note_w(self.waiters.as_deref(), &k.sides.record, k.waiting, false);
+    fn put(&mut self, key: Key, kept: Kept, w: Option<&Arc<FileWaiters>>, seq: Option<u64>) {
+        let (nw, req) = (kept.waiting, kept.sides.record.request);
+        self.waiters = self.waiters.take().or_else(|| w.cloned());
+        note_w(self.waiters.as_deref(), &kept.sides.record, nw, true);
+        let _ = seq.map(|_| self.seqs.remove(&key));
+        let _ = seq.and_then(|s| (s > 0 && nw != 0).then(|| self.seqs.insert(key, s)));
+        if let Some(o) = self.leases.insert(key, Box::new(kept)) {
+            let r = &o.sides.record;
+            let k = u8::from(o.waiting == WAIT_LIVE || (o.waiting, r.request) != (nw, req));
+            note_w(self.waiters.as_deref(), r, k * o.waiting, false);
         }
     }
 }
@@ -80,6 +81,10 @@ impl Drop for Tables {
             note_w(self.waiters.as_deref(), &k.sides.record, k.waiting, false);
         }
     }
+}
+
+pub(super) fn pair_waits(sides: &Sides) -> bool {
+    sides.record.state.is_issued() && sides.decode.is_some_and(|s| s.state.is_issued())
 }
 
 /// The aged places one end lets go at most ([`Remembered::keep`]): two for the one it adds, so
@@ -102,8 +107,6 @@ impl Remembered {
         if places >= REMEMBERED {
             self.let_first_go();
         }
-        let dec = sides.decode.is_some_and(|s| s.state.is_issued());
-        let waiting = u8::from(waiters.is_some() && sides.record.state.is_issued() && dec) * 2;
         let tables = self.0.get_or_insert_with(Box::default);
         let first = tables.order.is_empty();
         tables.order.push_back((ended, key));
@@ -113,7 +116,7 @@ impl Remembered {
             keyed,
             canary,
             named,
-            waiting,
+            waiting: u8::from(pair_waits(&sides)) * WAIT_EXPIRED,
             prefill_row,
             held_tokens,
             ended,
@@ -122,7 +125,7 @@ impl Remembered {
         if !tables.offers.is_empty() {
             tables.offers.remove(&key);
         }
-        tables.put(key, kept, waiters, if waiting == 2 { seq } else { 0 });
+        tables.put(key, kept, waiters, Some(seq));
         first
     }
 
@@ -144,7 +147,7 @@ impl Remembered {
         keyed: bool,
         said: FirstSaid,
         held: Instant,
-        waiters: Option<&Arc<FileWaiters>>,
+        wait: Option<Option<&Arc<FileWaiters>>>,
     ) {
         let (canary, prefill_row, held_tokens, named) = said;
         let kept = Kept {
@@ -152,13 +155,35 @@ impl Remembered {
             keyed,
             canary,
             named,
-            waiting: u8::from(waiters.is_some()),
+            waiting: u8::from(wait.is_some() && pair_waits(&sides)) * WAIT_LIVE,
             prefill_row,
             held_tokens,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
-        tables.put(key, kept, waiters, 0);
+        tables.put(key, kept, wait.flatten(), None);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn end_held(&mut self, (key, g, s): super::turn::Ask) -> usize {
+        let e = LeaseState::Released(super::ReleaseReason::Expired);
+        self.0.as_deref_mut().map_or(0, |t| {
+            let l = t.leases.iter_mut();
+            l.fold(0, |o, (k, v)| match v.sides.record {
+                r if v.waiting != WAIT_LIVE || (r.gateway, r.request) != key => o,
+                r if r.lease.generation > g || t.seqs.get(k) > Some(&s) => o | super::turn::NEWER,
+                r => {
+                    v.waiting = 0;
+                    v.sides.decode.iter_mut().for_each(|d| d.state = e);
+                    note_w(t.waiters.as_deref(), &r, WAIT_LIVE, false);
+                    o | super::turn::ENDED
+                }
+            })
+        })
+    }
+
+    pub(super) fn take_seq(&mut self, key: &Key) -> Option<(Key, u64)> {
+        self.0.as_deref_mut()?.seqs.remove_entry(key)
     }
 
     #[cfg(feature = "controller")]
@@ -189,16 +214,13 @@ impl Remembered {
     /// Checks no side's state: the caller never takes a kept lease whose side still reads
     /// dispatched while no lease stands on file, but forgets it and files nothing
     /// (`Leases::filed_again`).
-    pub(super) fn take(&mut self, key: &Key) -> Option<(Kept, u64)> {
+    pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
         let tables = self.0.as_mut()?;
-        let kept = tables.leases.remove(key)?;
-        let seq = tables.seqs.remove(key).unwrap_or(0);
-        #[cfg(feature = "controller")]
-        tables.offers.remove(key);
+        let kept = tables.remove(key)?;
         if tables.order.is_empty() && tables.leases.is_empty() {
             self.clear();
         }
-        Some((*kept, seq))
+        Some(*kept)
     }
 
     pub(super) fn forget(&mut self, key: &Key) {
@@ -218,10 +240,8 @@ impl Remembered {
             Some(decode) if side == Side::Decode => decode.state = ended,
             _ => kept.sides.record.state = ended,
         }
-        if !ended.is_issued() && (side == Side::Decode || kept.waiting == 2) {
-            let (w, was) = (tables.waiters.as_deref(), mem::take(&mut kept.waiting));
-            note_w(w, &kept.sides.record, was, false);
-        }
+        let k = (!ended.is_issued()).then(|| std::mem::take(&mut kept.waiting));
+        let _ = k.inspect(|&k| note_w(tables.waiters.as_deref(), &kept.sides.record, k, false));
     }
 
     pub(super) fn forget_aged(&mut self, now: Instant) {
@@ -250,14 +270,13 @@ impl Remembered {
     pub(super) fn forget_gateways(&mut self, gone: &[GatewayId]) {
         if let Some(tables) = &mut self.0 {
             let leases = &mut tables.leases;
-            let keep = |gw: &GatewayId| gone.binary_search(gw).is_err();
-            let w = tables.waiters.as_deref();
-            leases.retain(|(gateway, _), kept| {
-                let ok = keep(gateway);
-                note_w(w, &kept.sides.record, u8::from(!ok) * kept.waiting, false);
+            leases.retain(|key, kept| {
+                let ok = gone.binary_search(&key.0).is_err();
+                let k = u8::from(!ok) * kept.waiting;
+                note_w(tables.waiters.as_deref(), &kept.sides.record, k, false);
+                let _ = (!ok).then(|| tables.seqs.remove(key));
                 ok
             });
-            tables.seqs.retain(|(g, _), _| keep(g));
             #[cfg(feature = "controller")]
             if !tables.offers.is_empty() {
                 tables

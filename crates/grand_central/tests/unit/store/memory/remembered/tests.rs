@@ -143,7 +143,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         t0,
         (None, 0),
     );
-    let (taken, _) = table.take(&key(1, 1)).expect("remembered");
+    let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
     assert_eq!(
         (
@@ -159,7 +159,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     assert!(!remembers(&mut table, 2, t0));
     table.forget_gateways(&[GatewayId(1)]);
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
-    let (kept, _) = table.take(&other).expect("another gateway's stands");
+    let kept = table.take(&other).expect("another gateway's stands");
     assert_eq!(
         (
             kept.keyed,
@@ -210,7 +210,7 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     }
     assert_eq!(table.held(), (REMEMBERED + 1, REMEMBERED));
     assert!(remembers(&mut table, 1, later) && remembers(&mut table, 2, later));
-    let (kept, _) = table.take(&held).expect("the held lease");
+    let kept = table.take(&held).expect("the held lease");
     assert_eq!(
         (
             kept.keyed,
@@ -238,6 +238,33 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     assert_eq!(alone.held(), (1, 0));
     assert!(alone.take(&held).is_some());
     assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+
+    let mut pair_table = Remembered::default();
+    let pk = key(1, 42);
+    let mut pair = single(pk, t0);
+    use crate::store::{
+        leases::{DecodeMark, DecodeSide},
+        memory::UNSAID,
+    };
+    pair.record.decode = Some(DecodeMark);
+    pair.decode = Some(DecodeSide {
+        target: WorkerId(9),
+        picked: PickRecord::default(),
+        session: Default::default(),
+        session_verdict: Default::default(),
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    });
+    pair_table.keep(pk, pair, false, UNSAID, t0, (None, 77));
+    pair_table.hold(pk, pair, false, UNSAID, later, None);
+    assert_eq!(
+        pair_table.take_seq(&pk),
+        Some((pk, 77)),
+        "hold must preserve saved submit seq for an expired pair"
+    );
+    assert!(pair_table.take(&pk).is_some());
 }
 
 #[cfg(feature = "controller")]

@@ -513,7 +513,7 @@ What a gateway must hold to:
   Each pick among them carries a lease of its own, except that while a deferred cleanup for that gateway and id is pending, any ask for the id—marked or unmarked—is answered `Busy` with the retry hint until the cleanup drains.
 
 - A repeat that the stream answers `Busy` before a decider takes it ends nothing, and the next ask of that request carries the mark again.
-  After a decider answers `Busy` with a deferred cleanup in place (including when a file's deferred queue is full, where the obligation stays attached to the waiting lease), the next ask does not need the mark again.
+  After a decider answers `Busy` with a deferred cleanup in place, the next ask does not need the mark again.
 
 - The earlier lease is found by a 64-bit fingerprint of the request's id, among that gateway's own leases.
 

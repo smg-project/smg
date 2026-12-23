@@ -219,7 +219,7 @@ mod cross_retry_tests {
     }
 
     fn ask(store: &MemoryStore, gateway: GatewayId, request: u64, max_gen: u64) -> bool {
-        ask_at(store, gateway, request, max_gen, 0)
+        ask_at(store, gateway, request, max_gen, u64::MAX)
     }
 
     fn ask_at(
@@ -239,14 +239,24 @@ mod cross_retry_tests {
         store.files[at]
             .waiters
             .as_deref()
-            .map_or(0, |w| w.1.load(Ordering::Acquire))
+            .map_or(0, |w| w.pending.load(Ordering::Acquire))
     }
 
-    fn file_order_len(store: &MemoryStore, at: usize) -> usize {
+    fn file_has_waiter(store: &MemoryStore, at: usize, key: (GatewayId, u64)) -> bool {
+        store.files[at].waiters.as_deref().is_some_and(|w| {
+            let i = w.inner.lock();
+            let hit = |&id| i.prefills.contains(&(key.0, id));
+            i.map
+                .get(&key)
+                .is_some_and(|e| e.live != 0 || e.expired.iter().any(hit))
+        })
+    }
+
+    fn file_prefills_len(store: &MemoryStore, at: usize) -> usize {
         store.files[at]
             .waiters
             .as_deref()
-            .map_or(0, |w| w.2.lock().2.len())
+            .map_or(0, |w| w.inner.lock().prefills.len())
     }
 
     fn id_bytes(n: u64) -> [u8; 8] {
@@ -336,6 +346,10 @@ mod cross_retry_tests {
             "remembered waiting decode is tracked in FileWaiters before Prefill dispatch replay"
         );
         release_handle(held2);
+        assert!(
+            !file_has_waiter(&store, 2, (other, 555)),
+            "deferred drain settles held waiting decode before Prefill dispatch replay"
+        );
 
         let prefill_dispatch = Dispatch {
             side: Side::Prefill,
@@ -345,21 +359,53 @@ mod cross_retry_tests {
         let hand = Hand::new(other);
         store.hand(&hand, pair_id, Said::Dispatched(prefill_dispatch, now));
         store.hand_back(hand);
+        let settled = store
+            .sides(other, pair_id)
+            .expect("dispatched prefill remains after replay");
+        assert_eq!(
+            settled.decode.expect("decode side").state,
+            LeaseState::Released(ReleaseReason::Expired),
+            "replayed prefill keeps held decode released without needing a second ask"
+        );
+
+        let pair2_id = {
+            let _slot2 = DecisionSlot::new(2).enter();
+            let id = store
+                .issue_decided(waiting_record(other, 404, now, 1), |_| {})
+                .expect("claim second pair id on slot 2")
+                .id;
+            assert!(store.released(other, id, None, ReleaseReason::ClientGone));
+            id
+        };
+        let mut pair2_rec = waiting_record(other, 556, now, 1);
+        pair2_rec.lease.id = pair2_id;
+        pair2_rec.decode = Some(DecodeMark);
+        let pair2_sides = Sides {
+            record: pair2_rec,
+            decode: Some(waiting_decode_side()),
+        };
+        assert_eq!(
+            store.remember(pair2_sides, [true, false], now),
+            Listed::Sent([Some(0), None])
+        );
+        let hand2 = Hand::new(other);
+        store.hand(&hand2, pair2_id, Said::Dispatched(prefill_dispatch, now));
+        store.hand_back(hand2);
 
         for step in 1..=6 {
             let t = now + DISPATCH_TTL * step;
             let _ = store.expire(t);
         }
         assert!(
-            MemoryStore::get(&store, other, pair_id).is_some(),
+            MemoryStore::get(&store, other, pair2_id).is_some(),
             "waits_on keeps waiting decode alive past DISPATCH_TTL while prefill is dispatched"
         );
         assert!(
-            ask(&store, other, 555, 1),
+            ask(&store, other, 556, 1),
             "waiting decode stays tracked across waits_on renewals far past DISPATCH_TTL"
         );
         let sides = store
-            .sides(other, pair_id)
+            .sides(other, pair2_id)
             .expect("dispatched prefill remains");
         assert!(
             !sides.decode.expect("decode side").state.is_issued(),
@@ -582,7 +628,7 @@ mod cross_retry_tests {
     }
 
     #[test]
-    fn asked_again_coalesces_and_refuses_overflow_without_abandoning_unrelated_waiters() {
+    fn asked_again_coalesces_and_drains_large_batch_without_abandoning_unrelated_waiters() {
         let store = Arc::new(MemoryStore::new().with_decision_slots(4));
         MemoryStore::set_term(&store, 1);
         let now = store.clock_now();
@@ -620,16 +666,10 @@ mod cross_retry_tests {
             assert!(!ask(&store, gateway, req_fp(i), 1));
         }
         assert_eq!(file_pending(&store, 1), 256);
-        assert_eq!(file_order_len(&store, 1), 256);
 
         assert!(!ask(&store, gateway, req_fp(256), 1));
         assert!(!ask(&store, gateway, req_fp(256), 3));
         assert!(!ask(&store, gateway, req_fp(257), 1));
-        assert_eq!(
-            file_order_len(&store, 1),
-            256,
-            "overflow stays within the 256-entry queue cap while keeping waiter obligations"
-        );
         assert_eq!(file_pending(&store, 1), 258);
         assert_eq!(
             (
@@ -743,7 +783,6 @@ mod cross_retry_tests {
         const PRODUCERS: usize = 3;
         const ROUNDS: usize = 400;
         const PRE_ISSUED: usize = 320;
-        let max_count = MemoryStore::MAX_PENDING_ABANDONS;
 
         let store = Arc::new(MemoryStore::new().with_decision_slots(4));
         MemoryStore::set_term(&store, 1);
@@ -774,7 +813,6 @@ mod cross_retry_tests {
                     working.apply();
                     let count = file_pending(&store, 1);
                     assert!(count <= PRE_ISSUED + 1, "underflowed count={count}");
-                    assert!(file_order_len(&store, 1) <= max_count);
                 }
             })
         };
@@ -862,10 +900,7 @@ mod cross_retry_tests {
         store.hand(&hand, lease_id, CLIENT_GONE);
         let mut marks = Vec::new();
         assert!(store.applied_through(&mut marks));
-        assert!(!MemoryStore::has_waiter(
-            &store.files[2],
-            (gateway, req_fp(700))
-        ));
+        assert!(!file_has_waiter(&store, 2, (gateway, req_fp(700))));
         assert_eq!(file_pending(&store, 2), 1);
 
         assert!(
@@ -1069,6 +1104,20 @@ mod cross_retry_tests {
             "expired pair with empty foreign ring does not cause spurious Busy"
         );
         let hand = Hand::new(gateway);
+        store.hand(&hand, protected_pair, CLIENT_GONE);
+        assert!(
+            ask_at(&store, gateway, req_fp(910), 1, 11),
+            "unrelated Released frame in foreign ring does not cause spurious Busy"
+        );
+        store.hand(
+            &hand,
+            protected_pair,
+            Said::Dispatched(prefill_dispatch, now + DISPATCH_TTL),
+        );
+        assert!(
+            ask_at(&store, gateway, req_fp(910), 1, 11),
+            "unrelated Prefill dispatch for another pair does not cause spurious Busy"
+        );
         store.hand(
             &hand,
             busy_pair,
@@ -1079,6 +1128,7 @@ mod cross_retry_tests {
             "late prefill dispatch in busy foreign ring defers cleanup instead of missing"
         );
         release_handle(shard1);
+        assert_eq!(file_prefills_len(&store, 1), 0);
         let sides = store
             .sides(gateway, busy_pair)
             .expect("dispatched prefill survives while waiting decode is abandoned");
@@ -1109,17 +1159,204 @@ mod cross_retry_tests {
         assert!(!idle_sides.decode.expect("decode side").state.is_issued());
         watcher.rest();
 
+        let kept_pair = issue_pair(1, 913, 20);
+        let _ = store.expire(now + DISPATCH_TTL * 2);
+        assert!(MemoryStore::get(&store, gateway, kept_pair).is_none());
+        let mut held_rec = waiting_record(gateway, req_fp(913), now, 1);
+        held_rec.lease.id = kept_pair;
+        held_rec.decode = Some(DecodeMark);
+        let held_sides = Sides {
+            record: held_rec,
+            decode: Some(waiting_decode_side()),
+        };
+        assert_eq!(
+            store.remember(held_sides, [true, false], now + DISPATCH_TTL * 2),
+            Listed::Sent([Some(0), None])
+        );
+        assert!(
+            !ask_at(&store, gateway, req_fp(913), 1, 5),
+            "older-seq retry protects held waiting decode after remember refresh"
+        );
         let shard1 = hold_shard(&store, 1);
         store.hand(
             &hand,
-            protected_pair,
-            Said::Dispatched(prefill_dispatch, now + DISPATCH_TTL),
+            kept_pair,
+            Said::Dispatched(prefill_dispatch, now + DISPATCH_TTL * 2),
         );
-        assert!(!ask_at(&store, gateway, req_fp(912), 1, 5));
+        assert!(!ask_at(&store, gateway, req_fp(913), 1, 5));
         release_handle(shard1);
         let kept_sides = store
-            .sides(gateway, protected_pair)
-            .expect("reactivated pair survives older-seq retry");
+            .sides(gateway, kept_pair)
+            .expect("reactivated pair survives older-seq retry after hold refresh");
         assert!(kept_sides.decode.expect("decode side").state.is_issued());
+        assert!(ask_at(&store, gateway, req_fp(913), 1, 25));
+        assert!(!store
+            .sides(gateway, kept_pair)
+            .expect("dispatched prefill remains")
+            .decode
+            .expect("decode side")
+            .state
+            .is_issued());
+    }
+
+    #[test]
+    fn submit_stamp_is_strictly_monotonic_across_concurrent_policy_updates() {
+        let store = Arc::new(MemoryStore::new().with_decision_slots(4));
+        MemoryStore::set_term(&store, 1);
+        store.apply(preset_spec("round_robin", 1)).expect("gen 1");
+
+        let start = Arc::new(Barrier::new(5));
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (store, start, done) =
+                    (Arc::clone(&store), Arc::clone(&start), Arc::clone(&done));
+                thread::spawn(move || {
+                    let mut out = Vec::with_capacity(4_000);
+                    start.wait();
+                    while !done.load(Ordering::Acquire) || out.len() < 1_000 {
+                        out.push(store.submit_stamp());
+                    }
+                    out
+                })
+            })
+            .collect();
+
+        let writer = {
+            let (store, start, done) = (Arc::clone(&store), Arc::clone(&start), Arc::clone(&done));
+            thread::spawn(move || {
+                start.wait();
+                for gen in 2_u64..=48 {
+                    store
+                        .apply(preset_spec("round_robin", gen))
+                        .expect("apply gen");
+                }
+                done.store(true, Ordering::Release);
+            })
+        };
+
+        writer.join().expect("join writer");
+        let mut all = Vec::new();
+        for reader in readers {
+            all.extend(reader.join().expect("join reader"));
+        }
+        all.sort_by_key(|&(_, seq)| seq);
+        for pair in all.windows(2) {
+            let ((g1, s1), (g2, s2)) = (pair[0], pair[1]);
+            assert!(s1 < s2, "duplicate seq {s1}");
+            assert!(
+                g1 <= g2,
+                "non-monotonic stamp pair ({g1}, {s1}) before ({g2}, {s2})"
+            );
+        }
+    }
+
+    #[test]
+    fn abandon_due_transfers_waiter_without_gap_and_prefill_guard_cleans_on_unwind() {
+        let store = Arc::new(MemoryStore::new().with_decision_slots(4));
+        let panic_next = Arc::new(AtomicBool::new(false));
+        let panic_cb = Arc::clone(&panic_next);
+        store.tell_through(move |_, _, _, _, _| {
+            assert!(
+                !panic_cb.swap(false, Ordering::AcqRel),
+                "simulated unwind during prefill replay"
+            );
+        });
+        MemoryStore::set_term(&store, 1);
+        let now = store.clock_now();
+        let gateway = GatewayId(17);
+        let prefill_dispatch = Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            ..Dispatch::default()
+        };
+
+        let pair_id = {
+            let _slot1 = DecisionSlot::new(1).enter();
+            let mut rec = waiting_record(gateway, req_fp(920), now, 1);
+            rec.decode = Some(DecodeMark);
+            store
+                .issue_decided_pair(rec, waiting_decode_side(), UNSAID, |_| {})
+                .expect("issue pair")
+                .id
+        };
+        assert_eq!(store.expire(now + DISPATCH_TTL).len(), 1);
+
+        let hand = Hand::new(gateway);
+        let (reached_tx, reached_rx) = channel_gate();
+        let (resume_tx, resume_rx) = channel_gate();
+        let store1 = Arc::clone(&store);
+        let shard1 = thread::spawn(move || {
+            let _slot1 = DecisionSlot::new(1).enter();
+            let working = store1.at_work();
+            wait_at_gate((reached_tx, resume_rx));
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                working.apply();
+            }));
+            assert!(unwound.is_err());
+        });
+        reached_rx
+            .recv_timeout(PATIENCE)
+            .expect("shard 1 entered at_work");
+        panic_next.store(true, Ordering::Release);
+        store.hand(
+            &hand,
+            pair_id,
+            Said::Dispatched(prefill_dispatch, now + DISPATCH_TTL),
+        );
+        assert_eq!(file_prefills_len(&store, 1), 1);
+        release_handle((resume_tx, shard1));
+        assert_eq!(
+            file_prefills_len(&store, 1),
+            0,
+            "PrefillGuard must remove key even if notifier panics"
+        );
+
+        for offset in 0_u64..32 {
+            let req = req_fp(921 + offset);
+            let pair2 = {
+                let _slot1 = DecisionSlot::new(1).enter();
+                let mut rec = waiting_record(gateway, req, now, 1);
+                rec.decode = Some(DecodeMark);
+                store
+                    .issue_decided_pair(rec, waiting_decode_side(), UNSAID, |_| {})
+                    .expect("issue pair2")
+                    .id
+            };
+            let mut turn = store.files[1].take();
+            let written = store.files[1].shown.hands.write((
+                gateway,
+                pair2,
+                super::Entry::Said(Said::Dispatched(prefill_dispatch, now + DISPATCH_TTL)),
+            ));
+            assert!(written.is_ok());
+            store.files[1]
+                .waiters
+                .as_deref()
+                .expect("waiters")
+                .inner
+                .lock()
+                .prefills
+                .push((gateway, pair2));
+            let done = Arc::new(AtomicBool::new(false));
+            let d2 = Arc::clone(&done);
+            let s2 = Arc::clone(&store);
+            let h = thread::spawn(move || {
+                while !d2.load(Ordering::Acquire) {
+                    assert!(
+                        file_has_waiter(&s2, 1, (gateway, req)),
+                        "abandon_due must never expose an empty waiter gap before keep"
+                    );
+                }
+            });
+            let mut steps = 1;
+            assert!(turn.end_due(now + DISPATCH_TTL, &mut steps).is_some());
+            assert!(file_has_waiter(&store, 1, (gateway, req)));
+            done.store(true, Ordering::Release);
+            h.join().expect("join observer");
+            assert!(store.applied(1, &mut turn));
+            drop(turn);
+            assert_eq!(file_prefills_len(&store, 1), 0);
+        }
     }
 }
