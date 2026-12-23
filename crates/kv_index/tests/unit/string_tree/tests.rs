@@ -5991,9 +5991,12 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
         handle.join().unwrap()
     });
     let x_restored = Tree::from_snapshot(&x_snap);
-    assert_eq!(
-        x_restored.match_prefix_with_counts("ac").matched_char_count,
-        2
+    let matched_ac = x_restored.match_prefix_with_counts("ac");
+    assert_eq!(matched_ac.matched_char_count, 2);
+    assert!(
+        matched_ac.matched_tenants.contains(&tenant("X")),
+        "expected split prefix `ac` to retain tenant X, got {:?}",
+        matched_ac.matched_tenants
     );
     assert_eq!(x_restored.tenant_char_size(&tenant("X")), NODE_WEIGHT + 1);
     assert_tenant_counts_match(&x_restored);
@@ -6211,7 +6214,7 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
                 }
                 TouchMode::SampledMatch | TouchMode::MatchAndInsertSkip => {
                     let touch = |text: &str, node: &NodeRef, prev_ts: u64| {
-                        for _ in 0..1_024 {
+                        for _ in 0..TOUCH_SAMPLE_PERIOD {
                             if matches!(mode, TouchMode::SampledMatch) {
                                 let _ = tree.match_prefix_with_counts(text);
                             } else {
@@ -6219,7 +6222,6 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
                             }
                             let now = *node.tenant_last_access_time.get("T").unwrap();
                             if now > prev_ts {
-                                assert_eq!(now & 0x7, 0);
                                 return;
                             }
                         }
@@ -6263,22 +6265,18 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
 
     let ts_other = *leaf.tenant_last_access_time.get("T").unwrap();
     let mut touched_other = false;
-    for _ in 0..1_024 {
+    for _ in 0..TOUCH_SAMPLE_PERIOD {
         let _ = probe.match_and_insert_with("abcd", |_| Some("U"));
         let now = *leaf.tenant_last_access_time.get("T").unwrap();
         if now > ts_other {
-            assert_eq!(now & 0x7, 0);
             touched_other = true;
             break;
         }
-        // Each exact-hit `match_and_insert_with` advances the epoch by 2; step by 1 so odd starts
-        // still hit `epoch & 0x7 == 0` under single-threaded test runs.
-        let _ = get_epoch();
     }
     assert!(touched_other, "hit_other must still touch matched tenant");
 
     let mut touched_partial = false;
-    for i in 0..1_024 {
+    for i in 0..TOUCH_SAMPLE_PERIOD {
         let partial_tree = Tree::new();
         partial_tree.insert_text("abcd", "T");
         let node = Arc::clone(partial_tree.root.children.get(&'a').unwrap().value());
@@ -6286,7 +6284,6 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
         let _ = partial_tree.match_and_insert(&format!("abX{i}"), "T");
         let after = *node.tenant_last_access_time.get("T").unwrap();
         if after > before {
-            assert_eq!(after & 0x7, 0);
             touched_partial = true;
             break;
         }
@@ -6390,15 +6387,121 @@ fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
 }
 
 #[test]
-fn restored_entries_with_higher_epochs_are_refreshed_by_sampled_lookups() {
-    assert_eq!(synced_epoch_after(0), Some(1));
-    assert_eq!(synced_epoch_after(1001), Some(1002));
+fn sampled_lookup_refreshes_while_alternating_with_same_tenant_match_and_insert() {
+    let t = tenant("T");
+    let cadence_tree = Tree::new();
+    cadence_tree.insert_text("a", "T");
+    let na = Arc::clone(cadence_tree.root.children.get(&'a').unwrap().value());
+    let mut prev = *na.tenant_last_access_time.get("T").unwrap();
+    let mut touches = 0usize;
+    for _ in 0..(2 * usize::from(TOUCH_SAMPLE_PERIOD)) {
+        let _ = cadence_tree.match_prefix_with_counts("a");
+        let now = *na.tenant_last_access_time.get("T").unwrap();
+        if now > prev {
+            touches += 1;
+            prev = now;
+        }
+    }
     assert_eq!(
-        synced_epoch_after(MAX_SYNCED_EPOCH - 1),
-        Some(MAX_SYNCED_EPOCH)
+        touches, 2,
+        "expected exactly 1 sampled touch per {TOUCH_SAMPLE_PERIOD} lookups"
     );
-    assert_eq!(synced_epoch_after(MAX_SYNCED_EPOCH), None);
-    assert_eq!(synced_epoch_after(u64::MAX), None);
+
+    for parity in 0..2 {
+        if parity == 1 {
+            let _ = get_epoch();
+        }
+        for phase in 0..TOUCH_SAMPLE_PERIOD {
+            LOOKUP_SAMPLE_COUNTER.with(|c| c.set(phase));
+            let tree = Tree::new();
+            tree.insert_text("a", "T");
+            tree.insert_text("b", "T");
+            tree.insert_text("c", "T");
+
+            for _ in 0..TOUCH_SAMPLE_PERIOD {
+                let _ = tree.match_prefix_with_counts("a");
+                let _ = tree.match_and_insert("c", "T");
+            }
+
+            tree.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+            assert_eq!(
+                tree.prefix_match_tenant("a", "T"),
+                "a",
+                "hot `a` was evicted at parity={parity}, phase={phase}"
+            );
+            assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+            assert_eq!(tree.prefix_match_tenant("c", "T"), "c");
+            assert_tenant_counts_match(&tree);
+        }
+    }
+
+    for phase in 0..TOUCH_SAMPLE_PERIOD {
+        LOOKUP_SAMPLE_COUNTER.with(|c| c.set(phase));
+        let tree = Tree::new();
+        tree.insert_text("a", "T");
+        tree.insert_text("b", "T");
+        tree.insert_text("c", "T");
+
+        for _ in 0..TOUCH_SAMPLE_PERIOD {
+            let _ = tree.match_prefix_with_counts("a");
+            let _ = tree.match_prefix_with_counts("c");
+        }
+
+        tree.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+        assert_eq!(tree.prefix_match_tenant("c", "T"), "c");
+        assert_tenant_counts_match(&tree);
+    }
+}
+
+#[test]
+fn restored_entries_with_higher_epochs_are_refreshed_by_sampled_lookups() {
+    let single_node = |epoch: u64| {
+        vec![SnapshotNode {
+            edge: String::new(),
+            tenants: vec![("T".to_string(), epoch)],
+            child_count: 0,
+        }]
+    };
+    assert_eq!(
+        snapshot_epoch_plan(
+            &[SnapshotNode {
+                edge: String::new(),
+                tenants: Vec::new(),
+                child_count: 0,
+            }],
+            0,
+        ),
+        (None, None)
+    );
+    assert_eq!(snapshot_epoch_plan(&single_node(10), 50), (None, None));
+    assert_eq!(snapshot_epoch_plan(&single_node(50), 50), (None, Some(51)));
+    assert_eq!(snapshot_epoch_plan(&single_node(0), 0), (None, Some(1)));
+    assert_eq!(
+        snapshot_epoch_plan(&single_node(1001), 0),
+        (None, Some(1002))
+    );
+    assert_eq!(
+        snapshot_epoch_plan(&single_node(MAX_SYNCED_EPOCH - 1), 0),
+        (None, Some(MAX_SYNCED_EPOCH))
+    );
+    assert_eq!(
+        snapshot_epoch_plan(&single_node(MAX_SYNCED_EPOCH), 0),
+        (Some(vec![MAX_SYNCED_EPOCH]), Some(1))
+    );
+    assert_eq!(
+        snapshot_epoch_plan(&single_node(MAX_SYNCED_EPOCH), MAX_SYNCED_EPOCH),
+        (Some(vec![MAX_SYNCED_EPOCH]), Some(1))
+    );
+    assert_eq!(
+        snapshot_epoch_plan(&single_node(MAX_SYNCED_EPOCH + 1), MAX_SYNCED_EPOCH + 2),
+        (None, None)
+    );
+    assert_eq!(
+        snapshot_epoch_plan(&single_node(u64::MAX), 0),
+        (Some(vec![u64::MAX]), Some(1))
+    );
 
     let base = EPOCH_COUNTER.load(Ordering::Relaxed);
     let epoch_a = base + 100_000;
@@ -6428,19 +6531,18 @@ fn restored_entries_with_higher_epochs_are_refreshed_by_sampled_lookups() {
 
     let na = Arc::clone(restored.root.children.get(&'a').unwrap().value());
     let nb = Arc::clone(restored.root.children.get(&'b').unwrap().value());
-    let refresh = |text: &str, node: &NodeRef, prev: u64| -> u64 {
-        for _ in 0..1_024 {
-            let _ = restored.match_prefix_with_counts(text);
+    let refresh = |tree: &Tree, text: &str, node: &NodeRef, prev: u64| -> u64 {
+        for _ in 0..TOUCH_SAMPLE_PERIOD {
+            let _ = tree.match_prefix_with_counts(text);
             let now = *node.tenant_last_access_time.get("T").unwrap();
             if now > prev {
-                assert_eq!(now & 0x7, 0);
                 return now;
             }
         }
         panic!("sampled lookup did not refresh `{text}` past {prev}");
     };
-    let refreshed_b = refresh("b", &nb, epoch_b);
-    let refreshed_a = refresh("a", &na, epoch_a);
+    let refreshed_b = refresh(&restored, "b", &nb, epoch_b);
+    let refreshed_a = refresh(&restored, "a", &na, epoch_a);
     assert!(
         refreshed_a > refreshed_b,
         "expected a ({refreshed_a}) > b ({refreshed_b})"
@@ -6451,17 +6553,92 @@ fn restored_entries_with_higher_epochs_are_refreshed_by_sampled_lookups() {
     assert_eq!(restored.prefix_match_tenant("b", "T"), "");
     assert_tenant_counts_match(&restored);
 
-    let valid_high = EPOCH_COUNTER.load(Ordering::Relaxed) + 100_000;
-    let bounded_snap = TreeSnapshot {
+    let jumped = AtomicU64::new(0);
+    let boundary_snap = TreeSnapshot {
         nodes: vec![
             SnapshotNode {
                 edge: String::new(),
-                tenants: vec![("T".to_string(), valid_high)],
-                child_count: 3,
+                tenants: vec![("T".to_string(), MAX_SYNCED_EPOCH - 1)],
+                child_count: 1,
             },
             SnapshotNode {
                 edge: "a".to_string(),
-                tenants: vec![("T".to_string(), valid_high)],
+                tenants: vec![("T".to_string(), MAX_SYNCED_EPOCH - 1)],
+                child_count: 0,
+            },
+        ],
+    };
+    let _first = Tree::from_snapshot_with_counter(&boundary_snap, &jumped);
+    assert_eq!(jumped.load(Ordering::Relaxed), MAX_SYNCED_EPOCH);
+
+    let e_old = jumped.fetch_add(1, Ordering::Relaxed);
+    let e_new = jumped.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(e_old, MAX_SYNCED_EPOCH);
+    assert_eq!(e_new, MAX_SYNCED_EPOCH + 1);
+    let post_jump_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("T".to_string(), e_old)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "a".to_string(),
+                tenants: vec![("T".to_string(), e_old)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "b".to_string(),
+                tenants: vec![("T".to_string(), e_new)],
+                child_count: 0,
+            },
+        ],
+    };
+
+    let restarted = AtomicU64::new(0);
+    let after_restart = Tree::from_snapshot_with_counter(&post_jump_snap, &restarted);
+    assert_eq!(restarted.load(Ordering::Relaxed), 2);
+    let ra = Arc::clone(after_restart.root.children.get(&'a').unwrap().value());
+    let rb = Arc::clone(after_restart.root.children.get(&'b').unwrap().value());
+    assert_eq!(*ra.tenant_last_access_time.get("T").unwrap(), 0);
+    assert_eq!(*rb.tenant_last_access_time.get("T").unwrap(), 1);
+    after_restart.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(after_restart.prefix_match_tenant("a", "T"), "");
+    assert_eq!(after_restart.prefix_match_tenant("b", "T"), "b");
+
+    let same_process = Tree::from_snapshot_with_counter(&post_jump_snap, &jumped);
+    let sa = Arc::clone(same_process.root.children.get(&'a').unwrap().value());
+    let sb = Arc::clone(same_process.root.children.get(&'b').unwrap().value());
+    assert_eq!(*sa.tenant_last_access_time.get("T").unwrap(), e_old);
+    assert_eq!(*sb.tenant_last_access_time.get("T").unwrap(), e_new);
+
+    let rebased = Tree::from_snapshot(&post_jump_snap);
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < MAX_SYNCED_EPOCH);
+    rebased.insert_text("c", "T");
+    rebased.evict_by_tenant(&tenant("T"), 2 * (1 + NODE_WEIGHT));
+    assert_eq!(rebased.prefix_match_tenant("a", "T"), "");
+    assert_eq!(rebased.prefix_match_tenant("b", "T"), "b");
+    assert_eq!(rebased.prefix_match_tenant("c", "T"), "c");
+    let reb_b = Arc::clone(rebased.root.children.get(&'b').unwrap().value());
+    let reb_c = Arc::clone(rebased.root.children.get(&'c').unwrap().value());
+    let ts_c = *reb_c.tenant_last_access_time.get("T").unwrap();
+    let refreshed_reb_b = refresh(&rebased, "b", &reb_b, ts_c);
+    assert!(refreshed_reb_b > ts_c);
+    rebased.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(rebased.prefix_match_tenant("b", "T"), "b");
+    assert_eq!(rebased.prefix_match_tenant("c", "T"), "");
+    assert_tenant_counts_match(&rebased);
+
+    let mixed_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("T".to_string(), 10)],
+                child_count: 4,
+            },
+            SnapshotNode {
+                edge: "z".to_string(),
+                tenants: vec![("T".to_string(), u64::MAX)],
                 child_count: 0,
             },
             SnapshotNode {
@@ -6470,14 +6647,29 @@ fn restored_entries_with_higher_epochs_are_refreshed_by_sampled_lookups() {
                 child_count: 0,
             },
             SnapshotNode {
-                edge: "z".to_string(),
-                tenants: vec![("T".to_string(), u64::MAX)],
+                edge: "a".to_string(),
+                tenants: vec![("T".to_string(), 10)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "y".to_string(),
+                tenants: vec![("T".to_string(), u64::MAX - 1)],
                 child_count: 0,
             },
         ],
     };
-    let _bounded = Tree::from_snapshot(&bounded_snap);
-    let after = EPOCH_COUNTER.load(Ordering::Relaxed);
-    assert!(after > valid_high);
-    assert!(after < MAX_SYNCED_EPOCH);
+    let mixed = Tree::from_snapshot(&mixed_snap);
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < MAX_SYNCED_EPOCH);
+    let ts = |ch: char| {
+        *mixed
+            .root
+            .children
+            .get(&ch)
+            .unwrap()
+            .value()
+            .tenant_last_access_time
+            .get("T")
+            .unwrap()
+    };
+    assert_eq!((ts('a'), ts('m'), ts('y'), ts('z')), (0, 1, 2, 3));
 }
