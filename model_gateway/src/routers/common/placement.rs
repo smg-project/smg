@@ -153,6 +153,8 @@ pub(crate) struct PlacementInputs<'a> {
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
+    pub paid_admission: Option<&'a Arc<str>>,
+    pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
 }
 
 #[derive(Default)]
@@ -765,6 +767,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -780,15 +783,25 @@ fn with_single_request<const REALTIME: bool, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
+    if inputs.paid_admission.is_some() || inputs.paid_admission_kept.is_some() {
+        request.paid_admission = Some(&paid);
+    }
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    if !REALTIME && engine.issues_session_ids() {
+    let answer = if !REALTIME && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
         let answer = with(&mut request);
-        return says(answer, &issued);
+        says(answer, &issued)
+    } else {
+        with(&mut request)
+    };
+    if let Some(kept) = inputs.paid_admission_kept {
+        if let Some(name) = paid.into_inner() {
+            let _ = kept.set(name);
+        }
     }
-    with(&mut request)
+    answer
 }
 
 fn no_id<R>(answer: R, _: &IssuedSession<'_>) -> R {
@@ -1280,8 +1293,22 @@ fn single_ask<'k, const REALTIME: bool>(
             })),
         )
     };
+    let ask_inputs = PlacementInputs {
+        paid_admission: None,
+        paid_admission_kept: None,
+        ..*inputs
+    };
     let ask = with_single_request::<REALTIME, _>(
-        engine, model_id, snapshot, pool, ring, wire, inputs, stated, asks, no_id,
+        engine,
+        model_id,
+        snapshot,
+        pool,
+        ring,
+        wire,
+        &ask_inputs,
+        stated,
+        asks,
+        no_id,
     );
     Box::pin(async move {
         let asked = ask.await;
@@ -3570,6 +3597,7 @@ fn with_pair_request<'e, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3607,6 +3635,9 @@ fn with_pair_request<'e, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
+    if inputs.paid_admission.is_some() {
+        request.paid_admission = Some(&paid);
+    }
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges

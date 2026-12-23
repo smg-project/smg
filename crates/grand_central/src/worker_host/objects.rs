@@ -20,9 +20,11 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
+#[cfg(all(feature = "in-process", feature = "follower"))]
+use smg_worker::worker::WorkerSpec;
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -118,8 +120,64 @@ struct Laid {
     object: Arc<dyn Worker>,
     count: Arc<dyn HostCount>,
     since: Arc<Since>,
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    previous: Option<Weak<dyn Worker>>,
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    outgoing: Option<Weak<dyn Worker>>,
     #[cfg(feature = "in-process")]
     stated: Stated,
+}
+
+#[cfg(all(feature = "in-process", feature = "follower"))]
+fn same_model_set(old: &[String], new: &[String]) -> bool {
+    fn sorted(models: &[String]) -> Vec<&str> {
+        let mut ids: Vec<&str> = models.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+    old == new || sorted(old) == sorted(new)
+}
+
+#[cfg(all(feature = "in-process", feature = "follower"))]
+fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowRemainder) -> bool {
+    let old_meta = old.object.metadata();
+    let new_meta = new_object.metadata();
+    let old_spec = &old_meta.spec;
+    let new_spec = &new_meta.spec;
+    let kv_engine_id = |worker: &dyn Worker| worker.kv_engine_id().filter(|id| !id.is_empty());
+    let effective_dp_size = |spec: &WorkerSpec| -> Option<usize> {
+        if let Some(dp_size) = spec.dp_size {
+            return Some(dp_size);
+        }
+        match spec.labels.get("dp_size") {
+            None => Some(1),
+            Some(raw) => raw.parse::<usize>().ok().filter(|&v| v > 0),
+        }
+    };
+    engine_of(old.object.as_ref()) == engine_of(new_object)
+        && old_meta.base_url() == new_meta.base_url()
+        && old_spec.worker_type == new_spec.worker_type
+        && old_spec.connection_mode == new_spec.connection_mode
+        && old_spec.runtime_type == new_spec.runtime_type
+        && old_spec.dp_rank == new_spec.dp_rank
+        && old_spec.dp_size == new_spec.dp_size
+        && old_spec.bootstrap_port == new_spec.bootstrap_port
+        && old_spec.bootstrap_host == new_spec.bootstrap_host
+        && old_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
+            == new_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
+        && kv_engine_id(old.object.as_ref()) == kv_engine_id(new_object)
+        && effective_dp_size(old_spec) == effective_dp_size(new_spec)
+        && old_meta.http2() == new_meta.http2()
+        && old.object.api_key() == new_object.api_key()
+        && old_spec.provider == new_spec.provider
+        && old.remainder.dp_rank == new_remainder.dp_rank
+        && old.remainder.dp_size == new_remainder.dp_size
+        && old.remainder.wire_modes == new_remainder.wire_modes
+        && runtime(&old.remainder.engine_kind) == runtime(&new_remainder.engine_kind)
+        && old.remainder.http_version == new_remainder.http_version
+        && old.remainder.incarnation == new_remainder.incarnation
+        && same_model_set(&old.remainder.models, &new_remainder.models)
 }
 
 #[cfg(feature = "follower")]
@@ -352,10 +410,11 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     })
 }
 
-/// Lock order: a door's turn or document door's `applying` lock, the holder's turn, the document
-/// door's `held` lock, a leases' file turn, an object's mutation lock, the store's membership lock
-/// (`workers`, then `loads`). Publication takes `held` and membership under `Objects::turn`, so no
-/// `on_standing` or `observing` callback under `held` may take the non-reentrant turn.
+/// Lock order: a door's turn or document door's `applying` lock, the holder's turn, the registry's
+/// atomic batch gate (when batching) and `staged`, the document door's `held` lock, a leases' file
+/// turn, an object's mutation lock, the store's membership lock (`workers`, then `loads`).
+/// Publication takes `held` and membership under `Objects::turn`, so no `on_standing` or
+/// `observing` callback under `held` may take the non-reentrant turn.
 pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     connector: Option<Arc<dyn EngineConnector>>,
@@ -382,8 +441,9 @@ pub struct Objects<G> {
     list_revision: AtomicU64,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
-    /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
-    /// held, and never again on a thread whose guard is alive.
+    /// Held across the registry's write (`StagedGuard`): take it under `turn`, with no `held` lock
+    /// held, and never again on a thread whose guard is alive. A reconcile takes it under the
+    /// registry's atomic gate, so a taker outside `turn` would invert the two.
     #[cfg(feature = "in-process")]
     staged: Mutex<Staged>,
     /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
@@ -953,6 +1013,24 @@ impl<G: Generation> Objects<G> {
             .map(|(_, laid)| Arc::clone(&laid.object))
     }
 
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    pub(crate) fn previous_object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .and_then(|(_, laid)| laid.previous.as_ref()?.upgrade())
+    }
+
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    pub(crate) fn is_outgoing_object_of(&self, row: WorkerId, worker: &Arc<dyn Worker>) -> bool {
+        let held = self.held.read();
+        held.objects.get(&row).is_some_and(|(_, laid)| {
+            laid.outgoing.as_ref().is_some_and(|weak| {
+                weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
+            })
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.held.read().objects.len()
     }
@@ -969,42 +1047,73 @@ impl<G: Generation> Objects<G> {
     }
 
     fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>, old: OldLife) {
+        let mut seen = FxHashSet::default();
+        let mut rows: Vec<&WorkerRow> = rows
+            .iter()
+            .rev()
+            .filter(|row| seen.insert(row.id))
+            .collect();
+        rows.reverse();
         let taken: HashSet<&str> = if gone.is_empty() {
             HashSet::new()
         } else {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
+        let built: Vec<Option<Arc<dyn Worker>>> = rows
+            .iter()
+            .map(|row| (!self.stands(row)).then(|| self.build(row)))
+            .collect();
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
+        let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+        let mutations: usize = rows
+            .iter()
+            .zip(&built)
+            .filter_map(|(row, worker)| worker.as_ref().map(|_| row))
+            .map(|row| {
+                let moves = self
+                    .object_of(row.id)
+                    .is_some_and(|w| w.url() != row.facts.key);
+                1 + usize::from(moves)
+            })
+            .sum();
+        let count = gone.len() + replaced.len() + mutations;
         #[cfg(feature = "in-process")]
         let _outgoing = self.hold_outgoing();
         #[cfg(feature = "controller")]
         let _bump = ListBump::enter(&self.list_revision);
-        let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
-            let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
-
+        let _staged = self.registry.batch_membership_atomic(count, || {
             for id in gone {
                 self.end(id);
             }
-            for row in rows {
-                if self.stands(row) {
-                    if self.remade(row) {
-                        self.restate(row);
+            #[cfg(all(test, feature = "in-process", feature = "follower"))]
+            let mut laid_done = 0usize;
+            for (row, worker) in rows.iter().zip(built) {
+                if let Some(worker) = worker {
+                    self.put(row, worker, old);
+                    #[cfg(all(test, feature = "in-process", feature = "follower"))]
+                    {
+                        laid_done += 1;
+                        RECONCILE_PUT.with(|s| {
+                            if let Some(hook) = s.borrow_mut().as_mut() {
+                                hook(laid_done);
+                            }
+                        });
                     }
-                } else {
-                    self.lay(row, old);
+                } else if self.remade(row) {
+                    self.restate(row);
                 }
             }
             for id in replaced {
                 self.end(id);
             }
-            // Keep staged row data live through `MembershipBatch::drop`'s fleet publication.
-            #[cfg(feature = "controller")]
+            // Keep staged row data live through atomic batch flush and fleet publication.
+            #[cfg(feature = "in-process")]
             {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "controller"))]
                 notify_before_reconcile_staged();
                 self.enter_staged(None, None)
             }
-            #[cfg(not(feature = "controller"))]
+            #[cfg(not(feature = "in-process"))]
             {
                 None::<()>
             }
@@ -1059,10 +1168,6 @@ impl<G: Generation> Objects<G> {
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
         #[cfg(all(test, feature = "controller"))]
         notify_after_end(id);
-    }
-
-    fn lay(&self, row: &WorkerRow, old: OldLife) {
-        self.put(row, self.build(row), old);
     }
 
     fn restate(&self, row: &WorkerRow) {
@@ -1221,36 +1326,53 @@ impl<G: Generation> Objects<G> {
         let remainder = Arc::new(beside);
         #[cfg(feature = "in-process")]
         let stated = self.stated_of(&remainder, object.as_ref());
-        let laid = Laid {
-            remainder,
-            object: Arc::clone(&object),
-            count: host_count::of(&object),
-            since,
-            #[cfg(feature = "in-process")]
-            stated,
-        };
+        let count = host_count::of(&object);
         // The registry is asked for it ahead of the entries' lock.
         let left = if self.standing(&id).is_some() {
             None
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
-        let standing = {
+        let (standing, laid) = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
             entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
-            let count = entries.rows.get(&id).map(|standing| &standing.count);
-            let first = Laid {
-                remainder: Arc::clone(&laid.remainder),
+            let old_count = entries.rows.get(&id).map(|standing| &standing.count);
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            let outgoing = entries
+                .rows
+                .get(&id)
+                .filter(|old| !Arc::ptr_eq(&old.object, &object))
+                .map(|old| Arc::downgrade(&old.object));
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            let previous = entries
+                .objects
+                .get(&row.id)
+                .filter(|(old_id, old)| {
+                    old_id == &id
+                        && !Arc::ptr_eq(&old.object, &object)
+                        && dispatch_compatible(old, object.as_ref(), &remainder)
+                })
+                .map(|(_, old)| Arc::downgrade(&old.object));
+            let laid = Laid {
+                remainder,
                 object: Arc::clone(&object),
-                count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
-                since: Arc::clone(&laid.since),
+                count,
+                since,
+                #[cfg(all(feature = "in-process", feature = "follower"))]
+                previous,
+                #[cfg(all(feature = "in-process", feature = "follower"))]
+                outgoing,
                 #[cfg(feature = "in-process")]
-                stated: laid.stated,
+                stated,
             };
-            entries.replace(row.id, Some((id.clone(), first)))
+            let first = Laid {
+                count: Arc::clone(old_count.or(left.as_ref()).unwrap_or(&laid.count)),
+                ..laid.clone()
+            };
+            (entries.replace(row.id, Some((id.clone(), first))), laid)
         };
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
@@ -1315,6 +1437,10 @@ impl<G: Generation> Objects<G> {
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            previous: None,
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            outgoing: None,
             #[cfg(feature = "in-process")]
             stated,
         };
@@ -1889,6 +2015,15 @@ pub(crate) fn take_remainders_calls() -> usize {
     REMAINDERS_CALLS.with(|calls| calls.replace(0))
 }
 
+#[cfg(all(test, feature = "in-process", feature = "follower"))]
+type ReconcilePutHook = Box<dyn FnMut(usize)>;
+
+#[cfg(all(test, feature = "in-process", feature = "follower"))]
+thread_local! {
+    static RECONCILE_PUT: std::cell::RefCell<Option<ReconcilePutHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(all(test, feature = "in-process"))]
 thread_local! {
     static FIXED_FACTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1905,6 +2040,18 @@ impl<G> Objects<G> {
 
     pub(super) fn staged_len(&self) -> usize {
         self.staged.lock().by_object.len()
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn on_reconcile_put_for_test(hook: impl FnMut(usize) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RECONCILE_PUT.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        RECONCILE_PUT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
     }
 
     #[cfg(feature = "controller")]

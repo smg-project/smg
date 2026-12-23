@@ -176,7 +176,7 @@ impl Engine {
             _ => return Err(ROWS_ANOTHER_WAY),
         };
         let ring_apart = self.rings_apart(live, second);
-        if ring_apart && (!places_apart || self.matches_requests()) {
+        if ring_apart && !places_apart {
             return Err(RING_OF_ITS_OWN);
         }
         let declared = binding
@@ -209,6 +209,7 @@ impl Engine {
                 holds,
             });
             self.seat_flags |= CANARIES;
+            self.canary_places_apart |= ring_apart;
         }
         Ok(())
     }
@@ -240,12 +241,22 @@ impl Engine {
         })
     }
 
-    pub(crate) fn canary_places_apart(&self) -> bool {
-        let mut canaries = self
-            .bindings
-            .iter()
-            .filter_map(|entry| entry.canary.as_ref());
-        canaries.any(|canary| canary.ring_apart)
+    #[inline]
+    pub(crate) const fn canary_places_apart(&self) -> bool {
+        self.canary_places_apart
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn canary_ring_of(&self, facts: &RequestFacts<'_>) -> Option<u16> {
+        let (entry, ..) = self.resolve_lent(facts)?;
+        let canary = entry
+            .canary
+            .as_ref()
+            .filter(|canary| canary.decode.is_none())?;
+        let profile = canary.ring_of_its_own()?;
+        canary.takes(facts).then_some(profile)
     }
 
     fn rings_apart(&self, live: usize, second: usize) -> bool {
