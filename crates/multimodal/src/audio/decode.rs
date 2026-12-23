@@ -639,18 +639,29 @@ fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
     );
 }
 
+// Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
+const PCM16_STEREO_SCALE: f32 = 1.0 / 65536.0;
+
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 const PCM16_STEREO_STAGE_VECS: usize = 4;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const _: () = assert!(PCM16_STEREO_STAGE_VECS > 0);
+
+#[inline(always)]
+fn decode_pcm16_stereo_frame(quad: &[u8; 4]) -> f32 {
+    let l = i16::from_le_bytes([quad[0], quad[1]]);
+    let r = i16::from_le_bytes([quad[2], quad[3]]);
+    (i32::from(l) + i32::from(r)) as f32 * PCM16_STEREO_SCALE
+}
 
 #[inline(always)]
 fn decode_pcm16_stereo_chunk_scalar(data: &[u8], out: &mut Vec<f32>) {
-    // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
-    const STEREO_SCALE: f32 = 1.0 / 65536.0;
-    out.extend(data.as_chunks::<4>().0.iter().map(|quad| {
-        let l = i16::from_le_bytes([quad[0], quad[1]]);
-        let r = i16::from_le_bytes([quad[2], quad[3]]);
-        (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
-    }));
+    out.extend(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(decode_pcm16_stereo_frame),
+    );
 }
 
 #[cfg_attr(
@@ -667,24 +678,36 @@ fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
     }
     #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
     {
+        // Static +avx2 builds route to scalar; calling #[target_feature] here fails rustc E0133.
         decode_pcm16_stereo_chunk_scalar(data, out);
     }
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
+#[inline]
+fn decode_pcm16_stereo_vec_avx2(
+    chunk: &[u8; 32],
+    ones: core::arch::x86_64::__m256i,
+    scale: core::arch::x86_64::__m256,
+) -> [f32; 8] {
+    use core::arch::x86_64::{__m256i, _mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps};
+    let v: __m256i = bytemuck::must_cast(*chunk);
+    let sums = _mm256_madd_epi16(v, ones);
+    bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
 fn decode_pcm16_stereo_chunk_avx2(data: &[u8], out: &mut Vec<f32>) {
-    use core::arch::x86_64::{
-        __m256i, _mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps, _mm256_set1_epi16,
-        _mm256_set1_ps,
-    };
+    use core::arch::x86_64::{_mm256_set1_epi16, _mm256_set1_ps};
 
     #[cfg(test)]
     PCM16_STEREO_AVX2_CALLS.with(|c| c.set(c.get() + 1));
 
-    const STEREO_SCALE: f32 = 1.0 / 65536.0;
+    out.reserve(data.len() / 4);
     let ones = _mm256_set1_epi16(1);
-    let scale = _mm256_set1_ps(STEREO_SCALE);
+    let scale = _mm256_set1_ps(PCM16_STEREO_SCALE);
 
     // Stage 32-frame blocks (`4 x 8` f32) on the stack so `extend_from_slice` stores directly
     // into `out` without zero-filling output memory.
@@ -693,18 +716,14 @@ fn decode_pcm16_stereo_chunk_avx2(data: &[u8], out: &mut Vec<f32>) {
     for quad in full {
         let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
         for (slot, chunk) in stage.iter_mut().zip(quad) {
-            let v: __m256i = bytemuck::must_cast(*chunk);
-            let sums = _mm256_madd_epi16(v, ones);
-            *slot = bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale));
+            *slot = decode_pcm16_stereo_vec_avx2(chunk, ones, scale);
         }
         out.extend_from_slice(stage.as_flattened());
     }
     if !rem.is_empty() {
         let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
         for (slot, chunk) in stage.iter_mut().zip(rem) {
-            let v: __m256i = bytemuck::must_cast(*chunk);
-            let sums = _mm256_madd_epi16(v, ones);
-            *slot = bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale));
+            *slot = decode_pcm16_stereo_vec_avx2(chunk, ones, scale);
         }
         out.extend_from_slice(stage[..rem.len()].as_flattened());
     }
@@ -714,9 +733,7 @@ fn decode_pcm16_stereo_chunk_avx2(data: &[u8], out: &mut Vec<f32>) {
         let mut stage = [0.0_f32; 8];
         let tail_buf = &mut stage[..tail_frames.len()];
         for (slot, quad) in tail_buf.iter_mut().zip(tail_frames) {
-            let l = i16::from_le_bytes([quad[0], quad[1]]);
-            let r = i16::from_le_bytes([quad[2], quad[3]]);
-            *slot = (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE;
+            *slot = decode_pcm16_stereo_frame(quad);
         }
         out.extend_from_slice(tail_buf);
     }
