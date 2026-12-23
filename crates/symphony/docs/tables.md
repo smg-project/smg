@@ -1212,8 +1212,9 @@ What the table says:
 - **The text between the messages is framing.** The turn's own state (`message`) holds the
   headers, the block around a call, `<|start|>assistant` between messages, and whatever the model
   writes outside a message; the template's reader drops all of it, and so does the table
-  (`Format::framing`): dropped as wrapping, never malformed, never content. An output with no
-  message at all is dropped whole, as the reader gives nothing for it.
+  (`Format::framing`): dropped as wrapping, never malformed, never content (except after a stop
+  token under `Engine::past_the_end`). An output with no message at all is dropped whole, as the
+  reader gives nothing for it.
 - **A call is the invoke, wherever its message put it.** `<atem:invoke` opens a call given as data
   ([`CallSyntax::Shaped`]) from the turn's own state only: its header skips other attributes
   (`id="1"`) and names the tool, and an invoke without a name is framing. Inside the thought or an
