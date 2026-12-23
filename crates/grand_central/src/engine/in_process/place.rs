@@ -88,6 +88,7 @@ impl<'a> Made<'_, 'a> {
                 SessionSource::Header(Some(at)) => derived.key.plain.map(|text| (at, text)),
                 SessionSource::Header(None) | SessionSource::Rid => None,
             });
+            // Two arms, so the inlined `shown` sees a literal `None` and drops its `own` check.
             let made = match own {
                 None => self
                     .headers
