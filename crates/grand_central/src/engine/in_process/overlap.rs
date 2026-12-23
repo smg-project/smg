@@ -4566,6 +4566,90 @@ impl CappedCursor {
         Some(room)
     }
 
+    fn retry_end(
+        &mut self,
+        (j, target_bit, e): (usize, u8, usize),
+        (placed, eff_have, eff_held): (&mut usize, &mut usize, &mut usize),
+        trie_cursor: &mut TrieCursor,
+        (mask, writes): (u8, &[WaitingWrite]),
+        pred: &PrefixPredictor,
+    ) -> bool {
+        if e <= *placed {
+            return true;
+        }
+        let p = &writes[j];
+        let e_have = e.min(*eff_have);
+        let e_held = e.min(*eff_held);
+        let e_keep = (e_have > 0)
+            .then(|| pred.find_block(p.keys[e_have - 1]))
+            .flatten();
+        let e_own = (e_held > 0)
+            .then(|| pred.find_block(p.keys[e_held - 1]))
+            .flatten();
+        let e_prot = match e_keep {
+            Some(k) => match pred.protected_on_sim(k, None, 0, &self.sweep, &mut self.budget) {
+                Some(v) => v,
+                None => return false,
+            },
+            None => 0,
+        };
+        let before_end = *placed;
+        let had_ev = (
+            self.cum_excess,
+            self.sweep.dropped_len(),
+            self.evicted_in_pred.len(),
+        );
+        if self
+            .place_prefix(
+                j,
+                target_bit,
+                (e, placed, 1),
+                (e_held, e_have, e_keep, e_own, e_prot, *eff_have > e_have),
+                writes,
+                pred,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        if *placed > before_end && !self.record_placed(j, (before_end, *placed), p.target) {
+            return false;
+        }
+        if *eff_have > e_have
+            && (
+                self.cum_excess,
+                self.sweep.dropped_len(),
+                self.evicted_in_pred.len(),
+            ) != had_ev
+        {
+            if self.cum_excess == 0 && self.evicted_in_pred.is_empty() {
+                *eff_have = self.shrink_dropped_have((e_have, *eff_have), &p.keys, pred);
+            } else {
+                let Some(next_have) =
+                    self.surviving_have(j + 1, (e_have, *eff_have), &p.keys, (mask, writes), pred)
+                else {
+                    return false;
+                };
+                *eff_have = next_have;
+            }
+            *eff_held = (*eff_held).min(*eff_have);
+        }
+        if *placed > before_end
+            && !self.insert_trie(
+                (j, target_bit),
+                (*placed, true, None),
+                (*eff_have, *eff_held, e_have, e_prot),
+                trie_cursor,
+                writes,
+                pred,
+            )
+        {
+            return false;
+        }
+        self.interrupted_from = *placed;
+        true
+    }
+
     fn advance_one(
         &mut self,
         j: usize,
@@ -4718,85 +4802,15 @@ impl CappedCursor {
                 while ends_at < p.ends.len() && p.ends[ends_at].0 < end {
                     let e = p.ends[ends_at].0;
                     ends_at += 1;
-                    if e <= placed {
-                        continue;
-                    }
-                    let e_have = e.min(eff_have);
-                    let e_held = e.min(eff_held);
-                    let e_keep = (e_have > 0)
-                        .then(|| pred.find_block(p.keys[e_have - 1]))
-                        .flatten();
-                    let e_own = (e_held > 0)
-                        .then(|| pred.find_block(p.keys[e_held - 1]))
-                        .flatten();
-                    let e_prot = match e_keep {
-                        Some(k) => {
-                            match pred.protected_on_sim(k, None, 0, &self.sweep, &mut self.budget) {
-                                Some(v) => v,
-                                None => return false,
-                            }
-                        }
-                        None => 0,
-                    };
-                    let before_end = placed;
-                    let had_ev = (
-                        self.cum_excess,
-                        self.sweep.dropped_len(),
-                        self.evicted_in_pred.len(),
-                    );
-                    if self
-                        .place_prefix(
-                            j,
-                            target_bit,
-                            (e, &mut placed, 1),
-                            (e_held, e_have, e_keep, e_own, e_prot, eff_have > e_have),
-                            writes,
-                            pred,
-                        )
-                        .is_none()
-                    {
+                    if !self.retry_end(
+                        (j, target_bit, e),
+                        (&mut placed, &mut eff_have, &mut eff_held),
+                        &mut trie_cursor,
+                        (mask, writes),
+                        pred,
+                    ) {
                         return false;
                     }
-                    if placed > before_end && !self.record_placed(j, (before_end, placed), p.target)
-                    {
-                        return false;
-                    }
-                    if eff_have > e_have
-                        && (
-                            self.cum_excess,
-                            self.sweep.dropped_len(),
-                            self.evicted_in_pred.len(),
-                        ) != had_ev
-                    {
-                        if self.cum_excess == 0 && self.evicted_in_pred.is_empty() {
-                            eff_have = self.shrink_dropped_have((e_have, eff_have), &p.keys, pred);
-                        } else {
-                            let Some(next_have) = self.surviving_have(
-                                j + 1,
-                                (e_have, eff_have),
-                                &p.keys,
-                                (mask, writes),
-                                pred,
-                            ) else {
-                                return false;
-                            };
-                            eff_have = next_have;
-                        }
-                        eff_held = eff_held.min(eff_have);
-                    }
-                    if placed > before_end
-                        && !self.insert_trie(
-                            (j, target_bit),
-                            (placed, true, None),
-                            (eff_have, eff_held, e_have, e_prot),
-                            &mut trie_cursor,
-                            writes,
-                            pred,
-                        )
-                    {
-                        return false;
-                    }
-                    self.interrupted_from = placed;
                 }
             }
             while ends_at < p.ends.len() && p.ends[ends_at].0 <= placed {
@@ -4866,84 +4880,15 @@ impl CappedCursor {
             while ends_at < p.ends.len() {
                 let e = p.ends[ends_at].0;
                 ends_at += 1;
-                if e <= placed {
-                    continue;
-                }
-                let e_have = e.min(eff_have);
-                let e_held = e.min(eff_held);
-                let e_keep = (e_have > 0)
-                    .then(|| pred.find_block(p.keys[e_have - 1]))
-                    .flatten();
-                let e_own = (e_held > 0)
-                    .then(|| pred.find_block(p.keys[e_held - 1]))
-                    .flatten();
-                let e_prot = match e_keep {
-                    Some(k) => {
-                        match pred.protected_on_sim(k, None, 0, &self.sweep, &mut self.budget) {
-                            Some(v) => v,
-                            None => return false,
-                        }
-                    }
-                    None => 0,
-                };
-                let before_end = placed;
-                let had_ev = (
-                    self.cum_excess,
-                    self.sweep.dropped_len(),
-                    self.evicted_in_pred.len(),
-                );
-                if self
-                    .place_prefix(
-                        j,
-                        target_bit,
-                        (e, &mut placed, 1),
-                        (e_held, e_have, e_keep, e_own, e_prot, eff_have > e_have),
-                        writes,
-                        pred,
-                    )
-                    .is_none()
-                {
+                if !self.retry_end(
+                    (j, target_bit, e),
+                    (&mut placed, &mut eff_have, &mut eff_held),
+                    &mut trie_cursor,
+                    (mask, writes),
+                    pred,
+                ) {
                     return false;
                 }
-                if placed > before_end && !self.record_placed(j, (before_end, placed), p.target) {
-                    return false;
-                }
-                if eff_have > e_have
-                    && (
-                        self.cum_excess,
-                        self.sweep.dropped_len(),
-                        self.evicted_in_pred.len(),
-                    ) != had_ev
-                {
-                    if self.cum_excess == 0 && self.evicted_in_pred.is_empty() {
-                        eff_have = self.shrink_dropped_have((e_have, eff_have), &p.keys, pred);
-                    } else {
-                        let Some(next_have) = self.surviving_have(
-                            j + 1,
-                            (e_have, eff_have),
-                            &p.keys,
-                            (mask, writes),
-                            pred,
-                        ) else {
-                            return false;
-                        };
-                        eff_have = next_have;
-                    }
-                    eff_held = eff_held.min(eff_have);
-                }
-                if placed > before_end
-                    && !self.insert_trie(
-                        (j, target_bit),
-                        (placed, true, None),
-                        (eff_have, eff_held, e_have, e_prot),
-                        &mut trie_cursor,
-                        writes,
-                        pred,
-                    )
-                {
-                    return false;
-                }
-                self.interrupted_from = placed;
             }
             self.placed_depth[j] = placed;
         }
