@@ -152,8 +152,7 @@ fn admission_reads_each_change_at_the_last_push_instant_once() {
         let reports = report.into_iter().map(|row| (worker.url().to_owned(), row));
         let snapshot = LoadSnapshot::from_loads_for_test(reports.collect());
         let new = held.read(
-            None,
-            Some(&snapshot),
+            [None, Some(&snapshot), None],
             &clock,
             &[],
             &mut false,
@@ -194,7 +193,13 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
     monitor.flush_pushed_for_test();
     let snap1 = monitor.load_snapshot();
     assert_eq!(
-        held.read(None, Some(&snap1), &clock, &[], &mut false, &mut payloads),
+        held.read(
+            [None, Some(&snap1), None],
+            &clock,
+            &[],
+            &mut false,
+            &mut payloads,
+        ),
         Some(true)
     );
     assert_eq!(held.report.expect("first report").0.row.running, 1);
@@ -214,7 +219,13 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
         "equal-age records in one burst keep the same conservative sampled_at"
     );
     assert_eq!(
-        held.read(None, Some(&snap2), &clock, &[], &mut false, &mut payloads),
+        held.read(
+            [None, Some(&snap2), None],
+            &clock,
+            &[],
+            &mut false,
+            &mut payloads,
+        ),
         Some(true),
         "second equal-age report in a buffered burst must not be deduplicated"
     );

@@ -77,6 +77,7 @@ fn a_cell_file_reads_into_its_words() {
             open: true,
             held: false,
             path: None,
+            method: SendMethod::Post,
             headers: BTreeMap::new(),
             prompt_tokens: Some(16000),
             body: None,
@@ -3340,6 +3341,8 @@ expect:
         Some(Some(Role::Single))
     );
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{valid}")).is_ok());
+
     for (text, want) in [
         (
             valid.replace("role: prefill", "role: ~"),
@@ -3359,10 +3362,6 @@ expect:
                 "    role: prefill\n    args: [--worker-type, prefill]",
             ),
             "names in its `args` `--worker-type`",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{valid}"),
-            "worker roles under `controller` is not supported yet",
         ),
         // The harness writes no rendezvous, which a pair worker asks of every request.
         (
@@ -3428,6 +3427,8 @@ expect:
 ";
     parse(minimal).unwrap();
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{minimal}")).is_ok());
+
     for (text, want) in [
         (
             minimal.replace("  - name: e1\n    wire: grpc\n", "  - name: e1\n"),
@@ -3457,10 +3458,6 @@ expect:
              script: [{ join: e1 }, { send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
                 .to_string(),
             "must start with at least one `encode` worker",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{minimal}"),
-            "worker roles under `controller` is not supported yet",
         ),
         (
             minimal.replace(
@@ -4912,6 +4909,47 @@ script: [{ send: { as: one } }]
 expect: [{ answers: { of: one, status: 200 } }]
 ";
     parse(ok_vllm).unwrap();
+}
+
+#[test]
+fn send_method_accepts_get_and_post_and_rejects_get_with_body_or_prompt() {
+    let ok = "\
+shows: Explicit GET and POST methods parse.
+workers: [{ name: a }]
+script:
+  - send: { as: probe, path: /health_generate, method: GET }
+  - send: { as: post, path: /v1/chat/completions, method: POST }
+expect:
+  - answers: { of: probe, status: 200 }
+  - answers: { of: post, status: 200 }
+";
+    let parsed = parse(ok).unwrap();
+    let Step::Send(probe) = &parsed.script[0] else {
+        panic!("expected send");
+    };
+    let Step::Send(post) = &parsed.script[1] else {
+        panic!("expected send");
+    };
+    assert_eq!(probe.method, SendMethod::Get);
+    assert_eq!(post.method, SendMethod::Post);
+
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a }]\nscript: [{ send: { as: p, path: /health_generate, method: GET, body: {} } }]\nexpect: [{ answers: { of: p, status: 200 } }]\n",
+            "a GET send takes neither `body` nor `prompt_tokens`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a }]\nscript: [{ send: { as: p, path: /health_generate, method: GET, prompt_tokens: 4 } }]\nexpect: [{ answers: { of: p, status: 200 } }]\n",
+            "a GET send takes neither `body` nor `prompt_tokens`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a }]\nscript: [{ send: { as: p, method: DELETE } }]\nexpect: [{ answers: { of: p, status: 200 } }]\n",
+            "unknown variant `DELETE`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
 }
 
 #[test]
