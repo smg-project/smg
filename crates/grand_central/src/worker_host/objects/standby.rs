@@ -6,6 +6,8 @@ use std::sync::{atomic::Ordering::Release, Arc};
 use smg_worker::{identity::basic::BasicWorker, registry::Generation};
 
 use super::{card_labels_changed, leave_whole, status::served, Objects, OldLife, Since};
+#[cfg(test)]
+use crate::store::RestoredSpec;
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -137,22 +139,32 @@ impl<G: Generation> Objects<G> {
 
     #[cfg(test)]
     pub(crate) fn restore_from(&self, store: &MemoryStore, cut: StoreCheckpoint) -> bool {
-        self.restore_from_with(store, cut, || {})
+        self.restore_from_with(store, cut, |s, c, d| {
+            s.restore_handed(c, d, RestoredSpec::None, || {})
+        })
+        .unwrap_or(false)
     }
 
-    pub(crate) fn restore_from_with(
+    pub(crate) fn restore_from_with<E>(
         &self,
         store: &MemoryStore,
         cut: StoreCheckpoint,
-        after: impl FnOnce(),
-    ) -> bool {
+        lay: impl FnOnce(&MemoryStore, StoreCheckpoint, Vec<WorkerRow>) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let _turn = self.turn.lock();
-        self.laid_whole(
+        let mut failed = None;
+        let landed = self.laid_whole(
             store,
             cut,
-            |store, cut, dropped| store.restore_handed(cut, dropped, after),
+            |s, c, d| {
+                lay(s, c, d).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    false
+                })
+            },
             OldLife::Ends,
-        )
+        );
+        failed.map_or(Ok(landed), Err)
     }
 
     #[cfg_attr(

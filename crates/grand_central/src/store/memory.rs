@@ -29,7 +29,7 @@ use crate::{
         view::{Session, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS},
     },
     store::{
-        applied::EngineFaults,
+        applied::{Applied, EngineFaults},
         health::VetoWrite,
         journal::{Journal, Position},
         leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
@@ -56,6 +56,16 @@ use blocks::{Blocks, Minted};
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
 pub use turn::{AtWork, Hand, LookOutcome};
+
+pub(crate) enum RestoredSpec {
+    None,
+    #[cfg(feature = "controller")]
+    Unchanged(u64),
+    #[cfg(feature = "controller")]
+    Apply(Box<AppliedSpec>),
+}
+
+type LaidSnapshot = (Vec<WorkerId>, Option<Arc<Applied>>);
 
 /// The store's counts one scrape reports.
 #[derive(Clone, Copy, Debug, Default)]
@@ -179,17 +189,21 @@ impl MemoryStore {
     /// `false`, with nothing changed, where the journal refuses the position
     /// ([`Journal::restart`]).
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
-        self.restored(cut, Vec::new(), Door::Bare, || {})
+        self.restored(cut, Vec::new(), Door::Bare, RestoredSpec::None, || {})
+            .unwrap_or(false)
     }
 
-    #[cfg(feature = "worker-host")]
+    /// `after` runs while every lease turn, `restoring_leases`, and the holder turn are held, so it
+    /// must take no lease turn, holder turn, or notifying store write.
+    #[cfg(any(all(test, feature = "worker-host"), feature = "controller"))]
     pub(crate) fn restore_handed(
         &self,
         cut: StoreCheckpoint,
         dropped: Vec<WorkerRow>,
+        spec: RestoredSpec,
         after: impl FnOnce(),
-    ) -> bool {
-        self.restored(cut, dropped, Door::Handed, after)
+    ) -> Result<bool, StaleGeneration> {
+        self.restored(cut, dropped, Door::Handed, spec, after)
     }
 
     fn restored(
@@ -197,24 +211,26 @@ impl MemoryStore {
         cut: StoreCheckpoint,
         dropped: Vec<WorkerRow>,
         door: Door,
+        spec: RestoredSpec,
         after: impl FnOnce(),
-    ) -> bool {
+    ) -> Result<bool, StaleGeneration> {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is notified after them.
         let _released = self.releasing();
         let _restoring = self.restoring_leases();
         let mut turns = self.every_turn();
         let term = cut.at.term;
-        let Some(ended) = self.lay_snapshot(cut, false, dropped, door) else {
-            return false;
+        let Some((ended, before)) = self.lay_snapshot(cut, false, dropped, door, spec)? else {
+            return Ok(false);
         };
         self.rise(&mut turns, term);
         after();
         self.empty(turns);
+        drop(before);
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
         self.leader_followed(term);
-        true
+        Ok(true)
     }
 
     /// `false`, with the store as it was, if the journal refuses the snapshot's position.
@@ -229,20 +245,29 @@ impl MemoryStore {
 
     fn watched(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
         let _released = self.releasing();
-        let Some(ended) = self.lay_snapshot(cut, true, dropped, door) else {
+        let Ok(Some((ended, _))) = self.lay_snapshot(cut, true, dropped, door, RestoredSpec::None)
+        else {
             return false;
         };
         self.forget_gone(&ended);
         true
     }
 
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "controller builds validate and publish the snapshot generation"
+        )
+    )]
     fn lay_snapshot(
         &self,
         cut: StoreCheckpoint,
         keep_local: bool,
         mut dropped: Vec<WorkerRow>,
         door: Door,
-    ) -> Option<Vec<WorkerId>> {
+        spec: RestoredSpec,
+    ) -> Result<Option<LaidSnapshot>, StaleGeneration> {
         let mut workers = self.workers.lock();
         let mut previous;
         let mut handed: FxHashMap<WorkerId, &WorkerRow> = FxHashMap::default();
@@ -250,9 +275,25 @@ impl MemoryStore {
         {
             let mut health = self.health.lock();
             let mut loads = self.loads.lock();
+            #[cfg(feature = "controller")]
+            {
+                let standing = self.world.load().spec().generation();
+                let offered = match &spec {
+                    RestoredSpec::Unchanged(g) if standing > *g => Some(*g),
+                    RestoredSpec::Apply(next) if next.generation() <= standing => {
+                        Some(next.generation())
+                    }
+                    RestoredSpec::None | RestoredSpec::Unchanged(_) | RestoredSpec::Apply(_) => {
+                        None
+                    }
+                };
+                if let Some(offered) = offered {
+                    return Err(StaleGeneration { standing, offered });
+                }
+            }
             if let Some(journal) = &self.journal {
                 if !journal.restart(cut.at) {
-                    return None;
+                    return Ok(None);
                 }
             }
             // Checked before the lay replaces the index it is checked against.
@@ -330,9 +371,35 @@ impl MemoryStore {
         for (old, new) in follows {
             self.pins_follow(old, new);
         }
-        self.swap_world(&workers);
+        #[cfg(feature = "controller")]
+        let (before, journaled) = match spec {
+            RestoredSpec::Apply(next) => {
+                let generation = next.generation();
+                let mut loads = self.loads.lock();
+                drop(loads.writer.lay(workers.rows.keys().copied()));
+                let (world, before) = loads.writer.apply(*next)?;
+                #[cfg(test)]
+                seam::turned();
+                loads.writer.replaced(self.world.swap(world));
+                (before, Some(generation))
+            }
+            RestoredSpec::None | RestoredSpec::Unchanged(_) => {
+                self.swap_world(&workers);
+                (None, None)
+            }
+        };
+        #[cfg(not(feature = "controller"))]
+        let before = {
+            let RestoredSpec::None = spec;
+            self.swap_world(&workers);
+            None
+        };
         Self::tell_members(&workers, |list| self.tell_engine(list));
-        Some(ended)
+        #[cfg(feature = "controller")]
+        if let (Some(journal), Some(generation)) = (&self.journal, journaled) {
+            journal.generation(None, generation);
+        }
+        Ok(Some((ended, before)))
     }
 
     /// A change that does not fit writes nothing and notifies the journal of nothing, so the caller
@@ -616,7 +683,7 @@ impl MemoryStore {
     /// A number not above the current one is refused with [`StaleGeneration`]; takes the workers
     /// lock, then the load lock.
     pub fn apply(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        self.apply_at(None, spec, || true, true).map(drop)
+        self.apply_at(None, spec, || true).map(drop)
     }
 
     /// `admit` is asked under both publication locks, after the last wait and before publication;
@@ -627,12 +694,7 @@ impl MemoryStore {
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, StaleGeneration> {
-        self.apply_at(None, spec, admit, true)
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn apply_restored(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        self.apply_at(None, spec, || true, false).map(drop)
+        self.apply_at(None, spec, admit)
     }
 
     /// A leader's generation from the replication stream: [`MemoryStore::apply`] with `at`, the
@@ -642,7 +704,7 @@ impl MemoryStore {
         at: Position,
         spec: AppliedSpec,
     ) -> Result<(), StaleGeneration> {
-        self.apply_at(Some(at), spec, || true, true).map(drop)
+        self.apply_at(Some(at), spec, || true).map(drop)
     }
 
     /// Records a leader's generation event at `at` in the journal without applying it; the store's
@@ -665,13 +727,12 @@ impl MemoryStore {
         at: Option<Position>,
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
-        notify: bool,
     ) -> Result<bool, StaleGeneration> {
         let generation = spec.generation();
         let before = {
             // Taken before the lock, so dropped after it: the journal
             // wakes its readers with the membership lock released.
-            let _released = notify.then(|| self.releasing());
+            let _released = self.releasing();
             let workers = self.workers.lock();
             let mut loads = self.loads.lock();
             // Asked after every lock this call waits for; the engine takes the generation only

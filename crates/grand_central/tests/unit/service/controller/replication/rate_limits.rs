@@ -1053,6 +1053,7 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
         .apply(preset("random", 1))
         .expect("above the unbound start");
     let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
+    feed.snapshot_generation = true;
     assert!(batch(feed.look(leader.at)).resync_required);
     let (parts, cut) = source
         .restore(leader.term, || leader.at, true)
@@ -1173,6 +1174,7 @@ fn copies_sent_without_a_document_restore_only_a_standby_that_runs_their_policy(
     let source = leader.replication().telling(policies(&leader.store));
     assert!(passes(&leader.store, 7, 10, leader.at));
     let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
+    feed.snapshot_generation = true;
     assert!(batch(feed.look(leader.at)).resync_required);
     let parts: Vec<_> = (0..3).map(|_| batch(feed.look(leader.at))).collect();
     let first = parts[0].snapshot.as_ref().expect("part zero");

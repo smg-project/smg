@@ -32,7 +32,7 @@ use crate::{
     },
     service::{elector::Fence, proto},
     stages::registry::StageRegistry,
-    store::{MemoryStore, Position},
+    store::{MemoryStore, Position, RestoredSpec, StaleGeneration, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -855,27 +855,46 @@ impl Following<'_> {
         self.change.as_ref().map_or(standing, |(next, _)| next)
     }
 
-    pub(crate) fn commit_restored(&mut self, term: u64) -> Result<(), Unfollowed> {
-        let Some((next, kept)) = self.change.take() else {
-            if !self.confirms {
-                self.door.restored_without_generation(term);
+    pub(crate) fn restore_handed(
+        &mut self,
+        store: &MemoryStore,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+    ) -> Result<bool, Unfollowed> {
+        let term = cut.at.term;
+        let stale = |stale: StaleGeneration| {
+            warn!(
+                generation = self.number,
+                standing = stale.standing,
+                "a leader's generation is not above the one this replica runs: the replica keeps its own"
+            );
+            Unfollowed {
+                path: NUMBER,
+                why: NOT_ABOVE,
             }
-            return Ok(());
+        };
+        let Some((next, kept)) = self.change.take() else {
+            let (confirms, door) = (self.confirms, self.door);
+            return store
+                .restore_handed(cut, dropped, RestoredSpec::Unchanged(self.number), || {
+                    if !confirms {
+                        door.restored_without_generation(term);
+                    }
+                })
+                .map_err(stale);
         };
         let (base, door) = (kept.audit, self.door);
         let stands = |generation, digest| door.stands(generation, digest, base);
-        self.turn.commit_restored(next, kept, stands).map_err(|stale| {
-            warn!(generation = self.number, standing = stale.standing, "a leader's generation is not above the one this replica runs: the replica keeps its own");
-            Unfollowed { path: NUMBER, why: NOT_ABOVE }
-        })
+        self.turn
+            .restore_handed(cut, dropped, next, kept, stands)
+            .map_err(stale)
     }
 
-    pub(crate) fn finish_restored(self) -> bool {
-        let restored = self.turn.finish_restored();
-        if (restored.is_some() || self.confirms) && self.door.lost.swap(0, Ordering::Relaxed) != 0 {
+    pub(crate) fn finish_restored(self, before_entered: impl FnOnce(bool)) {
+        let restored = self.turn.finish_restored(before_entered);
+        if (restored || self.confirms) && self.door.lost.swap(0, Ordering::Relaxed) != 0 {
             self.door.compare_now();
         }
-        restored.unwrap_or(false)
     }
 
     /// `at` is none beside a restore, whose snapshot stands at one place for all it holds.

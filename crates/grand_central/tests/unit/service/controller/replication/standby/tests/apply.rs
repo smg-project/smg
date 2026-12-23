@@ -919,3 +919,92 @@ fn a_standby_refuses_a_snapshot_without_a_document_when_generations_differ() {
         spec_document(leading.document(0).expect("held"))
     );
 }
+
+fn direct_apply_beats_restore(with_doc: bool) {
+    use std::thread;
+
+    use crate::service::controller::{
+        decision_slots::tests::preset,
+        policy::generations::{tests::LEAST_LOAD, Format},
+        replication::election::tests::until,
+    };
+
+    let (leader, _, standby) = pair();
+    let (leading, following) = (door(&leader), door(&standby));
+    let objects = WorkerObjects::new(Arc::clone(&standby.0)).holder();
+    let follower = Follower::new(
+        Arc::clone(&standby.0),
+        Arc::clone(&standby.1),
+        Arc::clone(&objects),
+    )
+    .through(Arc::clone(&following));
+    let at = Instant::now();
+
+    leader.0.upsert(facts("http://old:8000", 1));
+    follow(&follower, &leader.1, at);
+    let place_before = follower.place();
+    let rows_before = held_by(&follower);
+    assert!(place_before.seq > 0 && place_before.term == 1);
+
+    leader.0.upsert(facts("http://new:8000", 1));
+    let cut = staged(&snapshot(&leader, at), at);
+    assert!(cut.at.seq > place_before.seq);
+    let told = if with_doc {
+        leading
+            .apply(LEAST_LOAD.into(), Format::Yaml)
+            .expect("leader gen 1");
+        leading.sent(1)
+    } else {
+        worker_wire::generation_told(0)
+    };
+
+    let result = thread::scope(|scope| {
+        let handle = objects.turn(|| {
+            let handle = scope.spawn(|| follower.restore(cut, Some(&told), Default::default()));
+            until("restore holds applying lock", || {
+                following.applying_lock().try_lock().is_none()
+            });
+            standby
+                .0
+                .apply(preset("random", 1))
+                .expect("direct store apply advances 0 -> 1");
+            handle
+        });
+        handle.join().expect("restore thread")
+    });
+
+    let refused = result.expect_err("stale snapshot must be refused after direct apply");
+    assert_eq!(
+        (refused.path, refused.why),
+        (
+            "generation.status.generation",
+            "a generation that is not above the one this replica runs"
+        ),
+        "with_doc={with_doc}"
+    );
+    assert_eq!(
+        standby.0.snapshot().spec().generation(),
+        1,
+        "with_doc={with_doc}"
+    );
+    assert_eq!(
+        follower.place(),
+        place_before,
+        "journal must not restart when direct apply beat restore (with_doc={with_doc})"
+    );
+    assert_eq!(
+        held_by(&follower),
+        rows_before,
+        "rows must not change when direct apply beat restore (with_doc={with_doc})"
+    );
+}
+
+#[test]
+fn a_concurrent_direct_store_apply_rejects_a_validated_generation_zero_snapshot() {
+    direct_apply_beats_restore(false);
+}
+
+#[test]
+fn a_concurrent_direct_store_apply_rejects_a_pending_snapshot_document_before_journal_restart() {
+    direct_apply_beats_restore(true);
+}

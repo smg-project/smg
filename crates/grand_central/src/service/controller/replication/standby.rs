@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use super::{
     super::{
-        policy::generations::{Following, Generations},
+        policy::generations::Generations,
         principal::ENTRY,
         service::Shared,
         workers::worker_wire::{self, Refused},
@@ -33,6 +33,7 @@ use super::{
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
     stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_FALLBACKS, RATE_LIMIT_THROUGH,
+    SNAPSHOT_GENERATION,
 };
 use crate::{
     document::spec::AppliedSpec,
@@ -46,7 +47,7 @@ use crate::{
         replication::{Log, LogPositionLost},
         with_sources,
     },
-    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
+    store::{MemoryStore, Position, RestoredSpec, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -134,6 +135,7 @@ impl Follower {
 
     pub(super) fn report_spending(&self, place: Position, headers: &mut MetadataMap) {
         headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
+        headers.insert(SNAPSHOT_GENERATION, AsciiMetadataValue::from_static("1"));
         let spending = self.spending.lock();
         if let Some(installed) = spending
             .as_ref()
@@ -201,20 +203,30 @@ impl Follower {
         if prepared.is_some() && told.is_some() && following.is_none() {
             return Err(without_policy);
         }
-        let mut entered = Ok(());
-        let restored = self.objects.restore_from_with(&self.store, cut, || {
-            if let Some(following) = &mut following {
-                entered = following.commit_restored(at.term);
-            } else if let Some(generations) = &self.generations {
-                generations.restored_without_generation(at.term);
-            }
-        });
+        let restored =
+            self.objects
+                .restore_from_with(&self.store, cut, |store, cut, dropped| {
+                    if let Some(following) = &mut following {
+                        following.restore_handed(store, cut, dropped)
+                    } else {
+                        Ok(store
+                            .restore_handed(cut, dropped, RestoredSpec::None, || {
+                                if let Some(generations) = &self.generations {
+                                    generations.restored_without_generation(at.term);
+                                }
+                            })
+                            .unwrap_or(false))
+                    }
+                })?;
         if !restored {
             return Ok(false);
         }
-        entered?;
-        if following.is_some_and(Following::finish_restored) {
-            self.objects.warm_rings();
+        if let Some(following) = following {
+            following.finish_restored(|needs_ring| {
+                if needs_ring {
+                    self.objects.warm_rings();
+                }
+            });
         }
         let Some(progress) = spending.as_mut() else {
             return Ok(true);
@@ -1244,7 +1256,10 @@ impl Standby {
                         return self.lost(leader, at, landed);
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
-                    Err(refused) => return sync.unread(refused, landed),
+                    Err(refused) => {
+                        self.asks.store(true, Ordering::Relaxed);
+                        return sync.unread(refused, landed);
+                    }
                 }
                 info!(
                     controller_id = %self.shared.controller_id,

@@ -626,3 +626,87 @@ async fn a_leader_negotiates_fallback_rows_with_old_and_new_standbys() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        service::controller::Controller,
+        stages::registry::StageRegistry,
+    };
+
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let apply_unheld = |store: &MemoryStore| {
+        let mut spec: PolicySpec = serde_yaml::from_str(rate_limits::POLICY).expect("valid policy");
+        spec.generation = 1;
+        store
+            .apply(AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validated"))
+            .expect("direct store apply");
+    };
+
+    for copies in [false, true] {
+        for applied in [0_u64, 1] {
+            let leader = Leader::leading();
+            if applied == 1 {
+                apply_unheld(&leader.store);
+            }
+            let documents = door(&leader);
+            let source = leader.replication().telling(documents);
+            let lost = past_the_head(&leader);
+
+            let (old_store, old_follower) = rate_limits::standby();
+            old_follower.expect_copies(copies);
+            if applied == 1 {
+                apply_unheld(&old_store);
+            }
+            let mut old_stream = Driven::open(&leader, &source, lost, copies).await;
+            let first = match old_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected resync_required, got {other:?}"),
+            };
+            assert!(first.resync_required);
+            let mut staged = old_follower.staging();
+            let (cut, told, spending) = loop {
+                let batch = match old_stream.poll() {
+                    Poll::Ready(Some(Ok(batch))) => batch,
+                    other => panic!("expected snapshot part, got {other:?}"),
+                };
+                if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
+                    assert!(
+                        part.generation.is_none(),
+                        "pre-PR standby omitting header must get no documentless generation (copies={copies}, applied={applied}): {:?}",
+                        part.generation
+                    );
+                }
+                if let Some(done) = staged.take(&batch, leader.at).expect("snapshot part") {
+                    break done;
+                }
+            };
+            assert!(told.is_none());
+            assert_eq!(old_follower.restore(cut, told.as_ref(), spending), Ok(true));
+
+            let (new_store, new_follower) = rate_limits::standby();
+            if applied == 1 {
+                apply_unheld(&new_store);
+            }
+            let mut new_stream =
+                Driven::dial(&leader, &source, lost, copies, Some(&new_follower)).await;
+            let first = match new_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected resync_required, got {other:?}"),
+            };
+            assert!(first.resync_required);
+            let part0 = match new_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected snapshot part 0, got {other:?}"),
+            };
+            let part = part0.snapshot.as_ref().expect("part zero");
+            assert_eq!(part.part, 0);
+            assert_eq!(
+                part.generation.as_deref(),
+                Some(&worker_wire::generation_told(applied)),
+                "current standby sending header receives explicit generation (copies={copies}, applied={applied})"
+            );
+        }
+    }
+}

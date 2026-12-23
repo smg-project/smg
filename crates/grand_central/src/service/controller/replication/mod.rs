@@ -68,6 +68,7 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
 const RATE_LIMIT_FALLBACKS: &str = "x-smg-rate-limit-fallbacks";
+const SNAPSHOT_GENERATION: &str = "x-smg-snapshot-generation";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
 const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
@@ -257,6 +258,7 @@ impl Replication {
         )?;
         let fallbacks = headers.get(RATE_LIMIT_FALLBACKS).is_some_and(|v| v == "1");
         feed.rate_limit_fallbacks = hello.rate_limit_copies && fallbacks;
+        feed.snapshot_generation = headers.get(SNAPSHOT_GENERATION).is_some_and(|v| v == "1");
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -829,6 +831,7 @@ struct Feed {
     entries: Vec<Entry>,
     rate_limit_copies: bool,
     rate_limit_fallbacks: bool,
+    snapshot_generation: bool,
     copying: Option<Reservation>,
     source: Replication,
     standby: String,
@@ -884,6 +887,7 @@ impl Feed {
             entries: Vec::with_capacity(Log::BATCH),
             rate_limit_copies: false,
             rate_limit_fallbacks: false,
+            snapshot_generation: false,
             copying: None,
             source: source.clone(),
             standby: standby.to_owned(),
@@ -1147,14 +1151,20 @@ impl Feed {
             )));
         };
         batch.head_seq = self.head();
-        let first = batch
-            .snapshot
-            .as_mut()
-            .filter(|part| part.part == 0 && !self.rate_limit_copies);
-        if let (Some(part), Some(documents)) = (first, &self.source.documents) {
-            part.generation = Some(Box::new(documents.standing_sent()));
-        }
-        if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
+        if let Some(part) = batch.snapshot.as_mut().filter(|part| part.part == 0) {
+            if !self.rate_limit_copies {
+                if let Some(documents) = &self.source.documents {
+                    part.generation = Some(Box::new(documents.standing_sent()));
+                }
+            }
+            if !self.snapshot_generation
+                && part
+                    .generation
+                    .as_ref()
+                    .is_some_and(|event| event.document.is_none())
+            {
+                part.generation = None;
+            }
             self.restoring_spec = part
                 .generation
                 .as_ref()

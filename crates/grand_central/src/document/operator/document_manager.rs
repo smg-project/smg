@@ -32,7 +32,10 @@ use super::{
 #[cfg(feature = "controller")]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
-use crate::{document::spec::Needs, store::Position};
+use crate::{
+    document::spec::Needs,
+    store::{Position, RestoredSpec, StoreCheckpoint, WorkerRow},
+};
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     engine::{framework, framework::Engine},
@@ -581,6 +584,29 @@ impl DocumentManager {
         if !published {
             return Ok(false);
         }
+        self.after_entry(
+            #[cfg(feature = "controller")]
+            previous,
+            generation,
+            digest,
+            format,
+            bytes,
+        );
+        #[cfg(feature = "controller")]
+        if let Some(entered) = &self.entered {
+            entered(&self.store);
+        }
+        Ok(true)
+    }
+
+    fn after_entry(
+        &self,
+        #[cfg(feature = "controller")] previous: Option<Digest>,
+        generation: u64,
+        digest: Digest,
+        format: Format,
+        bytes: usize,
+    ) {
         #[cfg(feature = "controller")]
         {
             if let Some(previous) = previous {
@@ -596,11 +622,6 @@ impl DocumentManager {
             bytes,
             "policy spec applied"
         );
-        #[cfg(feature = "controller")]
-        if let Some(entered) = &self.entered {
-            entered(&self.store);
-        }
-        Ok(true)
     }
 
     pub(crate) fn pass(
@@ -1279,12 +1300,14 @@ impl FollowerTurn<'_> {
         self.door.enter(next, kept, publish, on_standing).map(drop)
     }
 
-    pub(crate) fn commit_restored(
+    pub(crate) fn restore_handed(
         &mut self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
         next: AppliedSpec,
         kept: Held,
         on_standing: impl FnOnce(u64, Digest),
-    ) -> Result<(), StaleGeneration> {
+    ) -> Result<bool, StaleGeneration> {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let (bytes, previous, needs_ring) = (
             kept.document.len(),
@@ -1292,26 +1315,33 @@ impl FollowerTurn<'_> {
             next.needs().ring,
         );
         let mut held = self.door.held.lock();
-        self.door.store.apply_restored(next)?;
-        *held = Some(kept);
-        on_standing(generation, digest);
+        let landed = self.door.store.restore_handed(
+            cut,
+            dropped,
+            RestoredSpec::Apply(Box::new(next)),
+            || {
+                *held = Some(kept);
+                on_standing(generation, digest);
+            },
+        )?;
         drop(held);
-        if let Some(previous) = previous {
-            self.door.record_digest(previous);
+        if landed {
+            self.door
+                .after_entry(previous, generation, digest, format, bytes);
+            self.restored = Some(needs_ring);
         }
-        self.door.record_digest(digest);
-        self.door.applied.fetch_add(1, Ordering::Relaxed);
-        info!(generation, %digest, format = format.as_str(), bytes, "policy spec applied");
-        self.restored = Some(needs_ring);
-        Ok(())
+        Ok(landed)
     }
 
-    pub(crate) fn finish_restored(self) -> Option<bool> {
-        let needs_ring = self.restored?;
+    pub(crate) fn finish_restored(self, before_entered: impl FnOnce(bool)) -> bool {
+        let Some(needs_ring) = self.restored else {
+            return false;
+        };
+        before_entered(needs_ring);
         if let Some(entered) = &self.door.entered {
             entered(&self.door.store);
         }
-        Some(needs_ring)
+        true
     }
 
     pub(crate) fn place(self, at: Position, number: u64) {
