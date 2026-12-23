@@ -1863,8 +1863,8 @@ fn caught_restoration_fault_is_counted_once_on_return_and_on_subsequent_unwind()
     };
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
-    // 1. Join (`load_limits_first` -> `staffed_into`) catches restore panic, then unwinds in
-    // `warn_of_no_window`: the caught restoration fault must still be counted once.
+    // 1. Join (`staff_pools_first` -> `staffed_into_pools_with`) catches the restore panic, then
+    // unwinds in `warn_of_no_window`: `StaffWake` must still count the caught fault once.
     let no_window_join = ready_worker("http://fault-guard-join:8000", "model-join");
     let list_join = PublishedList::new(Arc::from([no_window_join]));
     let req_join = PlaceRequest {
@@ -1877,7 +1877,7 @@ fn caught_restoration_fault_is_counted_once_on_return_and_on_subsequent_unwind()
     assert_eq!(
         join_res.unwrap_err(),
         Unplaced::Refused(DecisionRefused::Faulted),
-        "warn_of_no_window subscriber panic must unwind staffed_into and fault placement"
+        "warn_of_no_window subscriber panic must unwind staffed_into_pools_with and fault placement"
     );
     assert!(
         !panic_warn.load(SeqCst),
@@ -1886,7 +1886,7 @@ fn caught_restoration_fault_is_counted_once_on_return_and_on_subsequent_unwind()
     assert_eq!(
         engine.upkeep_faults(),
         1,
-        "caught restoration fault must still be counted when staffed_into subsequently unwinds"
+        "caught restoration fault must still be counted by StaffWake when staffed_into_pools_with subsequently unwinds"
     );
     assert_eq!(engine.faults(), 1);
 
@@ -1913,7 +1913,7 @@ fn caught_restoration_fault_is_counted_once_on_return_and_on_subsequent_unwind()
         "caught restoration fault must still be counted when admitted_swept subsequently unwinds"
     );
 
-    // 3. Normal return on join counts exactly once (no double-count when guard drops).
+    // 3. Normal return on join counts exactly once (no double-count when StaffWake drops).
     let ok_join = windowed("http://fault-guard-ok:8000", "model-ok");
     let list_ok = PublishedList::new(Arc::from([ok_join]));
     let req_ok = PlaceRequest {

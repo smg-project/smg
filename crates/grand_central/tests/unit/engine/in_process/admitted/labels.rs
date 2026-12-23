@@ -408,3 +408,139 @@ fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
     assert_eq!(load_limits_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
     drop((short, long));
 }
+
+fn enforcing_gold_in_flight_engine() -> &'static InProcess {
+    let written = json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission =
+        serde_json::from_value(written).expect("a well-formed enforcing admission");
+    let mut doc = gold(stock("round_robin"));
+    doc.generation = 1;
+    doc.admissions.insert("batch".to_owned(), admission);
+    doc.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("document validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+#[test]
+fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
+    use crate::engine::framework::admission::take_join_dedups;
+
+    let engine = enforcing_gold_in_flight_engine();
+    let silver_dup_1 = tiered(90, false);
+    let silver_dup_2 = tiered(90, false);
+    let gold_a = tiered(91, true);
+    let gold_b = tiered(92, true);
+    let outside_list = PublishedList::new(Arc::from([
+        silver_dup_1,
+        silver_dup_2,
+        Arc::clone(&gold_a),
+        Arc::clone(&gold_b),
+    ]));
+    let req_outside = request(-100, 0, WorkerLists::Single(outside_list.lent()));
+    let _ = take_join_dedups();
+    drop(
+        engine
+            .place(&req_outside)
+            .expect("duplicate outside label cut places"),
+    );
+    assert_eq!(
+        take_join_dedups(),
+        (0, 0),
+        "duplicate outside label cut must not run seen-dedup during staffing or under kept"
+    );
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
+    drop(outside_list);
+}
+
+#[test]
+fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked_dedup() {
+    use std::{
+        panic::panic_any,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    use crate::engine::framework::admission::{
+        on_worker_metadata, on_worker_runtime_state, take_join_dedups,
+    };
+
+    let engine = enforcing_gold_in_flight_engine();
+    let gold_first = tiered(95, true);
+    let gold_second = tiered(95, true);
+    let gold_other = tiered(96, true);
+    let silver_shadow = tiered(96, false);
+    let first_ptr = Arc::as_ptr(&gold_first).cast::<()>() as usize;
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_meta = Arc::clone(&armed);
+    let _meta_hook = on_worker_metadata(move |w| {
+        if armed_meta.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == first_ptr {
+            panic_any("skipped duplicate inside label cut must not have metadata read in join");
+        }
+    });
+    let armed_rt = Arc::clone(&armed);
+    let _rt_hook = on_worker_runtime_state(move |w| {
+        if armed_rt.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == first_ptr {
+            panic_any("skipped duplicate inside label cut must not have runtime_state read");
+        }
+    });
+
+    let inside_list = PublishedList::new(Arc::from([
+        Arc::clone(&gold_first),
+        Arc::clone(&gold_second),
+        Arc::clone(&gold_other),
+        silver_shadow,
+    ]));
+    let req_inside = request(-100, 0, WorkerLists::Single(inside_list.lent()));
+    let _ = take_join_dedups();
+    drop(
+        engine
+            .place(&req_inside)
+            .expect("duplicate inside label cut places via winning last worker"),
+    );
+    assert_eq!(
+        take_join_dedups(),
+        (0, 0),
+        "duplicate inside label cut must be precomputed before staffing and never dedup under kept"
+    );
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
+
+    let temp_list = PublishedList::new(Arc::from([tiered(95, true)]));
+    let req_temp = request(-100, 0, WorkerLists::Single(temp_list.lent()));
+    drop(
+        engine
+            .place(&req_temp)
+            .expect("temporary replacement places"),
+    );
+    drop(temp_list);
+    engine.upkeep(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        engine.upkeep_faults(),
+        0,
+        "sweep must restore last duplicate inside cut without reading skipped first duplicate"
+    );
+
+    gold_second.increment_load();
+    gold_other.increment_load();
+    let held = engine.place(&req_inside);
+    gold_second.decrement_load();
+    gold_other.decrement_load();
+    assert!(
+        matches!(held, Err(Unplaced::Held(_))),
+        "restored last duplicate and gold worker shadowed outside cut must enforce candidate.in_flight"
+    );
+    armed.store(false, SeqCst);
+    drop(inside_list);
+}

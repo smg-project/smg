@@ -2866,6 +2866,41 @@ pub(crate) type JoinList<'a> = (
 );
 
 pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
+type JoinMembers<'a> = Vec<(Key, &'a Arc<dyn Worker>)>;
+
+fn join_members<'a>(
+    workers: &'a Workers,
+    ids: &[WorkerId],
+    cut: Option<&[u32]>,
+    dedup: bool,
+    #[cfg(test)] kept_locked: bool,
+) -> JoinMembers<'a> {
+    let mut members: JoinMembers<'a> = match cut {
+        Some(c) => c
+            .iter()
+            .filter_map(|&place| {
+                let i = place as usize;
+                let (&id, w) = (ids.get(i)?, workers.get(i)?);
+                Some(((id, stated_rank(&metadata_of(&**w).spec)), w))
+            })
+            .collect(),
+        None => ids
+            .iter()
+            .copied()
+            .zip(workers.iter())
+            .map(|(id, w)| ((id, stated_rank(&metadata_of(&**w).spec)), w))
+            .collect(),
+    };
+    if dedup && members.len() > 1 {
+        #[cfg(test)]
+        tests::staff_panics::note_join_dedup(kept_locked);
+        let mut seen = FxHashSet::with_capacity_and_hasher(members.len(), Default::default());
+        members.reverse();
+        members.retain(|(key, _)| seen.insert(*key));
+        members.reverse();
+    }
+    members
+}
 
 enum Update<'a> {
     Join(
@@ -3440,7 +3475,7 @@ impl Admitted {
 
     /// Lists join their pools' live lists in one `kept` turn so no concurrent pass observes a
     /// mid-batch pair as unstaffed. Only label matches contribute reports and sends (`cut` in
-    /// ascending order, or `None` for all); `unique_pools` bits mark pools with unique `ids`.
+    /// ascending order, or `None` for all); `unique_pools` bits mark already-deduplicated cuts.
     pub(crate) fn staffed_into_pools_with(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -3457,6 +3492,23 @@ impl Admitted {
         } = deferred;
         let mut defer = LoadDefer::enter(payloads);
         let before = defer.sink().faults;
+        let mut prepared: [Option<JoinMembers<'_>>; POOLS] = Default::default();
+        if unique_pools != u8::MAX {
+            for &(pool, (list_workers, _, ids, cut, _)) in pools.iter().flatten() {
+                if unique_pools & (1 << pool) == 0 {
+                    if let Some(slot) = prepared.get_mut(pool) {
+                        *slot = Some(join_members(
+                            list_workers,
+                            ids,
+                            cut,
+                            true,
+                            #[cfg(test)]
+                            self.kept.is_locked(),
+                        ));
+                    }
+                }
+            }
+        }
         let mut kept = self.kept.lock();
         let Some(&known_idx) = kept.known_by_number.get(&load_limits.number()) else {
             return (false, 0);
@@ -3467,13 +3519,13 @@ impl Admitted {
             if !should_join(pool) {
                 continue;
             }
-            let unique_ids = unique_pools & (1 << pool) != 0;
+            let prebuilt = prepared.get_mut(pool).and_then(Option::take);
             let step = || {
                 self.join_pool(
                     &mut kept,
-                    (known_idx, pool, unique_ids),
+                    (known_idx, pool),
                     load_limits,
-                    list,
+                    (list, prebuilt),
                     (workers, reopened),
                 );
             };
@@ -3527,12 +3579,12 @@ impl Admitted {
         (woke, faults)
     }
 
-    fn join_pool(
+    fn join_pool<'a>(
         &self,
         kept: &mut Kept,
-        (known_idx, pool, unique_ids): (usize, usize, bool),
+        (known_idx, pool): (usize, usize),
         load_limits: &Arc<LoadLimits>,
-        (workers, live, ids, cut, labels): JoinList<'_>,
+        ((workers, live, ids, cut, labels), prebuilt): (JoinList<'a>, Option<JoinMembers<'a>>),
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
     ) {
         let Kept {
@@ -3546,17 +3598,16 @@ impl Admitted {
             retry,
             ..
         } = kept;
-        let mut members: Vec<_> = (0u32..)
-            .zip(ids.iter().copied().zip(workers.iter()))
-            .filter(|(place, _)| cut.is_none_or(|c| c.binary_search(place).is_ok()))
-            .map(|(_, (id, w))| ((id, stated_rank(&metadata_of(&**w).spec)), w))
-            .collect();
-        if !unique_ids && members.len() > 1 {
-            let mut seen = FxHashSet::with_capacity_and_hasher(members.len(), Default::default());
-            members.reverse();
-            members.retain(|(key, _)| seen.insert(*key));
-            members.reverse();
-        }
+        let members = prebuilt.unwrap_or_else(|| {
+            join_members(
+                workers,
+                ids,
+                cut,
+                false,
+                #[cfg(test)]
+                self.kept.is_locked(),
+            )
+        });
         let keys: Box<[(Weak<dyn Worker>, Key)]> = members
             .iter()
             .map(|(key, worker)| (Arc::downgrade(worker), *key))
@@ -4979,7 +5030,7 @@ pub(crate) use tests::{
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
     on_set_step,
-    staff_panics::on_worker_runtime_state,
+    staff_panics::{on_worker_metadata, on_worker_runtime_state, take_join_dedups},
 };
 
 #[cfg(test)]

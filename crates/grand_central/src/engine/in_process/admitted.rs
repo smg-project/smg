@@ -342,7 +342,6 @@ impl<'d> Loaded<'_, 'd> {
         };
         let schedules = admitted.schedules(admission);
         let mut joins = [None; admission::POOLS];
-        let mut unique = 0_u8;
         for (pool, &m) in batch.iter().enumerate() {
             if m.load_limits[pool].get().is_some() {
                 continue;
@@ -352,10 +351,7 @@ impl<'d> Loaded<'_, 'd> {
                 continue;
             }
             let r = m.records(spec, &self.clock);
-            let cut = (labels != 0).then_some(r.carrying(labels));
-            if r.places_by_id().is_some() {
-                unique |= 1 << pool;
-            }
+            let cut = r.staff_positions(labels);
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
@@ -371,7 +367,7 @@ impl<'d> Loaded<'_, 'd> {
             };
             admitted.staffed_into_pools_with(
                 &load_limits,
-                (&joins, unique),
+                (&joins, u8::MAX),
                 loads,
                 (&self.clock, now),
                 &mut wake.2,

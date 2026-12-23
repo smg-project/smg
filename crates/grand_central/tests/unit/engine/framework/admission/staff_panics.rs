@@ -38,6 +38,8 @@ thread_local! {
     static RESTORE_UPGRADE_STEP: RefCell<Option<RestoreListStep>> = const { RefCell::new(None) };
     static RESTORE_FALLBACK_READS: Cell<usize> = const { Cell::new(0) };
     static RESTORE_MEMBERSHIP_PROBES: Cell<usize> = const { Cell::new(0) };
+    static JOIN_DEDUPS: Cell<usize> = const { Cell::new(0) };
+    static JOIN_DEDUPS_UNDER_KEPT: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) struct WorkerReadHookGuard {
@@ -108,6 +110,20 @@ fn take_restore_membership_probes() -> usize {
     RESTORE_MEMBERSHIP_PROBES.with(|count| count.replace(0))
 }
 
+pub(in crate::engine::framework::admission) fn note_join_dedup(kept_locked: bool) {
+    JOIN_DEDUPS.with(|count| count.set(count.get() + 1));
+    if kept_locked {
+        JOIN_DEDUPS_UNDER_KEPT.with(|count| count.set(count.get() + 1));
+    }
+}
+
+pub(crate) fn take_join_dedups() -> (usize, usize) {
+    (
+        JOIN_DEDUPS.with(|count| count.replace(0)),
+        JOIN_DEDUPS_UNDER_KEPT.with(|count| count.replace(0)),
+    )
+}
+
 pub(crate) fn on_worker_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
     RUNTIME_STATE_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
     WorkerReadHookGuard {
@@ -120,7 +136,7 @@ fn on_worker_url(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
     WorkerReadHookGuard { slot: &URL_STEP }
 }
 
-fn on_worker_metadata(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
+pub(crate) fn on_worker_metadata(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
     METADATA_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
     WorkerReadHookGuard {
         slot: &METADATA_STEP,
@@ -781,6 +797,7 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
     assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_old));
     assert!(index_matches_bindings(&f.admitted));
 
+    let _ = take_join_dedups();
     f.admitted.staffed(
         &f.sized_a,
         0,
@@ -788,6 +805,11 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
         None,
         &f.clock,
         f.now,
+    );
+    assert_eq!(
+        take_join_dedups().1,
+        0,
+        "duplicate-key deduplication must not run while kept is locked"
     );
     assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_second));
     assert!(index_matches_bindings(&f.admitted));
@@ -1213,6 +1235,95 @@ fn bulk_restore_concurrent_expiry_falls_through_in_order() {
     assert!(kept.workers[&(id_y, 0)].holds(&y_c));
     drop(kept);
     drop(deferred);
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn bulk_restore_concurrent_token_expiry_falls_through_in_order() {
+    let f = PanicFixture::new();
+    let x_a = ready_worker("http://tok-fall-x:8000", MODEL);
+    let x_b = ready_worker("http://tok-fall-x:8000", MODEL);
+    let x_c = ready_worker("http://tok-fall-x:8000", MODEL);
+    let y_c = ready_worker("http://tok-fall-y:8000", MODEL);
+    let x_temp = ready_worker("http://tok-fall-x:8000", MODEL);
+    let y_temp = ready_worker("http://tok-fall-y:8000", MODEL);
+    let id_x = worker_id(&*x_a);
+    let id_y = worker_id(&*y_c);
+
+    // Ordered publications: A=[X], B=[X], C=[X, Y]. Drop only A's token before upgrade while A's
+    // worker array stays shared; B must win X.
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_a)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_b)]);
+    let list_c: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_c), Arc::clone(&y_c)]);
+    let list_temp: Arc<[Arc<dyn Worker>]> = Arc::from([x_temp, y_temp]);
+    let token_a = Arc::new(());
+    let token_b = Arc::new(());
+    let token_c = Arc::new(());
+    let token_temp = Arc::new(());
+
+    f.admitted.staffed_published(
+        &f.sized_a,
+        0,
+        (&list_a, Some(&token_a), &[id_x], None, 0),
+        None,
+        &f.clock,
+        f.now,
+    );
+    f.admitted.staffed_published(
+        &f.sized_a,
+        0,
+        (&list_b, Some(&token_b), &[id_x], None, 0),
+        None,
+        &f.clock,
+        f.now,
+    );
+    f.admitted.staffed_published(
+        &f.sized_a,
+        0,
+        (&list_c, Some(&token_c), &[id_x, id_y], None, 0),
+        None,
+        &f.clock,
+        f.now,
+    );
+    f.admitted.staffed_published(
+        &f.sized_a,
+        0,
+        (&list_temp, Some(&token_temp), &[id_x, id_y], None, 0),
+        None,
+        &f.clock,
+        f.now,
+    );
+    drop((token_temp, list_temp));
+
+    let weak_a = Arc::downgrade(&list_a);
+    let hold_token_a = RefCell::new(Some(token_a));
+    let dropped_token_a = Arc::new(AtomicBool::new(false));
+    let dropped_token_a_flag = Arc::clone(&dropped_token_a);
+    let _upgrade_hook = on_restore_upgrade(move |list| {
+        if list.ptr_eq(&weak_a) {
+            drop(hold_token_a.borrow_mut().take());
+            dropped_token_a_flag.store(true, SeqCst);
+        }
+    });
+
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert!(
+        dropped_token_a.load(SeqCst),
+        "hook must drop A's liveness token right before upgrade"
+    );
+    assert!(
+        Arc::strong_count(&list_a) > 0,
+        "A's worker array must stay shared and alive across sweep"
+    );
+    assert_eq!(faults, 0);
+    let kept = f.admitted.kept.lock();
+    assert!(
+        kept.workers[&(id_x, 0)].holds(&x_b),
+        "when only A's token expires before upgrade while its array stays alive, B must win X"
+    );
+    assert!(kept.workers[&(id_y, 0)].holds(&y_c));
+    drop(kept);
+    drop((deferred, list_a, list_b, list_c, token_b, token_c));
     assert!(index_matches_bindings(&f.admitted));
 }
 

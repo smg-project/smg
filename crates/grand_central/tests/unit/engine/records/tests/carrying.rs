@@ -81,3 +81,89 @@ fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
         assert_eq!(wide.bits_of(wide.carrying(gold)), Some(&[0u64, 1u64][..]));
     }
 }
+
+#[test]
+fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"},
+          {"match":{"model":"*"},"profile":"turns"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().holding_labels();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
+    let clock = DecisionClock::new();
+    let gold = 0b1;
+
+    // 1. Unique IDs: zero extra allocation for whole list or cut.
+    let unique = PoolRecords::new(
+        &[
+            carrying(0, &[("tier", "gold")]),
+            carrying(1, &[]),
+            carrying(2, &[("tier", "gold")]),
+        ],
+        &spec,
+        &clock,
+    );
+    assert!(unique.places_by_id().is_some());
+    assert_eq!(unique.staff_positions(0), None);
+    let unique_gold = unique.staff_positions(gold).expect("gold cut");
+    assert_eq!(unique_gold, [0, 2]);
+    assert!(ptr::eq(
+        unique_gold.as_ptr(),
+        unique.carrying(gold).as_ptr()
+    ));
+
+    // 2. Duplicate ID outside the label cut: whole list drops earlier duplicate while cut reuses `places`.
+    let outside = PoolRecords::new(
+        &[
+            carrying(10, &[]),
+            carrying(10, &[]),
+            carrying(11, &[("tier", "gold")]),
+            carrying(12, &[("tier", "gold")]),
+        ],
+        &spec,
+        &clock,
+    );
+    assert!(outside.places_by_id().is_none());
+    assert_eq!(outside.staff_positions(0), Some(&[1, 2, 3][..]));
+    let outside_gold = outside.staff_positions(gold).expect("gold cut");
+    assert_eq!(outside_gold, [2, 3]);
+    assert!(
+        ptr::eq(outside_gold.as_ptr(), outside.carrying(gold).as_ptr()),
+        "duplicate outside label cut must reuse cut.places with no extra slice"
+    );
+
+    // 3. Duplicate (id, dp_rank) inside the cut keeps last occurrence; same ID with distinct dp_rank
+    // stays; gold row shadowed by a non-gold duplicate stays in the gold cut.
+    let ranked = |at: usize, rank: usize, labels: &[(&str, &str)]| -> Arc<dyn Worker> {
+        let mut made = <BasicWorkerBuilder>::new(url(at))
+            .health_config(no_health_check())
+            .dp_config(rank, 2);
+        for &(name, value) in labels {
+            made = made.label(name, value);
+        }
+        Arc::new(made.build())
+    };
+    let workers = vec![
+        ranked(20, 0, &[("tier", "gold")]),
+        ranked(21, 0, &[("tier", "gold")]),
+        ranked(22, 1, &[("tier", "gold")]),
+        carrying(23, &[("tier", "gold")]),
+        carrying(23, &[]),
+    ];
+    let mut index = 0usize;
+    let inside = PoolRecords::with_fixed_facts(&workers, &spec, &clock, |_| {
+        let mut facts = FixedFacts::default();
+        if index < 3 {
+            facts.id = Some(WorkerId(7));
+        }
+        index += 1;
+        facts
+    });
+    assert!(inside.places_by_id().is_none());
+    assert_eq!(inside.staff_positions(0), Some(&[1, 2, 4][..]));
+    assert_eq!(inside.staff_positions(gold), Some(&[1, 2, 3][..]));
+    assert_eq!(inside.carrying(gold), [0, 1, 2, 3]);
+}
