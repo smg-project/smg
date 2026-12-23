@@ -1275,6 +1275,8 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
         cache_write_tokens: None,
     });
     for frame in [
+        r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"spec":{"finish_reason": null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":"bad"}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":-1}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4.0}}"#,
@@ -2510,9 +2512,15 @@ fn invalid_choices_metadata_withholds_feedback_but_preserves_accounting() {
 fn assert_nested_finish_reason_null_terminal_withholds_feedback(cases: &[(&str, String)]) {
     let feedback = latency_feedback_policy();
     let limited = limiting_tokens();
-    let expected = ReportedUsage {
+    let single = ReportedUsage {
         input_tokens: 7,
         output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+    let multi = ReportedUsage {
+        input_tokens: 0,
+        output_tokens: 18,
         cached_tokens: None,
         cache_write_tokens: None,
     };
@@ -2535,8 +2543,16 @@ fn assert_nested_finish_reason_null_terminal_withholds_feedback(cases: &[(&str, 
             observer.feed(&bytes[cut..]);
             assert_eq!(
                 observer.tracker.reported(),
-                Some(expected),
-                "{label} cut={cut}: later sample usage must remain reported"
+                Some(multi),
+                "{label} cut={cut}: both terminal samples must be summed"
+            );
+            assert!(
+                observer.tracker.multi_sequence,
+                "{label} cut={cut}: nested finish_reason:null terminal + GENERATE_LAST must mark multi_sequence"
+            );
+            assert!(
+                !observer.tracker.ambiguous_multi,
+                "{label} cut={cut}: valid nested finish_reason:null terminal must not mark ambiguous_multi"
             );
             observer.state(&end);
             end.report(200, || true);
@@ -2544,16 +2560,12 @@ fn assert_nested_finish_reason_null_terminal_withholds_feedback(cases: &[(&str, 
             assert_eq!(
                 last_heard(&heard),
                 "completed Ok 200",
-                "{label} cut={cut}: nested finish_reason:null terminal must withhold feedback"
-            );
-            assert!(
-                observer.tracker.ambiguous_multi,
-                "{label} cut={cut}: nested finish_reason:null terminal must mark ambiguous_multi"
+                "{label} cut={cut}: multi-sample stream must withhold feedback"
             );
             assert_eq!(
                 observer.tracker.finish_clean(),
-                UsageOutcome::Reported(expected),
-                "{label} cut={cut}: tenant billing must keep counts"
+                UsageOutcome::Reported(multi),
+                "{label} cut={cut}: tenant billing must keep summed counts"
             );
 
             let (heard, guard, end) = heard_request();
@@ -2573,13 +2585,78 @@ fn assert_nested_finish_reason_null_terminal_withholds_feedback(cases: &[(&str, 
             drop((end, guard));
             assert_eq!(
                 last_heard(&heard),
-                "completed Ok 200 in 7 out 9",
-                "{label} cut={cut}: token-limit accounting must keep counts"
+                "completed Ok 200 in 0 out 18",
+                "{label} cut={cut}: token-limit accounting must keep summed counts"
             );
             assert_eq!(
                 observer.tracker.finish_clean(),
-                UsageOutcome::Reported(expected),
-                "{label} cut={cut} limited: tenant billing must keep counts"
+                UsageOutcome::Reported(multi),
+                "{label} cut={cut} limited: tenant billing must keep summed counts"
+            );
+        }
+
+        let single_stream = generate_stream(&[terminal]);
+        let single_bytes = single_stream.as_bytes();
+        for cut in [single_bytes.len(), single_bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&single_bytes[..cut]);
+            observer.feed(&single_bytes[cut..]);
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(single),
+                "{label} single cut={cut}: single-sample nested terminal must keep its sample"
+            );
+            assert!(
+                !observer.tracker.multi_sequence && !observer.tracker.ambiguous_multi,
+                "{label} single cut={cut}: single-sample nested terminal must not mark multi or ambiguous"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 7 out 9",
+                "{label} single cut={cut}: single-sample nested terminal must preserve feedback"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(single),
+                "{label} single cut={cut}: tenant billing must keep single-sample counts"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("limited observer");
+            observer.feed(&single_bytes[..cut]);
+            observer.feed(&single_bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 7 out 9",
+                "{label} single cut={cut}: token-limit accounting must keep single-sample counts"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(single),
+                "{label} single cut={cut} limited: tenant billing must keep single-sample counts"
             );
         }
     }
@@ -2595,6 +2672,28 @@ fn assert_single_sample_running_preserves_feedback(cases: &[(&str, String)]) {
     };
 
     for (label, running) in cases {
+        let running_only = generate_stream(&[running]);
+        let (_heard, _guard, end) = heard_request();
+        let mut running_observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        running_observer.feed(running_only.as_bytes());
+        assert_eq!(
+            running_observer.tracker.reported(),
+            None,
+            "{label}: running frame alone must not report terminal usage"
+        );
+        assert!(
+            !running_observer.tracker.multi_sequence && !running_observer.tracker.ambiguous_multi,
+            "{label}: running frame alone must not mark multi or ambiguous"
+        );
+
         let stream = generate_stream(&[running, GENERATE_LAST]);
         let (heard, guard, end) = heard_request();
         let mut observer = StreamUsageObserver::for_stream(
@@ -2631,19 +2730,58 @@ fn assert_single_sample_running_preserves_feedback(cases: &[(&str, String)]) {
 fn nested_finish_reason_null_terminal_under_bound_withholds_feedback() {
     let cases = [
         (
-            "nested_before_stop",
+            "nested_before_stop_spaced",
+            r#"{"meta_info":{"spec":{"finish_reason": null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_before_stop_compact",
             r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
         ),
         (
-            "nested_after_stop",
+            "nested_after_stop_spaced",
+            r#"{"meta_info":{"finish_reason":"stop","spec":{"finish_reason": null},"prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_after_stop_compact",
             r#"{"meta_info":{"finish_reason":"stop","spec":{"finish_reason":null},"prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
         ),
         (
-            "nested_outside_meta_info",
+            "nested_outside_meta_info_spaced",
+            r#"{"spec":{"finish_reason": null},"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_outside_meta_info_compact",
             r#"{"spec":{"finish_reason":null},"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
         ),
     ];
     assert_nested_finish_reason_null_terminal_withholds_feedback(&cases);
+
+    let feedback = latency_feedback_policy();
+    let malformed = r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":"bad","completion_tokens":9}}"#;
+    let stream = generate_stream(&[malformed, GENERATE_LAST]);
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        GENERATE_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("feedback observer");
+    observer.feed(stream.as_bytes());
+    assert!(
+        observer.tracker.ambiguous_multi,
+        "malformed nested finish_reason:null frame must mark ambiguous_multi"
+    );
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "malformed nested finish_reason:null frame must withhold feedback"
+    );
 
     let running_cases = [
         (
@@ -2651,8 +2789,12 @@ fn nested_finish_reason_null_terminal_under_bound_withholds_feedback() {
             r#"{"text":"finish_reason","meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#.to_owned(),
         ),
         (
-            "running_with_nested_null",
+            "running_with_nested_null_compact",
             r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#.to_owned(),
+        ),
+        (
+            "running_with_nested_null_spaced",
+            r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}"#.to_owned(),
         ),
     ];
     assert_single_sample_running_preserves_feedback(&running_cases);
@@ -2663,19 +2805,37 @@ fn nested_finish_reason_null_terminal_over_bound_withholds_feedback() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
     let cases = [
         (
-            "oversized_nested_before_stop",
+            "oversized_nested_before_stop_spaced",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason": null}},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_before_stop_compact",
             format!(
                 r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
             ),
         ),
         (
-            "oversized_nested_after_stop",
+            "oversized_nested_after_stop_spaced",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"finish_reason":"stop","spec":{{"finish_reason": null}},"prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_after_stop_compact",
             format!(
                 r#"{{"text":"{text}","meta_info":{{"finish_reason":"stop","spec":{{"finish_reason":null}},"prompt_tokens":7,"completion_tokens":9}}}}"#
             ),
         ),
         (
-            "oversized_nested_outside_meta_info",
+            "oversized_nested_outside_meta_info_spaced",
+            format!(
+                r#"{{"text":"{text}","spec":{{"finish_reason": null}},"meta_info":{{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_outside_meta_info_compact",
             format!(
                 r#"{{"text":"{text}","spec":{{"finish_reason":null}},"meta_info":{{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
             ),
@@ -2683,11 +2843,19 @@ fn nested_finish_reason_null_terminal_over_bound_withholds_feedback() {
     ];
     assert_nested_finish_reason_null_terminal_withholds_feedback(&cases);
 
-    let running_cases = [(
-        "oversized_running_with_nested_null",
-        format!(
-            r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    let running_cases = [
+        (
+            "oversized_running_with_nested_null_compact",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+            ),
         ),
-    )];
+        (
+            "oversized_running_with_nested_null_spaced",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+            ),
+        ),
+    ];
     assert_single_sample_running_preserves_feedback(&running_cases);
 }

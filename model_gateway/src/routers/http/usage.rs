@@ -1297,9 +1297,7 @@ impl SseUsageTracker {
             self.event_data.clear();
             if let Some(scan) = self.frame.take() {
                 self.multi_sequence |= scan.placed;
-                if (scan.broken || !scan.closed || (scan.running && scan.finished))
-                    && self.route == GENERATE_ROUTE
-                {
+                if (scan.broken || !scan.closed) && self.route == GENERATE_ROUTE {
                     self.ambiguous_multi = true;
                 }
                 if let Some((placed, prompt, completion, cached)) = scan.end() {
@@ -1461,38 +1459,18 @@ impl SseUsageTracker {
             #[serde(default)]
             cached_tokens: OptionalCount,
         }
-        #[derive(Deserialize)]
-        struct FinishCheck {
-            index: Option<IgnoredAny>,
-            meta_info: Option<FinishMeta>,
-        }
-        #[derive(Deserialize)]
-        struct FinishMeta {
-            finish_reason: Option<IgnoredAny>,
-        }
         let null_reason = b"\"finish_reason\":null";
+        let mut nested = false;
         if let Some(pos) = memchr::memmem::rfind(data, null_reason) {
-            let after = pos + null_reason.len();
-            if memchr::memmem::find(&data[..pos], b"\"finish_reason\"").is_some()
-                || memchr::memmem::find(&data[after..], b"\"finish_reason\"").is_some()
-            {
-                match serde_json::from_slice::<FinishCheck>(data) {
-                    Ok(frame) => {
-                        *multi_sequence |= frame.index.is_some();
-                        if frame
-                            .meta_info
-                            .and_then(|meta| meta.finish_reason)
-                            .is_some()
-                        {
-                            *ambiguous_multi = true;
-                        }
-                    }
-                    Err(_) => *ambiguous_multi = true,
-                }
+            nested = memchr::memmem::find(&data[..pos], b"\"finish_reason\"").is_some()
+                || memchr::memmem::find(&data[pos + null_reason.len()..], b"\"finish_reason\"")
+                    .is_some();
+            if !nested {
+                return;
             }
-            return;
         }
         let Ok(Frame { index, meta_info }) = serde_json::from_slice::<Frame>(data) else {
+            *ambiguous_multi |= nested;
             return;
         };
         if meta_info.finish_reason.is_none() {
@@ -1583,9 +1561,6 @@ struct FrameScan {
     prompt: Option<u64>,
     completion: Option<u64>,
     cached: Option<u64>,
-    /// A frame holding `"finish_reason":null` is a running one.
-    tail: usize,
-    running: bool,
     broken: bool,
     closed: bool,
 }
@@ -1644,13 +1619,10 @@ impl FrameScan {
     }
 
     fn string_end(&mut self) {
-        let head = self.head.get(..self.head_len).unwrap_or_default();
-        if head == b"finish_reason" {
-            self.tail = 1;
-        }
         if !std::mem::take(&mut self.key_string) {
             return;
         }
+        let head = self.head.get(..self.head_len).unwrap_or_default();
         self.expect_key = false;
         self.key = match (self.depth, head) {
             (1, b"index") => INDEX,
@@ -1666,16 +1638,6 @@ impl FrameScan {
     }
 
     fn byte(&mut self, byte: u8) {
-        if self.tail > 0 {
-            self.tail = match b":null".get(self.tail - 1) {
-                Some(&next) if next == byte => self.tail + 1,
-                _ => 0,
-            };
-            if self.tail > b":null".len() {
-                self.running = true;
-                self.tail = 0;
-            }
-        }
         if let Some(count) = self.count {
             if byte.is_ascii_digit() {
                 // A whole number has no leading zero.
@@ -1776,7 +1738,7 @@ impl FrameScan {
     }
 
     fn end(&self) -> Option<(bool, u64, u64, Option<u64>)> {
-        if self.broken || self.running || !self.closed || !self.finished {
+        if self.broken || !self.closed || !self.finished {
             return None;
         }
         Some((self.placed, self.prompt?, self.completion?, self.cached))
