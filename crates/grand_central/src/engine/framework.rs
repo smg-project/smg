@@ -9504,8 +9504,6 @@ impl Engine {
             .draws_places(places)
     }
 
-    /// The host asks it of a request held to places only when its picker draws over places
-    /// (`draws_places`); it asks `decide` for the rest, as a debug build asserts.
     #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
@@ -9530,6 +9528,9 @@ impl Engine {
         self.decide_drawn_as::<AGAIN, false>(drawn, facts, pool, fixed, rows, write, cx, scratch)
     }
 
+    /// The host asks it of a request held to places only when its picker draws over places
+    /// (`draws_places`), with `PLACES` equal to `places::stated(cx)`: a release build under
+    /// `PLACES = false` draws over the whole pool, rows outside the places included.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     #[expect(
