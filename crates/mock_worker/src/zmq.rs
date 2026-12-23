@@ -938,31 +938,71 @@ async fn forward_request(
     engine: Option<Engine>,
     _in_flight: InFlight,
 ) {
+    let mut prefill_reported = engine.is_none();
     while let Some(event) = gen_rx.recv().await {
         let load = engine
             .as_ref()
             .filter(|engine| !engine.load_muted())
             .map(|engine| to_scheduler_stats(&engine.load()));
         match event {
-            GenEvent::Token { token_id, .. } => {
-                let batch =
-                    token_batch(engine_index, request_id.clone(), vec![token_id], None, load);
+            GenEvent::Token {
+                token_id,
+                prompt_tokens,
+                cached_tokens,
+            } => {
+                let prefill =
+                    (!prefill_reported).then(|| prefill_stats(prompt_tokens, cached_tokens, true));
+                prefill_reported = true;
+                let batch = token_batch(
+                    engine_index,
+                    request_id.clone(),
+                    vec![token_id],
+                    None,
+                    load,
+                    prefill,
+                );
                 if out_tx.send(batch).is_err() {
                     return;
                 }
             }
-            GenEvent::Done { finish_reason, .. } => {
+            GenEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                cached_tokens,
+                ..
+            } => {
+                let finish = map_finish(finish_reason);
+                let completed_prefill = !matches!(
+                    finish,
+                    EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error
+                );
+                let prefill = (!prefill_reported)
+                    .then(|| prefill_stats(prompt_tokens, cached_tokens, completed_prefill));
                 let batch = token_batch(
                     engine_index,
                     request_id,
                     Vec::new(),
-                    Some(map_finish(finish_reason)),
+                    Some(finish),
                     load,
+                    prefill,
                 );
                 let _ = out_tx.send(batch);
                 return;
             }
         }
+    }
+}
+
+fn prefill_stats(prompt_tokens: u32, cached_tokens: u32, completed_prefill: bool) -> PrefillStats {
+    PrefillStats {
+        num_prompt_tokens: prompt_tokens,
+        num_computed_tokens: if completed_prefill {
+            prompt_tokens.saturating_sub(cached_tokens)
+        } else {
+            0
+        },
+        num_cached_tokens: cached_tokens,
+        ..Default::default()
     }
 }
 
@@ -1109,6 +1149,7 @@ fn token_batch(
     new_token_ids: Vec<u32>,
     finish_reason: Option<EngineCoreFinishReason>,
     scheduler_stats: Option<SchedulerStats>,
+    prefill_stats: Option<PrefillStats>,
 ) -> EngineCoreOutputs {
     let finished_requests = finish_reason.map(|_| BTreeSet::from([request_id.clone()]));
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
@@ -1117,6 +1158,7 @@ fn token_batch(
             request_id: request_id.into(),
             new_token_ids,
             finish_reason,
+            prefill_stats,
             ..Default::default()
         }],
         scheduler_stats,
@@ -1251,6 +1293,7 @@ fn terminal_batch(
         Vec::new(),
         Some(finish_reason),
         None,
+        None,
     )
 }
 
@@ -1309,10 +1352,12 @@ mod tests {
 
     use engine_zmq_client::{
         connect_handshake,
+        connector::EngineCoreStream,
         protocol::{
             handshake::EngineCoreReadyResponse,
             vllm::{
                 request::{EngineCoreRequest, EngineCoreRequestType},
+                sampling::EngineCoreSamplingParams,
                 VllmProtocol,
             },
             EngineProtocol,
@@ -1324,7 +1369,11 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use crate::engine::{fleet_engines, EngineParams};
+    use crate::{
+        config::SchedulerWire,
+        engine::{fleet_engines, EngineParams, TimingModel},
+        grpc,
+    };
 
     fn test_config() -> Config {
         Config {
@@ -1356,7 +1405,7 @@ mod tests {
             num_running_reqs: running,
             ..Default::default()
         });
-        token_batch(0, request_id.to_string(), ids, finish, stats)
+        token_batch(0, request_id.to_string(), ids, finish, stats, None)
             .as_request_batch()
             .cloned()
             .expect("a batch")
@@ -1589,7 +1638,7 @@ mod tests {
         queue.push(batch("b", vec![2], None, None));
         queue.push(batch("c", vec![3], None, None));
         counts.pushed(&queue.next_step().expect("a step of three"));
-        counts.pushed(&token_batch(0, "a".to_string(), vec![4], None, None));
+        counts.pushed(&token_batch(0, "a".to_string(), vec![4], None, None, None));
         counts.pushed(&EngineCoreOutputs::Utility(UtilityCallOutput {
             engine_index: 0,
             timestamp: 0.0,
@@ -1646,6 +1695,335 @@ mod tests {
             4,
             "a request without max_tokens gets output_tokens tokens"
         );
+    }
+
+    struct RunningRank {
+        _dir: tempfile::TempDir,
+        client: EngineCoreClient,
+        stop: watch::Sender<bool>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Drop for RunningRank {
+        fn drop(&mut self) {
+            let _ = self.stop.send(true);
+            self.tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        }
+    }
+
+    impl RunningRank {
+        async fn start(cfg: Config, index: u32) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let (stop, tasks) = spawn_ranks(Arc::new(cfg), &hs, &[index]);
+            let t = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("handshake");
+            Self {
+                _dir: dir,
+                client: EngineCoreClient::new(t),
+                stop,
+                tasks,
+            }
+        }
+
+        async fn submit(&self, id: &str, prompt: &[u32], max: u32) -> EngineCoreStream {
+            let sampling_params = (max > 0).then(|| EngineCoreSamplingParams {
+                max_tokens: max,
+                ..Default::default()
+            });
+            self.client
+                .submit(EngineCoreRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: Some(prompt.to_vec()),
+                    sampling_params,
+                    ..Default::default()
+                })
+                .await
+                .expect("submit")
+        }
+    }
+
+    async fn drain_outputs(stream: &mut EngineCoreStream) -> Vec<EngineCoreOutput> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                let item = item.expect("output ok");
+                let done = item.finished();
+                out.push(item);
+                if done {
+                    return out;
+                }
+            }
+            panic!("stream ended without a terminal output");
+        })
+        .await
+        .expect("outputs within 10s")
+    }
+
+    fn want_prefill(prompt: u32, computed: u32, cached: u32) -> PrefillStats {
+        PrefillStats {
+            num_prompt_tokens: prompt,
+            num_computed_tokens: computed,
+            num_cached_tokens: cached,
+            ..Default::default()
+        }
+    }
+
+    fn prefill_cfg(prefix_cache: bool) -> Config {
+        let mut cfg = test_config();
+        cfg.engine.block_size = 16;
+        cfg.engine.prefix_cache = prefix_cache;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn a_realistic_rank_reports_prompt_and_cached_tokens_through_handshake() {
+        let prompt: Vec<u32> = (1..=40).collect();
+
+        for (index, cache, wants) in [
+            (
+                4_301,
+                true,
+                [want_prefill(40, 40, 0), want_prefill(40, 8, 32)],
+            ),
+            (
+                4_302,
+                false,
+                [want_prefill(40, 40, 0), want_prefill(40, 40, 0)],
+            ),
+        ] {
+            let rank = RunningRank::start(prefill_cfg(cache), index).await;
+            for (n, want) in wants.into_iter().enumerate() {
+                let id = format!("r-{index}-{n}");
+                let out = drain_outputs(&mut rank.submit(&id, &prompt, 3).await).await;
+                assert_eq!(
+                    (out.len(), out[0].prefill_stats.as_ref()),
+                    (4, Some(&want)),
+                    "{id}"
+                );
+                assert!(out[1..].iter().all(|o| o.prefill_stats.is_none()), "{id}");
+            }
+        }
+
+        let mut cfg = test_config();
+        cfg.realistic = false;
+        let canned = RunningRank::start(cfg, 4_303).await;
+        let out = drain_outputs(&mut canned.submit("c1", &prompt, 3).await).await;
+        assert!(out.iter().all(|o| o.prefill_stats.is_none()), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn realistic_zmq_prefill_stats_match_engine_events_and_grpc_wire() {
+        use engine_servicer::{
+            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
+        };
+        use smg_grpc_client::vllm_proto::{
+            self as vllm, generate_response::Response as GenResp,
+            vllm_engine_client::VllmEngineClient,
+        };
+
+        async fn grpc_pair(uri: String, tag: &str, prompt: &[u32]) -> Vec<(u32, u32)> {
+            let mut client = VllmEngineClient::connect(uri).await.expect("connect");
+            let mut counts = Vec::new();
+            for n in 1..=2 {
+                let req = vllm::GenerateRequest {
+                    request_id: format!("{tag}-{n}"),
+                    input: Some(vllm::generate_request::Input::Tokenized(
+                        vllm::TokenizedInput {
+                            input_ids: prompt.to_vec(),
+                            ..Default::default()
+                        },
+                    )),
+                    sampling_params: Some(vllm::SamplingParams {
+                        max_tokens: Some(3),
+                        ..Default::default()
+                    }),
+                    stream: true,
+                    ..Default::default()
+                };
+                let mut stream = client.generate(req).await.expect("generate").into_inner();
+                let mut seen = Vec::new();
+                let mut chunk_tokens = 0usize;
+                let mut completes = Vec::new();
+                while let Some(item) = stream.message().await.expect("frame") {
+                    match item.response.expect("response") {
+                        GenResp::Chunk(c) => {
+                            assert!(completes.is_empty(), "{tag}-{n}: chunk after complete");
+                            chunk_tokens += c.token_ids.len();
+                            seen.push((c.prompt_tokens, c.cached_tokens));
+                        }
+                        GenResp::Complete(c) => {
+                            completes.push((
+                                c.finish_reason,
+                                c.output_ids.len(),
+                                c.completion_tokens,
+                            ));
+                            seen.push((c.prompt_tokens, c.cached_tokens));
+                        }
+                    }
+                }
+                assert_eq!(chunk_tokens, 3, "{tag}-{n}: streamed token count");
+                assert_eq!(
+                    completes,
+                    vec![("length".to_string(), 3, 3)],
+                    "{tag}-{n}: terminal completion"
+                );
+                assert!(seen.iter().all(|&p| p == seen[0]), "{tag}-{n}: {seen:?}");
+                counts.push(seen[0]);
+            }
+            counts
+        }
+
+        let cfg = prefill_cfg(true);
+        let prompt: Vec<u32> = (101..=140).collect();
+
+        let engine = Engine::spawn(cfg.engine.clone());
+        let mut engine_counts = Vec::new();
+        for id in ["e1", "e2"] {
+            let (events, mut rx) = mpsc::unbounded_channel();
+            engine.submit(NewRequest {
+                request_id: id.into(),
+                prompt_token_ids: prompt.clone(),
+                max_new: 3,
+                choice: 0,
+                events,
+            });
+            let mut seen = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenEvent::Token {
+                        prompt_tokens: p,
+                        cached_tokens: c,
+                        ..
+                    }
+                    | GenEvent::Done {
+                        prompt_tokens: p,
+                        cached_tokens: c,
+                        ..
+                    } => {
+                        seen.push((p, c));
+                    }
+                }
+            }
+            assert!(seen.len() == 4 && seen.iter().all(|&p| p == seen[0]));
+            engine_counts.push(seen[0]);
+        }
+        assert_eq!(engine_counts, vec![(40, 0), (40, 32)]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ipc = format!("ipc://{}", dir.path().join("engine").display());
+        let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
+        let server = VllmServicerServer::start(VllmServicerConfig {
+            servicer: ServicerConfig::new("127.0.0.1:0", &ipc, &hs),
+            model: VllmModelInfo {
+                model_path: "mock-model".into(),
+                is_generation: true,
+                max_context_length: 32_768,
+                vocab_size: 32_000,
+                ..Default::default()
+            },
+            parallel_config: Default::default(),
+            media_processor: None,
+        })
+        .expect("vllm servicer starts");
+        let (stop, tasks) = spawn_ranks(Arc::new(cfg.clone()), &hs, &[4_305]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !server.engine_ready() {
+            assert!(Instant::now() < deadline, "{:?}", server.last_error());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let zmq_counts = grpc_pair(format!("http://{}", server.address()), "z", &prompt).await;
+        let _ = stop.send(true);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        server.stop(Duration::from_secs(5)).expect("clean stop");
+        assert_eq!(zmq_counts, engine_counts);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut grpc_cfg = cfg;
+        grpc_cfg.grpc_wire = SchedulerWire::Vllm;
+        #[expect(clippy::disallowed_methods, reason = "aborted before returning")]
+        let grpc_task = tokio::spawn(grpc::serve_with_listener(Arc::new(grpc_cfg), listener));
+        let grpc_counts = grpc_pair(format!("http://{addr}"), "g", &prompt).await;
+        grpc_task.abort();
+        assert_eq!(grpc_counts, engine_counts);
+    }
+
+    #[tokio::test]
+    async fn a_zero_token_realistic_request_reports_prefill_stats_on_its_terminal_output() {
+        let mut cfg = prefill_cfg(true);
+        cfg.output_tokens = 0;
+        let rank = RunningRank::start(cfg, 4_306).await;
+        let prompt: Vec<u32> = (201..=240).collect();
+        for (id, want) in [
+            ("z0-1", want_prefill(40, 40, 0)),
+            ("z0-2", want_prefill(40, 8, 32)),
+        ] {
+            let out = drain_outputs(&mut rank.submit(id, &prompt, 0).await).await;
+            assert_eq!(out.len(), 1);
+            assert!(out[0].new_token_ids.is_empty());
+            assert_eq!(out[0].finish_reason, Some(EngineCoreFinishReason::Length));
+            assert_eq!(out[0].prefill_stats, Some(want), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_aborted_realistic_request_reports_prefill_stats_once() {
+        let mut cfg = prefill_cfg(true);
+        cfg.engine.timing = TimingModel::Linear {
+            prefill_tps: 8_000.0,
+            decode_base_ms: 500.0,
+            decode_per_req_ms: 0.0,
+        };
+        let rank = RunningRank::start(cfg, 4_307).await;
+        let engine = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(e) = fleet_engines().into_iter().find(|e| e.name() == "zmq:4307") {
+                    return e;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("zmq:4307 started");
+        let prompt: Vec<u32> = (301..=340).collect();
+
+        engine.pause();
+        let mut queued = rank.submit("abort-queued", &prompt, 4).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.output_silence().is_none() {
+            assert!(Instant::now() < deadline, "queued request not admitted");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        engine.abort("abort-queued".into());
+        let aborted = drain_outputs(&mut queued).await;
+        engine.resume();
+        assert_eq!(aborted.len(), 1);
+        assert!(aborted[0].new_token_ids.is_empty());
+        assert_eq!(
+            aborted[0].finish_reason,
+            Some(EngineCoreFinishReason::Abort)
+        );
+        assert_eq!(aborted[0].prefill_stats, Some(want_prefill(40, 0, 0)));
+
+        let _ = drain_outputs(&mut rank.submit("warm", &prompt, 1).await).await;
+        let mut running = rank.submit("abort-decode", &prompt, 50).await;
+        let first = tokio::time::timeout(Duration::from_secs(10), running.next())
+            .await
+            .expect("first token")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!((first.new_token_ids.len(), first.finish_reason), (1, None));
+        assert_eq!(first.prefill_stats, Some(want_prefill(40, 8, 32)));
+        engine.abort("abort-decode".into());
+        let rest = drain_outputs(&mut running).await;
+        let last_finish = rest.last().and_then(|o| o.finish_reason);
+        assert_eq!(last_finish, Some(EngineCoreFinishReason::Abort));
+        assert!(rest.iter().all(|o| o.prefill_stats.is_none()), "{rest:?}");
     }
 
     #[tokio::test]

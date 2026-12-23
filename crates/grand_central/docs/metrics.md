@@ -92,7 +92,7 @@ Up to 32 scrapes can wait.
 Further scrapes receive HTTP 503 until a place opens.
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the four spec series.
+A spec source adds the three spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -117,7 +117,6 @@ A spec source adds the four spec series.
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_spec_file_differs` | 1 while this replica's standby is synced, no restore without a generation stands, and its spec file differs from the generation it runs: another digest or `generation` line. 0 otherwise. |
-| `smg_grand_central_spec_store_refused` | Generations on file in a spec store above the spec the controller runs: ones its start refused, until an apply runs above them. 0 otherwise. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
@@ -146,7 +145,7 @@ A spec source adds the four spec series.
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
-| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the five core reasons at zero. |
+| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
 | `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |

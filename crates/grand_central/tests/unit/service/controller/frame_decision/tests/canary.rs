@@ -2,8 +2,9 @@ use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::*;
 use crate::{
-    document::spec::SpecError,
+    document::spec::{ShadowSpec, SpecError},
     engine::{
+        decision::PROFILE_OVERRIDE,
         decision_engine::Decided,
         fingerprint,
         in_process::{lists::PublishedList, InProcess},
@@ -188,7 +189,7 @@ fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() 
 }
 
 #[test]
-fn a_canary_with_a_ring_of_its_own_is_refused_at_a_controller() {
+fn a_canary_with_a_ring_of_its_own_is_accepted_at_a_controller() {
     let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
     let mut document = preset("consistent_hashing");
     document.generation = 1;
@@ -211,15 +212,9 @@ fn a_canary_with_a_ring_of_its_own_is_refused_at_a_controller() {
     binding.canary = serde_json::from_value(by).ok();
     assert!(binding.canary.is_some(), "a canary of this build");
     let stock = StageRegistry::builtin();
-    // The bare registry accepts a canary that uses its stage's own ring.
     assert_eq!(document.validate_in(&stock, &[]).err(), None);
     let catalog = Controller::served_catalog(stock);
-    let refused = match document.validate_in(&catalog, &[]) {
-        Err(SpecError::NotInBuild { path, what }) => (path, what),
-        other => panic!("not refused as lacking: {:?}", other.err()),
-    };
-    let lacks = "a canary profile that reads a hash ring by a place of its own";
-    assert_eq!(refused, ("bindings[0].canary.profile".to_owned(), lacks));
+    assert_eq!(document.validate_in(&catalog, &[]).err(), None);
 }
 
 #[test]
@@ -927,4 +922,513 @@ fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_
             assert!(issued.is_some(), "{stated:?}: the decode side is issued");
         }
     }
+}
+
+#[test]
+fn a_served_controller_accepts_a_single_canary_with_a_ring_of_its_own() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    for (live, canary, depth, matched) in [
+        ("least_load", "consistent_hashing", None, false),
+        ("least_load", "prefix_hash", None, false),
+        ("consistent_hashing", "prefix_hash", None, false),
+        ("prefix_hash", "consistent_hashing", None, false),
+        ("prefix_hash", "prefix_hash", Some(16), false),
+        ("consistent_hashing", "prefix_hash", None, true),
+        ("prefix_hash", "prefix_hash", Some(16), true),
+    ] {
+        let mut document = preset(live);
+        let other = preset(canary);
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        document.view.headers.push("x-canary".to_owned());
+        let (_, mut profile) = other.profiles.into_iter().next().expect("its profile");
+        if let Some(depth) = depth {
+            let stage = serde_json::json!({ "consistent-hash": { "prefix_tokens": depth } });
+            profile.score[0] = serde_json::from_value(stage).expect("a ring stage");
+        }
+        document.profiles.insert("zz-next".to_owned(), profile);
+        let by = serde_json::json!({
+            "profile": "zz-next",
+            "header": { "name": "x-canary", "values": ["on"] }
+        });
+        document.bindings[0].canary = serde_json::from_value(by).ok();
+        if matched {
+            let mut fallback = document.bindings[0].clone();
+            fallback.canary = None;
+            document.bindings[0].matcher.prompt_tokens =
+                serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
+            document.bindings.push(fallback);
+        }
+        document.generation = 1;
+        assert_eq!(
+            document.validate_in(&catalog, &[]).err(),
+            None,
+            "{canary} behind {live}, depth={depth:?}, matched={matched}"
+        );
+    }
+}
+
+#[test]
+fn a_controller_places_a_canary_with_a_ring_of_its_own_by_canary_ring_positions() {
+    const KNOWN: [(u64, usize); 3] = [
+        (0xf73b_ad05_1bc2_1359, 2),
+        (0xdda2_2bac_6f8c_d08f, 0),
+        (0x96f9_2799_c8b2_8a93, 1),
+    ];
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let spec_of = |live: &str, canary: &str, extra_binding: Option<&str>| {
+        let mut document = PolicySpec::preset(live).expect("a preset");
+        let other = PolicySpec::preset(canary).expect("a preset");
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        document.view.headers = vec!["x-canary".to_owned()];
+        let (_, own) = document.profiles.clone().into_iter().next().expect("own");
+        let (_, next) = other.profiles.into_iter().next().expect("next");
+        document.profiles.clear();
+        document.profiles.insert("live".into(), own);
+        document.profiles.insert("next".into(), next);
+        document.bindings[0].profile = Some("live".into());
+        let by = serde_json::json!({
+            "profile": "next",
+            "header": { "name": "x-canary", "values": ["on"] }
+        });
+        document.bindings[0].canary = serde_json::from_value(by).ok();
+        if let Some(shadow) = extra_binding {
+            let shade = PolicySpec::preset("random")
+                .expect("random")
+                .profiles
+                .into_values()
+                .next()
+                .expect("profile");
+            document.profiles.insert(shadow.into(), shade);
+            let mut fallback = document.bindings[0].clone();
+            fallback.canary = None;
+            document.bindings[0].matcher.prompt_tokens =
+                serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
+            document.bindings[0].shadow = Some(ShadowSpec::Profile(shadow.into()));
+            document.bindings.push(fallback);
+        }
+        document.generation = 1;
+        staged(&document, &catalog)
+    };
+    let make_frame =
+        |id: u8, tokens: u32, canary: bool, live_places: &[u64], canary_places: &[u64]| {
+            let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), 17);
+            let facts = frame.facts.as_mut().expect("facts");
+            facts.prompt_tokens = tokens;
+            facts.block_hashes = vec![101, 202, 303, 404];
+            facts.ring_positions = live_places.to_vec();
+            if canary {
+                facts.headers.push(proto::Header {
+                    name: 0,
+                    value: "on".to_owned(),
+                });
+            }
+            frame.canary_ring_positions = canary_places.to_vec();
+            frame
+        };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (singles, _) = fleet(&store, &objects);
+    store
+        .apply(spec_of("consistent_hashing", "prefix_hash", None))
+        .expect("apply two-form canary");
+    let now = Instant::now();
+    for (n, &(live_pos, live_owner)) in (1_u8..).zip(&KNOWN) {
+        let (canary_pos, canary_owner) = KNOWN[usize::from(n) % KNOWN.len()];
+        let base = served(
+            &store,
+            &objects,
+            make_frame(n, 128, false, &[live_pos], &[canary_pos]),
+            GATEWAY,
+            (now, now),
+            None,
+        );
+        assert_eq!(base.trace().made_under(), Some(LIVE));
+        assert_eq!(first(&base), Some(singles[live_owner]), "baseline {n}");
+
+        let taken = served(
+            &store,
+            &objects,
+            make_frame(n + 10, 128, true, &[live_pos], &[canary_pos]),
+            GATEWAY,
+            (now, now),
+            None,
+        );
+        assert_eq!(taken.trace().made_under(), Some(NEXT));
+        assert_eq!(first(&taken), Some(singles[canary_owner]), "canary {n}");
+    }
+    let fallback: Vec<_> = KNOWN
+        .iter()
+        .enumerate()
+        .map(|(i, &(live_pos, _))| {
+            let d = served(
+                &store,
+                &objects,
+                make_frame(30 + i as u8, 128, true, &[live_pos], &[]),
+                GATEWAY,
+                (now, now),
+                None,
+            );
+            assert_eq!(d.trace().made_under(), Some(NEXT));
+            first(&d).expect("older gateway fallback picks")
+        })
+        .collect();
+    assert!(
+        fallback.windows(2).all(|w| w[0] == w[1]),
+        "empty canary_ring_positions ignores live ring_positions: {fallback:?}"
+    );
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (singles, _) = fleet(&store, &objects);
+    store
+        .apply(spec_of("least_load", "consistent_hashing", None))
+        .expect("apply ring-behind-non-ring");
+    for (n, &(canary_pos, canary_owner)) in (1_u8..).zip(&KNOWN) {
+        let taken = served(
+            &store,
+            &objects,
+            make_frame(n, 128, true, &[], &[canary_pos]),
+            GATEWAY,
+            (now, now),
+            None,
+        );
+        assert_eq!(taken.trace().made_under(), Some(NEXT));
+        assert_eq!(
+            first(&taken),
+            Some(singles[canary_owner]),
+            "canary behind non-ring {n}"
+        );
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (singles, _) = fleet(&store, &objects);
+    store
+        .apply(spec_of("consistent_hashing", "prefix_hash", Some("shade")))
+        .expect("apply fact-matched canary with shadow");
+    let (live_pos, live_owner) = KNOWN[0];
+    let (canary_pos, canary_owner) = KNOWN[1];
+    let (base, base_booked) = served_booked(
+        &store,
+        &objects,
+        make_frame(1, 128, false, &[live_pos], &[canary_pos]),
+        GATEWAY,
+        (now, now),
+        None,
+    );
+    assert_eq!(
+        (base.trace().made_under(), first(&base)),
+        (Some(LIVE), Some(singles[live_owner]))
+    );
+    assert!(base_booked.said.is_some(), "baseline runs shadow");
+    let (taken, taken_booked) = served_booked(
+        &store,
+        &objects,
+        make_frame(2, 128, true, &[live_pos], &[canary_pos]),
+        GATEWAY,
+        (now, now),
+        None,
+    );
+    assert_eq!(
+        (taken.trace().made_under(), first(&taken)),
+        (Some(NEXT), Some(singles[canary_owner]))
+    );
+    assert!(taken_booked.said.is_none(), "canary skips shadow");
+    let short = served(
+        &store,
+        &objects,
+        make_frame(3, 16, true, &[live_pos], &[canary_pos]),
+        GATEWAY,
+        (now, now),
+        None,
+    );
+    assert_eq!(
+        (short.trace().made_under(), first(&short)),
+        (Some(LIVE), Some(singles[live_owner]))
+    );
+}
+
+#[test]
+fn estimated_bindings_must_agree_on_canary_alt_hash_ring_under_controller() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let parse = |bindings: &str| {
+        let extra = if bindings.contains("ring_b") {
+            r#","ring_b": { "filter": ["healthy"], "score": [{ "consistent-hash": { "prefix_tokens": 16 } }], "pick": "best" }"#
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{
+                "live": {{ "filter": ["healthy"], "pick": "random" }},
+                "ring_a": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }}
+                {extra}
+              }},
+              "bindings": [{bindings}]
+            }}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("spec");
+        doc.validate_in(&catalog, &[]).err()
+    };
+    let what = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        parse(
+            r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","canary":{"profile":"ring_a","percent":10}},
+               {"match":{"model":"m"},"profile":"live","canary":{"profile":"ring_b","percent":10}}"#
+        ),
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].canary.profile".to_owned(),
+            what,
+            other: 0,
+        })
+    );
+    assert_eq!(
+        parse(
+            r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","canary":{"profile":"ring_a","percent":10}},
+               {"match":{"model":"m"},"profile":"live"}"#
+        ),
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].profile".to_owned(),
+            what,
+            other: 0,
+        })
+    );
+    assert_eq!(
+        parse(
+            r#"{"match":{"model":"m","uncached_tokens":{"max":64}},"profile":"live","canary":{"profile":"ring_a","percent":10}}"#
+        ),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary.profile".to_owned(),
+            what,
+        })
+    );
+    assert_eq!(
+        parse(
+            r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","override":"allowed","canary":{"profile":"ring_a","percent":10}},
+               {"match":{"model":"m"},"profile":"live","canary":{"profile":"ring_a","percent":50}}"#
+        ),
+        None
+    );
+}
+
+#[test]
+fn estimated_bindings_reject_mismatched_canary_target_eligibility_under_controller() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let parse = |first_val: &str, second_val: &str| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{
+                "headers": ["x-can"],
+                "routing_key": {{
+                  "sources": [
+                    {{ "header": "x-session" }},
+                    {{ "header": "x-target", "target": true }}
+                  ]
+                }}
+              }},
+              "profiles": {{
+                "live": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                "plain": {{ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{
+                  "match": {{ "model": "m", "uncached_tokens": {{ "min": 64 }} }},
+                  "profile": "live",
+                  "canary": {{ "profile": "plain", "header": {{ "name": "x-can", "values": ["{first_val}"] }} }}
+                }},
+                {{
+                  "match": {{ "model": "m" }},
+                  "profile": "live",
+                  "canary": {{ "profile": "plain", "header": {{ "name": "x-can", "values": ["{second_val}"] }} }}
+                }}
+              ]
+            }}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("spec");
+        doc.validate_in(&catalog, &[]).err()
+    };
+    assert_eq!(
+        parse("a", "b"),
+        Some(SpecError::NotInBuild {
+            path: "view.routing_key.sources[1].target".to_owned(),
+            what: "a target source chosen by a request's estimated uncached tokens",
+        })
+    );
+    assert_eq!(parse("a", "a"), None);
+}
+
+#[test]
+fn estimated_bindings_accept_multi_depth_canary_without_separate_ring_positions() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let parse = |bindings: &str| {
+        let mut profiles = vec![r#""plain": { "filter": ["healthy"], "pick": "random" }"#];
+        if bindings.contains("\"live\"") {
+            profiles.push(
+                r#""live": {
+                  "filter": ["healthy"],
+                  "score": [
+                    { "consistent-hash": { "prefix_tokens": 256 } },
+                    { "consistent-hash": { "prefix_tokens": 512 } }
+                  ],
+                  "pick": "best"
+                }"#,
+            );
+        }
+        if bindings.contains("\"next\"") {
+            profiles.push(
+                r#""next": {
+                  "filter": ["healthy"],
+                  "score": [
+                    { "consistent-hash": { "prefix_tokens": 256 } },
+                    { "consistent-hash": { "prefix_tokens": 512 } }
+                  ],
+                  "pick": "best"
+                }"#,
+            );
+        }
+        if bindings.contains("\"one_head\"") {
+            profiles.push(
+                r#""one_head": {
+                  "filter": ["healthy"],
+                  "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                  "pick": "best"
+                }"#,
+            );
+        }
+        let profiles = profiles.join(",");
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{{profiles}}},
+              "bindings": [{bindings}]
+            }}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("spec");
+        doc.validate_in(&catalog, &[])
+    };
+    let same_apart = parse(
+        r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","canary":{"profile":"next","percent":10}},
+           {"match":{"model":"m"},"profile":"live"}"#,
+    )
+    .expect("multi-depth canary without lent positions stays valid");
+    assert!(!same_apart.canary_places_apart());
+
+    let alone_apart = parse(
+        r#"{"match":{"model":"m","uncached_tokens":{"max":64}},"profile":"plain","canary":{"profile":"next","percent":10}}"#,
+    )
+    .expect("multi-depth canary behind max needs no lent positions");
+    assert!(alone_apart.canary_places_apart());
+
+    let no_canary = parse(r#"{"match":{"model":"m"},"profile":"plain"}"#).expect("no canary");
+    assert!(!no_canary.canary_places_apart());
+
+    let head_canary = parse(
+        r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","canary":{"profile":"one_head","percent":10}},
+           {"match":{"model":"m"},"profile":"live"}"#,
+    )
+    .err();
+    assert_eq!(
+        head_canary,
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].profile".to_owned(),
+            what: "a reading of a hash ring chosen by a request's estimated uncached tokens",
+            other: 0,
+        })
+    );
+}
+
+#[test]
+fn estimated_bindings_with_canary_target_allow_non_ring_profile_override() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let spec_for = |bound: &str, canary: &str| {
+        let canary_field = if canary.is_empty() {
+            String::new()
+        } else {
+            format!(r#", "canary": {canary}"#)
+        };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{
+                "routing_key": {{
+                  "sources": [
+                    {{ "header": "x-session" }},
+                    {{ "header": "x-target", "target": true }}
+                  ]
+                }}
+              }},
+              "profiles": {{
+                "live": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                "other": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "plain": {{ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{
+                  "match": {{ "model": "{MODEL}", "uncached_tokens": {{ {bound} }} }},
+                  "profile": "live",
+                  "override": "allowed"{canary_field}
+                }},
+                {{
+                  "match": {{ "model": "{MODEL}" }},
+                  "profile": "live",
+                  "override": "allowed"{canary_field}
+                }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("spec")
+    };
+    let share = r#"{ "profile": "plain", "percent": 5 }"#;
+    let now = Instant::now();
+    for bound in [r#""min": 64"#, r#""max": 64"#] {
+        let doc = spec_for(bound, share);
+        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store.apply(applied).expect("apply");
+        for (id, tokens, target) in [(1, 128, None), (2, 32, None), (3, 128, Some(1))] {
+            let mut req = frame_for(MODEL, id, u64::from(id));
+            req.facts.as_mut().expect("facts").prompt_tokens = tokens;
+            req.named_profile = b"other".to_vec();
+            req.named_worker = target;
+            let decision = served(&store, &objects, req, GATEWAY, (now, now), None);
+            assert_eq!(
+                shed_of(&decision),
+                None,
+                "{bound} tokens={tokens} target={target:?} must not decline {PROFILE_OVERRIDE}"
+            );
+            assert_eq!(decision.trace().made_under(), Some(1), "{bound} uses other");
+        }
+    }
+
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let has_plain_on_fallback = |canary: &str| {
+        let doc = spec_for(r#""min": 64"#, canary);
+        let mut applied = AppliedSpec::validate_in(&doc, &placing, &[]).expect("validates");
+        applied
+            .take_named()
+            .iter()
+            .any(|n| n.binding == 1 && &*n.name == "plain" && n.spec.is_some())
+    };
+    assert!(
+        !has_plain_on_fallback(""),
+        "fallback plain override must still be refused when whole-prompt binding reads no target"
+    );
+    assert!(
+        has_plain_on_fallback(share),
+        "fallback plain override is safe when whole-prompt binding's percent canary reads target"
+    );
 }

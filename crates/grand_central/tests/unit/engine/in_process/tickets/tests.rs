@@ -85,6 +85,20 @@ impl InProcess {
     }
 }
 
+#[cfg(feature = "follower")]
+impl Waiter {
+    pub(crate) fn for_test(deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            end: AtomicU32::new(0),
+            wake: Notify::new(),
+            deadline,
+            seed: 0,
+            terms: TERMS,
+            taken: AtomicBool::new(false),
+        })
+    }
+}
+
 impl Tickets {
     pub(in crate::engine::in_process) fn file_locked(&self) -> bool {
         self.file.0.is_locked()

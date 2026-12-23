@@ -14,7 +14,7 @@ pub(crate) use crate::service::protocol::frame_ranges::{
 };
 use crate::{
     document::{
-        operator::{Document, NeedsRow, Status, Stored},
+        operator::{Document, NeedsRow, Status},
         spec::AppliedSpec,
     },
     engine::{
@@ -25,10 +25,11 @@ use crate::{
             Constraints, HashKind, Header, Identity, MediaCounts, ModelFingerprint, Phase,
             RequestFacts, Session, WireModes, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
+        RefusalBlock,
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::frame_ranges::named_profile,
+        protocol::frame_ranges::{canary_ring_positions, named_profile},
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -78,6 +79,7 @@ pub(crate) struct Checked {
     ticket: u64,
     items: Option<Box<Items>>,
     named_profile: Box<[u8]>,
+    canary_ring_positions: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -120,6 +122,8 @@ impl Checked {
         };
         named_profile(&request.named_profile)?;
         let named_profile = request.named_profile.into_boxed_slice();
+        canary_ring_positions(&request.canary_ring_positions)?;
+        let canary_ring_positions = request.canary_ring_positions.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
@@ -143,6 +147,7 @@ impl Checked {
             ticket,
             items,
             named_profile,
+            canary_ring_positions,
         }))
     }
 
@@ -395,6 +400,10 @@ impl Checked {
         &self.facts.ring_positions
     }
 
+    pub(crate) fn canary_ring_places(&self) -> &[u64] {
+        &self.canary_ring_positions
+    }
+
     #[inline]
     pub(crate) fn constraints<'a>(&'a self, lists: &'a FrameLists<'_>) -> Constraints<'a> {
         let constraints = &self.constraints;
@@ -551,6 +560,7 @@ pub(crate) enum Decided {
         /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
         would_refuse: Option<LimitAmount>,
+        refusal: Option<RefusalBlock>,
     },
     Frame(proto::DecideAnswer),
 }
@@ -569,11 +579,13 @@ pub(crate) fn decided(
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
     would_refuse: Option<LimitAmount>,
+    refusal: Option<&RefusalBlock>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
     if would_refuse.is_some() {
         decision.would_refuse = limit_amount(would_refuse).into();
     }
+    decision.refusal = refusal.map(|b| Box::new(refusal_block(b)));
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -669,6 +681,21 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         outcome: Some(outcome),
         trace: Some(decision.trace().wire()),
         would_refuse: proto::LimitAmount::Unspecified.into(),
+        refusal: None,
+    }
+}
+
+fn refusal_block(block: &RefusalBlock) -> proto::RefusalBlock {
+    let pair = |(k, v): &(http::HeaderName, http::HeaderValue)| {
+        Some(proto::RefusalHeader {
+            name: k.as_str().into(),
+            value: v.to_str().ok()?.into(),
+        })
+    };
+    let headers = block.headers().iter().filter_map(pair).collect();
+    proto::RefusalBlock {
+        status: u32::from(block.status().as_u16()),
+        headers,
     }
 }
 
@@ -746,24 +773,6 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
         applied_unix_micros: unix_micros(document.applied),
         mode: mode_of(document.audit).into(),
         acks: Vec::new(),
-    }
-}
-
-pub(super) fn stored_document(stored: Stored) -> proto::PolicySpecDocument {
-    match stored {
-        Stored::Read(document) => spec_document(document),
-        Stored::Unread {
-            generation,
-            document,
-            format,
-            applied,
-        } => proto::PolicySpecDocument {
-            generation,
-            document,
-            format: format.as_str().to_owned(),
-            applied_unix_micros: unix_micros(applied),
-            ..proto::PolicySpecDocument::default()
-        },
     }
 }
 
