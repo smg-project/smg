@@ -108,12 +108,11 @@ struct RingView<'a> {
 
 impl SubRing {
     fn of_subset(
-        ring: &mut Ring,
-        with_rows: bool,
+        ring: &Ring,
+        note: &ShownPool,
         rows_iter: impl Iterator<Item = (WorkerId, u32)>,
-        len: usize,
     ) -> Option<(Arc<Self>, Box<[u32]>)> {
-        let mut picked = Vec::with_capacity(len);
+        let mut picked = Vec::with_capacity(note.len);
         for (row, (id, key)) in rows_iter.enumerate() {
             picked.push((ring.member_index(id)?, key, u32::try_from(row).ok()?));
         }
@@ -122,20 +121,24 @@ impl SubRing {
         let ids = picked.iter().map(|&(at, ..)| ring.members[at as usize]);
         let members: Box<[WorkerId]> = ids.collect();
         let rows = picked.iter().map(|&(.., row)| row);
-        let rows: Box<[u32]> = rows.filter(|_| with_rows).collect();
+        let rows: Box<[u32]> = rows.filter(|_| note.mode == WalkMode::ByPlaces).collect();
         let mut held = ring.shown.iter().filter_map(|e| e.ring.as_ref());
         if let Some(sub) = held.find(|sub| sub.members == members) {
             return Some((Arc::clone(sub), rows));
         }
-        let need = len.saturating_mul(VIRTUAL_NODES as usize);
-        if twice || need > ring.subring_room() {
+        let need = note.len.saturating_mul(VIRTUAL_NODES as usize);
+        if twice || need > ring.subring_room(ring.entries.len(), Some(note.key)) {
             return None;
         }
         let mut entries = Vec::with_capacity(need);
         // Sorting the positions of a subset under a thirty-second of the ring costs less than
         // filtering the ring's. A row's key gives them only if its member joined under that key.
-        let joined = |at, key| ring.entries.binary_search(&(position(key, 0), at)).is_ok();
-        let small = len.saturating_mul(32) < ring.members.len();
+        let joined = |at, key| {
+            let first = position(key, 0);
+            let run = ring.entries[ring.view().start_of(first)..].iter();
+            run.take_while(|e| e.0 == first).any(|e| e.1 == at)
+        };
+        let small = note.len.saturating_mul(32) < ring.members.len();
         if small && picked.iter().all(|&(at, key, _)| joined(at, key)) {
             for (member, &(_, key, _)) in picked.iter().enumerate() {
                 entries.extend((0..VIRTUAL_NODES).map(|v| (position(key, v), member as u32)));
@@ -154,7 +157,6 @@ impl SubRing {
         }
         let mut buckets = Vec::new();
         let bucket_shift = Ring::build_buckets(&entries, &mut buckets);
-        ring.subring_entries += entries.len();
         let sub = Self {
             members,
             entries: entries.into(),
@@ -199,9 +201,6 @@ pub struct Ring {
     fence: RetiredWorkers,
     shown: Vec<ShownPool>,
     shown_epoch: u64,
-    /// The entries of the shown pools' sub-rings, one they share counted once: at most four times
-    /// the ring's own, a ring under 2^20 entries counting as that many (64 MiB of entries).
-    subring_entries: usize,
 }
 
 /// Cap bucket directory at 1 Mi slots (4 MiB) for very large fleets.
@@ -263,9 +262,9 @@ impl Ring {
         if joiners.is_empty() {
             return 0;
         }
-        self.promote_full_shown();
         joiners.sort_by_key(|&(id, _)| id);
         joiners.dedup_by_key(|&mut (id, _)| id);
+        self.promote_full_shown(self.entries.len() + joiners.len() * VIRTUAL_NODES as usize);
         let stood = mem::take(&mut self.members);
         self.members.reserve(stood.len() + joiners.len());
         let mut to = Vec::with_capacity(stood.len());
@@ -311,21 +310,29 @@ impl Ring {
         joiners.len()
     }
 
-    fn subring_room(&self) -> usize {
-        (4 * self.entries.len().max(1 << 20)).saturating_sub(self.subring_entries)
+    /// The entries a new sub-ring may hold beside a ring of `entries`: the shown pools' sub-rings
+    /// hold at most four times as many in all, a ring under 2^20 entries counting as that many
+    /// (64 MiB of entries). A sub-ring that pools share counts once, and one that only pool `but`
+    /// holds counts no more: that pool is shown again.
+    fn subring_room(&self, entries: usize, but: Option<(u32, u64)>) -> usize {
+        let mut seen = FxHashSet::default();
+        let rest = self.shown.iter().filter(|e| Some(e.key) != but);
+        let rings = rest.filter_map(|e| e.ring.as_ref());
+        let once = rings.filter(|sub| Arc::strong_count(sub) == 1 || seen.insert(Arc::as_ptr(sub)));
+        let held: usize = once.map(|sub| sub.entries.len()).sum();
+        (4 * entries.max(1 << 20)).saturating_sub(held)
     }
 
-    fn promote_full_shown(&mut self) {
+    fn promote_full_shown(&mut self, grown: usize) {
         let full = self.members.len();
         let need = |e: &ShownPool| e.mode != WalkMode::None && e.ring.is_none() && e.len == full;
         if full == 0 || !self.shown.iter().any(need) {
             return;
         }
-        if self.entries.len() > self.subring_room() {
+        if self.entries.len() > self.subring_room(grown, None) {
             let stranded = self.shown.iter_mut().filter(|e| need(e));
             return stranded.for_each(|e| e.mode = WalkMode::None);
         }
-        self.subring_entries += self.entries.len();
         let shared = Arc::new(SubRing {
             members: self.members.clone().into(),
             entries: self.entries.clone().into(),
@@ -435,24 +442,19 @@ impl Ring {
             rows: Box::default(),
         };
         if mode != WalkMode::None && len > 0 && len < self.members.len() {
-            match SubRing::of_subset(self, mode == WalkMode::ByPlaces, members, len) {
+            match SubRing::of_subset(self, &shown, members) {
                 Some((sub, rows)) => (shown.ring, shown.rows) = (Some(sub), rows),
                 None => shown.mode = WalkMode::None,
             }
         }
         match self.shown.binary_search_by_key(&key, |e| e.key) {
-            Ok(at) => {
-                let old = mem::replace(&mut self.shown[at], shown).ring;
-                let gone = old.and_then(Arc::into_inner);
-                self.subring_entries -= gone.map_or(0, |sub| sub.entries.len());
-            }
+            Ok(at) => self.shown[at] = shown,
             Err(at) => self.shown.insert(at, shown),
         }
     }
 
     fn forget_shown(&mut self) {
         self.shown.clear();
-        self.subring_entries = 0;
     }
 
     fn shown_slot(&self, epoch: u64, key: (u32, u64)) -> Option<usize> {

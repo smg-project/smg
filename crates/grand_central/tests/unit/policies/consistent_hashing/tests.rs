@@ -1650,6 +1650,19 @@ fn held_subring_entries(ring: &Ring) -> usize {
     once.map(|sub| sub.entries.len()).sum()
 }
 
+fn subring_room(ring: &Ring, but: Option<(u32, u64)>) -> usize {
+    ring.subring_room(ring.entries.len(), but)
+}
+
+/// The bound, read as the room beside `ring` of a ring that holds no sub-ring.
+fn subring_bound(ring: &Ring) -> usize {
+    Ring::new().subring_room(ring.entries.len(), None)
+}
+
+fn shown_rows(ids: std::ops::RangeInclusive<u64>) -> impl Iterator<Item = (WorkerId, u32)> + Clone {
+    ids.map(|id| (WorkerId(id), id as u32))
+}
+
 fn reach_of<'a>(pool: u32, reach: u64, rows: &'a [u32], ends: &'a [u32]) -> PoolFacts<'a> {
     PoolFacts {
         pool_size: rows.len() as u32,
@@ -2271,39 +2284,32 @@ fn a_small_subset_ring_is_built_without_a_pass_over_the_ring() {
         );
     }
 
-    let (mut rekeyed, rk, ek) = make_range(1011..=1014);
-    rekeyed[0].key = 999_999;
-    let by_row_keys = ConsistentHash::new(None);
-    let key = (1..=1_000u64)
-        .find(|&key| {
-            let by_joined_keys = ranked_rows(&scorer, key, &rekeyed, &all);
-            by_joined_keys != ranked_rows(&by_row_keys, key, &rekeyed, &all)
-        })
-        .expect("a key the joined key and the row's key place apart");
-    let ring_entries = scorer.ring().entries.len();
-    kept.clear();
-    take_subring_scans();
-    assert!(scorer.own(
-        &keyed(key),
-        &reach_of(5, 0, &rk, &ek),
-        &rekeyed,
-        &mut |_| true,
-        &mut kept
-    ));
-    assert_eq!(
-        take_subring_scans(),
-        ring_entries,
-        "a row under another key than its member joined under is filtered from the ring"
-    );
-    assert_eq!(
-        kept,
-        ranked_rows(&scorer, key, &rekeyed, &all),
-        "the sub-ring stands at the keys its members joined under"
-    );
-}
-
-fn subring_bound(ring: &Ring) -> usize {
-    4 * ring.entries.len().max(1 << 20)
+    for (pool, first, other) in [(5, 1011, 999_999), (6, 1021, 1022)] {
+        let (mut rekeyed, rk, ek) = make_range(first..=first + 3);
+        rekeyed[0].key = other;
+        let by_row_keys = ConsistentHash::new(None);
+        let key = (1..=1_000u64)
+            .find(|&key| {
+                let by_joined_keys = ranked_rows(&scorer, key, &rekeyed, &all);
+                by_joined_keys != ranked_rows(&by_row_keys, key, &rekeyed, &all)
+            })
+            .expect("a key the joined key and the row's key place apart");
+        let ring_entries = scorer.ring().entries.len();
+        let facts = reach_of(pool, 0, &rk, &ek);
+        kept.clear();
+        take_subring_scans();
+        assert!(scorer.own(&keyed(key), &facts, &rekeyed, &mut |_| true, &mut kept));
+        assert_eq!(
+            take_subring_scans(),
+            ring_entries,
+            "a row under key {other}, which its member did not join under, is filtered from the ring"
+        );
+        assert_eq!(
+            kept,
+            ranked_rows(&scorer, key, &rekeyed, &all),
+            "key {other}: the sub-ring stands at the keys its members joined under"
+        );
+    }
 }
 
 #[test]
@@ -2325,7 +2331,7 @@ fn rising_reaches_keep_promoted_sub_rings_within_their_bound() {
             held <= bound,
             "reach {step}: {held} sub-ring entries, past the bound of {bound}"
         );
-        assert_eq!(ring.subring_entries, held, "reach {step}");
+        assert_eq!(subring_room(&ring, None), bound - held, "reach {step}");
     }
     for (step, promoted) in [(13u32, true), (14, false), (15, false)] {
         let (rows, rs, es) = make_range(1..=1800 + 16 * step);
@@ -2362,20 +2368,10 @@ fn falling_reaches_keep_built_sub_rings_within_their_bound() {
             held <= bound,
             "reach {step}: {held} sub-ring entries, past the bound of {bound}"
         );
-        assert_eq!(ring.subring_entries, held, "reach {step}");
+        assert_eq!(subring_room(&ring, None), bound - held, "reach {step}");
         assert_eq!(walks, step <= 13, "reach {step}");
     }
-    let held = scorer.ring().subring_entries;
-
-    let (refused, rr, er) = make_range(1..=2048 - 14);
-    let pool = reach_of(1, 14, &rr, &er);
-    take_subring_scans();
-    assert!(!scorer.own(&keyed(7), &pool, &refused, &mut |_| true, &mut Vec::new()));
-    assert_eq!(
-        take_subring_scans(),
-        0,
-        "a pool refused its sub-ring is not built again"
-    );
+    let held = held_subring_entries(&scorer.ring());
 
     let (shared, rs, es) = make_range(1..=2048 - 1);
     let pool = reach_of(2, 0, &rs, &es);
@@ -2383,7 +2379,7 @@ fn falling_reaches_keep_built_sub_rings_within_their_bound() {
         scorer.own(&keyed(7), &pool, &shared, &mut |_| true, &mut Vec::new()),
         "a pool whose members hold a sub-ring already shares it, whatever room is left"
     );
-    let (small, rs, es) = make_range(1001..=1004);
+    let (small, rs, es) = make_range(2001..=2004);
     let pool = reach_of(3, 0, &rs, &es);
     assert!(
         scorer.own(&keyed(7), &pool, &small, &mut |_| true, &mut Vec::new()),
@@ -2391,9 +2387,28 @@ fn falling_reaches_keep_built_sub_rings_within_their_bound() {
     );
     {
         let ring = scorer.ring();
-        assert_eq!(ring.subring_entries, held + 4 * VIRTUAL_NODES as usize);
-        assert_eq!(ring.subring_entries, held_subring_entries(&ring));
+        let held = held + small.len() * VIRTUAL_NODES as usize;
+        assert_eq!(held_subring_entries(&ring), held);
+        assert_eq!(subring_room(&ring, None), subring_bound(&ring) - held);
     }
+
+    let (refused, rr, er) = make_range(1..=2048 - 14);
+    let again = reach_of(1, 14, &rr, &er);
+    let now = Instant::now();
+    let few = shown_rows(1001..=1004);
+    scorer
+        .ring
+        .write()
+        .show_mode(1, (1, 13), true, false, few, now);
+    assert!(
+        subring_room(&scorer.ring(), None) >= refused.len() * VIRTUAL_NODES as usize,
+        "reach 13, shown again with four rows, leaves room for the sub-ring reach 14 was refused"
+    );
+    assert!(
+        !scorer.own(&keyed(7), &again, &refused, &mut |_| true, &mut Vec::new()),
+        "a pool refused its sub-ring is not built again in its epoch, with room for it or without"
+    );
+
     let next_epoch = PoolFacts {
         membership_epoch: 2,
         ..pool
@@ -2405,41 +2420,91 @@ fn falling_reaches_keep_built_sub_rings_within_their_bound() {
         &mut |_| true,
         &mut Vec::new()
     ));
+    let ring = scorer.ring();
     assert_eq!(
-        scorer.ring().subring_entries,
-        4 * VIRTUAL_NODES as usize,
+        subring_room(&ring, None),
+        subring_bound(&ring) - small.len() * VIRTUAL_NODES as usize,
         "a new epoch counts from nothing"
     );
 }
 
 #[test]
-fn a_pool_shown_again_counts_the_sub_ring_it_alone_held_no_more() {
+fn a_pool_shown_again_takes_the_room_its_last_sub_ring_leaves() {
     let now = Instant::now();
-    let rows = |ids: std::ops::RangeInclusive<u64>| ids.map(|id| (WorkerId(id), id as u32));
-    let entries = |members: usize| members * VIRTUAL_NODES as usize;
     let mut ring = Ring::new();
-    ring.add_many(rows(1..=8));
-    ring.show(1, 1, true, rows(1..=4), now);
-    assert_eq!(ring.subring_entries, entries(4));
-    ring.show(1, 1, true, rows(5..=7), now);
-    assert_eq!(
-        ring.subring_entries,
-        entries(3),
-        "the sub-ring pool 1 alone held left"
+    ring.add_many(shown_rows(1..=1024));
+    for pool in 1..=28u32 {
+        let first = u64::from(pool);
+        ring.show(1, pool, true, shown_rows(first..=first + 989), now);
+        assert_eq!(ring.shown(1, pool), Some(true), "pool {pool}");
+    }
+    let entries = 990 * VIRTUAL_NODES as usize;
+    assert!(
+        subring_bound(&ring) - held_subring_entries(&ring) < entries,
+        "the 28 sub-rings leave no room for one more of their size"
     );
-    ring.show(1, 2, true, rows(5..=7), now);
+    ring.show(1, 28, true, shown_rows(30..=1019), now);
     assert_eq!(
-        ring.subring_entries,
-        entries(3),
-        "pool 2 shares pool 1's sub-ring"
+        ring.shown(1, 28),
+        Some(true),
+        "pool 28, shown again with other rows, takes the room its last sub-ring leaves"
     );
-    ring.show(1, 1, true, rows(1..=4), now);
+    assert_eq!(held_subring_entries(&ring), 28 * entries);
+}
+
+#[test]
+fn the_room_counts_a_shared_sub_ring_once_and_not_the_one_a_pool_shown_again_alone_holds() {
+    let now = Instant::now();
+    let mut ring = Ring::new();
+    ring.add_many(shown_rows(1..=8));
+    ring.show(1, 1, true, shown_rows(1..=4), now);
+    ring.show(1, 2, true, shown_rows(5..=7), now);
+    ring.show(1, 3, true, shown_rows(5..=7), now);
+    let held = |but| subring_bound(&ring) - subring_room(&ring, but);
+    let entries = |members: usize| members * VIRTUAL_NODES as usize;
+    assert_eq!(held(None), entries(4) + entries(3), "pools 2 and 3 share");
+    assert_eq!(held(Some((1, 0))), entries(3), "pool 1 alone holds its own");
     assert_eq!(
-        ring.subring_entries,
-        entries(3) + entries(4),
-        "pool 2 still holds the sub-ring pool 1 left"
+        held(Some((2, 0))),
+        entries(4) + entries(3),
+        "pool 3 holds pool 2's too"
     );
-    assert_eq!(ring.subring_entries, held_subring_entries(&ring));
+}
+
+#[test]
+fn a_warmed_pool_walks_on_when_its_snapshot_fits_beside_the_grown_ring() {
+    let scorer = ConsistentHash::new(None);
+    let (fleet, rf, ef) = make_range(1..=7000);
+    let whole = reach_of(1, 0, &rf, &ef);
+    assert!(scorer.own(&keyed(7), &whole, &fleet, &mut |_| true, &mut Vec::new()));
+    for pool in 2..=5u32 {
+        let (rows, rs, es) = make_range(pool..=pool + 5299);
+        let subset = reach_of(pool, 0, &rs, &es);
+        assert!(scorer.own(&keyed(7), &subset, &rows, &mut |_| true, &mut Vec::new()));
+    }
+    {
+        let ring = scorer.ring();
+        let room = subring_bound(&ring) - held_subring_entries(&ring);
+        assert_eq!(
+            (ring.entries.len(), room),
+            (1_050_000, 1_020_000),
+            "the ring's entries, and the room beside it: short of a snapshot of the ring"
+        );
+    }
+
+    let (grown, rg, eg) = make_range(1..=7100);
+    let joined = reach_of(6, 0, &rg, &eg);
+    assert!(scorer.own(&keyed(7), &joined, &grown, &mut |_| true, &mut Vec::new()));
+    let mut kept = Vec::new();
+    assert!(
+        scorer.own(&keyed(7), &whole, &fleet, &mut |_| true, &mut kept),
+        "the pool that was the whole ring walks its snapshot: it fits beside the ring of 7,100"
+    );
+    let all: Vec<u32> = (0..fleet.len() as u32).collect();
+    assert_eq!(kept, ranked_rows(&scorer, 7, &fleet, &all));
+    let ring = scorer.ring();
+    let room = subring_bound(&ring) - held_subring_entries(&ring);
+    assert_eq!((ring.entries.len(), room), (1_065_000, 30_000));
 }
 
 #[test]
@@ -2459,7 +2524,7 @@ fn rows_that_name_a_worker_twice_walk_no_sub_ring() {
         ..reach_of(2, 0, &rs, &es)
     };
     assert!(!scorer.own(&keyed(7), &twice, &rows, &mut |_| true, &mut Vec::new()));
-    assert_eq!(scorer.ring().subring_entries, 0);
+    assert_eq!(held_subring_entries(&scorer.ring()), 0);
 }
 
 #[test]
