@@ -153,10 +153,10 @@ impl Dispatches {
 }
 
 /// One lane of a row's dispatches, on a cache line of its own. Spare 24 bytes (`ended`) hold, in
-/// lanes 0..7: ended sends ([`Ended`]), what the far bound let go ([`RankCredit::gone`]), copy
-/// mark (`RankCredit::copied`), [`RankCredit::released_through`], ended-request test words
-/// (`RankCredit::told`), told delay (`RankCredit::told_delay`), generation, and monotonic write
-/// sequence (`RankCredit::writes`). A send/end reads `copied` after `copy_told`.
+/// lanes 0..7: ended sends ([`Ended`]), far-bound releases ([`RankCredit::gone`]), copy mark
+/// (`RankCredit::copied`, read after `copy_told`), [`RankCredit::released_through`], ended test
+/// words (`RankCredit::told`), told delay (`RankCredit::told_delay`), generation, and write
+/// sequence (`RankCredit::writes`) with row id (`RankCredit::row_id`) in `sends[0]`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -777,6 +777,7 @@ impl RankCredit {
         &self.lanes[7].ended.since
     }
 
+    /// Monotonic identifier assigned to this rank row on creation (stored in `lanes[7].ended.sends[0]`).
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn row_id(&self) -> u64 {

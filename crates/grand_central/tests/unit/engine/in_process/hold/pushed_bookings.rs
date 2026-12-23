@@ -22,7 +22,7 @@ use crate::{
         decision::Target,
         framework::admission::{
             at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_in_flight_read,
-            at_the_put_out_look, at_the_sent_add,
+            at_the_put_out_look, at_the_sent_add, at_the_sent_tally, at_the_tally_add,
             booked::{self, tests::records, Key, FIRST},
             clear_set_step, on_set_step, on_worker_load, Part,
         },
@@ -3714,24 +3714,234 @@ fn a_finite_ttl_token_dispatch_during_sweep_keeps_genuine_overload_latched() {
     };
 
     let mut a = engine.place(&req_with(&TWO_TOKENS)).expect("A books 2/3");
-    let b = engine.place(&req_with(&ONE_TOKEN)).expect("B books 3/3");
 
-    // Sweep right after A's credit write so A's dispatch overlaps with the sweep.
-    at_the_credit(move || {
-        engine.sweep(Instant::now());
+    let join_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let join_in = Arc::clone(&join_slot);
+    let hook_completed = Arc::new(AtomicBool::new(false));
+    let hook_done = Arc::clone(&hook_completed);
+    let drained_mid_add = Arc::new(AtomicBool::new(false));
+    let drained_flag = Arc::clone(&drained_mid_add);
+    at_the_sent_tally(move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            engine.sweep(Instant::now());
+            let _ = done_tx.send(());
+        });
+        started_rx.recv().expect("sweep thread started");
+        if done_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+            drained_flag.store(true, SeqCst);
+        }
+        *join_in.lock().expect("join slot") = Some(handle);
+        hook_done.store(true, SeqCst);
     });
     a.sent(Side::Single);
 
-    // Cancelling B drops true load from 3/3 to 2/3, above the 50% reopen point (1.5).
+    assert!(
+        hook_completed.load(SeqCst),
+        "tally publication hook must run during A's dispatch"
+    );
+    assert_eq!(engine.unheard(), 0);
+    let handle = join_slot
+        .lock()
+        .expect("join slot")
+        .take()
+        .expect("sweep thread spawned");
+    handle.join().expect("sweep thread finished");
+
+    let b = engine
+        .place(&req_with(&ONE_TOKEN))
+        .expect("B books genuine 3/3 after A's dispatch and concurrent sweep");
     drop(b);
+    engine.sweep(Instant::now());
     let c = engine.place(&req_with(&ONE_TOKEN));
     assert!(
         matches!(c, Err(Unplaced::Held(_))),
         "genuine 3/3 overload must stay latched at 2/3 under 50% reopening: {c:?}"
     );
+    assert!(
+        !drained_mid_add.load(SeqCst),
+        "sweep must serialize with SentTally publication rather than draining tokens mid-add"
+    );
     if let Err(Unplaced::Held(ticket)) = c {
         engine.give_up(ticket, ReleaseReason::Abandoned);
     }
     drop(a);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn concurrent_bookings_across_shards_mark_worker_at_combined_limit() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": { "filter": ["not-overloaded"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 6,
+                        "metrics": [
+                            { "name": "sent.requests", "multiplier": 2.0 },
+                            { "name": "sent.tokens", "multiplier": 1.0 },
+                        ],
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }],
+    }))
+    .expect("valid combined sent.requests + sent.tokens spec");
+
+    let engine = hosted(&spec);
+    let members = Arc::new(PublishedList::new(pool(1)));
+    const ONE_TOKEN: [u32; 1] = [1];
+    fn make_req(list: &PublishedList) -> PlaceRequest<'_> {
+        let mut req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+        req.prompt.tokens = Some(&ONE_TOKEN);
+        req
+    }
+
+    drop(engine.place(&make_req(&members)).expect("staffs worker"));
+    engine.sweep(Instant::now());
+
+    let members_b = Arc::clone(&members);
+    let b_slot: Arc<Mutex<Option<Placement>>> = Arc::new(Mutex::new(None));
+    let b_in = Arc::clone(&b_slot);
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_done = Arc::clone(&hook_ran);
+    at_the_tally_add(move || {
+        let b = std::thread::spawn(move || {
+            let mut req = request(-100, 0, None, WorkerLists::Single(members_b.lent()));
+            req.prompt.tokens = Some(&ONE_TOKEN);
+            engine
+                .place(&req)
+                .expect("B adds (1 req, 1 tok) on another shard while A is paused at 5/6")
+                .kept()
+        })
+        .join()
+        .expect("B thread finished");
+        *b_in.lock().expect("b slot") = Some(b);
+        hook_done.store(true, SeqCst);
+    });
+
+    let a = engine
+        .place(&make_req(&members))
+        .expect("A books (1 req, 1 tok)");
+    assert!(hook_ran.load(SeqCst), "tally add hook must run");
+    let b = b_slot.lock().expect("b slot").take().expect("B placed");
+
+    let c = engine.place(&make_req(&members));
+    assert!(
+        matches!(c, Err(Unplaced::Held(_))),
+        "concurrent bookings reaching 2*2 + 2 = 6/6 must mark worker overloaded: {c:?}"
+    );
+    if let Err(Unplaced::Held(ticket)) = c {
+        engine.give_up(ticket, ReleaseReason::Abandoned);
+    }
+    drop((a, b));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_superseded_row_dispatch_notification_after_remove_and_rejoin_does_not_latch_sibling() {
+    use crate::tracking::Membership;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["not-overloaded"],
+                "pick": "round-robin",
+                "sent_ttl_ms": 60_000,
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 10,
+                        "metrics": [{ "name": "sent.requests" }],
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            },
+            "other": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 2,
+                        "reopen_at_percent": 25,
+                        "metrics": [{ "name": "sent.requests" }],
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            },
+        },
+        "bindings": [
+            { "match": { "model": "other-model" }, "profile": "default", "admission": "other" },
+            { "match": { "model": "*" }, "profile": "default", "admission": "batch" },
+        ],
+    }))
+    .expect("valid shared finite-TTL sibling spec");
+
+    let engine = hosted(&spec);
+    let list = pool(1);
+    let id = worker_id(list[0].as_ref());
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = Arc::new(PublishedList::new(list));
+    fn other_req(list: &PublishedList) -> PlaceRequest<'_> {
+        PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, None, WorkerLists::Single(list.lent()))
+        }
+    }
+
+    drop(engine.place(&other_req(&other_members)).expect("staffs B"));
+    let mut a = place_now(engine, &members).expect("A books on shared worker");
+
+    let other_hook = Arc::clone(&other_members);
+    let hook_completed = Arc::new(AtomicBool::new(false));
+    let hook_done = Arc::clone(&hook_completed);
+    at_the_after_credit_write(move || {
+        engine.on_membership(&Membership::Removed(id));
+        engine.on_membership(&Membership::Added(id));
+        let mut b1 = engine
+            .place(&other_req(&other_hook))
+            .expect("B dispatches once on replacement row");
+        b1.sent(Side::Single);
+        drop(b1);
+        engine.sweep(Instant::now());
+        hook_done.store(true, SeqCst);
+    });
+    a.sent(Side::Single);
+
+    assert!(
+        hook_completed.load(SeqCst),
+        "after-credit-write hook must complete"
+    );
+    assert_eq!(engine.unheard(), 0);
+
+    engine.sweep(Instant::now());
+    let b2 = engine
+        .place(&other_req(&other_members))
+        .expect("superseded old-row notification must be discarded so B stays open at 1/2");
+    drop((a, b2));
     assert_eq!(record_count(engine), 0);
 }

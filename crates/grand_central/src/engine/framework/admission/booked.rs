@@ -712,7 +712,7 @@ impl Booking {
         (pool, at): (u8, usize),
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
-        (turn_before, after, writes): (Option<u32>, Option<u64>, &super::CreditWrites),
+        (turn_before, writes): (Option<u32>, &super::CreditWrites),
         converting: bool,
     ) -> bool {
         let release_in_flight = if pool == FIRST_POOL {
@@ -736,7 +736,7 @@ impl Booking {
         let generation = admitted.generation;
         let superseded = admitted.is_superseded();
         if member.load_limits.generation != generation {
-            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            let window = writes.window(admitted.restate_epoch());
             return Self::sent_taken_over(
                 admitted,
                 &member,
@@ -751,7 +751,7 @@ impl Booking {
         let owner_guard = slot.owner.lock();
         if slot.generation.load(Relaxed) != generation {
             drop(owner_guard);
-            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            let window = writes.window(admitted.restate_epoch());
             return Self::sent_taken_over(
                 admitted,
                 &member,
@@ -786,7 +786,7 @@ impl Booking {
                 member.refreshed_room();
             }
         } else {
-            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            let window = writes.window(admitted.restate_epoch());
             member.went_slow_locked(
                 owner_guard,
                 went.1,
@@ -803,7 +803,7 @@ impl Booking {
             member.recheck_owner_marks();
         }
         if memberships > 1 || superseded {
-            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            let window = writes.window(admitted.restate_epoch());
             admitted.sent_beside(went, part, held, &member, window);
         }
         true
@@ -1097,7 +1097,8 @@ impl Slots {
         }
         let mut guard = self.map.lock();
         let mut owner = slot.owner.lock();
-        if slot.generation.load(SeqCst) == of {
+        let current = slot.generation.load(SeqCst);
+        if current == of {
             *owner = Some((
                 Arc::downgrade(since),
                 Arc::downgrade(&since.load_limits.owes),
@@ -1106,17 +1107,20 @@ impl Slots {
             if !live.is_some_and(|l| l.generation.load(SeqCst) > of) {
                 guard.0.insert(slot.key.clone(), Arc::downgrade(slot));
             }
+        } else if of < current {
+            since.load_limits.owes.1.fetch_add(1, SeqCst);
         }
     }
 
-    pub(super) fn retire(&self, slot: &BookedSlot, generation: u64) {
+    pub(super) fn retire(&self, slot: &BookedSlot, generation: u64, keep_parked: bool) {
         let (map, _) = &mut *self.map.lock();
         let mut owner = slot.owner.lock();
         if slot.generation.load(SeqCst) == generation {
             *owner = None;
-            if map
-                .get(&slot.key)
-                .is_some_and(|e| std::ptr::eq(e.as_ptr(), slot))
+            if !keep_parked
+                && map
+                    .get(&slot.key)
+                    .is_some_and(|e| std::ptr::eq(e.as_ptr(), slot))
             {
                 map.remove(&slot.key);
             }
@@ -1360,7 +1364,7 @@ impl Admitted {
     /// A request's placing call picked its workers: its `part` goes on
     /// the workers that `picked` names in `pools` of `load_limits`, and
     /// stands there under `key`, so that the words of its request's lease
-    /// end it ([`Self::unbook`], [`Self::take_booked`]). The answer is
+    /// end it ([`Self::unbook`], [`Self::dispatch_booked`]). The answer is
     /// whether it is kept: no, where a booking stands under the key
     /// already, as under a host that states one seed for two requests.
     /// Nothing is put on a worker then.
@@ -1540,9 +1544,7 @@ impl Admitted {
         publish(&mut writes);
         std::mem::forget(guard);
         #[cfg(test)]
-        let after = Some(self.after_credit_epoch());
-        #[cfg(not(test))]
-        let after = None;
+        super::run_the_credit_step();
         let (hit, empty) = match booking.as_mut() {
             Some(b) => {
                 let hit = b.sent(
@@ -1550,7 +1552,7 @@ impl Admitted {
                     (pool, at),
                     went,
                     sent,
-                    (converting.then_some(turn), after, &writes),
+                    (converting.then_some(turn), &writes),
                     converting,
                 );
                 (hit, b.in_flight.is_none())
@@ -1561,22 +1563,10 @@ impl Admitted {
             std::mem::forget(booking);
         }
         if !hit && FALLBACK {
-            let window = writes.window(self.credit_epoch(after));
+            let window = writes.window(self.restate_epoch());
             self.sent_credited(went.0, went.1, sent.0, sent.1, window);
         }
         hit
-    }
-
-    #[inline(always)]
-    fn credit_epoch(&self, after: Option<u64>) -> u64 {
-        after.unwrap_or_else(|| self.restate_epoch())
-    }
-
-    #[cfg(test)]
-    fn after_credit_epoch(&self) -> u64 {
-        let after = self.restate_epoch();
-        super::run_the_credit_step();
-        after
     }
 
     /// Returns whether the part stood on `went`; where it did not, the caller counts the send on

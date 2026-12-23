@@ -232,16 +232,16 @@ impl Tally {
 
     #[inline(always)]
     pub(super) fn add_past(&self, part: Part, left: i64, near: &Self) -> bool {
-        let requests = self.requests.fetch_add(1, SeqCst) + 1;
-        let tokens = self.tokens.fetch_add(i64::from(part.tokens), SeqCst) + i64::from(part.tokens);
-        let left = if left != 0 {
-            self.left.fetch_add(left, SeqCst) + left
-        } else {
-            self.left.load(SeqCst)
-        };
-        requests >= near.requests.load(SeqCst)
-            || tokens >= near.tokens.load(SeqCst)
-            || left >= near.left.load(SeqCst)
+        self.requests.fetch_add(1, SeqCst);
+        #[cfg(test)]
+        super::tests::run_the_tally_add_step();
+        if part.tokens != 0 {
+            self.tokens.fetch_add(i64::from(part.tokens), SeqCst);
+        }
+        if left != 0 {
+            self.left.fetch_add(left, SeqCst);
+        }
+        self.past(near)
     }
 
     pub(super) fn less(&self, (requests, tokens, left): (i64, i64, i64)) {
@@ -310,6 +310,8 @@ impl SentTally {
         self.tokens
             .store(self.tokens.load(Relaxed) + i64::from(part.tokens), Relaxed);
         self.left.store(self.left.load(Relaxed) + left, Relaxed);
+        #[cfg(test)]
+        super::tests::run_the_sent_tally_step();
         self.seq.store(s.wrapping_add(2), SeqCst);
     }
 
@@ -930,7 +932,7 @@ impl Since {
                     if row_id != 0
                         && offset.is_some_and(|off| {
                             let (read_row, read_seq) = stated.credit_seq.load(off, slot);
-                            read_row == row_id && read_seq >= seq
+                            read_row > row_id || (read_row == row_id && read_seq >= seq)
                         })
                     {
                         return true;
@@ -992,11 +994,11 @@ impl Since {
             credit.as_ref().is_some_and(|c| {
                 if let Some((row_id, seq)) = window.seq_of(c) {
                     after_published
-                        || (settled
-                            && row_id != 0
+                        || (row_id != 0
                             && offset.is_some_and(|off| {
                                 let (read_row, read_seq) = stated.credit_seq.load(off, slot);
-                                read_row == row_id && read_seq >= seq
+                                read_row > row_id
+                                    || (settled && read_row == row_id && read_seq >= seq)
                             }))
                 } else {
                     window.copied_covers(c, key)
@@ -1836,9 +1838,9 @@ impl Since {
     }
 
     /// A booking can outlive the worker. A retired member does not count unless reactivated.
-    pub(super) fn gone(&self) {
+    pub(super) fn gone(&self, keep_parked: bool) {
         if let Some(slots) = self.load.slot.slots.upgrade() {
-            slots.retire(&self.load.slot, self.load_limits.generation);
+            slots.retire(&self.load.slot, self.load_limits.generation, keep_parked);
         }
         self.memberships.store(0, SeqCst);
         let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);

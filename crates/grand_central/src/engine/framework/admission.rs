@@ -713,8 +713,9 @@ impl CreditWrites {
     }
 }
 
-/// Credit-write bracket for one dispatch: `after` is read from `Slots::restate_epoch` immediately
-/// after all credit writes finish, and `writes` records `(credits_id, row_id, write_seq)`.
+/// Credit-write bracket for one dispatch: `after` is read lazily from `Slots::restate_epoch`
+/// when a slow-path or fallback consumer checks overlap/coverage after credit writes finish,
+/// and `writes` records `(credits_id, row_id, write_seq)`.
 #[derive(Clone, Copy)]
 pub(crate) struct CreditWindow<'a> {
     pub(crate) after: u64,
@@ -1413,7 +1414,7 @@ struct BookedSlot {
     overlapped: Tally,
     /// Odd while updating `on`, `overlapped`, or `convert_exited` together under `owner`.
     dup_epoch: AtomicU64,
-    /// Monotonic own-booking conversions entered (`take_booked`) and exited (`went`/drop).
+    /// Monotonic own-booking conversions entered (`dispatch_booked`) and exited (`went`/drop).
     convert_entered: Tally,
     convert_exited: Tally,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
@@ -2628,7 +2629,7 @@ impl Held {
         let mut reopened = false;
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
-            member.since.gone();
+            member.since.gone(false);
             let _ = self.join(&member.load_limits, member.pool, key, wake, None);
         }
         (old.worker, reopened)
@@ -4200,8 +4201,9 @@ impl Admitted {
                     if member.unobservable {
                         unindex_unobservable(unobservable, number, *key);
                     }
-                    member.since.gone();
-                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
+                    let parked_lists = expired_lists.get(&(number, member.pool, *key));
+                    member.since.gone(parked_lists.is_some());
+                    if let Some(lists) = parked_lists {
                         for list in lists {
                             parked.insert(
                                 (number, member.pool, *key, list_addr(list.as_ptr())),
@@ -5304,7 +5306,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 #[cfg(test)]
 pub(crate) use tests::{
     at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_room_step,
-    at_the_sent_add, clear_set_step,
+    at_the_sent_add, at_the_sent_tally, at_the_tally_add, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
     on_set_step, run_the_after_credit_write_step, run_the_before_credit_step, run_the_credit_step,

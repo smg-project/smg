@@ -1232,6 +1232,8 @@ thread_local! {
     static AT_THE_AFTER_CREDIT_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_BEFORE_CREDIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_SENT_ADD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_SENT_TALLY: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_TALLY_ADD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -1279,6 +1281,26 @@ pub(super) fn run_the_sent_add_step() {
 
 pub(crate) fn at_the_sent_add(step: impl FnOnce() + 'static) {
     AT_THE_SENT_ADD.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_sent_tally_step() {
+    if let Some(step) = AT_THE_SENT_TALLY.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_sent_tally(step: impl FnOnce() + 'static) {
+    AT_THE_SENT_TALLY.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_tally_add_step() {
+    if let Some(step) = AT_THE_TALLY_ADD.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_tally_add(step: impl FnOnce() + 'static) {
+    AT_THE_TALLY_ADD.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
