@@ -395,9 +395,17 @@ fn a_file_differs_by_its_generation_line_alone() {
 
 #[test]
 fn an_audits_base_differs_only_under_a_line_above_the_audits() {
-    let (_, leader) = generations();
-    yaml(&leader, LEAST_LOAD).expect("the file's document");
-    assert_eq!(leader.audit_now(RANDOM).map(|ran| ran.0), Ok(2));
+    let (_dir, _, leader) = stored();
+    leader
+        .enforce("", LEAST_LOAD.into(), Format::Yaml)
+        .expect("no guard")
+        .ran
+        .expect("the base document");
+    let audited = leader
+        .audit("", RANDOM.into(), Format::Yaml)
+        .expect("no guard")
+        .ran;
+    assert_eq!(audited.map(|ran| ran.0), Ok(2));
     let door = following_with(&election(), &leader, LEAST_LOAD.as_bytes());
     assert!(!differs(&door), "the base, under no line");
     door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);

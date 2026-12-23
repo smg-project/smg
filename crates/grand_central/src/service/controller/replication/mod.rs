@@ -67,6 +67,7 @@ const UNSAMPLED: Duration = BEAT.saturating_mul(standby::QUIET_BEATS - 1);
 const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
+const RATE_LIMIT_FALLBACKS: &str = "x-smg-rate-limit-fallbacks";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
 const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
@@ -246,7 +247,7 @@ impl Replication {
                 ));
             }
         };
-        let feed = self.joins(
+        let mut feed = self.joins(
             floors,
             term,
             standby,
@@ -254,6 +255,8 @@ impl Replication {
             headers.get_bin(RATE_LIMIT_THROUGH),
             stream_now,
         )?;
+        let fallbacks = headers.get(RATE_LIMIT_FALLBACKS).is_some_and(|v| v == "1");
+        feed.rate_limit_fallbacks = hello.rate_limit_copies && fallbacks;
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -825,6 +828,7 @@ struct Feed {
     room: Option<watch::Receiver<()>>,
     entries: Vec<Entry>,
     rate_limit_copies: bool,
+    rate_limit_fallbacks: bool,
     copying: Option<Reservation>,
     source: Replication,
     standby: String,
@@ -879,6 +883,7 @@ impl Feed {
             room: None,
             entries: Vec::with_capacity(Log::BATCH),
             rate_limit_copies: false,
+            rate_limit_fallbacks: false,
             copying: None,
             source: source.clone(),
             standby: standby.to_owned(),
@@ -1172,6 +1177,9 @@ impl Feed {
         let last_sent = self.beat;
         match self.unstamped(clock) {
             Step::Batch(mut batch) => {
+                if !self.rate_limit_fallbacks {
+                    strip_fallbacks(&mut batch);
+                }
                 batch.acquired_at_micros = self.take.stamp;
                 batch.acquired_by.clone_from(&self.take.holder);
                 batch.acquired_term = self.term;
@@ -1394,6 +1402,24 @@ impl Feed {
             acquired_by: String::new(),
             acquired_term: 0,
         })
+    }
+}
+
+fn strip_fallbacks(batch: &mut proto::ReplicationBatch) {
+    use proto::rate_limit_copy::By;
+    let snap = batch
+        .snapshot
+        .as_mut()
+        .and_then(|s| s.rate_limits.as_deref_mut());
+    let live = batch.events.iter_mut().filter_map(|e| match &mut e.event {
+        Some(Sent::RateLimits(copy)) => Some(copy),
+        _ => None,
+    });
+    for copy in live.chain(snap) {
+        if copy.by() == By::Tenant {
+            let keep = copy.tenant_fingerprints.len() * copy.amount_mask.count_ones() as usize;
+            copy.spent.truncate(keep);
+        }
     }
 }
 

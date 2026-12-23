@@ -194,186 +194,31 @@ async fn a_dry_run_names_the_field_a_registered_filters_factory_refuses() {
 }
 
 #[tokio::test]
-async fn the_write_call_names_the_binding_that_differs_on_the_overload_switch() {
+async fn the_dry_run_call_names_the_binding_that_differs_on_the_overload_switch() {
     const FIELD: &str = "bindings[1].overload.enabled";
     const OFF: &str = "    overload:\n      enabled: false\n";
-    let (_dir, _elector, _standing, control) = stored(true);
-    let write = |mode: proto::ApplyMode, second: &str| {
+    let (_elector, _standing, control) = sourced(true);
+    let check = |second: &str| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\nbindings:\n";
         let first = format!("  - match:\n      model: chat/*\n    profile: p\n{OFF}");
         let document = format!("{head}{first}  - profile: p\n{second}");
-        control.apply_policy_spec(apply(mode, document, "yaml", ""))
+        control.apply_policy_spec(apply(proto::ApplyMode::DryRun, document, "yaml", ""))
     };
-    let agreed = write(proto::ApplyMode::Enforce, OFF).await;
-    let agreed = agreed.expect("an answer").into_inner();
-    assert!(agreed.accepted, "{agreed:?}");
-    assert_eq!(agreed.generation, 1);
-    for mode in [proto::ApplyMode::DryRun, proto::ApplyMode::Enforce] {
-        let refused = write(mode, "").await.expect("an answer").into_inner();
-        assert!(!refused.accepted && !refused.read_only, "{refused:?}");
-        assert_eq!(refused.generation, 1, "the standing generation stays");
-        let [issue] = refused.issues.as_slice() else {
-            panic!("one issue: {refused:?}")
-        };
-        assert_eq!(issue.field_path, FIELD);
-        assert_eq!(
-            issue.message,
-            format!("{FIELD} = true is not the false bindings[0] says, by its block or the block's default: a controller builds its workers with one default set of overload thresholds, so the bindings of its document say one word")
-        );
-    }
-    assert_eq!(control.shared.generations.generation(), 1);
-}
-
-#[tokio::test]
-async fn a_write_under_a_file_source_answers_read_only() {
-    let (_elector, _standing, control) = sourced(true);
-    let (generation, digest) = control.shared.generations.standing();
-    let read_only = proto::ApplyResult {
-        accepted: false,
-        generation,
-        digest: digest.expect("a digest").to_string(),
-        read_only: true,
-        ..proto::ApplyResult::default()
-    };
-    for document in [RANDOM, "no document at all: ["] {
-        let answer = control
-            .apply_policy_spec(apply(proto::ApplyMode::Enforce, document, "yaml", ""))
-            .await
-            .expect("an answer")
-            .into_inner();
-        assert_eq!(answer, read_only);
-    }
-    let rollback = control
-        .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert_eq!(rollback, read_only);
-    assert_eq!(control.shared.generations.standing().0, 1);
-}
-
-#[tokio::test]
-async fn an_audit_under_a_file_source_runs_the_audited_profile_as_a_shadow() {
-    let (_elector, _standing, control) = sourced(true);
-    let generations = &control.shared.generations;
-    let file = generations.standing().1.expect("a digest").to_string();
-    let mut entries = generations.entries();
-    let write = |mode: proto::ApplyMode, document: &'static str, expected: &str| {
-        control.apply_policy_spec(apply(mode, document, "yaml", expected))
-    };
-
-    let audited = write(proto::ApplyMode::Audit, RANDOM, &file)
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(audited.accepted && audited.read_only, "{audited:?}");
-    assert!(audited.issues.is_empty(), "{audited:?}");
-    assert_eq!(audited.generation, 2);
-    assert_ne!(audited.digest, file);
-    assert!(audited.needs.is_some(), "the feed before and after");
-    assert!(
-        entries.has_changed().expect("the door stands"),
-        "the sessions are told"
-    );
-    assert_eq!(*entries.borrow_and_update(), 2);
-    let read = from("operator-a", proto::GetPolicySpecRequest::default());
-    let standing = control.get_policy_spec(read).await;
-    let standing = standing.expect("the standing document").into_inner();
-    assert_eq!(
-        (standing.generation, standing.mode),
-        (2, i32::from(proto::ApplyMode::Audit))
-    );
-    assert_eq!(
-        (&standing.digest, standing.format.as_str()),
-        (&audited.digest, "yaml")
-    );
-    let composed = String::from_utf8(standing.document).expect("a YAML document");
-    assert!(composed.contains("shadow: audit/default"), "{composed}");
-
-    let refused = write(proto::ApplyMode::Audit, LEAST_LOAD, "")
-        .await
-        .expect("an answer")
-        .into_inner();
+    let agreed = check(OFF).await.expect("an answer").into_inner();
+    assert!(agreed.accepted && agreed.read_only, "{agreed:?}");
+    assert_eq!(agreed.generation, 2);
+    let refused = check("").await.expect("an answer").into_inner();
     assert!(!refused.accepted && refused.read_only, "{refused:?}");
-    assert_eq!((refused.generation, &refused.digest), (2, &audited.digest));
+    assert_eq!(refused.generation, 1, "the standing generation stays");
     let [issue] = refused.issues.as_slice() else {
         panic!("one issue: {refused:?}")
     };
-    assert_eq!(issue.field_path, "bindings");
-    let guarded = write(proto::ApplyMode::Audit, RANDOM, &file)
-        .await
-        .expect_err("another digest stands");
-    assert_eq!(guarded.code(), Code::FailedPrecondition);
-
-    let read_only = proto::ApplyResult {
-        accepted: false,
-        generation: 2,
-        digest: audited.digest.clone(),
-        read_only: true,
-        ..proto::ApplyResult::default()
-    };
-    let enforced = write(proto::ApplyMode::Enforce, RANDOM, "")
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert_eq!(enforced, read_only);
-    let rollback = from("operator-a", proto::RollbackRequest { generation: 1 });
-    let rolled = control.rollback_policy_spec(rollback).await;
-    assert_eq!(rolled.expect("an answer").into_inner(), read_only);
-    assert_eq!(generations.standing().0, 2);
-
-    let (_elector, _standing, follower) = sourced(false);
-    let refused = follower
-        .apply_policy_spec(apply(proto::ApplyMode::Audit, RANDOM, "yaml", ""))
-        .await
-        .expect_err("a follower");
-    assert_eq!(refused.code(), Code::FailedPrecondition);
-    assert_eq!(refused.message(), "this replica does not lead");
-    assert_eq!(follower.shared.generations.standing().0, 1);
-}
-
-#[tokio::test]
-async fn an_audit_on_a_leader_built_with_no_source_answers_read_only() {
-    use crate::service::controller::SpecRejected;
-
-    let (_elector, _standing, leader) = sourced(true);
-    let told = leader.shared.generations.standing_sent();
-    let (_elector, _standing, control) = electing(true);
-    let generations = &control.shared.generations;
-    let followed = generations.following(&told);
-    followed
-        .and_then(|following| following.land(None))
-        .expect("above no generation");
-    assert!(generations.bound() && !generations.takes_audits());
-    let (generation, digest) = generations.standing();
-    let digest = digest.expect("a digest");
-    let read_only = proto::ApplyResult {
-        accepted: false,
-        generation,
-        digest: digest.to_string(),
-        read_only: true,
-        ..proto::ApplyResult::default()
-    };
-    let counted = generations.apply_counts();
-    for (document, format, expected) in [
-        (RANDOM, "yaml", ""),
-        (RANDOM, "toml", ""),
-        ("no document at all: [", "yaml", "sha256:another"),
-    ] {
-        let audit = apply(proto::ApplyMode::Audit, document, format, expected);
-        let answer = control.apply_policy_spec(audit).await;
-        assert_eq!(answer.expect("an answer").into_inner(), read_only);
-    }
-    assert_eq!(generations.standing(), (generation, Some(digest)));
-    assert_eq!(generations.apply_counts(), counted);
-
-    let refused = generations.audit_now(RANDOM);
-    assert!(
-        matches!(&refused, Err(SpecRejected::Unpersisted(_))),
-        "{refused:?}"
+    assert_eq!(issue.field_path, FIELD);
+    assert_eq!(
+        issue.message,
+        format!("{FIELD} = true is not the false bindings[0] says, by its block or the block's default: a controller builds its workers with one default set of overload thresholds, so the bindings of its document say one word")
     );
-    assert_eq!(generations.standing(), (generation, Some(digest)));
-    assert!(!generations.status().expect("a source").audit);
+    assert_eq!(control.shared.generations.generation(), 1);
 }
 
 #[tokio::test]
@@ -382,38 +227,42 @@ async fn a_spec_call_is_refused_until_the_store_stands_in_its_term() {
     elector.lead_at(Instant::now());
     standing.send_replace(saw(IDENTITY, 1));
     let stands = control.shared.generations.standing();
-    let calls = async || {
-        [
-            control
-                .apply_policy_spec(apply(proto::ApplyMode::Enforce, RANDOM, "yaml", ""))
-                .await,
-            control
-                .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
-                .await,
-            control
-                .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
-                .await,
-        ]
-    };
-    for early in calls().await {
-        let early = early.expect_err("refused");
-        assert_eq!(
-            (early.code(), early.message()),
-            (Code::Unavailable, super::super::NOT_IN_TERM)
-        );
+    let early = control
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (early.code(), early.message()),
+        (Code::Unavailable, super::super::NOT_IN_TERM)
+    );
+    for write in [
+        control
+            .apply_policy_spec(apply(proto::ApplyMode::Enforce, RANDOM, "yaml", ""))
+            .await,
+        control
+            .apply_policy_spec(apply(proto::ApplyMode::Audit, RANDOM, "yaml", ""))
+            .await,
+        control
+            .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
+            .await,
+    ] {
+        let refused = write.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
     }
     assert_eq!(control.shared.generations.standing(), stands);
 
     control.shared.store.set_term(1);
-    for answer in calls().await {
-        let answer = answer.expect("an answer").into_inner();
-        assert!(answer.read_only, "{answer:?}");
-    }
+    let answer = control
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert!(answer.accepted && answer.read_only, "{answer:?}");
     assert_eq!(control.shared.generations.standing(), stands);
 }
 
 #[tokio::test]
-async fn the_checks_of_a_write_call_run_in_one_order() {
+async fn the_checks_of_a_dry_run_call_run_in_one_order() {
     let (_elector, _standing, follower) = sourced(false);
     let (_elector, _standing, leader) = sourced(true);
     let unstated = proto::ApplyMode::Unspecified;
@@ -424,44 +273,29 @@ async fn the_checks_of_a_write_call_run_in_one_order() {
         .expect_err("refused");
     assert_eq!(unplaced.code(), Code::Unauthenticated);
 
-    let not_leading = [
-        follower
-            .apply_policy_spec(apply(unstated, RANDOM, "yaml", ""))
-            .await
-            .expect_err("refused"),
-        follower
-            .rollback_policy_spec(from("operator-a", proto::RollbackRequest::default()))
-            .await
-            .expect_err("refused"),
-    ];
-    for refused in not_leading {
-        assert_eq!(refused.code(), Code::FailedPrecondition);
-        assert_eq!(refused.message(), "this replica does not lead");
-    }
-
     for mode in [unstated.into(), 99] {
         let refused = leader
             .apply_policy_spec(apply(mode, RANDOM, "yaml", ""))
             .await
             .expect_err("refused");
         assert_eq!(refused.code(), Code::InvalidArgument);
-        assert_eq!(
-            refused.message(),
-            "mode: a write states its mode, enforce, audit or dry-run"
-        );
+        assert_eq!(refused.message(), "mode: state APPLY_MODE_DRY_RUN");
     }
 
-    let enforced = leader
-        .apply_policy_spec(apply(
-            proto::ApplyMode::Enforce,
-            RANDOM,
-            "yaml",
-            "sha256:another",
-        ))
+    for mode in [proto::ApplyMode::Enforce, proto::ApplyMode::Audit] {
+        let refused = leader
+            .apply_policy_spec(apply(mode, RANDOM, "yaml", "sha256:another"))
+            .await
+            .expect_err("write mode refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{mode:?}: {refused:?}");
+    }
+
+    let not_leading = follower
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
         .await
-        .expect("an answer")
-        .into_inner();
-    assert!(enforced.read_only && !enforced.accepted, "{enforced:?}");
+        .expect_err("refused");
+    assert_eq!(not_leading.code(), Code::FailedPrecondition);
+    assert_eq!(not_leading.message(), "this replica does not lead");
 
     for (document, format) in [(RANDOM, "yaml"), (NOWHERE, "yaml"), (RANDOM, "toml")] {
         let guarded = leader
@@ -532,266 +366,6 @@ fn a_dry_run_let_in_nowhere_is_told_to_ask_again() {
 }
 
 #[tokio::test]
-async fn an_enforce_under_a_spec_store_runs_as_the_next_generation() {
-    let (dir, _elector, _standing, control) = stored(true);
-    let on_file = || names(dir.path()).len();
-    let read = || {
-        let standing = proto::GetPolicySpecRequest::default();
-        control.get_policy_spec(from("operator-a", standing))
-    };
-    let write = |mode: proto::ApplyMode, document: &'static str, expected: &str| {
-        control.apply_policy_spec(apply(mode, document, "yaml", expected))
-    };
-    let none = read().await.expect_err("no document yet");
-    assert_eq!(none.code(), Code::NotFound);
-
-    let first = write(proto::ApplyMode::Enforce, RANDOM, "")
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(first.accepted && !first.read_only, "{first:?}");
-    assert_eq!(first.generation, 1);
-    assert!(first.digest.starts_with("sha256:"), "{first:?}");
-    assert!(first.issues.is_empty(), "{first:?}");
-    let nothing = Some(proto::NeedsSummary::default());
-    let feed = first.needs.clone().expect("the needs diff");
-    assert_eq!((&feed.before, &feed.after), (&nothing, &nothing));
-    assert_eq!((control.shared.generations.generation(), on_file()), (1, 1));
-    let standing = read().await.expect("the standing document").into_inner();
-    assert_eq!(
-        (standing.generation, standing.document.as_slice()),
-        (1, RANDOM.as_bytes())
-    );
-    assert_eq!(standing.digest, first.digest);
-
-    let refused = write(proto::ApplyMode::Enforce, NOWHERE, &first.digest)
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(!refused.accepted && !refused.read_only, "{refused:?}");
-    assert_eq!((refused.generation, &refused.digest), (1, &first.digest));
-    let [issue] = refused.issues.as_slice() else {
-        panic!("one issue: {refused:?}")
-    };
-    assert!(!issue.field_path.is_empty(), "{issue:?}");
-    assert!(issue.message.contains("nowhere"), "{issue:?}");
-    assert!(refused.needs.is_none(), "{refused:?}");
-
-    let other = format!("sha256:{}", "0".repeat(64));
-    let late = write(proto::ApplyMode::Enforce, LEAST_LOAD, &other)
-        .await
-        .expect_err("guarded");
-    assert_eq!(late.code(), Code::FailedPrecondition);
-    assert_eq!(
-        late.message(),
-        format!(
-            "expected_digest: generation 1 stands with digest {}",
-            first.digest
-        )
-    );
-
-    let dry = write(proto::ApplyMode::DryRun, LEAST_LOAD, &first.digest)
-        .await
-        .expect("a verdict")
-        .into_inner();
-    assert!(dry.accepted && !dry.read_only, "{dry:?}");
-    assert_eq!(dry.generation, 2);
-    assert_eq!((control.shared.generations.generation(), on_file()), (1, 1));
-
-    let second = write(proto::ApplyMode::Enforce, LEAST_LOAD, &first.digest)
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(second.accepted, "{second:?}");
-    assert_eq!((second.generation, on_file()), (2, 2));
-    let feed = second.needs.expect("the needs diff");
-    assert_eq!(feed.before, nothing);
-    assert!(
-        feed.after.is_some_and(|after| !after.models.is_empty()),
-        "the standing document reads the loads"
-    );
-}
-
-#[tokio::test]
-async fn an_audit_under_a_spec_store_runs_the_audited_profile_as_a_shadow() {
-    let (dir, _elector, _standing, control) = stored(true);
-    let on_file = || names(dir.path()).len();
-    let read = |generation: u64| {
-        let wanted = proto::GetPolicySpecRequest { generation };
-        control.get_policy_spec(from("operator-a", wanted))
-    };
-    let write = |mode: proto::ApplyMode, document: &'static str, expected: &str| {
-        control.apply_policy_spec(apply(mode, document, "yaml", expected))
-    };
-    let (enforce, audit) = (
-        i32::from(proto::ApplyMode::Enforce),
-        i32::from(proto::ApplyMode::Audit),
-    );
-    let none = write(proto::ApplyMode::Audit, RANDOM, "")
-        .await
-        .expect_err("no standing document");
-    assert_eq!(none.code(), Code::NotFound);
-    assert_eq!(on_file(), 0);
-
-    let first = write(proto::ApplyMode::Enforce, LEAST_LOAD, "")
-        .await
-        .expect("an answer")
-        .into_inner();
-    let standing = read(0).await.expect("the standing document").into_inner();
-    assert_eq!((standing.generation, standing.mode), (1, enforce));
-
-    let audited = write(proto::ApplyMode::Audit, RANDOM, &first.digest)
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(audited.accepted && !audited.read_only, "{audited:?}");
-    assert!(audited.issues.is_empty(), "{audited:?}");
-    assert_eq!((audited.generation, on_file()), (2, 2));
-    assert_ne!(audited.digest, first.digest);
-    let standing = read(0).await.expect("the standing document").into_inner();
-    assert_eq!((standing.generation, standing.mode), (2, audit));
-    assert_eq!(
-        (&standing.digest, standing.format.as_str()),
-        (&audited.digest, "yaml")
-    );
-    let composed = String::from_utf8(standing.document).expect("a YAML document");
-    assert!(composed.contains("shadow: audit/default"), "{composed}");
-    let older = read(1).await.expect("on file").into_inner();
-    assert_eq!((older.generation, older.mode), (1, enforce));
-    assert_eq!(older.document, LEAST_LOAD.as_bytes());
-
-    let refused = write(proto::ApplyMode::Audit, LEAST_LOAD, &audited.digest)
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(!refused.accepted && !refused.read_only, "{refused:?}");
-    assert_eq!((refused.generation, &refused.digest), (2, &audited.digest));
-    let [issue] = refused.issues.as_slice() else {
-        panic!("one issue: {refused:?}")
-    };
-    assert_eq!(issue.field_path, "bindings");
-    assert_eq!(
-        issue.message,
-        "bindings: an audit whose profiles are the standing spec's shadows nothing"
-    );
-    assert_eq!(on_file(), 2);
-
-    let third = write(proto::ApplyMode::Enforce, RANDOM, &audited.digest)
-        .await
-        .expect("an answer")
-        .into_inner();
-    assert!(third.accepted, "{third:?}");
-    let standing = read(0).await.expect("the standing document").into_inner();
-    assert_eq!((standing.generation, standing.mode), (3, enforce));
-    assert_eq!(standing.document, RANDOM.as_bytes());
-}
-
-#[tokio::test]
-async fn a_follower_refuses_a_write_under_a_spec_store() {
-    let (dir, _elector, _standing, control) = stored(false);
-    let refused = control
-        .apply_policy_spec(apply(proto::ApplyMode::Enforce, RANDOM, "yaml", ""))
-        .await
-        .expect_err("a follower");
-    assert_eq!(refused.code(), Code::FailedPrecondition);
-    assert_eq!(refused.message(), "this replica does not lead");
-    let rollback = from("operator-a", proto::RollbackRequest { generation: 1 });
-    let refused = control
-        .rollback_policy_spec(rollback)
-        .await
-        .expect_err("a follower");
-    assert_eq!(refused.code(), Code::FailedPrecondition);
-    assert_eq!(refused.message(), "this replica does not lead");
-    assert_eq!(names(dir.path()).len(), 0);
-    assert_eq!(control.shared.generations.generation(), 0);
-}
-
-#[tokio::test]
-async fn a_rollback_under_a_spec_store_runs_a_generation_on_file_again() {
-    let (dir, _elector, _standing, control) = stored(true);
-    let write = |document: &'static str| {
-        control.apply_policy_spec(apply(proto::ApplyMode::Enforce, document, "yaml", ""))
-    };
-    let rollback = |generation: u64| {
-        let request = proto::RollbackRequest { generation };
-        control.rollback_policy_spec(from("operator-a", request))
-    };
-    let read = |generation: u64| {
-        let request = proto::GetPolicySpecRequest { generation };
-        control.get_policy_spec(from("operator-a", request))
-    };
-    let first = write(RANDOM).await.expect("an answer").into_inner();
-    let second = write(LEAST_LOAD).await.expect("an answer").into_inner();
-    assert_eq!((first.generation, second.generation), (1, 2));
-
-    let back = rollback(1).await.expect("an answer").into_inner();
-    assert!(back.accepted && !back.read_only, "{back:?}");
-    assert_eq!((back.generation, &back.digest), (3, &first.digest));
-    assert!(back.issues.is_empty(), "{back:?}");
-    let feed = back.needs.expect("the needs diff");
-    assert!(
-        feed.before.is_some_and(|before| !before.models.is_empty()),
-        "the document rolled away from reads the loads"
-    );
-    assert_eq!(feed.after, Some(proto::NeedsSummary::default()));
-    assert_eq!(control.shared.generations.generation(), 3);
-    assert_eq!(names(dir.path()).len(), 3);
-
-    for (asked, answered, document, digest) in [
-        (1, 1, RANDOM, &first.digest),
-        (2, 2, LEAST_LOAD, &second.digest),
-        (3, 3, RANDOM, &first.digest),
-        (0, 3, RANDOM, &first.digest),
-    ] {
-        let held = read(asked).await.expect("a document").into_inner();
-        assert_eq!(held.generation, answered, "asked for {asked}");
-        assert_eq!(
-            (held.document.as_slice(), &held.digest, held.format.as_str()),
-            (document.as_bytes(), digest, "yaml")
-        );
-    }
-
-    let unnamed = rollback(0).await.expect_err("no generation is named");
-    assert_eq!(unnamed.code(), Code::InvalidArgument);
-    assert_eq!(
-        unnamed.message(),
-        "generation: a rollback names a generation on file"
-    );
-    let gone = [
-        rollback(9).await.expect_err("not on file"),
-        read(9).await.expect_err("not on file"),
-    ];
-    for refused in gone {
-        assert_eq!(refused.code(), Code::NotFound);
-        assert_eq!(
-            refused.message(),
-            "no document is held for generation 9: the spec store has 3 on file, from generation 1 to generation 3"
-        );
-    }
-    assert_eq!(control.shared.generations.generation(), 3);
-}
-
-#[test]
-fn a_write_call_that_found_no_place_is_told_to_ask_again() {
-    let full = unanswered(Unanswered::Waiting);
-    assert_eq!(full.code(), Code::ResourceExhausted);
-    assert_eq!(
-        full.message(),
-        "32 applies wait their turn: ask again later"
-    );
-}
-
-#[test]
-fn an_audit_whose_replicas_lead_ended_is_told_to_try_again() {
-    let ended = unanswered(Unanswered::Unled);
-    assert_eq!(ended.code(), Code::Unavailable);
-    assert_eq!(
-        ended.message(),
-        "this replica's lead ended under this call and nothing was entered: retry"
-    );
-}
-
-#[tokio::test]
 async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document() {
     use crate::service::controller::gateways::SpecAnswer;
 
@@ -843,4 +417,88 @@ async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document(
     assert_eq!(rows().await, [refused]);
     drop((behind, replaced, newer));
     assert_eq!(rows().await, []);
+}
+
+#[tokio::test]
+async fn enforce_audit_and_rollback_are_refused_unimplemented_while_read_and_dry_run_succeed() {
+    let (_elector, _standing, leader) = sourced(true);
+    let standing = leader.shared.generations.standing();
+    let standing_digest = standing.1.expect("a digest").to_string();
+
+    let read = leader
+        .get_policy_spec(from("operator-a", proto::GetPolicySpecRequest::default()))
+        .await
+        .expect("GetPolicySpec succeeds")
+        .into_inner();
+    assert_eq!(
+        (read.generation, read.digest.as_str()),
+        (1, standing_digest.as_str())
+    );
+
+    let dry = leader
+        .apply_policy_spec(apply(
+            proto::ApplyMode::DryRun,
+            RANDOM,
+            "yaml",
+            &standing_digest,
+        ))
+        .await
+        .expect("ApplyPolicySpec dry-run succeeds")
+        .into_inner();
+    assert!(dry.accepted && dry.read_only, "{dry:?}");
+    assert_eq!(dry.generation, 2);
+
+    for mode in [proto::ApplyMode::Enforce, proto::ApplyMode::Audit] {
+        let refused = leader
+            .apply_policy_spec(apply(mode, RANDOM, "yaml", ""))
+            .await
+            .expect_err("write mode refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{mode:?}: {refused:?}");
+    }
+    let rolled = leader
+        .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
+        .await
+        .expect_err("rollback refused");
+    assert_eq!(rolled.code(), Code::Unimplemented, "{rolled:?}");
+    assert_eq!(leader.shared.generations.standing(), standing);
+
+    let (_elector, _standing, follower) = sourced(false);
+    for mode in [proto::ApplyMode::Enforce, proto::ApplyMode::Audit] {
+        let refused = follower
+            .apply_policy_spec(apply(mode, RANDOM, "yaml", ""))
+            .await
+            .expect_err("write mode refused on standby");
+        assert_eq!(refused.code(), Code::Unimplemented, "{mode:?}: {refused:?}");
+    }
+    let rolled = follower
+        .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
+        .await
+        .expect_err("rollback refused on standby");
+    assert_eq!(rolled.code(), Code::Unimplemented, "{rolled:?}");
+    let dry_on_follower = follower
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect_err("dry-run redirects off standby");
+    assert_eq!(dry_on_follower.code(), Code::FailedPrecondition);
+
+    let (dir, _elector, _standing, bound_store) = stored(true);
+    for mode in [proto::ApplyMode::Enforce, proto::ApplyMode::Audit] {
+        let refused = bound_store
+            .apply_policy_spec(apply(mode, RANDOM, "yaml", ""))
+            .await
+            .expect_err("write mode refused even on bound store");
+        assert_eq!(refused.code(), Code::Unimplemented, "{mode:?}: {refused:?}");
+    }
+    let rolled = bound_store
+        .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
+        .await
+        .expect_err("rollback refused even on bound store");
+    assert_eq!(rolled.code(), Code::Unimplemented, "{rolled:?}");
+    assert!(names(dir.path()).is_empty());
+    let dry_on_store = bound_store
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect("dry-run still works")
+        .into_inner();
+    assert!(dry_on_store.accepted && dry_on_store.read_only);
 }

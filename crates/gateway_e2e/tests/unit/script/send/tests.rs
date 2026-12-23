@@ -78,6 +78,14 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     )
     .is_err());
 
+    let post_health = built("{ as: post-health, path: /health_generate }");
+    assert_eq!(post_health[0].method(), "POST");
+    let get_models = built("{ as: get-models, path: /v1/models, method: GET }");
+    assert_eq!(get_models[0].method(), "GET");
+    assert!(get_models[0].body().is_none());
+    let explicit_post = built("{ as: explicit-post, path: /health_generate, method: POST }");
+    assert_eq!(explicit_post[0].method(), "POST");
+
     let mut two = bed();
     add_gateway(
         &mut two,
