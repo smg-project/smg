@@ -920,6 +920,40 @@ impl InProcess {
         (guard, state)
     }
 
+    pub(crate) fn transfer_ahead_guard<R>(
+        &self,
+        key: Option<booked::Key>,
+        pool: u8,
+        target: Option<(WorkerId, u16)>,
+        existing: Option<&AheadState>,
+        make_guard: impl FnOnce(bool) -> R,
+    ) -> (R, Option<AheadState>) {
+        if !self.reads_in_flight.load(Ordering::Acquire) {
+            return (
+                make_guard(existing.is_none_or(|state| !state.carries_unit())),
+                None,
+            );
+        }
+        let document = self.in_force();
+        let Some(admitted) = document
+            .spec
+            .engine()
+            .admitted()
+            .filter(|admitted| admitted.reads_in_flight())
+        else {
+            return (
+                make_guard(existing.is_none_or(|state| !state.carries_unit())),
+                None,
+            );
+        };
+        let (guard, state, reopened) =
+            admitted.transfer_ahead_guard(key, pool, target, existing, make_guard);
+        if reopened {
+            self.word_caught(|| self.wake_owed(&document));
+        }
+        (guard, state)
+    }
+
     /// Call before dispatch notification for a single, prefill or decode placement, or from
     /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(

@@ -36,6 +36,10 @@ impl<D: InFlightDoor> AheadGuard<D> {
         }
     }
 
+    pub(super) fn state(&self) -> AheadState {
+        self.state.clone()
+    }
+
     pub(super) fn matches(&self, door: &'static D, worker: WorkerId, rank: u16) -> bool {
         self.target
             .is_some_and(|(d, (w, r), _)| ptr::eq(d, door) && w == worker && r == rank)

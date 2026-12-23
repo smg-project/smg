@@ -1632,6 +1632,8 @@ const AHEAD_GUARD_RELEASED: u8 = 2;
 const AHEAD_BOOKING_SENT: u8 = 3;
 const AHEAD_BOOKING_CANCELLED: u8 = 4;
 const AHEAD_BOOKING_ENDING_DURING_RELEASE: u8 = 5;
+const AHEAD_REBINDING: u8 = 6;
+const AHEAD_GUARD_DECREMENTING: u8 = 7;
 
 #[derive(Debug)]
 pub(super) enum UnsentInFlight {
@@ -1644,7 +1646,7 @@ pub(crate) struct AheadState(Arc<AheadInner>);
 
 #[derive(Debug)]
 struct AheadInner {
-    member: Arc<Since>,
+    member: ArcSwap<Since>,
     state: AtomicU8,
     outstanding: AtomicU32,
 }
@@ -1652,10 +1654,14 @@ struct AheadInner {
 impl AheadState {
     pub(super) fn new(member: Arc<Since>) -> Self {
         Self(Arc::new(AheadInner {
-            member,
+            member: ArcSwap::new(member),
             state: AtomicU8::new(AHEAD_ACTIVE),
             outstanding: AtomicU32::new(1),
         }))
+    }
+
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Join only while a guard still carries the booking's unit.
@@ -1666,11 +1672,35 @@ impl AheadState {
             .is_ok()
     }
 
-    pub(super) fn carries_unit(&self) -> bool {
+    pub(crate) fn carries_unit(&self) -> bool {
         matches!(
             self.0.state.load(SeqCst),
-            AHEAD_ACTIVE | AHEAD_GUARD_RELEASING | AHEAD_GUARD_RELEASED
+            AHEAD_ACTIVE
+                | AHEAD_REBINDING
+                | AHEAD_GUARD_DECREMENTING
+                | AHEAD_GUARD_RELEASING
+                | AHEAD_GUARD_RELEASED
         )
+    }
+
+    /// Retargets an active ahead guard onto a relabelled replacement sharing the same
+    /// `WorkerRuntime`. Returns `false` if the last guard has already decremented or ended.
+    pub(super) fn rebind(&self, next: Arc<Since>) -> bool {
+        loop {
+            match self
+                .0
+                .state
+                .compare_exchange(AHEAD_ACTIVE, AHEAD_REBINDING, SeqCst, SeqCst)
+            {
+                Ok(_) => {
+                    self.0.member.store(next);
+                    self.0.state.store(AHEAD_ACTIVE, SeqCst);
+                    return true;
+                }
+                Err(AHEAD_GUARD_DECREMENTING) => hint::spin_loop(),
+                Err(_) => return false,
+            }
+        }
     }
 
     /// Pass `false` for send or guard takeover, `true` for unsent cancellation. Remove the
@@ -1690,6 +1720,10 @@ impl AheadState {
                     AHEAD_BOOKING_ENDING_DURING_RELEASE,
                     false,
                 ),
+                AHEAD_REBINDING | AHEAD_GUARD_DECREMENTING => {
+                    hint::spin_loop();
+                    continue;
+                }
                 _ => return false,
             };
             if self
@@ -1706,19 +1740,42 @@ impl AheadState {
     /// Decrement before any completion sink. Restore the unit, due only from the last guard while
     /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
-        let load = &self.0.member.load;
-        let ended = {
+        struct CancelOnUnwind<'a>(&'a AtomicU8, bool);
+        impl Drop for CancelOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.store(AHEAD_BOOKING_CANCELLED, SeqCst);
+                }
+            }
+        }
+        let mut rejudge = None;
+        {
             let _defer = defer_in_flight_observers();
-            let _tx = load.begin_in_flight_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
-            if last
-                && self
-                    .0
-                    .state
-                    .compare_exchange(AHEAD_ACTIVE, AHEAD_GUARD_RELEASING, SeqCst, SeqCst)
-                    .is_ok()
-            {
+            let claimed = if last {
+                loop {
+                    match self.0.state.compare_exchange(
+                        AHEAD_ACTIVE,
+                        AHEAD_GUARD_DECREMENTING,
+                        SeqCst,
+                        SeqCst,
+                    ) {
+                        Ok(_) => break true,
+                        Err(AHEAD_REBINDING) => hint::spin_loop(),
+                        Err(_) => break false,
+                    }
+                }
+            } else {
+                false
+            };
+            if claimed {
+                let mut unwind = CancelOnUnwind(&self.0.state, true);
+                let member = self.0.member.load_full();
+                let load = &member.load;
+                let _tx = load.begin_in_flight_tx();
                 decrement();
+                unwind.1 = false;
+                self.0.state.store(AHEAD_GUARD_RELEASING, SeqCst);
                 #[cfg(test)]
                 run_the_ahead_release_step(&|| {
                     self.0.state.load(SeqCst) == AHEAD_BOOKING_ENDING_DURING_RELEASE
@@ -1730,14 +1787,18 @@ impl AheadState {
                     // The booking ended inside the release: its unit leaves.
                     load.unsent_in_flight.fetch_sub(1, SeqCst);
                 }
-                ended
+                drop(_tx);
+                if ended {
+                    rejudge = Some(member);
+                }
             } else {
+                let member = self.0.member.load_full();
+                let _tx = member.load.begin_in_flight_tx();
                 decrement();
-                false
             }
-        };
-        if ended {
-            self.0.member.rejudged();
+        }
+        if let Some(member) = rejudge {
+            member.rejudged();
         }
     }
 }

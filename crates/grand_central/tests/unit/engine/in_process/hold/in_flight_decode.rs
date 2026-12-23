@@ -21,6 +21,7 @@ use smg_worker::{
     },
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
+    runtime::{WorkerLoadObserver, WorkerRuntime},
     test_support::{no_health_check, without_runtime_state, WorkerRegistry},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
@@ -2453,4 +2454,299 @@ async fn decode_again_discounts_relabelled_replacement_sharing_runtime() {
         "booking-only decode_again must keep member identity strict across relabel: {booked_res:?}"
     );
     drop((booked_other, direct));
+}
+
+#[tokio::test]
+async fn decode_relabel_handoff_preserves_single_unit_without_latching_overload() {
+    #[derive(Debug)]
+    struct PeakObserver {
+        runtime: Arc<WorkerRuntime>,
+        peak: Arc<AtomicUsize>,
+    }
+    impl WorkerLoadObserver for PeakObserver {
+        fn on_load_incremented(&self) {
+            self.peak.fetch_max(self.runtime.load(), Ordering::SeqCst);
+        }
+        fn on_load_decremented(&self) {}
+    }
+
+    let mut spec = pair_spec(json!({
+        "decode": [{
+            "limit": 4,
+            "reopen_at_percent": 25,
+            "metrics": [
+                { "name": "candidate.in_flight", "multiplier": 2.0 },
+                { "name": "request.max_output_tokens", "multiplier": 1.0 },
+            ],
+        }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let registry = WorkerRegistry::new();
+    let decode_old = ready_decode("grpc://decode-0:9000");
+    let runtime = decode_old.runtime_state().expect("basic worker runtime");
+    let peak = Arc::new(AtomicUsize::new(0));
+    let _obs = runtime.register_load_observer(Arc::new(PeakObserver {
+        runtime: Arc::clone(&runtime),
+        peak: Arc::clone(&peak),
+    }));
+    let reg_id = registry
+        .register(Arc::clone(&decode_old))
+        .expect("register initial decode");
+    let sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&decode_old)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let req3_old = PlaceRequest {
+        max_output_tokens: 3,
+        ..sides_old.request(true)
+    };
+    let first = engine
+        .place(&req3_old)
+        .expect("3-token request places on initial decode");
+    let pair = PlacedPair::by_engine(first, Stated::nothing()).expect("placed pair");
+    let d_ahead = pair.decode.ahead(None);
+    let p_guard = pair.prefill.guard(None);
+    assert_eq!(decode_old.load(), 1);
+
+    let decode_new: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::carrying(&decode_old)
+            .label("pool", "relabelled")
+            .build(),
+    );
+    assert!(
+        registry.replace(&reg_id, Arc::clone(&decode_new)),
+        "replace relabels decode worker"
+    );
+    assert_eq!(decode_new.load(), 1);
+
+    let sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&decode_new)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let mut res = None;
+    let (moved, d_moved) = pair.decode.decode_again(d_ahead, |s, _, _| {
+        let r = PlaceRequest {
+            max_output_tokens: 3,
+            counted_on_decode: true,
+            ..sides_new.request(true)
+        };
+        let out = s.decode_again(&r);
+        let worker = out.as_ref().ok().cloned();
+        res = Some(out);
+        worker
+    });
+    let chosen = res
+        .expect("decode_again ran")
+        .expect("relabelled replacement admits discounted 3-token request");
+    assert!(Arc::ptr_eq(&chosen, &decode_new));
+    let moved = moved.expect("Placed::decode_again moves onto relabelled replacement");
+    assert!(d_moved.counts(&decode_new));
+    assert_eq!(decode_new.load(), 1);
+
+    let req1_new = PlaceRequest {
+        max_output_tokens: 1,
+        ..sides_new.request(true)
+    };
+    let followup = engine.place(&req1_new).expect(
+        "1-token follow-up must place cleanly before moved guard drops without false overload latch",
+    );
+    assert_eq!(followup.decode_id(), Some(worker_id(decode_new.as_ref())));
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "shared WorkerRuntime load counter must never exceed 1 during relabel handoff"
+    );
+    let d_sent = moved.sent(d_moved);
+    drop((followup, d_sent, p_guard, pair));
+    assert_eq!(decode_new.load(), 0);
+
+    let req3_new = PlaceRequest {
+        max_output_tokens: 3,
+        ..sides_new.request(true)
+    };
+    drop(
+        engine
+            .place(&req3_new)
+            .expect("3-token request places after moved guard drops"),
+    );
+
+    let engine_sent = counting_hosted(&spec);
+    let registry_s = WorkerRegistry::new();
+    let s_old = ready_decode("grpc://decode-0:9000");
+    let s_id = registry_s
+        .register(Arc::clone(&s_old))
+        .expect("register s_old");
+    let s_sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&s_old)])].map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let s_first = engine_sent
+        .place(&PlaceRequest {
+            max_output_tokens: 3,
+            ..s_sides_old.request(true)
+        })
+        .expect("3-token request places on s_old");
+    let s_pair = PlacedPair::by_engine(s_first, Stated::nothing()).expect("placed pair");
+    let s_ahead = s_pair.decode.ahead(None);
+    let s_p_guard = s_pair.prefill.guard(None);
+    let s_new: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::carrying(&s_old)
+            .label("pool", "relabelled")
+            .build(),
+    );
+    assert!(registry_s.replace(&s_id, Arc::clone(&s_new)));
+    let s_sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&s_new)])].map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let (s_moved, s_d_moved) = s_pair.decode.decode_again(s_ahead, |s, _, _| {
+        let r = PlaceRequest {
+            max_output_tokens: 3,
+            counted_on_decode: true,
+            ..s_sides_new.request(true)
+        };
+        s.decode_again(&r).ok()
+    });
+    let s_d_sent = s_moved.expect("moves onto s_new").sent(s_d_moved);
+    let followup_sent = engine_sent
+        .place(&PlaceRequest {
+            max_output_tokens: 1,
+            ..s_sides_new.request(true)
+        })
+        .expect("1-token follow-up must place cleanly after moved.sent before guard drops");
+    drop((followup_sent, s_d_sent, s_p_guard, s_pair));
+    assert_eq!(s_new.load(), 0);
+
+    let engine_unsent = counting_hosted(&spec);
+    let registry_u = WorkerRegistry::new();
+    let u_old = ready_decode("grpc://decode-0:9000");
+    let u_id = registry_u
+        .register(Arc::clone(&u_old))
+        .expect("register u_old");
+    let u_sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&u_old)])].map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let u_first = engine_unsent
+        .place(&PlaceRequest {
+            max_output_tokens: 3,
+            ..u_sides_old.request(true)
+        })
+        .expect("3-token request places on u_old");
+    let u_pair = PlacedPair::by_engine(u_first, Stated::nothing()).expect("placed pair");
+    let u_ahead = u_pair.decode.ahead(None);
+    let u_p_guard = u_pair.prefill.guard(None);
+    let u_new: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::carrying(&u_old)
+            .label("pool", "relabelled")
+            .build(),
+    );
+    assert!(registry_u.replace(&u_id, Arc::clone(&u_new)));
+    let u_sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&u_new)])].map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let (u_moved, u_d_moved) = u_pair.decode.decode_again(u_ahead, |s, _, _| {
+        let r = PlaceRequest {
+            max_output_tokens: 3,
+            counted_on_decode: true,
+            ..u_sides_new.request(true)
+        };
+        s.decode_again(&r).ok()
+    });
+    let u_moved = u_moved.expect("moves onto u_new");
+    drop(u_d_moved);
+    assert_eq!(u_new.load(), 0);
+    let too_big = engine_unsent.place(&PlaceRequest {
+        max_output_tokens: 2,
+        ..u_sides_new.request(true)
+    });
+    assert!(
+        matches!(
+            too_big,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "dropping transferred ahead guard unsent must restore unsent_in_flight onto relabelled member: {too_big:?}"
+    );
+    drop(
+        engine_unsent
+            .place(&PlaceRequest {
+                max_output_tokens: 1,
+                ..u_sides_new.request(true)
+            })
+            .expect("1-token request still fits while restored unsent_in_flight is 1"),
+    );
+    drop((u_moved, u_p_guard, u_pair));
+    drop(
+        engine_unsent
+            .place(&PlaceRequest {
+                max_output_tokens: 3,
+                ..u_sides_new.request(true)
+            })
+            .expect("dropping unsent moved placement releases restored unsent_in_flight cleanly"),
+    );
+
+    let engine_fresh = counting_hosted(&spec);
+    let f_old = ready_decode("grpc://decode-0:9000");
+    let f_sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&f_old)])].map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let f_first = engine_fresh
+        .place(&PlaceRequest {
+            max_output_tokens: 3,
+            ..f_sides_old.request(true)
+        })
+        .expect("3-token request places on f_old");
+    let f_pair = PlacedPair::by_engine(f_first, Stated::nothing()).expect("placed pair");
+    let f_ahead = f_pair.decode.ahead(None);
+    let f_p_guard = f_pair.prefill.guard(None);
+    let f_fresh = ready_decode("grpc://decode-0:9000");
+    assert!(!Arc::ptr_eq(
+        &f_old.runtime_state().expect("old runtime"),
+        &f_fresh.runtime_state().expect("fresh runtime"),
+    ));
+    let f_sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&f_fresh)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let (f_moved, f_d_moved) = f_pair.decode.decode_again(f_ahead, |s, _, _| {
+        let r = PlaceRequest {
+            max_output_tokens: 3,
+            counted_on_decode: true,
+            ..f_sides_new.request(true)
+        };
+        s.decode_again(&r).ok()
+    });
+    let f_moved = f_moved.expect("moves onto fresh-runtime replacement");
+    assert!(f_d_moved.counts(&f_fresh));
+    assert_eq!(f_old.load(), 0);
+    assert_eq!(f_fresh.load(), 1);
+    drop(
+        engine_fresh
+            .place(&PlaceRequest {
+                max_output_tokens: 1,
+                ..f_sides_new.request(true)
+            })
+            .expect("fresh-runtime replacement keeps separate single-unit accounting"),
+    );
+    let f_d_sent = f_moved.sent(f_d_moved);
+    drop((f_d_sent, f_p_guard, f_pair));
+    assert_eq!(f_fresh.load(), 0);
 }

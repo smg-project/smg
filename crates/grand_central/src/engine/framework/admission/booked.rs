@@ -783,6 +783,13 @@ impl Ending {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GuardPair<'a> {
+    Sync,
+    Ahead,
+    Transfer(Option<&'a super::AheadState>),
+}
+
 /// The key a booking is kept under: its request's seed, or the number of
 /// its request's lease. The value says which of the two it is. A host
 /// states a request's seed and a store mints a lease's number, so one
@@ -1186,9 +1193,26 @@ impl Admitted {
                         .filter(|m| m.load.live_worker.is_some())
                         .cloned();
                     if let Some(next) = next {
-                        next.picked_in_flight();
                         let (old_part, old_left) = (booking.part, booking.left_in(1));
-                        let release_old = release_slot(&mut booking.in_flight[1], false);
+                        let same_runtime = member
+                            .load
+                            .live_runtime
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .zip(next.load.live_runtime.as_ref().and_then(Weak::upgrade))
+                            .is_some_and(|(old_rt, new_rt)| Arc::ptr_eq(&old_rt, &new_rt));
+                        let rebound = same_runtime
+                            && matches!(
+                                booking.in_flight[1].as_ref(),
+                                Some(super::UnsentInFlight::Ahead(state))
+                                    if state.rebind(Arc::clone(&next))
+                            );
+                        let release_old = if rebound {
+                            false
+                        } else {
+                            next.picked_in_flight();
+                            release_slot(&mut booking.in_flight[1], false)
+                        };
                         booking.on[1] = Some(next);
                         booking.decode_in_flight_only = true;
                         booking.to_send = true;
@@ -1593,8 +1617,40 @@ impl Admitted {
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<super::AheadState>, bool) {
+        let mode = if is_ahead {
+            GuardPair::Ahead
+        } else {
+            GuardPair::Sync
+        };
+        self.pair_primary_guard_inner(key, pool, target, mode, |_| make_guard())
+    }
+
+    pub(crate) fn transfer_ahead_guard<R>(
+        &self,
+        key: Option<Key>,
+        pool: u8,
+        target: Option<(WorkerId, u16)>,
+        existing: Option<&super::AheadState>,
+        make_guard: impl FnOnce(bool) -> R,
+    ) -> (R, Option<super::AheadState>, bool) {
+        self.pair_primary_guard_inner(key, pool, target, GuardPair::Transfer(existing), make_guard)
+    }
+
+    fn pair_primary_guard_inner<R>(
+        &self,
+        key: Option<Key>,
+        pool: u8,
+        target: Option<(WorkerId, u16)>,
+        mode: GuardPair<'_>,
+        make_guard: impl FnOnce(bool) -> R,
+    ) -> (R, Option<super::AheadState>, bool) {
+        let is_ahead = !matches!(mode, GuardPair::Sync);
+        let reuse_unmatched = || match mode {
+            GuardPair::Transfer(prev) => prev.is_none_or(|state| !state.carries_unit()),
+            GuardPair::Sync | GuardPair::Ahead => false,
+        };
         if !self.reads_in_flight() {
-            return (make_guard(), None, false);
+            return (make_guard(reuse_unmatched()), None, false);
         }
         let at = usize::from(pool == DECODE_POOL);
         if let Some(key) = key.filter(|_| {
@@ -1618,10 +1674,11 @@ impl Admitted {
                 let worker = (member.worker.0, member.worker.1);
                 match booking.in_flight[at].as_ref() {
                     None => {
+                        let reuse = reuse_unmatched();
                         let state = is_ahead.then(|| super::AheadState::new(Arc::clone(&member)));
                         let guard = {
                             let _tx = member.load.begin_in_flight_tx();
-                            let guard = make_guard();
+                            let guard = make_guard(reuse);
                             member.load.unsent_in_flight.fetch_sub(1, SeqCst);
                             guard
                         };
@@ -1631,18 +1688,35 @@ impl Admitted {
                         });
                         drop(kept);
                         drop(_defer);
-                        let reopened = self.judge_in_flight(worker, Some(&member));
+                        let reopened = if reuse {
+                            member.rejudged()
+                        } else {
+                            self.judge_in_flight(worker, Some(&member))
+                        };
                         return (guard, state, reopened);
                     }
+                    Some(super::UnsentInFlight::Ahead(state))
+                        if matches!(
+                            mode,
+                            GuardPair::Transfer(Some(prev)) if prev.ptr_eq(state)
+                        ) =>
+                    {
+                        let state = state.clone();
+                        let guard = make_guard(true);
+                        drop(kept);
+                        drop(_defer);
+                        return (guard, Some(state), false);
+                    }
                     Some(super::UnsentInFlight::Ahead(state)) => {
+                        let reuse = reuse_unmatched();
                         let (guard, result_state, replace, took_unit) = {
                             let _tx = member.load.begin_in_flight_tx();
                             if is_ahead && state.join() {
                                 #[cfg(test)]
                                 super::run_the_ahead_join_step();
-                                (make_guard(), Some(state.clone()), false, false)
+                                (make_guard(reuse), Some(state.clone()), false, false)
                             } else {
-                                let guard = make_guard();
+                                let guard = make_guard(reuse);
                                 let took_unit = state.finish_booking(false);
                                 if took_unit {
                                     member.load.unsent_in_flight.fetch_sub(1, SeqCst);
@@ -1660,7 +1734,11 @@ impl Admitted {
                         }
                         drop(kept);
                         drop(_defer);
-                        let reopened = self.judge_in_flight(worker, took_unit.then_some(&member));
+                        let reopened = if reuse {
+                            took_unit && member.rejudged()
+                        } else {
+                            self.judge_in_flight(worker, took_unit.then_some(&member))
+                        };
                         return (guard, result_state, reopened);
                     }
                     Some(super::UnsentInFlight::Taken) => {}
@@ -1668,8 +1746,9 @@ impl Admitted {
                 drop(kept);
             }
         }
-        let guard = make_guard();
-        let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
+        let reuse = reuse_unmatched();
+        let guard = make_guard(reuse);
+        let reopened = !reuse && target.is_some_and(|worker| self.judge_in_flight(worker, None));
         (guard, None, reopened)
     }
 

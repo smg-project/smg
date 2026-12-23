@@ -28,7 +28,7 @@ use crate::engine::WithoutController;
 use crate::{
     document::spec::routing_key::ISSUED_BYTES,
     engine::{
-        framework::admission::booked,
+        framework::admission::{booked, AheadState},
         in_process::{GuardHold, InFlightDrop, InProcess},
         IssuedSession,
     },
@@ -1357,6 +1357,69 @@ impl ByEngine {
             ),
             None => (make_guard(), None),
         };
+        Self::attach_ahead_guard(guard, paired, target)
+    }
+
+    fn move_ahead_guard(
+        ahead: WorkerLoadGuard,
+        worker: Arc<dyn Worker>,
+        booking: Option<(&'static InProcess, booked::Key, u8)>,
+        target: Option<InFlightTarget>,
+    ) -> WorkerLoadGuard {
+        if !ahead.shares_runtime(&worker) {
+            return Self::make_ahead_guard(booking, target, || ahead.onto(worker));
+        }
+        let existing = ahead
+            .kept_ref::<AheadGuard<InProcess>>()
+            .map(AheadGuard::state);
+        let door = booking
+            .map(|(door, ..)| door)
+            .or_else(|| target.map(|(door, ..)| door));
+        let pool = booking
+            .map(|(.., pool)| pool)
+            .or_else(|| target.map(|(.., pool)| pool))
+            .unwrap_or(booked::FIRST_POOL);
+        let mut old_kept = None;
+        let mut stale_ahead = None;
+        let transfer = |reuse: bool| {
+            let prev = if reuse {
+                match ahead.transfer_shared_runtime(Arc::clone(&worker)) {
+                    Ok((guard, kept)) => {
+                        old_kept = kept;
+                        return guard;
+                    }
+                    Err(prev) => prev,
+                }
+            } else {
+                ahead
+            };
+            let guard = prev.onto(worker);
+            stale_ahead = Some(prev);
+            guard
+        };
+        let (guard, paired) = match door {
+            Some(door) => door.transfer_ahead_guard(
+                booking.map(|(_, key, _)| key),
+                pool,
+                target.map(|(_, wr, ..)| wr),
+                existing.as_ref(),
+                transfer,
+            ),
+            None => (
+                transfer(existing.is_none_or(|state| !state.carries_unit())),
+                None,
+            ),
+        };
+        let guard = Self::attach_ahead_guard(guard, paired, target);
+        drop((old_kept, stale_ahead));
+        guard
+    }
+
+    fn attach_ahead_guard(
+        guard: WorkerLoadGuard,
+        paired: Option<AheadState>,
+        target: Option<InFlightTarget>,
+    ) -> WorkerLoadGuard {
         let hold = target.and_then(|(door, (worker_id, rank), lease, pool)| {
             InProcess::primary_guard_added(door, worker_id, rank, lease, pool)
         });
@@ -1507,7 +1570,7 @@ impl ByEngine {
         drop(held);
         let booking = side.in_flight_booking_key();
         let target = side.in_flight_target();
-        let guard = Self::make_ahead_guard(booking, target, || ahead.onto(Arc::clone(&worker)));
+        let guard = Self::move_ahead_guard(ahead, Arc::clone(&worker), booking, target);
         let moved = Moved {
             worker,
             side,
