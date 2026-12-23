@@ -8,7 +8,7 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{fence, AtomicBool, AtomicU32, Ordering},
+        atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -40,8 +40,10 @@ use crate::{
         framework::{
             admission::{
                 booked::Measure,
+                defer_loads,
                 put_out::{Carried, PutOut},
-                BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+                BandEntries, BandTerms, FirstPass, LoadDeferGuard, LoadLimits, Part, TicketEnd,
+                DECODES,
             },
             contained,
         },
@@ -549,7 +551,19 @@ impl Waiter {
     }
 
     /// Arms a timer on the runtime it is polled in.
+    #[cfg(test)]
     pub(crate) async fn ended(&self) -> Wait {
+        self.ended_driving(None, |_| {}).await
+    }
+
+    /// Arms a timer on the runtime it is polled in. When no engine task is running
+    /// (`drivers == 0`), local waiters also drive coalesced readiness notifications so
+    /// manually driven hosts wake before timeout without waiting for the next sweep.
+    pub(super) async fn ended_driving(
+        &self,
+        readiness: Option<(&Notify, &AtomicUsize)>,
+        mut drive_readiness: impl FnMut(Instant),
+    ) -> Wait {
         let late = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline));
         tokio::pin!(late);
         loop {
@@ -557,9 +571,21 @@ impl Waiter {
             if let Some(end) = self.read() {
                 return end;
             }
-            tokio::select! {
-                () = woken => {}
-                () = &mut late => return self.read().unwrap_or(Wait::Late),
+            if let Some((notify, _)) =
+                readiness.filter(|(_, drivers)| drivers.load(Ordering::Acquire) == 0)
+            {
+                let ready = notify.notified();
+                tokio::select! {
+                    biased;
+                    () = woken => {}
+                    () = ready => drive_readiness(tokio::time::Instant::now().into_std()),
+                    () = &mut late => return self.read().unwrap_or(Wait::Late),
+                }
+            } else {
+                tokio::select! {
+                    () = woken => {}
+                    () = &mut late => return self.read().unwrap_or(Wait::Late),
+                }
             }
         }
     }
@@ -815,13 +841,15 @@ struct FileMutex(Mutex<File>);
 impl FileMutex {
     #[inline(always)]
     fn lock(&self) -> FileLock<'_> {
-        FileLock(self.0.lock(), Wakes::default())
+        let defer = defer_loads();
+        FileLock(self.0.lock(), Wakes::default(), defer)
     }
 }
 
-/// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
+/// Releases `File` before dropping `Wakes` and deferred `Worker::load` panic payloads so neither
+/// wakers nor payload destructors can re-enter `Tickets::file`.
 #[derive(Debug)]
-struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
+struct FileLock<'a>(MutexGuard<'a, File>, Wakes, LoadDeferGuard);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
@@ -855,6 +883,7 @@ impl DerefMut for FileLock<'_> {
 impl Drop for FileLock<'_> {
     #[inline(always)]
     fn drop(&mut self) {
+        let _ = &self.2;
         if !self.0.turned.wakes.is_empty() {
             self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
@@ -3919,9 +3948,12 @@ impl InProcess {
     /// The give-up guard is made at this call, not at the first poll, so a future dropped unpolled
     /// still gives the ticket up.
     pub(super) fn turn_of(&'static self, id: u64) -> impl Future<Output = Turn> {
-        let waiter = self.tickets.waiter(id);
+        let local = self.tickets.waiter(id);
+        let drives_readiness = local.is_some();
         #[cfg(feature = "follower")]
-        let waiter = waiter.or_else(|| self.asked_waiter(id));
+        let waiter = local.or_else(|| self.asked_waiter(id));
+        #[cfg(not(feature = "follower"))]
+        let waiter = local;
         let wait = Leaving {
             engine: self,
             id,
@@ -3934,7 +3966,12 @@ impl InProcess {
             let Some(waiter) = waiter else {
                 return Turn::Now;
             };
-            let ended = waiter.ended().await;
+            let ended = waiter
+                .ended_driving(
+                    drives_readiness.then_some((&*self.readiness_wake, &self.readiness_drivers)),
+                    |now| self.wake_readiness(now),
+                )
+                .await;
             wait.waits = false;
             #[cfg(feature = "follower")]
             if let Some(turn) = self.asked_turned(id, &waiter, ended) {

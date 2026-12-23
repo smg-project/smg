@@ -10048,7 +10048,10 @@ async fn deferred_recheck_panic_on_unbound_running_window_wakes_fifo_waiter() {
                 ]
             })
         };
-        let panic_call = if with_finite { 3 } else { 1 };
+        // Read order for a new/reactivated member: restate rule reads (0 or 0..=1),
+        // restated()'s post-CAS judged_with(false) read (1 or 2), then deferred stabilize
+        // reads after drop(turn) (2, or 3 finite + 4 unbound).
+        let panic_call = if with_finite { 4 } else { 2 };
         let engine = counting_hosted(&random_spec(1, load_limits, 4));
         let windowed: Arc<dyn Worker> = Arc::new(
             <BasicWorkerBuilder>::new("http://fifo-windowed:8000")
@@ -10133,12 +10136,26 @@ async fn deferred_recheck_panic_on_unbound_running_window_wakes_fifo_waiter() {
             }
         });
 
+        let touched_file = Arc::new(AtomicU32::new(0));
+        if with_finite {
+            use crate::engine::in_process::tickets::tests::at_the_file;
+
+            let touched_cb = Arc::clone(&touched_file);
+            at_the_file(move || {
+                touched_cb.fetch_add(1, Ordering::SeqCst);
+            });
+        }
         let above_band = engine
             .place(&request(0, 0, None, WorkerLists::Single(join_pub.lent())))
             .expect("above-band arrival staffs join_pub")
             .kept();
         assert_eq!(calls.load(Ordering::SeqCst), panic_call + 1);
         if with_finite {
+            assert_eq!(
+                touched_file.load(Ordering::SeqCst),
+                0,
+                "finite candidate.in_flight rule closed room; must not spuriously lock tickets.file"
+            );
             assert!(
                 !woke.0.load(Ordering::SeqCst),
                 "finite candidate.in_flight rule closed room; FIFO ticket must not wake"

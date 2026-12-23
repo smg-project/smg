@@ -338,7 +338,8 @@ fn sized_pool_drain_closes_and_ready_reopens_and_wakes_waiters() {
         Poll::Ready(()),
         "returning worker 1 to Ready must signal coalesced readiness wake for sized-pool waiters"
     );
-    assert!(room.admitted.takes_owed());
+    assert!(room.admitted.takes_readiness_owed());
+    assert!(!room.admitted.takes_owed());
 }
 
 #[test]
@@ -796,6 +797,7 @@ fn reentrant_breaker_recovery_in_worker_load_during_rejudged_does_not_deadlock()
     thread::sleep(Duration::from_millis(30));
     load_limits.waits(true);
     let _ = admitted.takes_owed();
+    let _ = admitted.takes_readiness_owed();
 
     let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
@@ -825,8 +827,8 @@ fn reentrant_breaker_recovery_in_worker_load_during_rejudged_does_not_deadlock()
         "published request room must reflect decremented load 0"
     );
     assert!(
-        admitted.takes_owed(),
-        "readiness recovery during load decrement must owe a waiter wake"
+        admitted.takes_readiness_owed(),
+        "readiness recovery during load decrement must owe a readiness wake"
     );
 
     worker.record_circuit_breaker_outcome(false);
@@ -834,6 +836,7 @@ fn reentrant_breaker_recovery_in_worker_load_during_rejudged_does_not_deadlock()
     thread::sleep(Duration::from_millis(30));
     load_limits.waits(true);
     let _ = admitted.takes_owed();
+    let _ = admitted.takes_readiness_owed();
 
     let worker_inc = Arc::clone(&worker);
     let (done2_tx, done2_rx) = mpsc::channel();
@@ -863,7 +866,7 @@ fn reentrant_breaker_recovery_in_worker_load_during_rejudged_does_not_deadlock()
         Some(true),
         "published request room must reflect incremented load 1"
     );
-    assert!(admitted.takes_owed());
+    assert!(admitted.takes_readiness_owed());
     drop(guard2);
 }
 
@@ -898,6 +901,7 @@ fn readiness_recovery_room_publish_load_panic_blocks_fifo_booking() {
     assert!(!load_limits.open());
     load_limits.waits(true);
     let _ = admitted.takes_owed();
+    let _ = admitted.takes_readiness_owed();
     let mut cx = Context::from_waker(Waker::noop());
     let mut wake = pin!(notify.notified());
     assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
@@ -934,7 +938,7 @@ fn readiness_recovery_room_publish_load_panic_blocks_fifo_booking() {
         "standing overload mark must be set after room-publication load panic"
     );
     assert!(
-        !admitted.takes_owed(),
+        !admitted.takes_owed() && !admitted.takes_readiness_owed(),
         "panicked readiness recovery must not owe a waiter wake"
     );
     assert_eq!(

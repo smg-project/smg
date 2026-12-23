@@ -1348,7 +1348,10 @@ fn deferred_recheck_panic_on_unbound_running_window_wakes_new_and_reactivated_fi
         } else {
             vec![unbound_running_window(0)]
         };
-        let panic_call = if with_finite { 3 } else { 1 };
+        // Read order for a new/reactivated member: restate rule reads (0 or 0..=1),
+        // restated()'s post-CAS judged_with(false) read (1 or 2), then deferred stabilize
+        // reads after drop(turn) (2, or 3 finite + 4 unbound).
+        let panic_call = if with_finite { 4 } else { 2 };
         let mut admitted = Admitted::new(1);
         admitted.admit("batch", (i32::MIN, -1), rules, COUNT_ONLY, [0]);
         let limits = admitted.load_limits(0, MODEL).expect("admission on");

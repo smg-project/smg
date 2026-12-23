@@ -630,7 +630,7 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     held
 }
 
-type Owed = (AtomicBool, AtomicI32, Mutex<FxHashSet<Key>>);
+type Owed = (AtomicBool, AtomicI32, Mutex<FxHashSet<Key>>, AtomicBool);
 
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
@@ -992,6 +992,12 @@ impl LoadLimits {
     fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
             self.owes.0.store(true, SeqCst);
+        }
+    }
+
+    pub(super) fn owe_readiness(&self) {
+        if self.latch.load(SeqCst) & WAITS != 0 {
+            self.owes.3.store(true, SeqCst);
         }
     }
 
@@ -1757,6 +1763,49 @@ impl Drop for LoadDefer<'_> {
                 s.set((next_d, l));
             }
         });
+    }
+}
+
+/// Owned deferral scope for callers outside `admission` (such as `Tickets::file` locks) so
+/// `Worker::load` panic payloads drop only after the caller releases its mutex.
+#[derive(Debug)]
+pub(crate) struct LoadDeferGuard {
+    active: bool,
+}
+
+pub(crate) fn defer_loads() -> LoadDeferGuard {
+    let active = LOAD_DEFER
+        .try_with(|s| {
+            let (d, l) = s.get();
+            s.set((d + 1, l));
+            true
+        })
+        .unwrap_or(false);
+    LoadDeferGuard { active }
+}
+
+impl Drop for LoadDeferGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut drained = Vec::new();
+        let _ = LOAD_DEFER.try_with(|s| {
+            let (d, l) = s.get();
+            let next_d = d.saturating_sub(1);
+            if next_d == 0 && l > 0 {
+                let _ = LOAD_PAYS.try_with(|v| {
+                    drained = std::mem::take(&mut *v.borrow_mut());
+                });
+                s.set((0, 0));
+            } else {
+                s.set((next_d, l));
+            }
+        });
+        if !drained.is_empty() {
+            release_all(drained);
+        }
     }
 }
 
@@ -4741,6 +4790,13 @@ impl Admitted {
     #[inline(always)]
     pub(crate) fn takes_owed(&self) -> bool {
         self.owes.0.load(Relaxed) && self.owes.0.swap(false, SeqCst)
+    }
+
+    /// Consumes a coalesced readiness wake owed by `Since::sync_readiness`, kept separate from
+    /// `takes_owed` so inline `wake_owed` (`tickets.woken`) cannot bypass unobservable refreshes.
+    #[inline(always)]
+    pub(crate) fn takes_readiness_owed(&self) -> bool {
+        self.owes.3.load(Relaxed) && self.owes.3.swap(false, SeqCst)
     }
 
     #[cfg(test)]

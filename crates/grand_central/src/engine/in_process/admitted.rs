@@ -967,7 +967,8 @@ impl InProcess {
             let (refreshed, rfaults) = admitted.refresh(&self.clock, now);
             let (reconciled, sfaults) = admitted.restated_readiness(self.clock.micros(now));
             self.note_upkeep(rfaults + sfaults);
-            if refreshed || reconciled || admitted.takes_owed() {
+            let owed = admitted.takes_readiness_owed() | admitted.takes_owed();
+            if refreshed || reconciled || owed {
                 self.tickets.reported(&*document, now);
             }
         }

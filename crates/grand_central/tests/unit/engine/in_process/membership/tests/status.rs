@@ -836,3 +836,389 @@ async fn custom_worker_unbound_max_running_recovery_wakes_fifo_waiter_after_late
     assert_eq!(placed.worker.url(), w0_url);
     drop(placed);
 }
+
+#[tokio::test(start_paused = true)]
+async fn unrelated_placement_wake_owed_does_not_steal_readiness_wake_or_skip_unobservable_refresh()
+{
+    use smg_worker::{identity::basic::WorkerType, load::inflight::WorkerLoadGuard};
+
+    use crate::{
+        engine::{
+            in_process::task::tests::{settle, spawned},
+            PairAdmission, PairLists, PartnerClasses,
+        },
+        tracking::lease::ReleaseReason,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let typed_worker = |url: &str, model: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url)
+            .worker_type(worker_type)
+            .model(ModelCard::new(model))
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "prefill": [{
+                "limit": 1,
+                "metrics": [{ "name": "candidate.in_flight" }],
+                "reopen_at_percent": 100
+            }],
+            "decode": [{
+                "limit": 1,
+                "metrics": [{ "name": "sent.requests" }],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let task = spawned(engine.run()).await;
+
+    let prefill_a = without_runtime_state(typed_worker(
+        "http://pair-a-prefill-0:8000",
+        MODEL,
+        WorkerType::Prefill,
+    ));
+    let decode_a = typed_worker("http://pair-a-decode-0:8000", MODEL, WorkerType::Decode);
+    let prefills_a = PublishedList::new(Arc::from([Arc::clone(&prefill_a)]));
+    let decodes_a = PublishedList::new(Arc::from([Arc::clone(&decode_a)]));
+
+    let other_model = "model-b";
+    let prefill_b = typed_worker(
+        "http://pair-b-prefill-0:8000",
+        other_model,
+        WorkerType::Prefill,
+    );
+    let decode_b = typed_worker(
+        "http://pair-b-decode-0:8000",
+        other_model,
+        WorkerType::Decode,
+    );
+    let prefills_b = PublishedList::new(Arc::from([Arc::clone(&prefill_b)]));
+    let decodes_b = PublishedList::new(Arc::from([Arc::clone(&decode_b)]));
+
+    let classes = PartnerClasses::number(1, [[0_u32].as_slice()]);
+    let req_a = || {
+        let mut req = PlaceRequest::of(
+            MODEL,
+            WorkerLists::Pair(PairLists::of(
+                prefills_a.lent(),
+                decodes_a.lent(),
+                &classes,
+                &Open,
+            )),
+        );
+        req.priority = -100;
+        req
+    };
+    let req_b = || {
+        let mut req = PlaceRequest::of(
+            other_model,
+            WorkerLists::Pair(PairLists::of(
+                prefills_b.lent(),
+                decodes_b.lent(),
+                &classes,
+                &Open,
+            )),
+        );
+        req.priority = -100;
+        req
+    };
+
+    // Staff model-a and model-b pairs.
+    drop(engine.place(&req_a()).expect("staffs model-a pair"));
+    drop(engine.place(&req_b()).expect("staffs model-b pair"));
+
+    // Drain model-a decode so model-a queues a FIFO pair ticket.
+    decode_a.set_status(WorkerStatus::Draining);
+    let ticket_a = match engine.place(&req_a()) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-a while decode is draining, got {other:?}"),
+    };
+    let mut wait_a = pin!(engine.turn(ticket_a));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait_a.as_mut().poll(&mut cx), Poll::Pending);
+
+    // Runtime-less prefill acquires an external candidate.in_flight guard (unobservable).
+    let external_prefill_load = WorkerLoadGuard::with_key(Arc::clone(&prefill_a), None);
+
+    // Decode recovers Ready -> signals coalesced readiness wake (upkeep has not run yet).
+    decode_a.set_status(WorkerStatus::Ready);
+
+    // Unrelated model-b pair placement runs wake_owed inline: must NOT consume the
+    // readiness wake bit or call tickets.woken (refresh=false) against stale prefill_a.
+    drop(engine.place(&req_b()).expect("unrelated model-b placement"));
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "unrelated placement wake_owed must not consume readiness wake and grant a pair turn against stale unobservable prefill load"
+    );
+
+    // Upkeep now runs admitted_readiness_wake -> tickets.reported (refresh=true), which
+    // refreshes unobservable prefill_a and still keeps ticket_a Pending while prefill is full.
+    settle().await;
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "admitted_readiness_wake must refresh unobservable prefill load before granting turn"
+    );
+
+    // Dropping the external prefill load and running sweep/reported grants ticket_a.
+    drop(external_prefill_load);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "ticket_a must wake once external prefill load clears"
+    );
+    engine.give_up(ticket_a, ReleaseReason::ClientGone);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn manually_driven_engine_wakes_ticket_on_readiness_recovery_before_timeout() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 1,
+                "metrics": [{ "name": "sent.requests" }],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 100 }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    // Manually driven engine: no `engine.run()` task is spawned.
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let w0 = ready_worker("http://manual-0:8000", MODEL);
+    let w1 = ready_worker("http://manual-1:8000", MODEL);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let placed = engine.place(&req).expect("first worker is free");
+    let idle = if placed.worker.url() == w0.url() {
+        Arc::clone(&w1)
+    } else {
+        Arc::clone(&w0)
+    };
+    idle.set_status(WorkerStatus::Draining);
+
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held while idle worker is draining, got {other:?}"),
+    };
+    let start = tokio::time::Instant::now();
+    let recover = async {
+        sleep(Duration::from_millis(10)).await;
+        idle.set_status(WorkerStatus::Ready);
+    };
+    let (turn, ()) = tokio::join!(engine.turn(ticket), recover);
+    assert_eq!(
+        turn,
+        Turn::Now,
+        "manually driven engine without engine.run() must wake waiting local turn on readiness recovery before timeout"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "turn must wake at 10ms recovery rather than waiting for 100ms timeout (elapsed={:?})",
+        start.elapsed()
+    );
+    drop(placed);
+}
+
+#[tokio::test]
+async fn tickets_wake_orders_and_wake_one_defer_load_panic_payload_drops_until_file_unlocks() {
+    use std::{
+        panic::panic_any,
+        sync::{mpsc, Mutex},
+    };
+
+    use crate::{
+        engine::{framework::admission::on_worker_load, in_process::request::Prompt},
+        tracking::lease::ReleaseReason,
+    };
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [
+                    { "name": "candidate.in_flight" },
+                    { "name": "sent.tokens" }
+                ],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": -1,
+                "size": 8,
+                "timeout_ms": 60_000,
+                "order": "first-fit",
+                "starvation_threshold_ms": 59_000
+            }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let w0 = ready_worker("http://file-defer-0:8000", MODEL);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let five = [1_u32; 5];
+    let eight = [1_u32; 8];
+    let mut req_5 = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req_5.priority = -100;
+    req_5.prompt = Prompt {
+        tokens: Some(&five),
+        ..Prompt::NONE
+    };
+    let mut req_8 = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req_8.priority = -100;
+    req_8.prompt = Prompt {
+        tokens: Some(&eight),
+        ..Prompt::NONE
+    };
+
+    let p1 = engine.place(&req_5).expect("half-fills worker");
+    let p2 = engine.place(&req_5).expect("saturates worker");
+    let ticket_wait = match engine.place(&req_8) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held waiter, got {other:?}"),
+    };
+    let ticket_drop_orders = match engine.place(&req_8) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held drop-orders ticket, got {other:?}"),
+    };
+    let ticket_drop_one = match engine.place(&req_8) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held drop-one ticket, got {other:?}"),
+    };
+    drop(p2);
+
+    let rt_handle = tokio::runtime::Handle::current();
+
+    // 1. Tickets::wake_orders (via tickets.reported) must defer load panic payload drop past file unlock.
+    let pending_orders = Arc::new(Mutex::new(Some(Box::pin(engine.turn(ticket_drop_orders)))));
+    let pending_orders_cb = Arc::clone(&pending_orders);
+    let url_orders = w0.url().to_owned();
+    let (tx1, rx1) = mpsc::channel();
+    let h1 = std::thread::spawn(move || {
+        let _enter = rt_handle.enter();
+        let _hook = on_worker_load(move |w| {
+            if w.url() == url_orders {
+                let turn = pending_orders_cb.lock().expect("lock").take();
+                if let Some(turn) = turn {
+                    panic_any(turn);
+                }
+            }
+        });
+        let doc = engine.in_force();
+        engine.tickets.reported(&*doc, std::time::Instant::now());
+        let _ = tx1.send(());
+    });
+    if rx1.recv_timeout(Duration::from_secs(2)).is_err() {
+        std::mem::forget((p1, pending_orders));
+        panic!("Tickets::wake_orders deadlocked dropping load-panic payload while holding file");
+    }
+    h1.join().expect("wake_orders thread must not unwind");
+    assert!(
+        pending_orders.lock().expect("lock").is_none(),
+        "panic payload must have been triggered and dropped after file unlock"
+    );
+
+    // Clear the latched load_panicked flag before testing wake_one.
+    engine.sweep(std::time::Instant::now());
+
+    // 2. Tickets::wake_one must likewise defer load panic payload drop past file unlock.
+    let rt_handle2 = tokio::runtime::Handle::current();
+    let pending_one = Arc::new(Mutex::new(Some(Box::pin(engine.turn(ticket_drop_one)))));
+    let pending_one_cb = Arc::clone(&pending_one);
+    let url_one = w0.url().to_owned();
+    let (tx2, rx2) = mpsc::channel();
+    let h2 = std::thread::spawn(move || {
+        let _enter = rt_handle2.enter();
+        let _hook = on_worker_load(move |w| {
+            if w.url() == url_one {
+                let turn = pending_one_cb.lock().expect("lock").take();
+                if let Some(turn) = turn {
+                    panic_any(turn);
+                }
+            }
+        });
+        let doc = engine.in_force();
+        let room = doc
+            .spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .load_limits(0, MODEL)
+            .expect("room");
+        engine
+            .tickets
+            .wake_one((&room, MODEL), &*doc, std::time::Instant::now());
+        let _ = tx2.send(());
+    });
+    if rx2.recv_timeout(Duration::from_secs(2)).is_err() {
+        std::mem::forget((p1, pending_one));
+        panic!("Tickets::wake_one deadlocked dropping load-panic payload while holding file");
+    }
+    h2.join().expect("wake_one thread must not unwind");
+    assert!(
+        pending_one.lock().expect("lock").is_none(),
+        "wake_one panic payload must have been triggered and dropped after file unlock"
+    );
+
+    engine.give_up(ticket_wait, ReleaseReason::ClientGone);
+    drop(p1);
+}

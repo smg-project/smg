@@ -989,7 +989,7 @@ impl Since {
                     let wakes = has_queue_room(self.load.over.load(SeqCst))
                         && self.load_limits.has_waiters();
                     if wakes {
-                        self.load_limits.owe();
+                        self.load_limits.owe_readiness();
                     }
                     return wakes;
                 }

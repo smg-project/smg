@@ -57,7 +57,7 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
     time::Instant,
@@ -219,6 +219,7 @@ pub struct InProcess {
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
     readiness_wake: Arc<tokio::sync::Notify>,
+    readiness_drivers: AtomicUsize,
     listings: put_out::Listings,
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
@@ -688,6 +689,7 @@ impl InProcess {
             tickets,
             in_flight_wake,
             readiness_wake,
+            readiness_drivers: AtomicUsize::new(0),
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),

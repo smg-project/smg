@@ -6,7 +6,7 @@ use std::{
     future::pending,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -114,6 +114,14 @@ async fn published(feed: Option<&mut LoadReceiver>) -> bool {
     }
 }
 
+struct ReadinessDriver<'a>(&'a AtomicUsize);
+
+impl Drop for ReadinessDriver<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl InProcess {
     /// Pass the load monitor's subscription at startup and whenever the host replaces the monitor;
     /// the latest handover wins.
@@ -187,6 +195,8 @@ impl InProcess {
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
+        self.readiness_drivers.fetch_add(1, Ordering::Release);
+        let _driver = ReadinessDriver(&self.readiness_drivers);
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
         let mut tick = time::interval_at(time::Instant::now() + UPKEEP, UPKEEP);
