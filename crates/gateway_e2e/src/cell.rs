@@ -33,8 +33,8 @@ pub use self::{
     spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, FaultStep, Health, Kill, KillAtLease, LoadRate,
-        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend,
-        Until, UntilCount, Wait, WorkerCount,
+        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendMethod, SendStep, StateLoad, Step,
+        TogetherSend, Until, UntilCount, Wait, WorkerCount,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, TokenizerSource, Wire, Worker},
@@ -612,7 +612,7 @@ impl Cell {
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
-        worker::check_roles(&self.workers, controller.is_some())?;
+        worker::check_roles(&self.workers)?;
         self.programs()?;
         let gateways = self.gateway_names();
         let leader = self.leader();

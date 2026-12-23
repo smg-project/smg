@@ -146,7 +146,7 @@ A spec source adds the four spec series.
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
-| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the five core reasons at zero. |
+| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
 | `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
@@ -235,7 +235,7 @@ Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without incr
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.
 
-- Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
+- Such a controller has no spec source or a first spec still awaited by its new leader.
 
 - It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
@@ -797,7 +797,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   An end that trues a request up counts no answer.
 
 - A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  A `no-tenant` or `past-bound` count marks a request that passed on its shared fallback budget.
+  Requests that exceed either fallback budget count under `refused` or `would-refuse` with their `amount`.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
   It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
@@ -809,9 +810,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
   A limit starts at zero if it changes scope, gains its first token kind or loses its last.
 
-- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
+- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the tracked counters the limit holds now.
   A limit with `shared: true` holds one counter.
-  A per-tenant limit holds one counter per tracked tenant.
+  A per-tenant limit holds one counter per tracked tenant (up to 65,536, excluding its two fixed fallback buckets).
   Upkeep drops counters whose budgets have refilled.
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
@@ -855,7 +856,8 @@ A gateway under a controller writes none of these lines for a load limit that re
 
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
-It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
+It warns once a spec for each fallback cause on a limit by tenant.
+One covers requests with no tenant, and the other covers new tenants past 65,536 tracked tenants.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
