@@ -144,7 +144,14 @@ impl Replication {
         for (index, (admission, place, limit)) in limits(spec).enumerate() {
             let prev = before.and_then(|set| set.samples.get(index));
             let mode = prev.map_or(spending::Track::Restart, |l| {
-                spending::Track::Since(l.header.source_seq, l.header.refund_mask)
+                let width = l.header.amount_mask.count_ones() as usize;
+                let fallbacks = l.spent.get(l.keys.len() * width..).unwrap_or_default();
+                spending::Track::Since {
+                    base_seq: l.header.source_seq,
+                    refund_mask: l.header.refund_mask,
+                    at: clock.micros(l.at),
+                    fallbacks,
+                }
             });
             let got = spending::sample_delta(limit, micros, mode).ok_or_else(table_changed)?;
             let (base_seq, (keys, spent, refund_mask, projected)) = match got {

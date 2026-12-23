@@ -3,6 +3,15 @@ use super::{
     *,
 };
 
+fn since(base_seq: u64, refund_mask: u32, at: u64, fallbacks: &[f64]) -> Track<'_> {
+    Track::Since {
+        base_seq,
+        refund_mask,
+        at,
+        fallbacks,
+    }
+}
+
 #[test]
 fn copies_bind_the_budget_for_the_whole_time_between_sampling_and_installation() {
     let make = |tokens, share, seconds| {
@@ -422,14 +431,14 @@ fn delta_sampling_tracks_changes_sweeps_and_applies_atomically() {
             .install(&standby, 0)
     );
     assert_eq!(
-        sample_delta(&leader, SECOND, Track::Since(1, mask)),
+        sample_delta(&leader, SECOND, since(1, mask, 0, &[])),
         Some(Sampled::Unchanged),
         "no dirty tenants produces no work"
     );
 
     assert_eq!(leader.charge(9, 300, SECOND, |_| ()), Answer::Passed);
     let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
-        sample_delta(&leader, SECOND, Track::Since(1, mask)).expect("delta sample")
+        sample_delta(&leader, SECOND, since(1, mask, 0, &[])).expect("delta sample")
     else {
         panic!("expected delta");
     };
@@ -446,7 +455,8 @@ fn delta_sampling_tracks_changes_sweeps_and_applies_atomically() {
 
     leader.sweep(MINUTE + SECOND);
     let Sampled::Delta(base2, (s_keys, s_spent, s_mask, _)) =
-        sample_delta(&leader, MINUTE + SECOND, Track::Since(2, d_mask)).expect("sweep sample")
+        sample_delta(&leader, MINUTE + SECOND, since(2, d_mask, SECOND, &[]))
+            .expect("sweep sample")
     else {
         panic!("expected sweep delta");
     };
@@ -537,7 +547,8 @@ fn drain_dirty_falls_back_to_full_sample_on_concurrent_turnover_at_capacity() {
     };
     let result = thread::scope(|scope| {
         let hold = tenants.hold_shard(2);
-        let drain = scope.spawn(|| sample_delta(&leader, SECOND, Track::Since(1, base_mask)));
+        let drain =
+            scope.spawn(|| sample_delta(&leader, SECOND, since(1, base_mask, SECOND / 2, &[])));
         loop {
             if tenants.dirty_is_empty(0) {
                 break;
@@ -641,7 +652,7 @@ fn dirty_list_overflow_in_mark_and_drain_dirty_falls_back_to_whole_sample() {
         Answer::Passed
     );
     let Sampled::Whole((keys, ..)) =
-        sample_delta(&leader, MINUTE, Track::Since(1, 0)).expect("mark overflow fallback")
+        sample_delta(&leader, MINUTE, since(1, 0, 0, &[])).expect("mark overflow fallback")
     else {
         panic!("mark overflow must fall back to whole sample");
     };
@@ -663,7 +674,7 @@ fn dirty_list_overflow_in_mark_and_drain_dirty_falls_back_to_whole_sample() {
         );
     }
     let Sampled::Whole((keys2, ..)) =
-        sample_delta(&leader2, MINUTE, Track::Since(1, 0)).expect("drain_dirty overflow fallback")
+        sample_delta(&leader2, MINUTE, since(1, 0, 0, &[])).expect("drain_dirty overflow fallback")
     else {
         panic!("drain_dirty overflow must fall back to whole sample");
     };
@@ -687,13 +698,13 @@ fn refund_only_true_up_marks_tenant_dirty_for_next_delta() {
             .install(&standby, 0)
     );
     assert_eq!(
-        sample_delta(&leader, SECOND, Track::Since(1, mask)),
+        sample_delta(&leader, SECOND, since(1, mask, 0, &[])),
         Some(Sampled::Unchanged)
     );
 
     leader.true_up(7, -100.0, SECOND, false);
     let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
-        sample_delta(&leader, SECOND, Track::Since(1, mask)).expect("refund delta")
+        sample_delta(&leader, SECOND, since(1, mask, 0, &[])).expect("refund delta")
     else {
         panic!("refund-only true_up must produce a delta");
     };
@@ -730,7 +741,7 @@ fn zero_row_delta_propagates_refund_mask_without_clearing_tenants() {
     };
     tenants.pass_uncounted_beside(3u64 << 32);
     let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
-        sample_delta(&leader, SECOND / 2, Track::Since(1, mask)).expect("mask-only delta")
+        sample_delta(&leader, SECOND / 2, since(1, mask, 0, &[])).expect("mask-only delta")
     else {
         panic!("refund_mask change alone must emit a delta");
     };
@@ -803,13 +814,13 @@ fn fallback_buckets_replicate_via_deltas_and_preserve_tracked_tenants() {
             .install(&standby, 0)
     );
     assert_eq!(
-        sample_delta(&leader, SECOND, Track::Since(1, mask)),
+        sample_delta(&leader, SECOND, since(1, mask, 0, &[])),
         Some(Sampled::Unchanged)
     );
 
     assert_eq!(leader.charge(NOBODY, 200, SECOND, |_| ()), Answer::NoTenant);
     let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
-        sample_delta(&leader, SECOND, Track::Since(1, mask)).expect("fallback delta")
+        sample_delta(&leader, SECOND, since(1, mask, 0, &[])).expect("fallback delta")
     else {
         panic!("no-tenant fallback charge must emit a delta");
     };
@@ -824,13 +835,14 @@ fn fallback_buckets_replicate_via_deltas_and_preserve_tracked_tenants() {
     assert_eq!(standby.held(), 1);
     assert_eq!(sample(&standby, SECOND), sample(&leader, SECOND));
     assert_eq!(
-        sample_delta(&leader, 2 * SECOND, Track::Since(2, d_mask)),
+        sample_delta(&leader, 2 * SECOND, since(2, d_mask, SECOND, &d_spent)),
         Some(Sampled::Unchanged)
     );
 
     leader.true_up(NOBODY, -200.0, 2 * SECOND, false);
     let Sampled::Delta(base2, (r_keys, r_spent, r_mask, _)) =
-        sample_delta(&leader, 2 * SECOND, Track::Since(2, d_mask)).expect("refund delta")
+        sample_delta(&leader, 2 * SECOND, since(2, d_mask, SECOND, &d_spent))
+            .expect("refund delta")
     else {
         panic!("fallback true-up must emit a delta");
     };
@@ -844,4 +856,104 @@ fn fallback_buckets_replicate_via_deltas_and_preserve_tracked_tenants() {
     );
     assert_eq!(standby.held(), 1);
     assert_eq!(sample(&standby, 2 * SECOND), sample(&leader, 2 * SECOND));
+}
+
+#[test]
+fn delayed_old_policy_refusal_after_rate_cut_emits_fallback_delta() {
+    let old = [Limit::new(RateLimitBy::Tenant, None, Some(60_000), 1.0).enforcing(true)];
+    let new = [Limit::new(RateLimitBy::Tenant, None, Some(1), 1.0).enforcing(true)];
+    assert!(judge(&old, true, NOBODY, 1, 0, |_| ()).is_none());
+
+    new[0].succeed(&old[0]);
+    old[0].settle(0);
+
+    let Sampled::Whole((keys, spent, mask, base_at)) =
+        sample_delta(&new[0], 0, Track::Restart).expect("new-policy baseline")
+    else {
+        panic!("expected whole baseline");
+    };
+    assert!(keys.is_empty());
+    assert_eq!(spent, [1.0, 0.0]);
+    assert_eq!(base_at, 0);
+
+    let standby = Limit::new(RateLimitBy::Tenant, None, Some(1), 1.0).enforcing(true);
+    assert!(
+        Replacement::prepare(&standby, &keys, &spent, mask, 0, 0, false)
+            .expect("baseline")
+            .install(&standby, 0)
+    );
+
+    assert!(judge(&old, true, NOBODY, 60_001, 1_000, |_| ()).is_some());
+
+    let Sampled::Delta(base, (d_keys, d_spent, d_mask, at)) =
+        sample_delta(&new[0], SECOND, since(1, mask, base_at, &spent)).expect("resync delta")
+    else {
+        panic!("refusal repaying fallback under older policy must emit a delta, not Unchanged");
+    };
+    assert_eq!(base, 1);
+    assert!(d_keys.is_empty());
+    assert!(d_spent.is_empty());
+    assert!(
+        Replacement::prepare(&standby, &d_keys, &d_spent, d_mask, 0, at, true)
+            .expect("resync delta")
+            .install(&standby, at)
+    );
+    assert_eq!(sample(&standby, at), sample(&new[0], at));
+    assert_eq!(
+        sample_delta(&new[0], 2 * SECOND, since(2, d_mask, at, &d_spent)),
+        Some(Sampled::Unchanged)
+    );
+    assert!(judge(&[standby], true, NOBODY, 1, at, |_| ()).is_none());
+
+    let old_pb = [Limit::new(RateLimitBy::Tenant, None, Some(60_000), 1.0).enforcing(true)];
+    let new_pb = [Limit::new(RateLimitBy::Tenant, None, Some(1), 1.0).enforcing(true)];
+    let filled_keys: Vec<u64> = (0..TENANTS as u64).map(tenant).collect();
+    let filled_spent = vec![1.0; TENANTS];
+    assert!(
+        Replacement::prepare(&old_pb[0], &filled_keys, &filled_spent, 0, 0, 0, false)
+            .expect("full tenant table")
+            .install(&old_pb[0], 0)
+    );
+    let overflow = tenant(TENANTS as u64 + 1);
+    assert!(judge(&old_pb, true, overflow, 1, 0, |_| ()).is_none());
+
+    new_pb[0].succeed(&old_pb[0]);
+    old_pb[0].settle(0);
+
+    let Sampled::Whole((pb_keys, pb_spent, pb_mask, pb_base_at)) =
+        sample_delta(&new_pb[0], 0, Track::Restart).expect("past-bound baseline")
+    else {
+        panic!("expected whole baseline");
+    };
+    assert_eq!(pb_keys.len(), TENANTS);
+    assert_eq!(&pb_spent[TENANTS..], [0.0, 1.0]);
+
+    let standby_pb = Limit::new(RateLimitBy::Tenant, None, Some(1), 1.0).enforcing(true);
+    assert!(
+        Replacement::prepare(&standby_pb, &pb_keys, &pb_spent, pb_mask, 0, 0, false)
+            .expect("past-bound baseline")
+            .install(&standby_pb, 0)
+    );
+
+    assert!(judge(&old_pb, true, overflow, 60_001, 1_000, |_| ()).is_some());
+
+    let Sampled::Delta(pb_base, (pbd_keys, pbd_spent, pbd_mask, pb_at)) = sample_delta(
+        &new_pb[0],
+        SECOND,
+        since(1, pb_mask, pb_base_at, &pb_spent[TENANTS..]),
+    )
+    .expect("past-bound resync delta") else {
+        panic!("refusal repaying past-bound fallback under older policy must emit a delta");
+    };
+    assert_eq!(pb_base, 1);
+    assert!(pbd_keys.is_empty());
+    assert!(pbd_spent.is_empty());
+    assert!(
+        Replacement::prepare(&standby_pb, &pbd_keys, &pbd_spent, pbd_mask, 0, pb_at, true)
+            .expect("past-bound resync delta")
+            .install(&standby_pb, pb_at)
+    );
+    assert_eq!(standby_pb.held(), TENANTS);
+    assert_eq!(sample(&standby_pb, pb_at), sample(&new_pb[0], pb_at));
+    assert!(judge(&[standby_pb], true, overflow, 1, pb_at, |_| ()).is_none());
 }

@@ -2404,7 +2404,8 @@ message RateLimitCopy {
   repeated fixed64 tenant_fingerprints = 13 [packed = true];
   repeated double spent = 14 [packed = true];
   // Zero for a whole-table copy; nonzero only on a live BY_TENANT delta for
-  // that base_seq (< source_seq; all-zero row deletes; unlisted keep spending).
+  // that base_seq (< source_seq; all-zero deletes; unlisted keyed tenants keep
+  // spending; fallback rows repeat in full when nonzero, else reset to zero).
   uint64 base_seq = 15;
 }
 

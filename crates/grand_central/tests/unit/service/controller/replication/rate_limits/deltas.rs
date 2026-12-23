@@ -996,6 +996,7 @@ fn a_promoted_standby_enforces_fallback_budgets_replicated_over_live_deltas() {
     let baseline = batch(feed.look(leader.at));
     let base_seq = copies(&baseline)[0].source_seq;
     assert_eq!(copies(&baseline)[0].base_seq, 0);
+    assert_eq!(copies(&baseline)[0].refund_mask, 0);
     follower.apply(&baseline, leader.at).expect("baseline");
     assert_eq!(held_tenants(&store), TENANTS);
 
@@ -1003,22 +1004,47 @@ fn a_promoted_standby_enforces_fallback_budgets_replicated_over_live_deltas() {
     let _ = leader.elector.tick(t1);
     assert!(passes(&leader.store, 0, 0, t1));
     assert!(!passes(&leader.store, 0, 0, t1));
+
+    let no_tenant_live = batch(feed.look(t1));
+    let sent_no_tenant = copies(&no_tenant_live);
+    assert_eq!(sent_no_tenant.len(), 1);
+    assert_eq!(sent_no_tenant[0].base_seq, base_seq);
+    assert_eq!(sent_no_tenant[0].refund_mask, 0);
+    assert!(sent_no_tenant[0].tenant_fingerprints.is_empty());
+    let width = sent_no_tenant[0].amount_mask.count_ones() as usize;
+    assert_eq!(sent_no_tenant[0].spent.len(), 2 * width);
+    let seq1 = sent_no_tenant[0].source_seq;
+    follower
+        .apply(&no_tenant_live, t1)
+        .expect("no-tenant fallback delta");
+    assert_eq!(held_tenants(&store), TENANTS);
+
+    let t2 = leader.at + 2 * BEAT;
+    let _ = leader.elector.tick(t2);
+    let idle = batch(feed.look(t2));
+    assert!(
+        idle.events.is_empty(),
+        "natural fallback refill sends no delta"
+    );
+
+    let t3 = leader.at + 3 * BEAT;
+    let _ = leader.elector.tick(t3);
     let overflow_a = tenant(TENANTS as u64 + 1);
     let overflow_b = tenant(TENANTS as u64 + 2);
-    assert!(passes(&leader.store, overflow_a, 0, t1));
-    assert!(!passes(&leader.store, overflow_b, 0, t1));
+    assert!(passes(&leader.store, overflow_a, 0, t3));
+    assert!(!passes(&leader.store, overflow_b, 0, t3));
 
-    let live = batch(feed.look(t1));
+    let live = batch(feed.look(t3));
     let sent = copies(&live);
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].base_seq, base_seq);
+    assert_eq!(sent[0].base_seq, seq1);
+    assert_ne!(sent[0].refund_mask, 0);
     assert!(sent[0].tenant_fingerprints.is_empty());
-    let width = sent[0].amount_mask.count_ones() as usize;
     assert_eq!(sent[0].spent.len(), 2 * width);
-    follower.apply(&live, t1).expect("fallback delta");
+    follower.apply(&live, t3).expect("overflow fallback delta");
     assert_eq!(held_tenants(&store), TENANTS);
 
     assert!(election::taken(&store, leader.term + 1, true));
-    assert!(!passes(&store, 0, 0, t1));
-    assert!(!passes(&store, overflow_b, 0, t1));
+    assert!(!passes(&store, 0, 0, t3));
+    assert!(!passes(&store, overflow_b, 0, t3));
 }

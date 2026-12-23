@@ -1,6 +1,6 @@
 use super::{
     tenants::{Drained, SHARDS},
-    Amount, Budget, Counter, Counters, Limit, RateLimitBy, Slot, TENANTS, TIME,
+    Amount, Budget, Counter, Counters, Limit, RateLimitBy, Slot, AMOUNTS, TENANTS, TIME,
 };
 
 fn amount_bits(amount: &Amount) -> [u64; 4] {
@@ -172,10 +172,15 @@ pub(crate) fn reset_dirty(limit: &Limit) {
 type SampledRows = (Vec<u64>, Vec<f64>, u32, u64);
 
 #[derive(Clone, Copy)]
-pub(crate) enum Track {
+pub(crate) enum Track<'a> {
     Off,
     Restart,
-    Since(u64, u32),
+    Since {
+        base_seq: u64,
+        refund_mask: u32,
+        at: u64,
+        fallbacks: &'a [f64],
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -194,10 +199,37 @@ pub(crate) fn sample(limit: &Limit, now: u64) -> Option<SampledRows> {
     }
 }
 
-pub(crate) fn sample_delta(limit: &Limit, now: u64, mode: Track) -> Option<Sampled> {
+pub(crate) fn sample_delta(limit: &Limit, now: u64, mode: Track<'_>) -> Option<Sampled> {
     match &limit.state().counters {
         Slot::Plain(counters) => sample_from(counters, limit, now, mode),
         Slot::ByKind(counters) => sample_from(counters, limit, now, mode),
+    }
+}
+
+fn fallbacks_unchanged<const N: usize>(
+    limit: &Limit,
+    fallbacks: [Counter<N>; 2],
+    at: u64,
+    prev_at: u64,
+    prev_fb: &[f64],
+) -> bool {
+    let check_at = at.max(prev_at);
+    let mut cur = [0.0; 2 * AMOUNTS.len()];
+    let mut len = 0;
+    for mut fb in fallbacks {
+        fb.refill(&limit.budget, check_at);
+        for (value, set) in fb.spent.into_iter().zip(limit.budget.states()) {
+            if set {
+                cur[len] = value;
+                len += 1;
+            }
+        }
+    }
+    let cur = &cur[..len];
+    if prev_fb.is_empty() {
+        cur.iter().all(|&v| v == 0.0)
+    } else {
+        limit.refilled_to(&[], prev_fb, check_at - prev_at, cur)
     }
 }
 
@@ -222,7 +254,7 @@ fn sample_from<const N: usize>(
     counters: &Counters<N>,
     limit: &Limit,
     now: u64,
-    mode: Track,
+    mode: Track<'_>,
 ) -> Option<Sampled> {
     let mut spent = Vec::new();
     let tenants = match counters {
@@ -234,9 +266,27 @@ fn sample_from<const N: usize>(
         }
         Counters::Tenants(tenants) => tenants,
     };
-    if let Track::Since(base_seq, refund_mask) = mode {
+    if let Track::Since {
+        base_seq,
+        refund_mask,
+        at: prev_at,
+        fallbacks: prev_fb,
+    } = mode
+    {
         match tenants.drain_dirty(refund_mask) {
-            Drained::Unchanged => return Some(Sampled::Unchanged),
+            Drained::Unchanged(fallbacks) => {
+                let at = fallbacks
+                    .into_iter()
+                    .fold(now, |a, c| a.max(c.refilled_at & TIME));
+                if fallbacks_unchanged(limit, fallbacks, at, prev_at, prev_fb) {
+                    return Some(Sampled::Unchanged);
+                }
+                pack_fallbacks(limit, fallbacks, at, &mut spent);
+                return Some(Sampled::Delta(
+                    base_seq,
+                    (Vec::new(), spent, refund_mask, at),
+                ));
+            }
             Drained::Rows(rows, refund_mask, fallbacks) => {
                 let at = rows
                     .iter()

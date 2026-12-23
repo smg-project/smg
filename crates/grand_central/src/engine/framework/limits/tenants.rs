@@ -28,7 +28,7 @@ type DeltaRow<const N: usize> = (u64, Option<Counter<N>>);
 #[cfg(feature = "controller")]
 pub(super) enum Drained<const N: usize> {
     Fallback,
-    Unchanged,
+    Unchanged([Counter<N>; 2]),
     Rows(Vec<DeltaRow<N>>, u32, [Counter<N>; 2]),
 }
 #[cfg(feature = "controller")]
@@ -50,14 +50,6 @@ fn mark<const N: usize>(tenant: u64, counter: &mut Counter<N>, dirty: &mut Dirty
 }
 #[cfg(not(feature = "controller"))]
 fn mark<const N: usize>(_: u64, _: &mut Counter<N>, _: &mut Dirty) {}
-
-#[cfg(feature = "controller")]
-#[inline(always)]
-fn mark_fallback<const N: usize>(counter: &mut Counter<N>) {
-    counter.refilled_at |= DIRTY;
-}
-#[cfg(not(feature = "controller"))]
-fn mark_fallback<const N: usize>(_: &mut Counter<N>) {}
 
 #[derive(Debug, Default)]
 #[repr(align(128))]
@@ -115,9 +107,6 @@ impl<const N: usize> Tenants<N> {
     ) -> (Answer, Option<LimitAmount>, u8) {
         let (c, j, _) = &mut *self.fallbacks[slot].lock();
         let room = c.charge(budget, tokens, now);
-        if room {
-            mark_fallback(c);
-        }
         match j.count(room, || c.lacks(budget, tokens)) {
             None => ([Answer::NoTenant, Answer::PastBound][slot], None, 1 << slot),
             lacked => (Answer::WouldRefuse, lacked, 1 << slot),
@@ -183,9 +172,6 @@ impl<const N: usize> Tenants<N> {
         let wait = c.wait(budget, ask.tokens);
         *longest = (*longest).max(wait);
         let passed = j.settle(c, budget, ask.tokens, wait, rest(longest));
-        if passed.is_ok() {
-            mark_fallback(c);
-        }
         let cause = u8::from(passed.is_ok() || wait != Wait::None) << slot;
         (passed, cause)
     }
@@ -252,7 +238,6 @@ impl<const N: usize> Tenants<N> {
             tell(told, end);
         }
         c.true_up(budget, end, now);
-        mark_fallback(c);
     }
 
     /// A word made again ([`Charged::again`]) cannot say whether the tenant's own slot saw the
@@ -316,10 +301,8 @@ impl<const N: usize> Tenants<N> {
             Entry::Vacant(_) if !Counter::<N>::taken_from_by(end) => return,
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let c = &mut self.fallbacks[1].lock().0;
-                    c.true_up(default, TakingAlone(end), now);
-                    mark_fallback(c);
-                    return;
+                    let fb = &self.fallbacks[1];
+                    return fb.lock().0.true_up(default, TakingAlone(end), now);
                 }
                 free.insert(Counter::default())
             }
@@ -432,14 +415,7 @@ impl<const N: usize> Tenants<N> {
             rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
         }
         rows.sort_unstable_by_key(|&(key, _)| key);
-        let fallbacks = self.fallbacks.each_ref().map(|s| {
-            let c = &mut s.lock().0;
-            if track {
-                c.refilled_at &= TIME;
-            }
-            *c
-        });
-        Some((rows, blocked, fallbacks))
+        Some((rows, blocked, self.fallbacks.each_ref().map(|s| s.lock().0)))
     }
 
     #[cfg(feature = "controller")]
@@ -505,15 +481,9 @@ impl<const N: usize> Tenants<N> {
             }
             list.shrink_to(256);
         }
-        let mut fb_dirty = false;
-        let fallbacks = self.fallbacks.each_ref().map(|s| {
-            let c = &mut s.lock().0;
-            fb_dirty |= c.refilled_at & DIRTY != 0;
-            c.refilled_at &= TIME;
-            *c
-        });
-        if rows.is_empty() && blocked == last_mask && !fb_dirty {
-            return Drained::Unchanged;
+        let fallbacks = self.fallbacks.each_ref().map(|s| s.lock().0);
+        if rows.is_empty() && blocked == last_mask {
+            return Drained::Unchanged(fallbacks);
         }
         rows.sort_unstable_by_key(|&(key, _)| key);
         rows.dedup_by_key(|(key, _)| *key);
