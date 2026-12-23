@@ -557,7 +557,7 @@ A call that lends none is decided over no worker, and the guard keeps the decode
 - A lease the sweep took off its file stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most.
   A dispatch in that time files it again, books each side that waited and answers `true`.
 
-- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended.
+- A pair takes its prefill's dispatch for that, or its decode's whether the prefill still waits or had ended.
   A pair with a side in flight stays on file and is kept too: a dispatch of the side the sweep ended takes that side up again there.
 
 - Where the side in flight ends first, the lease is kept as it left the file.

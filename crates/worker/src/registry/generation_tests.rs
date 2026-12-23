@@ -885,6 +885,81 @@ fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_batch()
 }
 
 #[test]
+fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_atomic_batch() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    registry.batch_membership_atomic(6, || {
+        let local_a1: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a1:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        let local_a1_id = registry.register(local_a1).expect("local A1");
+        registry.remove(&ext_a_id).expect("remove ext A");
+        registry.remove(&local_a1_id).expect("remove local A1");
+
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_a2: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a2:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        registry.register(local_b).expect("local B");
+        registry.register(local_a2).expect("local A2");
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+
+    let registry2 = WorkerRegistry::<Members>::new();
+    let a1: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://a1:8000")
+            .model(ModelCard::new("A").with_alias("y"))
+            .build(),
+    );
+    let b1: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://b1:8000")
+            .model(ModelCard::new("B").with_alias("y"))
+            .build(),
+    );
+    let a1_id = registry2.register(a1).expect("a1");
+    registry2.register(b1).expect("b1");
+    assert_eq!(registry2.resolve_model_alias("y").as_deref(), Some("A"));
+
+    registry2.batch_membership_atomic(2, || {
+        registry2.remove(&a1_id).expect("remove a1");
+        let a2: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://a2:8000")
+                .model(ModelCard::new("A").with_alias("y"))
+                .build(),
+        );
+        registry2.register(a2).expect("register a2");
+    });
+
+    assert_eq!(registry2.resolve_model_alias("y").as_deref(), Some("B"));
+    assert_eq!(
+        registry2.resolve_self_hosted_model_alias("y").as_deref(),
+        Some("B")
+    );
+}
+
+#[test]
 fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
     use crate::test_support::Members;
 
@@ -2322,4 +2397,650 @@ fn concurrent_identical_refresh_models_publishes_pending_fleet_cards() {
             "unchanged refresh must publish pending card changes before returning"
         );
     });
+}
+
+#[test]
+fn atomic_batch_publishes_replacements_and_model_moves_once_at_end() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let old_a = ready_worker("http://a:8000", "m");
+    let old_b = ready_worker("http://b:8000", "m");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+
+    let before_builds = BUILT.get();
+    let before_model = registry.model_generation("m").expect("model m");
+    let before_fleet = registry.global_generation();
+    let new_a = ready_worker("http://a:8000", "m");
+    let new_b = ready_worker("http://b:8000", "m");
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.replace(&id_a, Arc::clone(&new_a)));
+        let mid_model = registry.model_generation("m").expect("mid model");
+        let mid_fleet = registry.global_generation();
+        assert!(Arc::ptr_eq(&mid_model, &before_model));
+        assert!(Arc::ptr_eq(&mid_fleet, &before_fleet));
+        assert_eq!(BUILT.get() - before_builds, 0);
+        assert!(registry.replace(&id_b, Arc::clone(&new_b)));
+        assert_eq!(BUILT.get() - before_builds, 0);
+    });
+    assert_eq!(BUILT.get() - before_builds, 2, "one model and one fleet");
+    let after_model = registry.model_generation("m").expect("after model");
+    let after_fleet = registry.global_generation();
+    assert_eq!(after_model.members().len(), 2);
+    assert!(after_model.members().iter().any(|w| Arc::ptr_eq(w, &new_a)));
+    assert!(after_model.members().iter().any(|w| Arc::ptr_eq(w, &new_b)));
+    assert_eq!(after_fleet.members().len(), 2);
+    assert!(after_fleet.members().iter().any(|w| Arc::ptr_eq(w, &new_a)));
+    assert!(after_fleet.members().iter().any(|w| Arc::ptr_eq(w, &new_b)));
+
+    let moved_b = ready_worker("http://b:8000", "n");
+    let rebuilt_a = ready_worker("http://a:8000", "m");
+    let added_c = ready_worker("http://c:8000", "m");
+    registry.batch_membership_atomic(3, || {
+        assert!(registry.replace(&id_a, Arc::clone(&rebuilt_a)));
+        assert!(registry.replace(&id_b, Arc::clone(&moved_b)));
+        let mid_m = registry.model_generation("m").expect("mid m");
+        assert!(Arc::ptr_eq(&mid_m, &after_model));
+        assert!(registry.model_generation("n").is_none());
+        assert!(registry.register(Arc::clone(&added_c)).is_some());
+    });
+    let final_m = registry.model_generation("m").expect("final m");
+    let final_n = registry.model_generation("n").expect("final n");
+    assert_eq!(final_m.members().len(), 2);
+    assert!(final_m.members().iter().any(|w| Arc::ptr_eq(w, &rebuilt_a)));
+    assert!(final_m.members().iter().any(|w| Arc::ptr_eq(w, &added_c)));
+    assert_eq!(final_n.members().len(), 1);
+    assert!(Arc::ptr_eq(&final_n.members()[0], &moved_b));
+
+    let refilled_n = ready_worker("http://d:8000", "n");
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.remove(&id_b).is_some());
+        assert!(Arc::ptr_eq(
+            &registry.model_generation("n").expect("still stands"),
+            &final_n
+        ));
+        assert_eq!(registry.indexed_model_count(), 2);
+        assert!(registry.register(Arc::clone(&refilled_n)).is_some());
+    });
+    let n_after = registry.model_generation("n").expect("refilled n");
+    assert_eq!(n_after.members().len(), 1);
+    assert!(Arc::ptr_eq(&n_after.members()[0], &refilled_n));
+    assert_eq!(registry.indexed_model_count(), 2);
+}
+
+#[test]
+fn atomic_batch_defers_aliases_and_serializes_concurrent_writers() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let mut events = registry.subscribe_events();
+    let w_a = worker_with_model_aliases("http://a:8000", "m", &["alias"], WorkerType::Regular);
+    let w_b = ready_worker("http://b:8000", "m");
+    let id_a = registry.register(Arc::clone(&w_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&w_b)).expect("register b");
+    while events.try_recv().is_ok() {}
+
+    let (mid_tx, mid_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let before_m = registry.model_generation("m").expect("m");
+    let before_fleet = registry.global_generation();
+
+    let writer_reg = StdArc::clone(&registry);
+    let probe_reg = StdArc::clone(&registry);
+    let other_reg = StdArc::clone(&registry);
+    let id_a_copy = id_a.clone();
+    let id_b_copy = id_b.clone();
+
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            writer_reg.batch_membership_atomic(3, || {
+                let rep_a = worker_with_model_aliases(
+                    "http://a:8000",
+                    "n",
+                    &["alias"],
+                    WorkerType::Regular,
+                );
+                assert!(writer_reg.replace(&id_a_copy, rep_a));
+                assert_eq!(
+                    writer_reg.resolve_model_alias("alias").as_deref(),
+                    Some("m")
+                );
+                mid_tx.send(()).expect("signal mid batch");
+                go_rx.recv_timeout(Duration::from_secs(10)).expect("resume");
+                assert!(writer_reg.remove(&id_b_copy).is_some());
+                assert!(writer_reg
+                    .register(ready_worker("http://c:8000", "n"))
+                    .is_some());
+            });
+        });
+
+        mid_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("paused");
+        assert!(Arc::ptr_eq(
+            &registry.model_generation("m").expect("m"),
+            &before_m
+        ));
+        assert!(Arc::ptr_eq(&registry.global_generation(), &before_fleet));
+
+        let status = scope.spawn(move || {
+            probe_reg
+                .transition_status(&id_b, WorkerStatus::NotReady)
+                .expect("status transition");
+        });
+        status.join().expect("status finished without blocking");
+        assert!(
+            Arc::ptr_eq(&registry.global_generation(), &before_fleet),
+            "status transition must not prematurely publish atomic batch"
+        );
+        assert!(events.try_recv().is_err());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let concurrent = scope.spawn(move || {
+            entered_tx.send(()).expect("entered");
+            let id_d = other_reg
+                .register(ready_worker("http://d:8000", "p"))
+                .expect("register d");
+            assert!(other_reg.model_generation("p").is_some());
+            done_tx.send(id_d).expect("done");
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent writer started");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "concurrent writer waits until atomic batch finishes"
+        );
+
+        go_tx.send(()).expect("release batch");
+        batch.join().expect("batch finished");
+        let _id_d = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent writer completed");
+        concurrent.join().expect("concurrent thread joined");
+    });
+
+    assert!(registry.model_generation("m").is_none());
+    assert_eq!(
+        registry.model_generation("n").expect("n").members().len(),
+        2
+    );
+    assert_eq!(
+        registry.model_generation("p").expect("p").members().len(),
+        1
+    );
+    assert_eq!(registry.resolve_model_alias("alias").as_deref(), Some("n"));
+
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            registry
+                .register(ready_worker("http://e:8000", "q"))
+                .expect("register e");
+            panic!("simulated failure");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        registry.model_generation("q").expect("q").members().len(),
+        1
+    );
+    assert!(registry
+        .register(ready_worker("http://f:8000", "r"))
+        .is_some());
+    assert_eq!(
+        registry.model_generation("r").expect("r").members().len(),
+        1
+    );
+}
+
+#[test]
+fn atomic_batch_alias_handoff_never_exposes_none_during_flush() {
+    use std::{
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let w_a = worker_with_model_aliases("http://a:8000", "m", &["alias"], WorkerType::Regular);
+    let w_b = ready_worker("http://b:8000", "m");
+    let id_a = registry.register(Arc::clone(&w_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&w_b)).expect("register b");
+    let before_m = registry.model_generation("m").expect("m");
+
+    let (reached1_tx, reached1_rx) = mpsc::channel();
+    let (resume1_tx, resume1_rx) = mpsc::channel();
+    let (reached2_tx, reached2_rx) = mpsc::channel();
+    let (resume2_tx, resume2_rx) = mpsc::channel();
+    {
+        let mut hooks = registry.transition_test_hooks.lock();
+        hooks.after_atomic_model_flush = Some((reached1_tx, resume1_rx));
+        hooks.before_atomic_empty_remove = Some((reached2_tx, resume2_rx));
+    }
+
+    let writer_reg = StdArc::clone(&registry);
+    let rep_a = worker_with_model_aliases("http://a:8000", "n", &["alias"], WorkerType::Regular);
+    let w_c = ready_worker("http://c:8000", "n");
+    let rep_a_check = Arc::clone(&rep_a);
+    let w_c_check = Arc::clone(&w_c);
+
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            writer_reg.batch_membership_atomic(3, || {
+                assert!(writer_reg.replace(&id_a, rep_a));
+                assert!(writer_reg.remove(&id_b).is_some());
+                assert!(writer_reg.register(w_c).is_some());
+            });
+        });
+
+        reached1_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("paused after non-empty model flush");
+        let mid1 = registry
+            .model_generation("alias")
+            .expect("alias must stay resolvable during atomic batch flush");
+        assert!(
+            Arc::ptr_eq(&mid1, &before_m),
+            "before alias redirect, alias must still resolve to old generation"
+        );
+        resume1_tx.send(()).expect("resume to alias redirect");
+
+        reached2_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("paused after alias redirect, before empty model removal");
+        let mid2 = registry
+            .model_generation("alias")
+            .expect("alias must stay resolvable after redirect before empty removal");
+        let is_new = mid2.members().len() == 2
+            && mid2.members().iter().any(|w| Arc::ptr_eq(w, &rep_a_check))
+            && mid2.members().iter().any(|w| Arc::ptr_eq(w, &w_c_check));
+        assert!(
+            is_new,
+            "after alias redirect, alias must resolve to new generation"
+        );
+        resume2_tx.send(()).expect("resume empty removal");
+        batch.join().expect("batch finished");
+    });
+
+    assert!(registry.model_generation("m").is_none());
+    let after = registry.model_generation("alias").expect("alias after");
+    assert_eq!(after.members().len(), 2);
+    assert!(after.members().iter().any(|w| Arc::ptr_eq(w, &rep_a_check)));
+    assert!(after.members().iter().any(|w| Arc::ptr_eq(w, &w_c_check)));
+}
+
+#[test]
+fn get_by_model_never_returns_unrelated_workers_after_alias_handoff() {
+    use std::{
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let w_m =
+        worker_with_model_aliases("http://alias-race-m:8000", "m", &["x"], WorkerType::Regular);
+    let w_n =
+        worker_with_model_aliases("http://alias-race-n:8000", "n", &["x"], WorkerType::Regular);
+    let id_m = registry.register(Arc::clone(&w_m)).expect("register m");
+    registry.register(Arc::clone(&w_n)).expect("register n");
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    registry.transition_test_hooks.lock().after_alias_resolve = Some((reached_tx, resume_rx));
+
+    let unrelated_m = ready_worker("http://alias-race-unrelated:8000", "m");
+    let unrelated_check = Arc::clone(&unrelated_m);
+    let reader_reg = StdArc::clone(&registry);
+    let writer_reg = StdArc::clone(&registry);
+
+    let got = thread::scope(|scope| {
+        let reader = scope.spawn(move || reader_reg.get_by_model("x"));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader paused after alias lookup");
+
+        let (writer_done_tx, writer_done_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            assert!(writer_reg.remove(&id_m).is_some());
+            assert!(writer_reg.register(unrelated_m).is_some());
+            let _ = writer_done_tx.send(());
+        });
+
+        let _ = writer_done_rx.recv_timeout(Duration::from_millis(50));
+        resume_tx.send(()).expect("resume reader");
+
+        let workers = reader.join().expect("reader finished");
+        writer.join().expect("writer finished");
+        workers
+    });
+
+    assert!(
+        !got.iter().any(|w| Arc::ptr_eq(w, &unrelated_check)),
+        "get_by_model(\"x\") must never return unrelated worker registered under old canonical m"
+    );
+    assert!(
+        got.iter()
+            .all(|w| Arc::ptr_eq(w, &w_m) || Arc::ptr_eq(w, &w_n)),
+        "every worker returned for alias x must have actually served x"
+    );
+
+    let reg2 = StdArc::new(WorkerRegistry::<Members>::new());
+    let w_m1 =
+        worker_with_model_aliases("http://alias-ab-m1:8000", "m", &["x"], WorkerType::Regular);
+    let w_n1 =
+        worker_with_model_aliases("http://alias-ab-n1:8000", "n", &["x"], WorkerType::Regular);
+    let id_m1 = reg2.register(Arc::clone(&w_m1)).expect("register m1");
+    reg2.register(Arc::clone(&w_n1)).expect("register n1");
+    let unrelated_m2 = ready_worker("http://alias-ab-m2:8000", "m");
+    let unrelated_m2_check = Arc::clone(&unrelated_m2);
+
+    let (r1_tx, r1_rx) = mpsc::channel();
+    let (go1_tx, go1_rx) = mpsc::channel();
+    reg2.transition_test_hooks.lock().after_atomic_model_flush = Some((r1_tx, go1_rx));
+
+    let batch_reg = StdArc::clone(&reg2);
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            batch_reg.batch_membership_atomic(2, || {
+                assert!(batch_reg.remove(&id_m1).is_some());
+                assert!(batch_reg.register(unrelated_m2).is_some());
+            });
+        });
+
+        r1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused after atomic model flush");
+        let mid = reg2.get_by_model("x");
+        assert!(
+            !mid.iter().any(|w| Arc::ptr_eq(w, &unrelated_m2_check)),
+            "atomic batch flush must not expose unrelated worker under m before alias x redirects"
+        );
+        go1_tx.send(()).expect("resume batch");
+        writer.join().expect("batch finished");
+    });
+
+    let after = reg2.get_by_model("x");
+    assert_eq!(after.len(), 1);
+    assert!(Arc::ptr_eq(&after[0], &w_n1));
+}
+
+#[test]
+fn atomic_alias_handoff_to_deferred_target_never_exposes_old_target_workers() {
+    use std::{
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let old_a = worker_with_model_aliases(
+        "http://def-handoff-a:8000",
+        "m",
+        &["x"],
+        WorkerType::Regular,
+    );
+    let old_b = worker_with_model_aliases(
+        "http://def-handoff-b:8000",
+        "n",
+        &["y"],
+        WorkerType::Regular,
+    );
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+
+    let (r1_tx, r1_rx) = mpsc::channel();
+    let (g1_tx, g1_rx) = mpsc::channel();
+    let (r2_tx, r2_rx) = mpsc::channel();
+    let (g2_tx, g2_rx) = mpsc::channel();
+    {
+        let mut hooks = registry.transition_test_hooks.lock();
+        hooks.after_atomic_model_flush = Some((r1_tx, g1_rx));
+        hooks.before_atomic_empty_remove = Some((r2_tx, g2_rx));
+    }
+
+    let new_a = worker_with_model_aliases(
+        "http://def-handoff-a:8000",
+        "n",
+        &["x"],
+        WorkerType::Regular,
+    );
+    let new_b = ready_worker("http://def-handoff-b:8000", "p");
+    let new_a_check = Arc::clone(&new_a);
+    let new_b_check = Arc::clone(&new_b);
+    let writer_reg = StdArc::clone(&registry);
+
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            writer_reg.batch_membership_atomic(2, || {
+                assert!(writer_reg.replace(&id_a, new_a));
+                assert!(writer_reg.replace(&id_b, new_b));
+            });
+        });
+
+        r1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at after_atomic_model_flush");
+        let x_hook1 = registry.get_by_model("x");
+        assert_eq!(x_hook1.len(), 1);
+        assert!(
+            Arc::ptr_eq(&x_hook1[0], &old_a),
+            "at after_atomic_model_flush, alias x must resolve to old A"
+        );
+        let y_hook1 = registry.get_by_model("y");
+        assert_eq!(y_hook1.len(), 1);
+        assert!(
+            Arc::ptr_eq(&y_hook1[0], &old_b),
+            "at after_atomic_model_flush, alias y must resolve to old B"
+        );
+        g1_tx.send(()).expect("resume to alias reconcile");
+
+        r2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at before_atomic_empty_remove");
+        let x_hook2 = registry.get_by_model("x");
+        assert!(
+            !x_hook2.iter().any(|w| Arc::ptr_eq(w, &old_b)),
+            "at before_atomic_empty_remove, alias x must never return old B (which only served y)"
+        );
+        assert_eq!(x_hook2.len(), 1);
+        assert!(
+            Arc::ptr_eq(&x_hook2[0], &old_a) || Arc::ptr_eq(&x_hook2[0], &new_a_check),
+            "at before_atomic_empty_remove, alias x must resolve to a worker serving x"
+        );
+        let canonical = registry
+            .resolve_model_alias("x")
+            .expect("at before_atomic_empty_remove, alias x must still resolve");
+        let by_canonical = registry.get_by_model(&canonical);
+        assert!(
+            !by_canonical.iter().any(|w| Arc::ptr_eq(w, &old_b)),
+            "at before_atomic_empty_remove, resolve_model_alias + get_by_model must never return old B"
+        );
+        assert_eq!(by_canonical.len(), 1);
+        assert!(
+            Arc::ptr_eq(&by_canonical[0], &old_a) || Arc::ptr_eq(&by_canonical[0], &new_a_check),
+            "resolve_model_alias + get_by_model must resolve to a worker serving x"
+        );
+        assert!(
+            registry.get_by_model("y").is_empty(),
+            "at before_atomic_empty_remove, dropped alias y must be empty"
+        );
+        g2_tx.send(()).expect("resume deferred install");
+        batch.join().expect("batch finished");
+    });
+
+    let x_after = registry.get_by_model("x");
+    assert_eq!(x_after.len(), 1);
+    assert!(Arc::ptr_eq(&x_after[0], &new_a_check));
+    let n_after = registry.get_by_model("n");
+    assert_eq!(n_after.len(), 1);
+    assert!(Arc::ptr_eq(&n_after[0], &new_a_check));
+    let p_after = registry.get_by_model("p");
+    assert_eq!(p_after.len(), 1);
+    assert!(Arc::ptr_eq(&p_after[0], &new_b_check));
+    assert!(registry.get_by_model("m").is_empty());
+    assert!(registry.get_by_model("y").is_empty());
+
+    // Mutual swap between two deferred models: neither direct nor router-style lookup exposes old target.
+    let swap_reg = StdArc::new(WorkerRegistry::<Members>::new());
+    let sw_old_a = worker_with_model_aliases(
+        "http://swap-handoff-a:8000",
+        "m",
+        &["x"],
+        WorkerType::Regular,
+    );
+    let sw_old_b = worker_with_model_aliases(
+        "http://swap-handoff-b:8000",
+        "n",
+        &["y"],
+        WorkerType::Regular,
+    );
+    let sw_id_a = swap_reg.register(Arc::clone(&sw_old_a)).expect("reg a");
+    let sw_id_b = swap_reg.register(Arc::clone(&sw_old_b)).expect("reg b");
+    let (sr_tx, sr_rx) = mpsc::channel();
+    let (sg_tx, sg_rx) = mpsc::channel();
+    swap_reg
+        .transition_test_hooks
+        .lock()
+        .before_atomic_empty_remove = Some((sr_tx, sg_rx));
+    let sw_new_a = worker_with_model_aliases(
+        "http://swap-handoff-a:8000",
+        "m",
+        &["y"],
+        WorkerType::Regular,
+    );
+    let sw_new_b = worker_with_model_aliases(
+        "http://swap-handoff-b:8000",
+        "n",
+        &["x"],
+        WorkerType::Regular,
+    );
+    let sw_new_a_check = Arc::clone(&sw_new_a);
+    let sw_new_b_check = Arc::clone(&sw_new_b);
+    let sw_writer = StdArc::clone(&swap_reg);
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            sw_writer.batch_membership_atomic(2, || {
+                assert!(sw_writer.replace(&sw_id_a, sw_new_a));
+                assert!(sw_writer.replace(&sw_id_b, sw_new_b));
+            });
+        });
+        sr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused during mutual deferred swap");
+        let x_target = swap_reg.resolve_model_alias("x");
+        let x_via_router = swap_reg.get_by_model(x_target.as_deref().unwrap_or("x"));
+        assert!(
+            !x_via_router.iter().any(|w| Arc::ptr_eq(w, &sw_old_b)),
+            "mutual deferred swap must never expose old B via resolve_model_alias + get_by_model"
+        );
+        assert_eq!(x_via_router.len(), 1);
+        assert!(Arc::ptr_eq(&x_via_router[0], &sw_new_b_check));
+        sg_tx.send(()).expect("resume swap");
+        batch.join().expect("swap finished");
+    });
+    assert_eq!(swap_reg.resolve_model_alias("x").as_deref(), Some("n"));
+    assert_eq!(swap_reg.resolve_model_alias("y").as_deref(), Some("m"));
+    assert!(Arc::ptr_eq(&swap_reg.get_by_model("x")[0], &sw_new_b_check));
+    assert!(Arc::ptr_eq(&swap_reg.get_by_model("y")[0], &sw_new_a_check));
+}
+
+#[test]
+fn atomic_alias_handoff_remove_both_and_register_deferred_target_never_exposes_old_worker() {
+    use std::{
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let old_m = worker_with_model_aliases("http://rm-reg-m:8000", "m", &["x"], WorkerType::Regular);
+    let old_n = worker_with_model_aliases("http://rm-reg-n:8000", "n", &["y"], WorkerType::Regular);
+    let id_m = registry.register(Arc::clone(&old_m)).expect("register m");
+    let id_n = registry.register(Arc::clone(&old_n)).expect("register n");
+
+    let (r1_tx, r1_rx) = mpsc::channel();
+    let (g1_tx, g1_rx) = mpsc::channel();
+    let (r2_tx, r2_rx) = mpsc::channel();
+    let (g2_tx, g2_rx) = mpsc::channel();
+    {
+        let mut hooks = registry.transition_test_hooks.lock();
+        hooks.after_atomic_model_flush = Some((r1_tx, g1_rx));
+        hooks.before_atomic_empty_remove = Some((r2_tx, g2_rx));
+    }
+
+    let new_n =
+        worker_with_model_aliases("http://rm-reg-new-n:8000", "n", &["x"], WorkerType::Regular);
+    let new_n_check = Arc::clone(&new_n);
+    let writer_reg = StdArc::clone(&registry);
+
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            writer_reg.batch_membership_atomic(3, || {
+                assert!(writer_reg.remove(&id_m).is_some());
+                assert!(writer_reg.remove(&id_n).is_some());
+                assert!(writer_reg.register(new_n).is_some());
+            });
+        });
+
+        r1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at after_atomic_model_flush");
+        let x_hook1 = registry.get_by_model("x");
+        assert_eq!(x_hook1.len(), 1);
+        assert!(Arc::ptr_eq(&x_hook1[0], &old_m));
+        let y_hook1 = registry.get_by_model("y");
+        assert_eq!(y_hook1.len(), 1);
+        assert!(Arc::ptr_eq(&y_hook1[0], &old_n));
+        g1_tx.send(()).expect("resume to alias reconcile");
+
+        r2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at before_atomic_empty_remove");
+        let x_hook2 = registry.get_by_model("x");
+        assert!(
+            !x_hook2.iter().any(|w| Arc::ptr_eq(w, &old_n)),
+            "get_by_model(\"x\") must never return old y-only worker under deferred target n"
+        );
+        assert_eq!(x_hook2.len(), 1);
+        assert!(
+            Arc::ptr_eq(&x_hook2[0], &old_m) || Arc::ptr_eq(&x_hook2[0], &new_n_check),
+            "get_by_model(\"x\") must resolve to a worker that served x"
+        );
+        let resolved = registry.resolve_model_alias("x");
+        let by_resolved = registry.get_by_model(resolved.as_deref().unwrap_or("x"));
+        assert!(
+            !by_resolved.iter().any(|w| Arc::ptr_eq(w, &old_n)),
+            "resolve_model_alias + get_by_model must never return old y-only worker"
+        );
+        assert_eq!(by_resolved.len(), 1);
+        assert!(Arc::ptr_eq(&by_resolved[0], &old_m) || Arc::ptr_eq(&by_resolved[0], &new_n_check));
+        assert!(registry.get_by_model("y").is_empty());
+        g2_tx.send(()).expect("resume deferred install");
+        batch.join().expect("batch finished");
+    });
+
+    let x_after = registry.get_by_model("x");
+    assert_eq!(x_after.len(), 1);
+    assert!(Arc::ptr_eq(&x_after[0], &new_n_check));
+    let n_after = registry.get_by_model("n");
+    assert_eq!(n_after.len(), 1);
+    assert!(Arc::ptr_eq(&n_after[0], &new_n_check));
+    assert!(registry.get_by_model("m").is_empty());
+    assert!(registry.get_by_model("y").is_empty());
 }

@@ -1,0 +1,29 @@
+# Wildcard admission with a one-request-per-minute tenant rate limit and a
+# one-request load limit. A streamed request held under the sole model
+# mock-model pays `gate` once, hands back when other-model joins, and resolves
+# its body to other-model under the same paid admission without double-charging,
+# while still obeying other-model's own load limit and scheduler queue.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
