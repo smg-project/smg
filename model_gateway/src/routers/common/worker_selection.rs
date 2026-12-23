@@ -3821,8 +3821,7 @@ mod tests {
     }
 
     #[cfg(feature = "provider-openai")]
-    #[tokio::test]
-    async fn refresh_does_not_resurrect_retired_discovered_dated_variants() {
+    async fn discovered_dated_variant_stays_retired(update_priority_first: bool) {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use axum::{http::StatusCode, routing::get, Json, Router};
@@ -3835,8 +3834,10 @@ mod tests {
             workflow::{
                 data::WorkerRegistrationMode,
                 steps::{
-                    create_worker_workflow_data, ActivateWorkersStep, ClassifyWorkerTypeStep,
-                    CreateExternalWorkersStep, DiscoverModelsStep, RegisterWorkersStep,
+                    create_worker_update_workflow_data, create_worker_workflow_data,
+                    ActivateWorkersStep, ClassifyWorkerTypeStep, CreateExternalWorkersStep,
+                    DiscoverModelsStep, FindWorkerToUpdateStep, RegisterWorkersStep,
+                    UpdateWorkerPropertiesStep,
                 },
             },
         };
@@ -3872,7 +3873,7 @@ mod tests {
         let data = create_worker_workflow_data(
             spec,
             WorkerRegistrationMode::Upsert,
-            app_ctx,
+            Arc::clone(&app_ctx),
             WorkerJobAsker::Api,
         );
         let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
@@ -3923,6 +3924,34 @@ mod tests {
             .expect("discovered dated variant works before retirement");
         assert_eq!(before.url(), url);
 
+        if update_priority_first {
+            let update = serde_json::from_value(serde_json::json!({"priority": 25}))
+                .expect("priority-only update");
+            let data = create_worker_update_workflow_data(
+                url.clone(),
+                update,
+                Arc::clone(&app_ctx),
+                WorkerJobAsker::Api,
+            );
+            let mut update_ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+            assert_eq!(
+                FindWorkerToUpdateStep
+                    .execute(&mut update_ctx)
+                    .await
+                    .expect("find"),
+                StepResult::Success
+            );
+            assert_eq!(
+                UpdateWorkerPropertiesStep
+                    .execute(&mut update_ctx)
+                    .await
+                    .expect("update"),
+                StepResult::Success
+            );
+            let updated = registry.get_by_url(&url).expect("still registered");
+            assert_eq!(updated.priority(), 25);
+        }
+
         retired.store(true, Ordering::Relaxed);
         let trigger = selector
             .select_worker(&SelectWorkerRequest {
@@ -3960,6 +3989,22 @@ mod tests {
             "complete refresh omitting retired dated variant must not resurrect it as an alias",
         );
         assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert!(
+            active.metadata().has_discovered_models(),
+            "the worker's cards must stay marked as discovered"
+        );
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn refresh_does_not_resurrect_retired_discovered_dated_variants() {
+        discovered_dated_variant_stays_retired(false).await;
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn priority_only_update_does_not_resurrect_retired_discovered_dated_variants() {
+        discovered_dated_variant_stays_retired(true).await;
     }
 
     #[test]
@@ -3995,5 +4040,39 @@ mod tests {
             Some(ProviderType::XAI),
             "returning canonical model-b must keep its spec XAI provider, not model-a's OpenAI"
         );
+    }
+
+    #[tokio::test]
+    async fn lone_providerless_worker_serves_tagged_and_untagged_models_on_a_non_fallback_router() {
+        let url = "https://llm-gateway.example";
+        let registry = WorkerRegistry::new();
+        registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(url)
+                .runtime_type(RuntimeType::External)
+                .models(vec![
+                    ModelCard::new("claude-sonnet-4-5").with_provider(ProviderType::Anthropic),
+                    ModelCard::new("sonnet-latest"),
+                ])
+                .health_config(no_health_check())
+                .build(),
+        ));
+
+        let selector = WorkerSelector::new(&registry);
+        for model_id in ["claude-sonnet-4-5", "sonnet-latest"] {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id,
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .map(|worker| worker.url().to_owned())
+                .map_err(|response| response.status());
+            assert_eq!(
+                picked.as_deref(),
+                Ok(url),
+                "{model_id} on a non-fallback router"
+            );
+        }
     }
 }

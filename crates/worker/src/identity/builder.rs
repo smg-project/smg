@@ -401,6 +401,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Set models this worker can serve. A change of model id or shape clears
     /// `explicit_card_fields`, so callers must set `explicit_card_fields` after `.models(...)`.
+    /// A change of the cards also clears `discovered_models`.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
         let models = models.into();
         #[cfg(feature = "workflow")]
@@ -410,7 +411,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         ) {
             self.explicit_card_fields = ExplicitCardFields::empty();
         }
-        self.discovered_models = false;
+        if self.spec.models.all() != models.all() {
+            self.discovered_models = false;
+        }
         self.spec.models = models;
         self
     }
@@ -1260,5 +1263,38 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    #[test]
+    fn carrying_models_preserves_discovered_models_only_when_cards_unchanged() {
+        let cards = vec![
+            ModelCard::new("gpt-4o").with_alias("gpt-4o-2024-08-06"),
+            ModelCard::new("gpt-4o-mini"),
+        ];
+        let discovered: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://external-discovered:8000")
+                .runtime_type(RuntimeType::External)
+                .models(cards.clone())
+                .discovered_models(true)
+                .build(),
+        );
+        assert!(discovered.metadata().has_discovered_models());
+
+        let unchanged = BasicWorkerBuilder::carrying(&discovered)
+            .priority(20)
+            .models(cards)
+            .build();
+        assert!(
+            unchanged.metadata().has_discovered_models(),
+            "rebuilding with identical cards must preserve discovered_models"
+        );
+
+        let changed = BasicWorkerBuilder::carrying(&discovered)
+            .models(vec![ModelCard::new("gpt-4o")])
+            .build();
+        assert!(
+            !changed.metadata().has_discovered_models(),
+            "replacing cards must clear discovered_models"
+        );
     }
 }
