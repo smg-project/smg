@@ -1127,7 +1127,10 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
 
 #[test]
 fn resolve_drop_thinking_small_map_matches_value_get_across_shapes_and_threshold() {
-    use crate::encoders::{deepseek_v32::tests::padded_obj, SMALL_OBJECT_MAX};
+    use crate::{
+        encoders::{deepseek_v32::tests::padded_obj, SMALL_OBJECT_MAX},
+        small_map::count_lookups,
+    };
 
     fn ref_drop_thinking(messages: &[Value], request_tools: Option<&[Value]>) -> bool {
         request_tools.is_none_or(<[_]>::is_empty)
@@ -1146,35 +1149,19 @@ fn resolve_drop_thinking_small_map_matches_value_get_across_shapes_and_threshold
         &[("role", json!("system")), ("tools", json!([tool]))],
         SMALL_OBJECT_MAX,
     );
-    crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
-    crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
-    let got6 = resolve_drop_thinking(std::slice::from_ref(&msg6), None);
+    let (got6, lin6, hash6) =
+        count_lookups(|| resolve_drop_thinking(std::slice::from_ref(&msg6), None));
     assert_eq!(got6, ref_drop_thinking(std::slice::from_ref(&msg6), None));
-    assert!(!got6);
-    assert_eq!(
-        (
-            crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
-            crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
-        ),
-        (2, 0)
-    );
+    assert_eq!((got6, lin6, hash6), (false, 2, 0));
 
     let msg7 = padded_obj(
         &[("role", json!("system")), ("tools", json!([tool]))],
         SMALL_OBJECT_MAX + 1,
     );
-    crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
-    crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
-    let got7 = resolve_drop_thinking(std::slice::from_ref(&msg7), None);
+    let (got7, lin7, hash7) =
+        count_lookups(|| resolve_drop_thinking(std::slice::from_ref(&msg7), None));
     assert_eq!(got7, ref_drop_thinking(std::slice::from_ref(&msg7), None));
-    assert!(!got7);
-    assert_eq!(
-        (
-            crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
-            crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
-        ),
-        (0, 2)
-    );
+    assert_eq!((got7, lin7, hash7), (false, 0, 2));
 
     let sys6_empty = padded_obj(
         &[("role", json!("system")), ("tools", json!([]))],

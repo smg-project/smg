@@ -2631,19 +2631,10 @@ pub(crate) mod tests {
         Value::Object(map)
     }
 
-    fn count_lookups<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
-        crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
-        crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
-        let out = f();
-        (
-            out,
-            crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
-            crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
-        )
-    }
-
     #[test]
     fn deepseek_v32_field_lookups_match_value_get_at_threshold_and_non_objects() {
+        use crate::small_map::count_lookups;
+
         let cap = crate::encoders::SMALL_OBJECT_MAX;
         let tool = json!({
             "type": "function",
@@ -2726,8 +2717,9 @@ pub(crate) mod tests {
             );
         }
 
-        // Pin `first_is_system` in `render_into`: adding 2-key `request_tools` on `[sys7]` adds
-        // exactly +1 hashed lookup for `messages.first().and_then(|m| field(m, "role"))`.
+        // Pin `first_is_system` on `[sys7]`: request tools add its hashed `role` read and the
+        // `text(first, "role")` read but skip the main loop's read at index 0, a net +1 that falls
+        // to 0 if `first_is_system` goes back to `Value::get`.
         let (_, _, hash_no_tools) = count_lookups(|| {
             render_spans(
                 std::slice::from_ref(&sys7),
@@ -2748,7 +2740,7 @@ pub(crate) mod tests {
             )
             .unwrap()
         });
-        assert_eq!(hash_with_tools - hash_no_tools, 1);
+        assert_eq!(hash_with_tools, hash_no_tools + 1);
 
         let (_, lin_no_tools, _) = count_lookups(|| {
             render_spans(
@@ -2771,7 +2763,7 @@ pub(crate) mod tests {
             .unwrap()
         });
         assert_eq!(hash_sys6, 0);
-        assert!(lin_with_tools > lin_no_tools);
+        assert_eq!(lin_with_tools, lin_no_tools + 2);
 
         // Wide leading system message with request tools must not emit a duplicate system turn.
         let wide_convo = [
@@ -2842,6 +2834,8 @@ pub(crate) mod tests {
 
     #[test]
     fn deepseek_v32_tool_call_id_and_arguments_cover_nested_wide_and_missing() {
+        use crate::small_map::count_lookups;
+
         let cap = crate::encoders::SMALL_OBJECT_MAX;
         fn ref_tool_call_id(tc: &Value) -> &str {
             tc.get("id")
