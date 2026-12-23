@@ -2155,7 +2155,7 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
+            let (mut cleared, mut gained) = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
@@ -2168,8 +2168,13 @@ impl Held {
             if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
                 record_panicked(&mut member.last_in_flight);
                 let late_cleared = since.stabilize(false);
-                cleared = late_cleared
-                    || (cleared && was & !load.over.load(SeqCst) & !(UNCOUNTED | UNREPORTED) != 0);
+                let over = load.over.load(SeqCst);
+                cleared = late_cleared || (cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
+                let queue_rules = load_limits.queue_rules;
+                gained = gained
+                    && (0..entries.levels()).any(|level| {
+                        !has_room(was & queue_rules, level) && has_room(over & queue_rules, level)
+                    });
                 reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
@@ -2183,6 +2188,7 @@ impl Held {
                 sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
             }
             if (cleared
+                || gained
                 || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {

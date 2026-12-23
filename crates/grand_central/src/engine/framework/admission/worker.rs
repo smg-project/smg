@@ -1077,9 +1077,9 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark, or opened queue room on this member.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
+    /// overload mark and whether it opened queue room on this member.
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1100,7 +1100,7 @@ impl Since {
                         // The judgment read the tally before a pick or a clear that ran since.
                         cleared |= self.rejudged();
                     }
-                    return cleared || gained;
+                    return (cleared, gained);
                 }
                 Err(now) => was = now,
             }
