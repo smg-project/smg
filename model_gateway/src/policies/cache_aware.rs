@@ -255,6 +255,7 @@ fn fresh_rank_load(
     local_at_sample: Option<usize>,
     now: Instant,
     fallback: Instant,
+    rank_fresh_at: Option<&[Option<Instant>]>,
     max_age: Duration,
     require_complete: bool,
 ) -> Option<FreshRankLoad> {
@@ -272,8 +273,11 @@ fn fresh_rank_load(
     let mut per_worker: Option<rustc_hash::FxHashMap<Option<&str>, (u64, u64)>> =
         (!is_dp).then(rustc_hash::FxHashMap::default);
 
-    for rank in &report.loads {
-        let at = rank.sampled_at.unwrap_or(fallback);
+    for (i, rank) in report.loads.iter().enumerate() {
+        let at = rank_fresh_at
+            .and_then(|fresh| fresh.get(i).copied().flatten())
+            .or(rank.sampled_at)
+            .unwrap_or(fallback);
         if now.saturating_duration_since(at) > max_age {
             if require_complete {
                 return None;
@@ -318,12 +322,14 @@ fn fresh_rank_load_for(
     worker: &Arc<dyn Worker>,
     require_complete: bool,
 ) -> Option<FreshRankLoad> {
-    let (report, sampled_at, local_at_sample) = loads.report_for_worker(worker)?;
+    let (report, sampled_at, local_at_sample, rank_fresh_at) =
+        loads.report_fresh_for_worker(worker)?;
     fresh_rank_load(
         report,
         local_at_sample,
         now,
         sampled_at,
+        rank_fresh_at,
         SPILL_REPORT_MAX_AGE,
         require_complete,
     )

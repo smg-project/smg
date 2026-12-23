@@ -212,6 +212,7 @@ fn routing_snapshot(reads_grids: bool) -> RoutingSnapshot {
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         prefill_image_prefix: None,
+        media_spans: None,
         rid: None,
         cache_namespace: None,
         needs_vision: false,
@@ -288,6 +289,7 @@ fn dispatch_context(
         constraint_decided_on: None,
         tokenizer: None,
         workers: Some(workers),
+        pd_stated: Stated::nothing(),
         sticky_key: None,
         clients: Some(clients),
         encode_outputs: None,
@@ -379,6 +381,7 @@ async fn unkeyed_stated_sequential_pd_batch_consumes_behind_when_prefill_owes_no
             &CacheSessionHeaders::new(None),
             &mut behind,
             false,
+            &registry,
         )
         .await
         .expect("stated unkeyed sequential PD batch dispatches");
@@ -500,6 +503,7 @@ async fn unkeyed_stated_sequential_pd_batch_preserves_per_subrequest_refusal_and
             &CacheSessionHeaders::new(None),
             &mut behind,
             false,
+            &registry,
         )
         .await
         else {
@@ -563,6 +567,7 @@ async fn owed_send_sequential_pd_batch_sends_decode_once_without_double_charging
         &CacheSessionHeaders::new(None),
         &mut behind,
         false,
+        &registry,
     )
     .await
     .expect("leased sequential PD batch dispatches");
@@ -676,6 +681,7 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         &CacheSessionHeaders::new(None),
         &mut behind,
         true,
+        &registry,
     )
     .await
     else {
@@ -739,6 +745,7 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         &CacheSessionHeaders::new(None),
         &mut behind,
         false,
+        &registry,
     )
     .await
     else {
@@ -832,6 +839,7 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
                 &headers,
                 &mut behind,
                 false,
+                &registry,
             ));
             assert!(
                 poll!(dispatch.as_mut()).is_pending(),

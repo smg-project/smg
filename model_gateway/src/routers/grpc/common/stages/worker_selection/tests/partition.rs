@@ -483,6 +483,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
 
     let routing = RoutingSnapshot {
         prefill_image_prefix: None,
+        media_spans: None,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         rid: None,

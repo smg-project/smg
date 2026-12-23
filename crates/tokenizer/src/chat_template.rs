@@ -1754,16 +1754,7 @@ impl Object for PreparedMap {
             return Err(MinijinjaError::from(ErrorKind::UnknownMethod));
         };
         match name {
-            "get" if (args.len() == 1 || args.len() == 2) && !args.iter().any(Value::is_kwargs) => {
-                Ok(match args[0].as_str().and_then(|key| self.get_str(key)) {
-                    Some(value) => value,
-                    None => args
-                        .get(1)
-                        .filter(|value| !value.is_undefined())
-                        .cloned()
-                        .unwrap_or_else(|| Value::from(())),
-                })
-            }
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
             "items" if args.is_empty() => {
                 Ok(self
                     .iter_linear(|(key, val)| Value::from(vec![Value::from(&**key), val.clone()])))
@@ -5431,6 +5422,27 @@ impl std::fmt::Debug for OwnedMap {
     }
 }
 
+#[inline]
+fn dispatch_map_get(
+    args: &[Value],
+    lookup: impl FnOnce(&Value) -> Option<Value>,
+) -> std::result::Result<Value, MinijinjaError> {
+    match args {
+        [key] => Ok(lookup(key).unwrap_or_else(|| Value::from(()))),
+        [key, default] => Ok(lookup(key).unwrap_or_else(|| {
+            if default.is_undefined() {
+                Value::from(())
+            } else {
+                default.clone()
+            }
+        })),
+        _ => {
+            let (key, default): (&Value, Option<Value>) = minijinja::value::from_args(args)?;
+            Ok(lookup(key).unwrap_or_else(|| default.unwrap_or_else(|| Value::from(()))))
+        }
+    }
+}
+
 impl Object for OwnedMap {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
@@ -5444,6 +5456,26 @@ impl Object for OwnedMap {
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         self.get_value_by_str(key.as_str()?)
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        match name {
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
+            "items" => {
+                if !args.is_empty() {
+                    let () = minijinja::value::from_args(args)?;
+                }
+                Ok(Value::make_object_iterable(Arc::clone(self), |m| {
+                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
+                }))
+            }
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
@@ -5580,6 +5612,20 @@ impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessag
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         self.field(key.as_str()?)
+    }
+
+    // Keep `items`/`keys`/`values` on `pycompat` -> `Object::enumerate` so
+    // walks reuse `self.values` `OnceLock` cells without per-`S` iterators.
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        match name {
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     /// The enumerator kind of the converted map, so that every walk the

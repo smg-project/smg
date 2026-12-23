@@ -139,26 +139,8 @@ pub(crate) struct OwnedMediaSpan {
 
 pub(crate) type MediaSpans = Arc<[OwnedMediaSpan]>;
 
-tokio::task_local! {
-    static MEDIA_SPANS: Option<MediaSpans>;
-}
-
-/// Every placement that hashes a multimodal prompt must run inside this scope: outside it,
-/// `active_media_spans` reads `None` and the prompt hashes without its media identity.
-pub(crate) fn scope_media_spans<F: Future>(
-    spans: Option<MediaSpans>,
-    fut: F,
-) -> impl Future<Output = F::Output> {
-    MEDIA_SPANS.scope(spans, fut)
-}
-
-fn active_media_spans() -> Option<MediaSpans> {
-    MEDIA_SPANS.try_with(Clone::clone).ok().flatten()
-}
-
-fn borrowed_media_spans(spans: Option<&[OwnedMediaSpan]>) -> Vec<MediaSpan<'_>> {
+fn borrowed_media_spans(spans: &[OwnedMediaSpan]) -> Vec<MediaSpan<'_>> {
     spans
-        .unwrap_or_default()
         .iter()
         .map(|span| MediaSpan {
             identifier: span.identifier.as_str(),
@@ -172,6 +154,7 @@ fn borrowed_media_spans(spans: Option<&[OwnedMediaSpan]>) -> Vec<MediaSpan<'_>> 
 pub(crate) struct PlacementInputs<'a> {
     pub text: Option<&'a str>,
     pub tokens: Option<&'a [u32]>,
+    pub media_spans: &'a [OwnedMediaSpan],
     pub headers: Option<&'a HeaderMap>,
     /// Session key derived from the body's `rid`.
     pub rid_key: Option<&'a str>,
@@ -772,8 +755,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
-    let owned_media = active_media_spans();
-    let media_spans = borrowed_media_spans(owned_media.as_deref());
+    let media_spans = borrowed_media_spans(inputs.media_spans);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -1364,8 +1346,7 @@ fn select_pass(
     let accepted = accepted_by(candidates, inputs.candidate_filter);
     let candidates = accepted.as_deref().unwrap_or(candidates);
 
-    let owned_media = active_media_spans();
-    let media_spans = borrowed_media_spans(owned_media.as_deref());
+    let media_spans = borrowed_media_spans(inputs.media_spans);
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -2848,20 +2829,44 @@ pub(crate) fn select_pair(
     Ok(accept_pair(picked, prefill_capacity))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiftedVetoes {
+    pair: LiftedVeto,
+    encode_overload: bool,
+}
+
+impl LiftedVetoes {
+    const NONE: Self = Self {
+        pair: LiftedVeto::None,
+        encode_overload: false,
+    };
+}
+
 fn count_fallback(lifted: LiftedVeto) {
-    if lifted == LiftedVeto::Overload {
+    match lifted {
+        LiftedVeto::Overload => Metrics::record_worker_overload_fallback(STAGE_SELECTION),
+        LiftedVeto::Liveness => Metrics::record_worker_liveness_fallback(STAGE_SELECTION),
+        _ => {}
+    }
+}
+
+fn count_pair_fallback(lifted: LiftedVetoes) {
+    if lifted.pair == LiftedVeto::Overload || lifted.encode_overload {
         Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+    }
+    if lifted.pair == LiftedVeto::Liveness {
+        Metrics::record_worker_liveness_fallback(STAGE_SELECTION);
     }
 }
 
 /// Counted only when the admission takes the prefill: a refused pick is picked again, and counting
 /// each would count one request many times.
 pub(crate) fn accept_pair(
-    (pair, lifted): (PlacedPair, LiftedVeto),
+    (pair, lifted): (PlacedPair, LiftedVetoes),
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
 ) -> PlacedPair {
     if prefill_capacity.is_none_or(|capacity| capacity.has_capacity(pair.prefill.worker())) {
-        count_fallback(lifted);
+        count_pair_fallback(lifted);
     }
     pair
 }
@@ -2878,7 +2883,7 @@ pub(crate) fn select_pair_with_veto(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: Option<AskedPair<'_>>,
-) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVetoes), Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
         return match answer {
             None => pair_by_engine(
@@ -2920,7 +2925,7 @@ pub(crate) fn select_pair_with_veto(
         prefill_capacity,
         inputs,
     )
-    .map(|pair| (PlacedPair::from(pair), LiftedVeto::None))
+    .map(|pair| (PlacedPair::from(pair), LiftedVetoes::NONE))
 }
 
 pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send + 'k>>;
@@ -3233,8 +3238,7 @@ fn with_pair_request<'e, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
-    let owned_media = active_media_spans();
-    let media_spans = borrowed_media_spans(owned_media.as_deref());
+    let media_spans = borrowed_media_spans(inputs.media_spans);
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3307,7 +3311,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
-) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVetoes), Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
         registry,
@@ -3343,7 +3347,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-) -> Result<(PlacedPair, LiftedVeto), EngineMiss> {
+) -> Result<(PlacedPair, LiftedVetoes), EngineMiss> {
     let fail = |role, verdict| EngineMiss::Pair(Box::new(PairFailure { role, verdict }));
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
@@ -3370,7 +3374,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         .and_then(|_| cache_trace::observe(&pairs.decode_pool));
     let headers = inputs.headers;
     let mut details = None;
-    let mut lifted = LiftedVeto::None;
+    let mut lifted = LiftedVetoes::NONE;
     let wait = ask_wait(answer.as_ref().map(|a| &*a.0));
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
     let local = OnceLock::new();
@@ -3411,7 +3415,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 details = keep_miss(request, inputs.hold, engine, miss, (wait, true));
             });
             let placement = answered?;
-            lifted = request.lifted_veto();
+            lifted = LiftedVetoes {
+                pair: request.lifted_veto(),
+                encode_overload: encode.is_some() && placement.encoders.overload_lifted(),
+            };
             Ok({
                 let labels = (
                     placement.profile,
@@ -4089,8 +4096,7 @@ fn pair_pass(
         || policy_reads_hash_ring(decode_policy.as_ref()))
     .then(|| policies.hash_ring(registry, model_id))
     .flatten();
-    let owned_media = active_media_spans();
-    let media_spans = borrowed_media_spans(owned_media.as_deref());
+    let media_spans = borrowed_media_spans(inputs.media_spans);
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,

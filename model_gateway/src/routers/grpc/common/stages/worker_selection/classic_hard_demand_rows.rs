@@ -541,6 +541,7 @@ impl Bed {
                 None,
                 None,
                 None,
+                &[],
                 None,
                 None,
                 None,

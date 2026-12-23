@@ -5,15 +5,16 @@ use std::{
 };
 
 use kv_index::{
-    salt::{content_hash_with_seed, fold_multimodal_key, namespace_seed},
+    salt::{content_hash_with_seed, namespace_seed},
     ApplyError, ContentHash, GroupKind, SequenceHash, StoredBlock, WorkerGroups,
 };
+use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use crate::{
     common_proto::{
-        kv_block_extra_key, kv_cache_event, KvBlock, KvBlockExtraKey, KvBlocksRemoved,
-        KvBlocksStored, KvCacheEvent, KvCacheLocality, KvCacheTier, KvEventBatch,
+        kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvCacheLocality,
+        KvCacheTier, KvEventBatch,
     },
     metrics::writers::Metrics,
 };
@@ -504,7 +505,7 @@ pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
     let block_seed = if block.extra_keys.is_empty() {
         seed
     } else {
-        fold_extra_keys(&block.extra_keys, seed)
+        fold_extra_keys(block, seed)
     };
     StoredBlock {
         seq_hash: SequenceHash::from(block.block_hash),
@@ -514,9 +515,13 @@ pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
 
 #[cold]
 #[inline(never)]
-fn fold_extra_keys(extra_keys: &[KvBlockExtraKey], mut seed: u64) -> u64 {
-    for extra in extra_keys {
-        if let Some(kv_block_extra_key::Key::Multimodal(mm)) = &extra.key {
+fn fold_extra_keys(block: &KvBlock, mut seed: u64) -> u64 {
+    use kv_index::salt::fold_multimodal_key;
+
+    use crate::common_proto::kv_block_extra_key::Key;
+
+    for extra in &block.extra_keys {
+        if let Some(Key::Multimodal(mm)) = &extra.key {
             seed = fold_multimodal_key(seed, &mm.identifier, mm.offset);
         }
     }
@@ -720,15 +725,28 @@ impl Copies {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OverflowGroups {
+    non_main: FxHashSet<u32>,
+    main_signal: FxHashSet<u32>,
+}
+
+#[inline]
+fn shown_bit(group: u32) -> u64 {
+    1u64.checked_shl(group).unwrap_or(0)
+}
+
 /// What a worker's stream has shown about its cache groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
     /// A removal never names its kind, so a kind-less event of a group here is the group's, never
     /// the main group's.
-    non_main_groups: Vec<u32>,
+    non_main_groups: u64,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    main_signal_groups: Vec<u32>,
+    main_signal_groups: u64,
+    main_signal_first: u32,
+    overflow: Option<Box<OverflowGroups>>,
 }
 
 impl GroupsShown {
@@ -753,7 +771,7 @@ impl GroupsShown {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
                 if let Some(group) = group {
-                    self.non_main_groups.retain(|&known| known != group);
+                    self.unshow_group(group);
                 }
                 Admission::Main
             }
@@ -776,22 +794,71 @@ impl GroupsShown {
     }
 
     fn knows_group(&self, group: u32) -> bool {
-        self.non_main_groups.contains(&group)
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups & bit != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .is_some_and(|ov| ov.non_main.contains(&group))
+        }
     }
 
     fn show_group(&mut self, group: u32) {
-        if !self.non_main_groups.contains(&group) {
-            self.non_main_groups.push(group);
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups |= bit;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .non_main
+                .insert(group);
+        }
+    }
+
+    fn unshow_group(&mut self, group: u32) {
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups &= !bit;
+        } else if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.non_main.remove(&group);
+            if ov.non_main.is_empty() && ov.main_signal.is_empty() {
+                self.overflow = None;
+            }
         }
     }
 
     fn is_main_signal(&self, group: u32) -> bool {
-        self.main_signal_groups.contains(&group)
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups & bit != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .is_some_and(|ov| ov.main_signal.contains(&group))
+        }
+    }
+
+    fn has_main_signal(&self) -> bool {
+        self.main_signal_groups != 0
+            || self
+                .overflow
+                .as_deref()
+                .is_some_and(|ov| !ov.main_signal.is_empty())
     }
 
     fn main_signal(&mut self, group: u32) {
-        if !self.main_signal_groups.contains(&group) {
-            self.main_signal_groups.push(group);
+        if !self.has_main_signal() {
+            self.main_signal_first = group;
+        }
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups |= bit;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .main_signal
+                .insert(group);
         }
     }
 
@@ -808,19 +875,25 @@ impl GroupsShown {
         }
     }
 
-    /// `true` when this first main group restarts a worker whose main signal was a window group.
-    fn main_group_shown(&mut self) -> bool {
+    /// First signal group and count when this first main group restarts a window-only worker.
+    fn main_group_shown(&mut self) -> Option<(u32, usize)> {
         if self.main_shown {
-            return false;
+            return None;
         }
         self.main_shown = true;
-        if self.main_signal_groups.is_empty() {
-            return false;
+        let overflow_count = self
+            .overflow
+            .as_deref()
+            .map_or(0, |ov| ov.main_signal.len());
+        let count = self.main_signal_groups.count_ones() as usize + overflow_count;
+        if count == 0 {
+            return None;
         }
-        for group in std::mem::take(&mut self.main_signal_groups) {
-            self.show_group(group);
+        self.non_main_groups |= std::mem::take(&mut self.main_signal_groups);
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.non_main.extend(ov.main_signal.drain());
         }
-        true
+        Some((std::mem::take(&mut self.main_signal_first), count))
     }
 
     /// On restart, returns the first group and group count of the old main signal; the flag says
@@ -842,12 +915,8 @@ impl GroupsShown {
                     (None, Some(_)) => false,
                 };
                 if main && !self.main_shown {
-                    let signal_groups = &self.main_signal_groups;
-                    let signal = signal_groups
-                        .first()
-                        .map(|&group| (group, signal_groups.len()));
-                    if self.main_group_shown() {
-                        restarted = signal;
+                    if let Some(signal) = self.main_group_shown() {
+                        restarted = Some(signal);
                         hybrid = true;
                     }
                 }

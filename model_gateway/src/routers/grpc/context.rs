@@ -58,7 +58,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             pd_admission::PdAdmissionGuard,
-            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
@@ -283,6 +283,7 @@ pub(crate) struct RoutingSnapshot {
     /// reads request text next to them.
     pub routing_text: Option<String>,
     pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
+    pub media_spans: Option<MediaSpans>,
     pub rid: Option<String>,
     pub cache_namespace: Option<CacheNamespace>,
     pub needs_vision: bool,
@@ -295,6 +296,7 @@ pub(crate) struct RoutingSnapshot {
     pub runtime_pin: Option<WireConstraint>,
 }
 
+use crate::routers::common::placement::MediaSpans;
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
@@ -349,6 +351,7 @@ pub(crate) struct DispatchContext {
     pub constraint_decided_on: Option<WorkerDecoding>,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
     pub workers: Option<WorkerSelection>,
+    pub pd_stated: Stated,
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
     pub encode_outputs: Option<EncodeOutputs>,
@@ -1156,6 +1159,7 @@ impl RequestContext {
             constraint_decided_on: self.state.constraint_decided_on,
             tokenizer: self.state.tokenizer,
             workers: self.state.workers,
+            pd_stated: Stated::nothing(),
             sticky_key: self.state.sticky_key,
             clients: self.state.clients,
             encode_outputs: self.state.encode_outputs,

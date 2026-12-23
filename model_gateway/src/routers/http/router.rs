@@ -1195,6 +1195,7 @@ impl Router {
                 let inputs = PlacementInputs {
                     text: view.text,
                     tokens: view.tokens,
+                    media_spans: &[],
                     headers: attempt.headers,
                     rid_key: view.rid_key,
                     rid: view.request.rid(),
@@ -1878,6 +1879,7 @@ impl Router {
             place(PlacementInputs {
                 text: routing.text.as_deref(),
                 tokens: routing.tokens.as_deref(),
+                media_spans: &[],
                 headers: attempt.headers,
                 rid_key: routing.rid_key.as_deref(),
                 rid: attempt.body.rid(),
@@ -3062,14 +3064,21 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_stale_conn_retry_if(builder, || true).await
+}
+
+pub(crate) async fn send_with_stale_conn_retry_if(
+    builder: reqwest::RequestBuilder,
+    should_retry: impl FnOnce() -> bool,
+) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
         Err(e) if is_pre_response_transport_error(&e) => match retry {
-            Some(retry) => {
+            Some(retry) if should_retry() => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await
             }
-            None => Err(e),
+            _ => Err(e),
         },
         other => other,
     }
