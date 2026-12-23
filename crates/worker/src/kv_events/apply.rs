@@ -336,6 +336,7 @@ fn apply_stored<I: BlockIndex>(
                 worker_blocks.copies.clear();
                 if let Some(view) = &worker_blocks.groups {
                     view.restarted();
+                    worker_blocks.counters.group_dropped = view.dropped_blocks();
                 }
                 None
             } else {

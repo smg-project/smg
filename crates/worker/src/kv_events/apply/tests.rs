@@ -1865,44 +1865,44 @@ fn stale_parent_error_from_index_is_not_rerooted_and_counts_held_copies() {
     assert_eq!(wb.counters.parentless_blocks, 3);
 }
 
+struct EmptyingCapIndex {
+    inner: KvIndex,
+    empty_next: std::cell::Cell<bool>,
+}
+
+impl BlockIndex for EmptyingCapIndex {
+    type Held = ChainBlockMap;
+
+    fn apply_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        if self.empty_next.replace(false) {
+            self.inner.apply_cleared(worker, held);
+            return Err(ApplyError::ArenaCapReached { placed: 0 });
+        }
+        self.inner.apply_stored(worker, blocks, parent, held)
+    }
+
+    fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+        self.inner.apply_removed(worker, hashes, held);
+    }
+
+    fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+        self.inner.apply_cleared(worker, held);
+    }
+
+    fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+        BlockIndex::groups(&self.inner, worker)
+    }
+}
+
 #[test]
 fn cap_refusal_that_empties_worker_map_clears_copies_and_restarts_groups() {
     use std::cell::Cell;
-
-    struct EmptyingCapIndex {
-        inner: KvIndex,
-        empty_next: Cell<bool>,
-    }
-
-    impl BlockIndex for EmptyingCapIndex {
-        type Held = ChainBlockMap;
-
-        fn apply_stored(
-            &self,
-            worker: u32,
-            blocks: &[StoredBlock],
-            parent: Option<SequenceHash>,
-            held: &mut ChainBlockMap,
-        ) -> Result<(), ApplyError> {
-            if self.empty_next.replace(false) {
-                self.inner.apply_cleared(worker, held);
-                return Err(ApplyError::ArenaCapReached { placed: 0 });
-            }
-            self.inner.apply_stored(worker, blocks, parent, held)
-        }
-
-        fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
-            self.inner.apply_removed(worker, hashes, held);
-        }
-
-        fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
-            self.inner.apply_cleared(worker, held);
-        }
-
-        fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
-            BlockIndex::groups(&self.inner, worker)
-        }
-    }
 
     let indexer = EmptyingCapIndex {
         inner: KvIndex::chain(),
@@ -1975,4 +1975,57 @@ fn cap_refusal_that_empties_worker_map_clears_copies_and_restarts_groups() {
     assert_eq!(indexer.inner.current_size(), 0);
     assert!(wb.copies.is_empty());
     assert_eq!(wb.counters.unknown_copy, 0);
+}
+
+#[test]
+fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_full() {
+    use std::cell::Cell;
+
+    let indexer = EmptyingCapIndex {
+        inner: KvIndex::chain(),
+        empty_next: Cell::new(false),
+    };
+    let w1 = indexer
+        .inner
+        .intern_worker("http://cap-empty-full-pending:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+
+    let mut root_main = stored_event(1, &TOKENS);
+    root_main.group_idx = Some(0);
+    root_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[
+            store_event(root_main.clone()),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("hybrid group view");
+    assert_eq!(wb.counters.group_dropped, 0);
+    assert_eq!(view.dropped_blocks(), 0);
+
+    // Fill the group view's pending queue to PENDING_CAP (1 << 20) with unrelated hashes so
+    // view.restarted() must drop block 1 when emptying the worker map.
+    let pending_cap = 1usize << 20;
+    let filler: Vec<SequenceHash> = (10_000..10_000 + pending_cap as u64)
+        .map(SequenceHash)
+        .collect();
+    assert_eq!(view.waiting(1u16 << 1, &filler), pending_cap);
+    assert_eq!(view.pending_blocks(), pending_cap);
+    assert_eq!(view.dropped_blocks(), 0);
+
+    indexer.empty_next.set(true);
+    let mut refused_host = root_main;
+    refused_host.tier = Some(KvCacheTier::Host as i32);
+    apply_events(&[store_event(refused_host)], w1, &indexer, &mut wb);
+
+    assert_eq!(wb.blocks.len(), 0);
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        wb.counters.group_dropped, 1,
+        "cap-emptied restart must refresh counters.group_dropped immediately"
+    );
 }
