@@ -260,6 +260,14 @@ impl Members for Stating {
             ..FixedFacts::default()
         }
     }
+
+    fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+        Members::id_by_url(&*self.registry, url)
+    }
+
+    fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+        Members::worker(&*self.registry, id)
+    }
 }
 
 #[test]
@@ -1029,15 +1037,17 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     }
     engine.follow_so_far(&mut members);
     let list = PublishedList::new(Arc::clone(&shared));
-    for prompt in 0..16u32 {
-        let tokens: Vec<u32> = (prompt * 100_000..prompt * 100_000 + 1_024).collect();
-        let hashes = engine.prompt_hashes(SHARED, Some(&tokens), None, HashSeeds::PLAIN);
-        let mut asked = request();
-        asked.facts.model = SHARED;
-        asked.facts.seed = u64::from(prompt);
-        hashes.write_to(&mut asked.facts);
-        let decided = decided(&engine, &Asks::of(asked, Some(&list)));
-        assert!(decided.decision.pick().is_some());
+    for model in [MODEL, SHARED] {
+        for prompt in 0..16u32 {
+            let tokens: Vec<u32> = (prompt * 100_000..prompt * 100_000 + 1_024).collect();
+            let hashes = engine.prompt_hashes(model, Some(&tokens), None, HashSeeds::PLAIN);
+            let mut asked = request();
+            asked.facts.model = model;
+            asked.facts.seed = u64::from(prompt);
+            hashes.write_to(&mut asked.facts);
+            let decided = decided(&engine, &Asks::of(asked, Some(&list)));
+            assert!(decided.decision.pick().is_some());
+        }
     }
     drop(list);
     let records = || engine.affinity.held().len();
@@ -1049,9 +1059,9 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     assert_eq!(
         asked() - before,
         1,
-        "the registry is asked once of the record"
+        "the registry is asked once of the records"
     );
-    assert_eq!(records(), 1, "a worker that stands lists the model");
+    assert_eq!(records(), 2, "standing workers serve both models");
     register(&registry, 2);
     engine.follow_so_far(&mut members);
     for _ in 0..2 {
@@ -1062,13 +1072,19 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
         2,
         "and once more behind a word of membership"
     );
-    assert_eq!(records(), 1, "the worker asked anew lists the model");
+    assert_eq!(records(), 2, "standing workers still serve both models");
     for (at, first) in firsts.into_iter().enumerate() {
         assert!(registry.refresh_models(&shared[at], vec![ModelCard::new(first)]));
     }
-    engine.follow_registry(&mut members);
-    assert_eq!(asked() - before, 3, "a card dropped in place is read");
-    assert_eq!(records(), 0, "no worker that stands lists the model");
+    for _ in 0..2 {
+        engine.follow_registry(&mut members);
+    }
+    assert_eq!(asked() - before, 3, "a card dropped in place is read once");
+    assert_eq!(
+        records(),
+        1,
+        "the dropped card's record leaves while the primary model's stays"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1205,4 +1221,128 @@ async fn a_closed_channel_is_taken_again_and_no_standing_worker_is_told_twice() 
     assert_eq!(engine.upkeep_faults(), 0, "a close is no fault");
     assert!(!task.is_finished(), "the task goes on");
     task.abort();
+}
+
+#[test]
+fn a_record_no_standing_worker_serves_leaves_without_a_removal() {
+    struct MutableStanding {
+        words: Sender<WorkerEvent>,
+        standing: Mutex<Vec<(ObjectId, Arc<dyn Worker>)>>,
+    }
+    impl Members for MutableStanding {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.words.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.standing.lock().clone()
+        }
+    }
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let worker = ready_worker(&url(0), MODEL);
+    let weak = Arc::downgrade(&worker);
+    let host = Arc::new(MutableStanding {
+        words: broadcast::channel(4).0,
+        standing: Mutex::new(vec![(ObjectId::new(), worker)]),
+    });
+    engine.set_registry(handed(&host));
+    let mut members = started(&engine);
+    let list = PublishedList::new(pool(2));
+    for prompt in 0..16u32 {
+        let tokens: Vec<u32> = (prompt * 100_000..prompt * 100_000 + 1_024).collect();
+        let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+        let mut asked = request();
+        asked.facts.seed = u64::from(prompt);
+        hashes.write_to(&mut asked.facts);
+        let decided = decided(&engine, &Asks::of(asked, Some(&list)));
+        assert!(decided.decision.pick().is_some());
+    }
+    drop(list);
+    assert_eq!(engine.affinity.held().len(), 1);
+
+    host.standing.lock().clear();
+    assert!(
+        weak.upgrade().is_none(),
+        "clearing standing releases the worker handle"
+    );
+    engine.follow_registry(&mut members);
+    assert_eq!(
+        engine.affinity.held().len(),
+        0,
+        "record leaves once no standing worker serves its model"
+    );
+}
+
+#[test]
+fn a_load_source_panic_during_read_whole_leaves_membership_untouched() {
+    struct PanickingSource {
+        registry: Arc<Registry>,
+        words: Sender<WorkerEvent>,
+        panic_on: Mutex<Option<ObjectId>>,
+    }
+    impl Members for PanickingSource {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.words.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.registry.get_all_with_ids()
+        }
+
+        fn load_source(
+            &self,
+            id: &ObjectId,
+            _worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            assert!(
+                self.panic_on.lock().as_ref() != Some(id),
+                "load_source panic during read_whole"
+            );
+            None
+        }
+    }
+
+    let reg = registry(2);
+    let host = Arc::new(PanickingSource {
+        registry: Arc::clone(&reg),
+        words: broadcast::channel(4).0,
+        panic_on: Mutex::new(None),
+    });
+    let (engine, heard) = hearing(false);
+    engine.set_registry(handed(&host));
+    let mut members = started(&engine);
+    let _ = told_and_standing(&heard);
+
+    remove(&reg, 0);
+    register(&reg, 2);
+    register(&reg, 3);
+    *host.panic_on.lock() = Some(object(&reg, 2));
+    engine.members.owe_read();
+    engine.follow_registry(&mut members);
+
+    let follow = members.as_ref().expect("follow");
+    assert_eq!(engine.upkeep_faults(), 1);
+    assert_eq!(
+        told_and_standing(&heard),
+        (vec![], vec![]),
+        "a load_source panic in read_whole must not emit partial Left or Joined events"
+    );
+    assert_eq!(
+        held(follow),
+        sorted(vec![id(0), id(1)]),
+        "a load_source panic in read_whole must leave held workers untouched"
+    );
+
+    *host.panic_on.lock() = None;
+    engine.follow_registry(&mut members);
+    let (single, standing) = told_and_standing(&heard);
+    assert_eq!(
+        in_id_order(single),
+        in_id_order(vec![("left", id(0)), ("joined", id(2)), ("joined", id(3))])
+    );
+    assert_eq!(standing, sorted(vec![id(1), id(2), id(3)]));
+    assert_eq!(engine.upkeep_faults(), 1);
 }

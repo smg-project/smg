@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use tracing::{info, warn};
 
-#[cfg(any(test, feature = "controller"))]
+#[cfg(test)]
 use super::spec_store::StoreRefused;
 use super::{
     answers::OnFile,
@@ -29,7 +29,7 @@ use super::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, Format, NeedsRow,
     NotHeld, SpecRejected, Status,
 };
-#[cfg(feature = "controller")]
+#[cfg(all(test, feature = "controller"))]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
 use crate::{document::spec::Needs, store::Position};
@@ -42,7 +42,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "controller"),
+    not(all(test, feature = "controller")),
     expect(
         dead_code,
         reason = "Hosts without a spec store do not read its retained documents."
@@ -56,14 +56,14 @@ struct Retained {
     audit: bool,
 }
 
-#[cfg(any(test, feature = "controller"))]
+#[cfg(test)]
 enum Unrestored {
     Refused(SpecRejected),
     /// An unreadable file or a refused generation number stops the bind without fallback.
     Halts(SpecRejected),
 }
 
-#[cfg(any(test, feature = "controller"))]
+#[cfg(test)]
 impl From<StaleGeneration> for Unrestored {
     fn from(stale: StaleGeneration) -> Self {
         Self::Halts(stale.into())
@@ -371,8 +371,25 @@ pub(crate) fn pushed_against(
     Ok((checked.next, read))
 }
 
+#[cfg(feature = "controller")]
+struct DrainKeepers<'a>(&'a MemoryStore);
+
+#[cfg(feature = "controller")]
+impl Drop for DrainKeepers<'_> {
+    fn drop(&mut self) {
+        self.0.drain_keepers();
+    }
+}
+
 fn publish_local(store: &MemoryStore, spec: AppliedSpec) -> Result<bool, StaleGeneration> {
-    store.apply(spec).map(|()| true)
+    #[cfg(feature = "controller")]
+    {
+        store.apply_deferred(spec).map(|()| true)
+    }
+    #[cfg(not(feature = "controller"))]
+    {
+        store.apply(spec).map(|()| true)
+    }
 }
 
 fn no_spec_store() -> SpecRejected {
@@ -410,7 +427,7 @@ pub struct DocumentManager {
     seen: Mutex<VecDeque<Digest>>,
     /// Highest number on file at bind, including refusals. Zero without a spec store.
     highest_at_bind: AtomicU64,
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     refused_at_bind: OnceLock<Vec<u64>>,
     applied: AtomicU64,
     rejected: AtomicU64,
@@ -453,7 +470,7 @@ impl DocumentManager {
             #[cfg(feature = "controller")]
             seen: Mutex::new(VecDeque::new()),
             highest_at_bind: AtomicU64::new(0),
-            #[cfg(any(test, feature = "controller"))]
+            #[cfg(test)]
             refused_at_bind: OnceLock::new(),
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -561,6 +578,8 @@ impl DocumentManager {
         let (standing, previous) = self.standing();
         #[cfg(feature = "controller")]
         let needs = next.needs();
+        #[cfg(feature = "controller")]
+        let drain = DrainKeepers(&self.store);
         let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
@@ -581,6 +600,8 @@ impl DocumentManager {
         if !published {
             return Ok(false);
         }
+        #[cfg(feature = "controller")]
+        drop(drain);
         #[cfg(feature = "controller")]
         {
             if let Some(previous) = previous {
@@ -668,7 +689,7 @@ impl DocumentManager {
     pub(crate) fn follower_turn(&self) -> FollowerTurn<'_> {
         FollowerTurn {
             door: self,
-            applying: self.applying.lock(),
+            _applying: self.applying.lock(),
         }
     }
 
@@ -743,7 +764,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     pub(crate) fn bind_store(
         &self,
         dir: SpecStore,
@@ -816,7 +837,7 @@ impl DocumentManager {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     fn restore(&self, dir: &SpecStore, persisted: Persisted) -> Result<Retained, Unrestored> {
         let Persisted { generation, format } = persisted;
         let unreadable =
@@ -862,7 +883,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     fn told_unread(dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
         let applied = dir
             .written(persisted)
@@ -875,7 +896,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     fn told(dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
         let unreadable = |error: std::io::Error| SpecRejected::Unreadable(error.to_string());
         let document = dir.read(persisted).map_err(unreadable)?;
@@ -1141,7 +1162,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     pub(crate) fn refused_above_standing(&self) -> u64 {
         let standing = self.generation();
         let refused = self.refused_at_bind.get().map_or(0, |refused| {
@@ -1207,7 +1228,7 @@ impl DocumentManager {
     }
 
     /// `read_at` reads at most one extra byte to detect overflow.
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn retained(
         &self,
         generation: u64,
@@ -1250,15 +1271,11 @@ impl DocumentManager {
 #[must_use = "the apply lock is let go when the turn drops"]
 pub(crate) struct FollowerTurn<'a> {
     door: &'a DocumentManager,
-    applying: MutexGuard<'a, Option<SpecStore>>,
+    _applying: MutexGuard<'a, Option<SpecStore>>,
 }
 
 #[cfg(feature = "controller")]
 impl FollowerTurn<'_> {
-    pub(crate) fn beside_spec_store(&self) -> bool {
-        self.applying.is_some()
-    }
-
     /// Pass `None` on restore because the whole snapshot shares one position.
     pub(crate) fn enter(
         self,
@@ -1268,11 +1285,17 @@ impl FollowerTurn<'_> {
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<(), StaleGeneration> {
         let publish = |store: &MemoryStore, spec| {
-            match at {
+            #[cfg(feature = "controller")]
+            let applied = match at {
+                Some(at) => store.follow_generation_deferred(at, spec),
+                None => store.apply_deferred(spec),
+            };
+            #[cfg(not(feature = "controller"))]
+            let applied = match at {
                 Some(at) => store.follow_generation(at, spec),
                 None => store.apply(spec),
-            }
-            .map(|()| true)
+            };
+            applied.map(|()| true)
         };
         self.door.enter(next, kept, publish, on_standing).map(drop)
     }

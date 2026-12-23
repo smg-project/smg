@@ -12,6 +12,8 @@ mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use hold::{take_unfiled, take_would_refuse};
+#[cfg(feature = "controller")]
+pub(crate) use refusal::take_asked_refusal;
 #[cfg(feature = "follower")]
 pub use series::{ByHost, WithoutController};
 #[cfg(feature = "controller")]
@@ -48,6 +50,8 @@ mod task;
 mod tenant_cut;
 mod tickets;
 mod told_loads;
+#[cfg(feature = "controller")]
+pub(crate) use told_loads::RevisionChange;
 pub(super) mod unplaced;
 mod with_shadow;
 
@@ -66,6 +70,8 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
 pub use self::document::SpecHandle;
 #[cfg(test)]
@@ -106,6 +112,8 @@ use super::{
 };
 #[cfg(feature = "follower")]
 use crate::document::spec::Digest;
+#[cfg(feature = "controller")]
+use crate::stages::Lifecycle;
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,
@@ -191,6 +199,8 @@ pub struct InProcess {
     /// Serializes membership notifications with [`Self::apply`] and the first `asks_a_controller`
     /// call so stages hear changes outside replacement. Decisions take no such lock.
     telling: Mutex<()>,
+    #[cfg(feature = "controller")]
+    keeper_dispatch: told_loads::KeeperDispatch,
     epochs: AtomicU64,
     clock: DecisionClock,
     held: HeldFaults,
@@ -693,6 +703,8 @@ impl InProcess {
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),
+            #[cfg(feature = "controller")]
+            keeper_dispatch: told_loads::KeeperDispatch::default(),
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
@@ -814,7 +826,8 @@ impl InProcess {
         self.told(self.document.load().spec.engine(), change);
     }
 
-    /// Caller holds `telling`. Unlike [`Self::on_membership`], this skips the session table.
+    /// Caller holds `telling`. Unlike `Self::on_membership` and `Self::on_membership_revised`,
+    /// this skips the session table.
     fn told(&self, engine: &Engine, change: &Membership<'_>) {
         self.hears(engine, change, |engine, now| {
             self.word_caught(|| engine.membership_stages_at(change, now));
@@ -824,7 +837,7 @@ impl InProcess {
     /// A panic skips the remaining stages in `tell` and counts toward [`Self::unheard`]. Return
     /// `None` so the request, registration, removal or apply can continue.
     #[inline]
-    fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
+    pub(super) fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
         match catch_unwind(AssertUnwindSafe(tell)) {
             Ok(answered) => Some(answered),
             Err(payload) => {
@@ -1176,6 +1189,7 @@ impl InProcess {
 
     /// The store holds its worker lock. Acquire `telling` next, then the sent-prefix record locks;
     /// decisions can take a record lock but neither outer lock.
+    #[cfg(any(test, not(feature = "controller")))]
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1184,6 +1198,23 @@ impl InProcess {
         });
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
+        let _held = self.telling.lock();
+        let document = self.document.load_full();
+        if document.spec.engine().keeps_loads() {
+            self.hears(document.spec.engine(), word, |engine, now| {
+                self.word_caught(|| engine.membership_non_keepers_heard_at(word, now));
+            });
+            self.keeper_dispatch.enqueue_membership(document, word, rev);
+        } else {
+            self.hears(document.spec.engine(), word, |engine, now| {
+                self.word_caught(|| engine.membership_heard_at(word, now));
+            });
+        }
+    }
+
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn on_membership_built_new(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1192,6 +1223,49 @@ impl InProcess {
         self.hears(&new, word, |new, now| {
             self.word_caught(|| new.membership_heard_at(word, now));
         });
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_membership_built_new_controller(
+        &self,
+        word: &Membership<'_>,
+        revisions: Vec<(WorkerId, u64)>,
+        generation: u64,
+        notify: Arc<watch::Sender<u64>>,
+    ) {
+        let _held = self.telling.lock();
+        let document = self.document.load_full();
+        let own = document.spec.generation();
+        let new = document.spec.engine().hearing(|made| made == own);
+        if document.spec.engine().keeps_loads() {
+            self.hears(&new, word, |new, now| {
+                self.word_caught(|| new.membership_non_keepers_heard_at(word, now));
+            });
+            let members = match *word {
+                Membership::Snapshot(ids) => ids.to_vec(),
+                _ => Vec::new(),
+            };
+            self.keeper_dispatch
+                .enqueue_built_new(document, members, revisions, generation, notify);
+        } else {
+            self.hears(&new, word, |new, now| {
+                self.word_caught(|| new.membership_heard_at(word, now));
+            });
+            self.keeper_dispatch.clear_revisions();
+            notify.send_if_modified(|cur| {
+                if generation > *cur {
+                    *cur = generation;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drain_keepers(&self) {
+        self.keeper_dispatch.drain(self);
     }
 
     /// Caller holds `telling`. Update sent prefixes before notifying the selected engine or stages.
@@ -2164,12 +2238,12 @@ impl Loaded<'_, '_> {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
                 Second::Canary(canary, _) if canary.takes(&request.facts) => {
-                    return match canary.ring_of_its_own().zip(late) {
+                    return match canary.ring_of_its_own() {
                         None => by_canary::decide(
                             self, request, members, maker, late, loads, now, stepped,
                         ),
-                        Some((profile, made)) => by_canary::decide_apart(
-                            self, profile, made, request, members, maker, loads, now, stepped,
+                        Some(profile) => by_canary::decide_apart(
+                            self, profile, request, members, maker, late, loads, now, stepped,
                         ),
                     };
                 }
@@ -2257,7 +2331,14 @@ impl Loaded<'_, '_> {
         let records = members.records(spec, &self.clock);
         let (workers, rows) = (members.workers(), records.len());
         let kept = self.loads.newest_if(self.document.reads_loads);
-        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation(), list_revision));
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
@@ -2288,7 +2369,14 @@ impl Loaded<'_, '_> {
             return None;
         }
         let kept = self.loads.newest_if(self.document.reads_loads);
-        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation(), list_revision));
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
