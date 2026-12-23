@@ -407,11 +407,14 @@ fn a_request_placed_by_its_draw_owes_its_send_and_names_a_worker_that_stands() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
+async fn a_draw_reads_the_loads_the_engines_task_keeps_without_converting() {
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let reports: HashMap<_, _> = (0..8)
         .map(|at| {
             let queued = if at == 5 { 90_000 } else { 0 };
@@ -435,7 +438,11 @@ async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
         let placement = engine.place(&request).expect("a placement");
         assert!(!Arc::ptr_eq(&placement.worker, &list[5]), "turn {turn}");
     }
-    assert_eq!(engine.conversions(members.lent()), 1, "the look-ups paid");
+    assert_eq!(
+        engine.conversions(members.lent()),
+        0,
+        "draws never convert the list"
+    );
     task.abort();
 }
 
@@ -684,12 +691,14 @@ fn a_report_only_load_limit_reload_to_send_reading_counts_only_after_push() {
     let admission: Admission = serde_json::from_value(serde_json::json!({
         "share": 1.0,
         "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] },
-        "scheduler": { "mode": "count-only", "retry_after_s": { "min": 1, "max": 2 }, "queues": [{ "size": 4, "timeout_ms": 1000 }] }
+        "scheduler": { "retry_after_s": { "min": 1, "max": 2 }, "queues": [{ "size": 4, "timeout_ms": 1000 }] }
     }))
     .expect("valid admission");
     next.admissions.insert("lim".to_owned(), admission);
     next.bindings[0].admission = Some("lim".to_owned());
-    let applied = AppliedSpec::validate_in(&next, &StageRegistry::builtin(), &[]).expect("gen 2");
+    let applied =
+        AppliedSpec::validate_in(&next, &StageRegistry::builtin().holding_requests(), &[])
+            .expect("gen 2");
     engine.apply(applied).expect("apply gen 2");
     assert!(engine.standing_spec().engine().ends_sends());
 

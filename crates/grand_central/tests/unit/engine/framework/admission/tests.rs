@@ -57,7 +57,7 @@ mod signals;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
-pub(super) use interleaved::run_the_crossing_step;
+pub(super) use interleaved::{run_the_crossing_step, run_the_stated_step, run_the_wait_step};
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
@@ -160,6 +160,36 @@ impl Admitted {
     #[cfg(feature = "in-process")]
     pub(crate) fn kept_locked(&self) -> bool {
         self.kept.is_locked()
+    }
+
+    pub(crate) fn retained_rooms(&self) -> (usize, usize, usize) {
+        let kept = self.kept.lock();
+        let published = self.admissions.iter().map(|of| of.rooms.load().len()).sum();
+        (kept.known.len(), kept.known_by_number.len(), published)
+    }
+
+    pub(crate) fn published_room(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
+        self.admissions
+            .get(admission)?
+            .rooms
+            .load()
+            .get(model)
+            .cloned()
+    }
+}
+
+impl super::KnownRooms {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(..) => 1,
+            Self::Small(entries) => entries.len(),
+            Self::Map(map) => {
+                let mut count = 0;
+                map.for_each(&mut |_, _| count += 1);
+                count
+            }
+        }
     }
 }
 
@@ -4008,6 +4038,219 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
 }
 
 #[test]
+fn admission_prompt_size_needs_propagate_to_bound_phases() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::view::Phase,
+        stages::StageRegistry,
+    };
+
+    let stages = StageRegistry::builtin().holding_requests();
+    let parse = |json: &str| {
+        let document: PolicySpec = serde_json::from_str(json).expect("a policy spec");
+        AppliedSpec::validate_in(&document, &stages, &[]).expect("a valid policy spec")
+    };
+    let sizes = |spec: &AppliedSpec| {
+        let engine = spec.engine();
+        (
+            spec.needs().prompt_size,
+            engine.needs_for_phase(Phase::Single).prompt_size,
+            engine.needs_for_phase(Phase::Prefill).prompt_size,
+            engine.needs_for_phase(Phase::Decode).prompt_size,
+        )
+    };
+
+    let pair_prefill_uncached = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_prefill_uncached),
+        (true, false, true, true),
+        "prefill sent.uncached_tokens needs prompt size on pair phases"
+    );
+
+    let pair_decode_uncached = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_decode_uncached),
+        (true, false, true, true),
+        "decode sent.uncached_tokens needs prompt size on pair phases"
+    );
+
+    let pair_rate_limit_tokens = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"rate_limits":[{"by":"admission","tokens_per_minute":1000,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_rate_limit_tokens),
+        (true, false, true, true),
+        "token rate limits need prompt size on pair phases"
+    );
+
+    for (order, metric, expected) in [
+        ("smallest-first", "sent.requests", (true, false, true, true)),
+        ("first-fit", "sent.tokens", (true, false, true, true)),
+        ("best-fit", "sent.tokens", (true, false, true, true)),
+        ("first-fit", "sent.requests", (false, false, false, false)),
+        ("best-fit", "sent.requests", (false, false, false, false)),
+    ] {
+        let pair_ordered = parse(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"gate":{{"load_limits":{{"decode":[{{"limit":1,"metrics":[{{"name":"{metric}"}}]}}]}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},
+                        "queues":[{{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"{order}"}}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
+        ));
+        assert_eq!(
+            sizes(&pair_ordered),
+            expected,
+            "{order} with {metric} on pd-pair"
+        );
+    }
+
+    let pair_matched_second = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_matched_second),
+        (true, false, true, true),
+        "request-matched binding ahead of an admitted pair binding keeps pair prompt_size"
+    );
+
+    let pair_fifo = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"order":"fifo"}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_fifo),
+        (false, false, false, false),
+        "fifo with sent.requests needs no prompt size"
+    );
+
+    let pair_unscheduled = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_unscheduled),
+        (false, false, false, false),
+        "an unscheduled load limit holds nothing and needs no prompt size"
+    );
+
+    let quiet_pair_over_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_sized_single),
+        (true, true, false, false),
+        "a single-only sized admission behind a catch-all pd-pair binding leaves pair phases unsized"
+    );
+
+    let quiet_pair_over_matched_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_matched_sized_single),
+        (true, true, false, false),
+        "request-matched single admission behind an unconditional wildcard pair leaves pair phases unsized"
+    );
+
+    let conditional_then_quiet_pair_over_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&conditional_then_quiet_pair_over_sized_single),
+        (true, true, false, false),
+        "fallthrough past a conditional pair stops at the unconditional wildcard pair"
+    );
+
+    let quiet_pair_over_matched_sized_pair = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_matched_sized_pair),
+        (true, false, false, false),
+        "request-matched pair admission behind an unconditional wildcard pair leaves pair phases unsized"
+    );
+}
+
+#[test]
 fn request_room_rejects_oversized_request_during_restate_window() {
     use std::sync::{atomic::Ordering::SeqCst, Barrier};
 
@@ -4070,6 +4313,357 @@ fn request_room_rejects_oversized_request_during_restate_window() {
         Some(true),
         "worker with 600 live tokens must refuse 500-token request during restate window"
     );
+}
+
+#[test]
+fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizing() {
+    use crate::{
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::framework::{Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .stating_tenants()
+        .naming_profiles();
+    let parse = |json: &str| {
+        let document: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("spec validates")
+    };
+
+    for (label, json, expected) in [
+        (
+            "prefill sent.tokens enforced",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill sent.tokens unscheduled",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill sent.uncached_tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill least-cost sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "scored":{"filter":["healthy"],"score":[{"least-cost":{"terms":{"sent.tokens":1.0}}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"scored","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill has-room sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "hr":{"filter":["healthy",{"has-room":{"used":{"sent.tokens":1.0},"capacity_per_worker":1000}}],"pick":"round-robin"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"hr","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill override allowed with sent.tokens profile",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "scored":{"filter":["healthy"],"score":[{"least-cost":{"terms":{"sent.tokens":1.0}}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"override":"allowed"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "decode sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"decode":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "decode sent.uncached_tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "prefill smallest-first over sent.requests",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "pair token rate limit",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"rate_limits":[{"by":"admission","tokens_per_minute":1000}]}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "prefill prefix-affinity with least-cost sent.requests",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "ca":{"filter":["healthy"],"score":[
+                        {"prefix-affinity":{"source":"predictor","threshold":0.5}},
+                        {"least-cost":{"terms":{"sent.requests":1.0}}}
+                    ],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"ca","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "prefill has-room request.prompt_tokens and sent.requests",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "hr":{"filter":["healthy",{"has-room":{"used":{"request.prompt_tokens":1.0,"sent.requests":1.0},"capacity_per_worker":1000}}],"pick":"round-robin"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"hr","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "unreachable prefill sent.tokens behind unconditional wildcard pair",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{"headers":["x-tier"]},
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                    {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+                ]}"#,
+            false,
+        ),
+        (
+            "conditional wildcard pair falls through to prefill sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{"headers":["x-tier"]},
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill bucket parameterized",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":[{"bucket":{"abs_threshold":64,"rel_threshold":1.5,"adjust_interval_s":60}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill bucket bare",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "decode bucket only",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"bucketed"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            parse(json).engine().sizes_prefill_sends(),
+            expected,
+            "{label}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct LeaseSizedScorer {
+        name: &'static str,
+        hears_lease: bool,
+    }
+    impl Lifecycle for LeaseSizedScorer {
+        fn hears(&self) -> EventSet {
+            if self.hears_lease {
+                EventSet::NONE.with(EventKind::Issued)
+            } else {
+                EventSet::NONE
+            }
+        }
+    }
+    impl Scorer for LeaseSizedScorer {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                prompt_size: true,
+                ..Needs::default()
+            }
+        }
+    }
+
+    let mut host_catalog = StageRegistry::builtin();
+    host_catalog
+        .scorer("hears_sized", || {
+            Box::new(LeaseSizedScorer {
+                name: "hears_sized",
+                hears_lease: true,
+            })
+        })
+        .expect("free scorer name");
+    host_catalog
+        .scorer("quiet_sized", || {
+            Box::new(LeaseSizedScorer {
+                name: "quiet_sized",
+                hears_lease: false,
+            })
+        })
+        .expect("free scorer name");
+    for (label, scorer_name, expected) in [
+        (
+            "host scorer hearing lease with prompt_size",
+            "hears_sized",
+            true,
+        ),
+        (
+            "host scorer with prompt_size and no lease events",
+            "quiet_sized",
+            false,
+        ),
+    ] {
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "custom":{{"filter":["healthy"],"score":["{scorer_name}"],"pick":"best"}},
+                    "p":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"custom","decode":"p"}}}},
+                    {{"match":{{"model":"*"}},"profile":"p"}}
+                ]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        let spec = AppliedSpec::validate_in(&document, &host_catalog, &[]).expect("spec validates");
+        assert_eq!(spec.engine().sizes_prefill_sends(), expected, "{label}");
+    }
 }
 
 #[test]
@@ -4625,7 +5219,6 @@ fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
     let admission: Admission = serde_json::from_value(json!({
         "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -4822,4 +5415,1292 @@ fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
         assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
         assert_eq!(&*kept.known[idx].model, name.as_str());
     }
+}
+
+#[test]
+fn retiring_quiescent_rooms_demotes_tiers_and_preserves_active_bookings_and_readers() {
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("churn", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let mut active = Vec::new();
+    for i in 0..12_usize {
+        let model = format!("tier-model-{i}");
+        let worker = ready_worker(&format!("http://tier-w-{i}:8000"), &model);
+        let id = worker_id(&*worker);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+        let lim = admitted.load_limits(0, &model).expect("room created");
+        admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+        active.push((model, list, id));
+    }
+    assert_eq!(admitted.retained_rooms(), (12, 12, 12));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+
+    // Record an active booking on model 0, then drop its worker list: booking must pin the room.
+    let booked_id = active[0].2;
+    let booked_lim = admitted.published_room(0, "tier-model-0").expect("room 0");
+    let booked_number = booked_lim.number();
+    assert!(admitted.record(
+        Key::Seed(77),
+        &booked_lim,
+        Part::default(),
+        FIRST,
+        &Target {
+            id: booked_id,
+            ..Target::default()
+        },
+    ));
+    drop(booked_lim);
+    active.remove(0);
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (12, 12, 12),
+        "active booking must keep room pinned even after worker list drops"
+    );
+    assert_eq!(
+        admitted
+            .published_room(0, "tier-model-0")
+            .map(|r| r.number()),
+        Some(booked_number)
+    );
+
+    admitted.unbook(Key::Seed(77), FIRST);
+    // Drop 7 more models alongside unbooked model 0 so 4 remain (demoting Map -> Small).
+    active.drain(..7);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(admitted.retained_rooms(), (4, 4, 4));
+    assert!(
+        admitted.published_room(0, "tier-model-0").is_none(),
+        "unbooked room with no lists must retire"
+    );
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Small(_)
+    ));
+    {
+        let kept = admitted.kept.lock();
+        for (model, _, _) in &active {
+            let published = admitted.admissions[0].rooms.load();
+            let lim = published.get(model).expect("surviving room published");
+            let idx = kept.known_by_number[&lim.number()];
+            assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
+            assert_eq!(&*kept.known[idx].model, model.as_str());
+        }
+    }
+
+    // Hold a lock-free snapshot guard across sweep to simulate a racing reader before Arc::clone.
+    let guard = admitted.admissions[0].rooms.load();
+    let raced_name = active[0].0.clone();
+    let raced_worker = ready_worker("http://raced-rejoin:8000", &raced_name);
+    let raced_id = worker_id(&*raced_worker);
+    active.drain(..3);
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (4, 4, 4),
+        "concurrent KnownRooms guard must prevent retiring candidate rooms"
+    );
+    let raced = Arc::clone(guard.get(&raced_name).expect("room stays in old snapshot"));
+    drop(guard);
+    assert!(Arc::ptr_eq(
+        &raced,
+        &admitted.load_limits(0, &raced_name).expect("re-published")
+    ));
+    let rejoin_list: Arc<[Arc<dyn Worker>]> = Arc::from([raced_worker]);
+    admitted.staffed(
+        &raced,
+        0,
+        (&rejoin_list, &[raced_id], None),
+        None,
+        &clock,
+        now + Duration::from_secs(3),
+    );
+    assert!(
+        admitted.member_of(&raced, 0, (raced_id, 0)).is_some(),
+        "raced room must remain registered in kept.known_by_number"
+    );
+    drop((rejoin_list, raced));
+
+    // Once the guard and raced handle drop, all 3 drained rooms retire, demoting Small -> Single.
+    admitted.swept(&clock, now + Duration::from_secs(4));
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Single(..)
+    ));
+
+    // Dropping the last active list retires the final room, demoting Single -> Empty.
+    active.clear();
+    admitted.swept(&clock, now + Duration::from_secs(5));
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+}
+
+#[test]
+fn first_pass_reservation_prevents_room_retirement_until_finished() {
+    for finish_taken in [false, true] {
+        let mut admitted = Admitted::new(1);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            pool: 1,
+            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally))
+        };
+        let hold = Hold {
+            enforce: true,
+            share: Hold::FOLLOWS,
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            retry_after_s: (1, 2),
+            entries: BandEntries::NONE,
+        };
+        let first = super::FirstPass::default();
+        admitted.admit("auto", (i32::MIN, -1), vec![decode_rule], hold, [0]);
+        admitted.share_first(&first);
+
+        let clock = DecisionClock::new();
+        let now = Instant::now();
+        let worker = ready_worker("http://firstpass-w0:8000", MODEL);
+        let id = worker_id(&*worker);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+        let lim = admitted.load_limits(0, MODEL).expect("room created");
+        let number = lim.number();
+        admitted.staffed(&lim, 1, (&list, &[id], None), None, &clock, now);
+        // Pool FIRST against a DECODES-only limit reserves FirstPass without incrementing turns_out.
+        assert!(lim.book(Part::default(), FIRST));
+        drop((list, lim));
+
+        admitted.swept(&clock, now + Duration::from_secs(1));
+        assert_eq!(
+            admitted.retained_rooms(),
+            (1, 1, 1),
+            "FirstPass reservation must prevent retirement (finish_taken={finish_taken})"
+        );
+        assert_eq!(
+            admitted.published_room(0, MODEL).map(|r| r.number()),
+            Some(number)
+        );
+
+        // First host count clears BEFORE_COUNT before the turn releases or completes.
+        admitted.turn(|| 2, &clock, now + Duration::from_secs(2));
+        let lim = admitted.published_room(0, MODEL).expect("room still kept");
+        assert!(!lim.before_count());
+        drop(lim);
+        admitted.swept(&clock, now + Duration::from_secs(2));
+        assert_eq!(
+            admitted.retained_rooms(),
+            (1, 1, 1),
+            "unfinished FirstPass reservation still pins room after Admitted::turn"
+        );
+
+        let lim = admitted.published_room(0, MODEL).expect("room still kept");
+        if finish_taken {
+            lim.took_first_turn();
+        } else {
+            lim.unbook(FIRST);
+        }
+        drop(lim);
+        admitted.swept(&clock, now + Duration::from_secs(3));
+        assert_eq!(
+            admitted.retained_rooms(),
+            (0, 0, 0),
+            "room must retire after normal release following Admitted::turn (finish_taken={finish_taken})"
+        );
+    }
+}
+
+#[test]
+fn put_out_live_and_owed_entries_prevent_retirement_until_swept() {
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::framework::admission::{put_out::Carried, BandTerms},
+    };
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (100, i32::MAX),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -1),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = ready_worker("http://putout-w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, MODEL).expect("room created");
+    let number = lim.number();
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("preemptible entry listed");
+    drop((list, lim));
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "live put_out listing must prevent retirement"
+    );
+
+    let lim = admitted.published_room(0, MODEL).expect("room kept");
+    assert_eq!(lim.number(), number);
+    let put_out = lim.put_out_list().expect("put_out list");
+    assert!(!put_out.ended(&listed));
+    put_out.owe();
+    lim.waits(true);
+    drop(lim);
+
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "waiting ticket with owed put_out room must prevent retirement"
+    );
+
+    let lim = admitted.published_room(0, MODEL).expect("room kept");
+    lim.waits(false);
+    drop(lim);
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "sweep forgiving dead owed entry with no waiters must retire room"
+    );
+}
+
+#[test]
+fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reappearance() {
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let url = "http://edge-retire-w0:8000";
+    let worker = ready_worker(url, MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, MODEL).expect("room created");
+    let room1 = format!("room={}", lim.number());
+
+    let warn_text = super::edges::tests::logged(|| {
+        admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+    });
+    assert_eq!(warn_text.lines().count(), 1, "{warn_text}");
+    for word in [
+        "WARN",
+        "counts no worker",
+        "admission=batch",
+        "model=model-a",
+        room1.as_str(),
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(warn_text.contains(word), "{word}: {warn_text}");
+    }
+
+    drop((list, lim));
+    let retire_text = super::edges::tests::logged(|| {
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    });
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert_eq!(retire_text.lines().count(), 1, "{retire_text}");
+    for word in [
+        "INFO",
+        "an admission's load limit is retired: no list names the model",
+        "admission=batch",
+        "model=model-a",
+        room1.as_str(),
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(retire_text.contains(word), "{word}: {retire_text}");
+    }
+
+    // Reappearing with a counted worker stays quiet because retirement closed the prior warning.
+    let worker2 = ready_worker(url, MODEL);
+    let id2 = worker_id(&*worker2);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([worker2]);
+    let lim2 = admitted.load_limits(0, MODEL).expect("fresh room created");
+    let room2 = format!("room={}", lim2.number());
+    assert_ne!(room1, room2);
+    let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+    let at = now + Duration::from_secs(2);
+    report.sampled_at = Some(at);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), report)]);
+    let healthy_text = super::edges::tests::logged(|| {
+        admitted.staffed(&lim2, 0, (&list2, &[id2], None), Some(&loads), &clock, at);
+    });
+    assert!(healthy_text.is_empty(), "{healthy_text}");
+
+    // Dropping a healthy room emits the final last-worker warning and closes it with retirement.
+    drop((list2, lim2));
+    let healthy_retire = super::edges::tests::logged(|| {
+        admitted.swept(&clock, now + Duration::from_secs(3));
+    });
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    let lines: Vec<_> = healthy_retire.lines().collect();
+    assert_eq!(lines.len(), 2, "{healthy_retire}");
+    for word in [
+        "WARN",
+        "an admission's load limit counts no worker: no worker has capacity under it",
+        "admission=batch",
+        "model=model-a",
+        room2.as_str(),
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(lines[0].contains(word), "{word}: {}", lines[0]);
+    }
+    for word in [
+        "INFO",
+        "an admission's load limit is retired: no list names the model",
+        "admission=batch",
+        "model=model-a",
+        room2.as_str(),
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(lines[1].contains(word), "{word}: {}", lines[1]);
+    }
+
+    // Reappearing healthy again stays quiet; reappearing uncounted warns cleanly.
+    let worker3 = ready_worker(url, MODEL);
+    let id3 = worker_id(&*worker3);
+    let list3: Arc<[Arc<dyn Worker>]> = Arc::from([worker3]);
+    let lim3 = admitted.load_limits(0, MODEL).expect("second fresh room");
+    let at3 = now + Duration::from_secs(4);
+    let mut report3 = one_rank_load_reqs_only(1, 0.0, 0.0);
+    report3.sampled_at = Some(at3);
+    let loads3 = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), report3)]);
+    let healthy_again = super::edges::tests::logged(|| {
+        admitted.staffed(&lim3, 0, (&list3, &[id3], None), Some(&loads3), &clock, at3);
+    });
+    assert!(healthy_again.is_empty(), "{healthy_again}");
+    drop((list3, lim3));
+    admitted.swept(&clock, now + Duration::from_secs(5));
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+
+    let worker4 = ready_worker(url, MODEL);
+    let id4 = worker_id(&*worker4);
+    let list4: Arc<[Arc<dyn Worker>]> = Arc::from([worker4]);
+    let lim4 = admitted.load_limits(0, MODEL).expect("third fresh room");
+    let warn_again = super::edges::tests::logged(|| {
+        admitted.staffed(
+            &lim4,
+            0,
+            (&list4, &[id4], None),
+            None,
+            &clock,
+            now + Duration::from_secs(6),
+        );
+    });
+    assert_eq!(warn_again.lines().count(), 1, "{warn_again}");
+    assert!(warn_again.contains("WARN") && warn_again.contains("counts no worker"));
+}
+
+#[test]
+fn retiring_rooms_across_multiple_admissions_preserves_each_admissions_published_set() {
+    let mut admitted = Admitted::new(2);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    for (idx, name) in [(0, "adm-drain"), (1, "adm-stay")] {
+        let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [idx]);
+    }
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let mut active_a = Vec::new();
+    let mut active_b = Vec::new();
+    for i in 0..10_usize {
+        let model = format!("shared-model-{i}");
+        for (adm, prefix, active) in [(0, "multi-a", &mut active_a), (1, "multi-b", &mut active_b)]
+        {
+            let worker = ready_worker(&format!("http://{prefix}-{i}:8000"), &model);
+            let id = worker_id(&*worker);
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+            let lim = admitted.load_limits(adm, &model).expect("room created");
+            let number = lim.number();
+            admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+            active.push((model.clone(), list, number));
+        }
+    }
+    assert_eq!(admitted.retained_rooms(), (20, 20, 20));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+
+    let verify_published = |adm: usize, active: &[(String, super::Workers, u64)]| {
+        let kept = admitted.kept.lock();
+        for (model, _, number) in active {
+            let published = admitted
+                .published_room(adm, model)
+                .expect("surviving room must stay published");
+            assert_eq!(published.number(), *number);
+            let idx = kept.known_by_number[number];
+            assert_eq!(kept.known[idx].admission, adm);
+            assert_eq!(&*kept.known[idx].model, model.as_str());
+            assert!(Arc::ptr_eq(&kept.known[idx].load_limits, &published));
+        }
+    };
+
+    // Drain adm 0 past DEMOTE_ROOMS (Map -> Small) alongside one retirement on adm 1 (stays Map).
+    let retired_a: Vec<_> = active_a.drain(..6).map(|(m, _, _)| m).collect();
+    let retired_b: Vec<_> = active_b.drain(..1).map(|(m, _, _)| m).collect();
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(admitted.retained_rooms(), (13, 13, 13));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Small(_)
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    assert_eq!(admitted.admissions[0].rooms.load().len(), 4);
+    assert_eq!(admitted.admissions[1].rooms.load().len(), 9);
+    for model in &retired_a {
+        assert!(admitted.published_room(0, model).is_none());
+    }
+    for model in &retired_b {
+        assert!(admitted.published_room(1, model).is_none());
+    }
+    verify_published(0, &active_a);
+    verify_published(1, &active_b);
+
+    let retired_a2: Vec<_> = active_a.drain(..3).map(|(m, _, _)| m).collect();
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(admitted.retained_rooms(), (10, 10, 10));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Single(..)
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    for model in &retired_a2 {
+        assert!(admitted.published_room(0, model).is_none());
+    }
+    verify_published(0, &active_a);
+    verify_published(1, &active_b);
+
+    let last_a = active_a.pop().expect("one survivor on adm 0").0;
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(admitted.retained_rooms(), (9, 9, 9));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    assert!(admitted.published_room(0, &last_a).is_none());
+    verify_published(1, &active_b);
+
+    let (sample_model, _, sample_number) = &active_b[0];
+    let hit = admitted
+        .load_limits(1, sample_model)
+        .expect("existing adm 1 room");
+    assert_eq!(hit.number(), *sample_number);
+    drop(hit);
+    assert_eq!(admitted.retained_rooms(), (9, 9, 9));
+
+    active_b.clear();
+    admitted.swept(&clock, now + Duration::from_secs(4));
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+}
+
+#[test]
+fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Wake, Waker},
+    };
+
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::framework::admission::{put_out::Carried, BandTerms},
+    };
+
+    struct CheckUnlockedOnDrop {
+        admitted: Arc<Admitted>,
+        dropped: Arc<AtomicBool>,
+        saw_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop observes kept lock state on waker drop"
+    )]
+    impl Wake for CheckUnlockedOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for CheckUnlockedOnDrop {
+        fn drop(&mut self) {
+            self.dropped.store(true, SeqCst);
+            let locked = self.admitted.kept.is_locked();
+            self.saw_locked.store(locked, SeqCst);
+            if !locked {
+                let _guard = self.admitted.kept.lock();
+                self.reentered.store(true, SeqCst);
+            }
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (100, i32::MAX),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -1),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+    let admitted = Arc::new(admitted);
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker_a = ready_worker("http://waker-retire-a:8000", "retire-waker-a");
+    let id_a = worker_id(&*worker_a);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let lim_a = admitted
+        .load_limits(0, "retire-waker-a")
+        .expect("room a created");
+    admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), None, &clock, now);
+    let listed = admitted
+        .list_placed(
+            &lim_a,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id: id_a,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("preemptible entry listed");
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(CheckUnlockedOnDrop {
+        admitted: Arc::clone(&admitted),
+        dropped: Arc::clone(&dropped),
+        saw_locked: Arc::clone(&saw_locked),
+        reentered: Arc::clone(&reentered),
+    }));
+    assert!(listed
+        .poll_put_out(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+    assert!(!lim_a.put_out_list().expect("put_out list").ended(&listed));
+    drop((listed, list_a, lim_a));
+    assert!(!dropped.load(SeqCst));
+
+    let worker_b = ready_worker("http://waker-join-b:8000", "join-waker-b");
+    let id_b = worker_id(&*worker_b);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
+    let lim_b = admitted
+        .load_limits(0, "join-waker-b")
+        .expect("room b created");
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim_b,
+        0,
+        (&list_b, &[id_b], None),
+        None,
+        (&clock, now + Duration::from_secs(1)),
+        &mut deferred,
+    );
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    assert!(admitted.published_room(0, "retire-waker-a").is_none());
+    assert!(
+        !dropped.load(SeqCst),
+        "retired room host waker must wait for DeferredDrops outside kept"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "retired room host waker must never drop under kept"
+    );
+
+    drop(deferred);
+    assert!(
+        dropped.load(SeqCst),
+        "dropping DeferredDrops must drop the retired room and its waker"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "retired room host waker drop must observe kept unlocked"
+    );
+    assert!(
+        reentered.load(SeqCst),
+        "retired room host waker drop must re-enter kept without deadlocking"
+    );
+    drop((list_b, lim_b));
+}
+
+#[test]
+fn panicking_subscriber_during_retirement_logging_preserves_surviving_room_index() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    struct PanicOnRetired {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnRetired {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("is retired") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on say_retired");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    // Slot 0: stale room that will swap_remove on sweep and trigger say_retired.
+    let w0 = ready_worker("http://panic-retire-0:8000", "stale-slot-0");
+    let id0 = worker_id(&*w0);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([w0]);
+    let lim0 = admitted.load_limits(0, "stale-slot-0").expect("room 0");
+    let num0 = lim0.number();
+    admitted.staffed(&lim0, 0, (&list0, &[id0], None), None, &clock, now);
+
+    // Slot 1: live healthy room that swap_remove(0) moves into slot 0.
+    let url1 = "http://panic-survive-1:8000";
+    let w1 = ready_worker(url1, "live-slot-1");
+    let id1 = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([w1]);
+    let lim1 = admitted.load_limits(0, "live-slot-1").expect("room 1");
+    let num1 = lim1.number();
+    let mut rep1 = one_rank_load_reqs_only(1, 0.0, 0.0);
+    rep1.sampled_at = Some(now);
+    let loads1 = LoadSnapshot::from_loads_for_test(vec![(url1.to_owned(), rep1)]);
+    admitted.staffed(&lim1, 0, (&list1, &[id1], None), Some(&loads1), &clock, now);
+
+    drop((list0, lim0));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let writer_armed = Arc::clone(&armed);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnRetired {
+            armed: Arc::clone(&writer_armed),
+            buf: String::new(),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = admitted.swept(&clock, now + Duration::from_secs(1));
+        });
+    }));
+    assert!(
+        unwound.is_err(),
+        "panicking tracing subscriber must unwind during say_retired"
+    );
+    assert!(!armed.load(SeqCst));
+
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    {
+        let kept = admitted.kept.lock();
+        assert!(!kept.known_by_number.contains_key(&num0));
+        assert_eq!(kept.known_by_number.get(&num1), Some(&0));
+        assert!(Arc::ptr_eq(&kept.known[0].load_limits, &lim1));
+    }
+
+    let url1b = "http://panic-survive-1b:8000";
+    let w1b = ready_worker(url1b, "live-slot-1");
+    let id1b = worker_id(&*w1b);
+    let list1b: Arc<[Arc<dyn Worker>]> = Arc::from([w1b]);
+    let at2 = now + Duration::from_secs(2);
+    let mut rep1b = one_rank_load_reqs_only(1, 0.0, 0.0);
+    rep1b.sampled_at = Some(at2);
+    let loads1b = LoadSnapshot::from_loads_for_test(vec![(url1b.to_owned(), rep1b)]);
+    admitted.staffed(
+        &lim1,
+        0,
+        (&list1b, &[id1b], None),
+        Some(&loads1b),
+        &clock,
+        at2,
+    );
+    assert!(
+        admitted.member_of(&lim1, 0, (id1b, 0)).is_some(),
+        "surviving room must remain indexable in staffed_into after subscriber unwind"
+    );
+    drop((list1, list1b, lim1));
+}
+
+#[test]
+fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_wakes_tickets() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
+    };
+
+    use smg_worker::test_support::{panicking_reads_with, PANIC_METADATA};
+
+    struct PanicOnRetired {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnRetired {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("is retired") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on say_retired");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WakeGuard {
+        deferred: super::DeferredDrops,
+        woke: Arc<AtomicBool>,
+    }
+
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            let drops = std::mem::take(&mut self.deferred);
+            let woke = Arc::clone(&self.woke);
+            drops.finish(|| {
+                woke.store(true, SeqCst);
+            });
+        }
+    }
+
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let clock = Arc::new(DecisionClock::new());
+    let now = Instant::now();
+
+    let w0 = ready_worker("http://join-sub-stale-0:8000", "stale-join-0");
+    let id0 = worker_id(&*w0);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([w0]);
+    let lim0 = admitted.load_limits(0, "stale-join-0").expect("room 0");
+    admitted.staffed(&lim0, 0, (&list0, &[id0], None), None, &clock, now);
+
+    let url1 = "http://join-sub-live-1:8000";
+    let w1 = ready_worker(url1, "live-join-1");
+    let id1 = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([w1]);
+    let lim1 = admitted.load_limits(0, "live-join-1").expect("room 1");
+    let mut over = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over.sampled_at = Some(now);
+    let loads_over = LoadSnapshot::from_loads_for_test(vec![(url1.to_owned(), over)]);
+    admitted.staffed(
+        &lim1,
+        0,
+        (&list1, &[id1], None),
+        Some(&loads_over),
+        &clock,
+        now,
+    );
+    lim1.waits(true);
+    drop((list0, lim0));
+
+    let at1 = now + Duration::from_secs(1);
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if hook_admitted.kept.is_locked() {
+            hook_locked.store(true, SeqCst);
+            return;
+        }
+        let _ = hook_admitted.swept(&hook_clock, at1);
+        hook_reentered.fetch_add(1, SeqCst);
+    });
+
+    let url1b = "http://join-sub-live-1b:8000";
+    let w1b = ready_worker(url1b, "live-join-1");
+    let id1b = worker_id(&*w1b);
+    let list1b: Arc<[Arc<dyn Worker>]> = Arc::from([w1b]);
+
+    let mask = Arc::new(AtomicU8::new(PANIC_METADATA));
+    let w_panic = panicking_reads_with(
+        ready_worker("http://join-sub-panic-2:8000", "live-join-1"),
+        Arc::clone(&mask),
+        on_drop,
+    );
+    let id_panic = worker_id(&*w_panic);
+    let list_panic: Arc<[Arc<dyn Worker>]> = Arc::from([w_panic]);
+
+    let mut open1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open1.sampled_at = Some(at1);
+    let mut open1b = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open1b.sampled_at = Some(at1);
+    let loads_open = Arc::new(LoadSnapshot::from_loads_for_test(vec![
+        (url1.to_owned(), open1),
+        (url1b.to_owned(), open1b),
+    ]));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let writer_armed = Arc::clone(&armed);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnRetired {
+            armed: Arc::clone(&writer_armed),
+            buf: String::new(),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let woke_tickets = Arc::new(AtomicBool::new(false));
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let mut guard = WakeGuard {
+                deferred: super::DeferredDrops::default(),
+                woke: Arc::clone(&woke_tickets),
+            };
+            let pools = [
+                Some((0, (&list1b, None, &[id1b][..], None, 0))),
+                Some((1, (&list_panic, None, &[id_panic][..], None, 0))),
+            ];
+            let _ = admitted.staffed_into_pools(
+                &lim1,
+                &pools,
+                Some(&loads_open),
+                (&clock, at1),
+                &mut guard.deferred,
+                (|_| true, |_| {}),
+            );
+        });
+    }));
+    assert!(
+        unwound.is_err(),
+        "join_panic must propagate out of staffed_into_pools"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        0,
+        "join_panic payload must survive inside unwound rather than being replaced by say_retired"
+    );
+    drop(unwound);
+    assert!(
+        !armed.load(SeqCst),
+        "panicking tracing subscriber must have run during retirement logging"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "join_panic payload must never drop while kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "join_panic payload destructor must re-enter admitted cleanly after kept unlocks"
+    );
+    assert!(
+        woke_tickets.load(SeqCst),
+        "pending ticket wake handoff must not be skipped on say_retired subscriber panic"
+    );
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+
+    // Also verify non-join-panic subscriber unwind still runs pending ticket wakes outside kept.
+    let w2 = ready_worker("http://join-sub-stale-2:8000", "stale-join-2");
+    let id2 = worker_id(&*w2);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([w2]);
+    let lim2 = admitted.load_limits(0, "stale-join-2").expect("room 2");
+    let at2 = now + Duration::from_secs(2);
+    admitted.staffed(&lim2, 0, (&list2, &[id2], None), None, &clock, at2);
+    drop((list2, lim2));
+
+    let mut over2 = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over2.sampled_at = Some(at2);
+    let mut over2b = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over2b.sampled_at = Some(at2);
+    let loads_over2 = LoadSnapshot::from_loads_for_test(vec![
+        (url1.to_owned(), over2),
+        (url1b.to_owned(), over2b),
+    ]);
+    admitted.reported(&loads_over2, &clock, at2);
+
+    let url1c = "http://join-sub-live-1c:8000";
+    let w1c = ready_worker(url1c, "live-join-1");
+    let id1c = worker_id(&*w1c);
+    let list1c: Arc<[Arc<dyn Worker>]> = Arc::from([w1c]);
+    let at3 = now + Duration::from_secs(3);
+    let mut open3 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open3.sampled_at = Some(at3);
+    let mut open3b = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open3b.sampled_at = Some(at3);
+    let mut open3c = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open3c.sampled_at = Some(at3);
+    let loads_open3 = Arc::new(LoadSnapshot::from_loads_for_test(vec![
+        (url1.to_owned(), open3),
+        (url1b.to_owned(), open3b),
+        (url1c.to_owned(), open3c),
+    ]));
+
+    let armed2 = Arc::new(AtomicBool::new(true));
+    let writer_armed2 = Arc::clone(&armed2);
+    let subscriber2 = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnRetired {
+            armed: Arc::clone(&writer_armed2),
+            buf: String::new(),
+        })
+        .finish();
+    let woke2 = Arc::new(AtomicBool::new(false));
+    let unwound2 = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber2, || {
+            let mut guard = WakeGuard {
+                deferred: super::DeferredDrops::default(),
+                woke: Arc::clone(&woke2),
+            };
+            let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
+            let _ = admitted.staffed_into_pools(
+                &lim1,
+                &pools,
+                Some(&loads_open3),
+                (&clock, at3),
+                &mut guard.deferred,
+                (|_| true, |_| {}),
+            );
+        });
+    }));
+    assert!(
+        unwound2.is_err(),
+        "say_retired subscriber panic must propagate from DeferredDrops outside kept"
+    );
+    assert!(!armed2.load(SeqCst));
+    assert!(
+        woke2.load(SeqCst),
+        "pending ticket wake must run before deferred say_retired unwinds"
+    );
+    drop((list1, list1b, list1c, lim1));
+}
+
+#[test]
+fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_pool_tickets() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+
+    use super::BandTerms;
+
+    struct SubPanicPayload {
+        admitted: Arc<Admitted>,
+        saw_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+
+    impl Drop for SubPanicPayload {
+        fn drop(&mut self) {
+            if self.admitted.kept.is_locked() {
+                self.saw_locked.store(true, SeqCst);
+                return;
+            }
+            let _ = self.admitted.retained_rooms();
+            self.reentered.fetch_add(1, SeqCst);
+        }
+    }
+
+    struct PanicOnEmptyWarn {
+        armed: Arc<AtomicBool>,
+        buf: String,
+        admitted: Arc<Admitted>,
+        saw_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+
+    impl io::Write for PanicOnEmptyWarn {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("counts no worker") {
+                    self.armed.store(false, SeqCst);
+                    panic_any(SubPanicPayload {
+                        admitted: Arc::clone(&self.admitted),
+                        saw_locked: Arc::clone(&self.saw_locked),
+                        reentered: Arc::clone(&self.reentered),
+                    });
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WakeGuard {
+        deferred: super::DeferredDrops,
+        woke: Arc<AtomicBool>,
+    }
+
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            let drops = std::mem::take(&mut self.deferred);
+            let woke = Arc::clone(&self.woke);
+            drops.finish(|| {
+                woke.store(true, SeqCst);
+            });
+        }
+    }
+
+    let entries = BandEntries::of([BandTerms {
+        bands: (i32::MIN, -1),
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        ..BandTerms::default()
+    }]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let rule = queued_and_sent(4.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let admitted = Arc::new(admitted);
+    let clock = Arc::new(DecisionClock::new());
+    let now = Instant::now();
+
+    // Room 0 (known[0]): healthy pool that will transition directly to an empty list and emit WARN.
+    let url0 = "http://edge-panic-empty-0:8000";
+    let w0 = ready_worker(url0, "edge-empty-0");
+    let id0 = worker_id(&*w0);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([w0]);
+    let lim0 = admitted.load_limits(0, "edge-empty-0").expect("room 0");
+    let mut rep0 = one_rank_load_reqs_only(1, 0.0, 0.0);
+    rep0.sampled_at = Some(now);
+    let loads0 = LoadSnapshot::from_loads_for_test(vec![(url0.to_owned(), rep0)]);
+    admitted.staffed(&lim0, 0, (&list0, &[id0], None), Some(&loads0), &clock, now);
+
+    // Room 1 (known[1]): overloaded pool with a waiting ticket that will reopen on the same pass.
+    let url1 = "http://edge-panic-reopen-1:8000";
+    let w1 = ready_worker(url1, "edge-reopen-1");
+    let id1 = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([w1]);
+    let lim1 = admitted.load_limits(0, "edge-reopen-1").expect("room 1");
+    let mut over1 = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over1.sampled_at = Some(now);
+    let loads_over1 = LoadSnapshot::from_loads_for_test(vec![(url1.to_owned(), over1)]);
+    admitted.staffed(
+        &lim1,
+        0,
+        (&list1, &[id1], None),
+        Some(&loads_over1),
+        &clock,
+        now,
+    );
+    assert!(
+        !lim1.open_at(0),
+        "room 1 must start closed before the reopening pass"
+    );
+    lim1.waits(true);
+
+    // Replace room 0's healthy list with an empty list while room 1 reopens in the same pass.
+    drop(list0);
+    let empty0: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let at1 = now + Duration::from_secs(1);
+    let mut open1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open1.sampled_at = Some(at1);
+    let loads_open1 = Arc::new(LoadSnapshot::from_loads_for_test(vec![(
+        url1.to_owned(),
+        open1,
+    )]));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let writer_armed = Arc::clone(&armed);
+    let writer_admitted = Arc::clone(&admitted);
+    let writer_locked = Arc::clone(&saw_locked);
+    let writer_reentered = Arc::clone(&reentered);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnEmptyWarn {
+            armed: Arc::clone(&writer_armed),
+            buf: String::new(),
+            admitted: Arc::clone(&writer_admitted),
+            saw_locked: Arc::clone(&writer_locked),
+            reentered: Arc::clone(&writer_reentered),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let woke_tickets = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(AtomicBool::new(false));
+    let commit_flag = Arc::clone(&committed);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let mut guard = WakeGuard {
+                deferred: super::DeferredDrops::default(),
+                woke: Arc::clone(&woke_tickets),
+            };
+            let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
+            let (woke, faults) = admitted.staffed_into_pools(
+                &lim0,
+                &pools,
+                Some(&loads_open1),
+                (&clock, at1),
+                &mut guard.deferred,
+                (
+                    |_| true,
+                    |_| {
+                        commit_flag.store(true, SeqCst);
+                    },
+                ),
+            );
+            lim1.waits(false);
+            let reopened_before_drop = lim1.open_at(0);
+            let deferred_faults = guard.deferred.faults();
+            (woke, faults, deferred_faults, reopened_before_drop)
+        })
+    }));
+
+    let (woke, faults, deferred_faults, reopened_before_drop) =
+        unwound.expect("caught edge-log subscriber panic must not abort staffed_into_pools");
+    assert!(
+        !armed.load(SeqCst),
+        "panicking subscriber must fire on room 0's healthy-to-empty WARN"
+    );
+    assert!(
+        woke,
+        "staffed_into_pools must still report reopened pool despite edge-log subscriber panic"
+    );
+    assert_eq!(
+        faults, 1,
+        "edge-log subscriber panic must increment faults accounting"
+    );
+    assert_eq!(
+        deferred_faults, 1,
+        "deferred payloads must record the caught edge-log subscriber fault"
+    );
+    assert!(
+        reopened_before_drop,
+        "other room's latch must be published open before WakeGuard drops"
+    );
+    assert!(
+        woke_tickets.load(SeqCst),
+        "other pool's pending ticket wake handoff must run despite edge-log subscriber panic"
+    );
+    assert!(
+        lim1.open_at(0),
+        "other room's latch must remain published open after WakeGuard drops"
+    );
+    assert!(
+        committed.load(SeqCst),
+        "join commit must complete despite edge-log subscriber panic"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "edge-log subscriber panic payload must never drop while kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "deferred subscriber panic payload destructor must re-enter admitted cleanly after kept unlocks"
+    );
+    drop((empty0, lim0, list1, lim1));
 }

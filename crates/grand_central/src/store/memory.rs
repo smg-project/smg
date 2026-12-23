@@ -24,7 +24,7 @@ use crate::{
         view::{Session, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS},
     },
     store::{
-        applied::EngineFaults,
+        applied::{Applied, EngineFaults},
         health::VetoWrite,
         journal::{Journal, Position},
         leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
@@ -62,6 +62,16 @@ use blocks::{Blocks, Minted};
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
 pub use turn::{AtWork, Hand, LookOutcome};
+
+pub(crate) enum RestoredSpec {
+    None,
+    #[cfg(feature = "controller")]
+    Unchanged(u64),
+    #[cfg(feature = "controller")]
+    Apply(Box<AppliedSpec>),
+}
+
+type LaidSnapshot = (Vec<WorkerId>, Option<Arc<Applied>>);
 
 /// The store's counts one scrape reports.
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,26 +199,45 @@ impl MemoryStore {
     /// `false`, with nothing changed, where the journal refuses the position
     /// ([`Journal::restart`]).
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
-        self.restored(cut, Vec::new(), Door::Bare)
+        self.restored(cut, Vec::new(), Door::Bare, RestoredSpec::None, || {})
+            .unwrap_or(false)
     }
 
-    #[cfg(feature = "worker-host")]
-    pub(crate) fn restore_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
-        self.restored(cut, dropped, Door::Handed)
+    /// `after` runs while every lease turn, `restoring_leases`, and the holder turn are held, so it
+    /// must take no lease turn, holder turn, or notifying store write. A caller passing
+    /// `RestoredSpec::Apply` calls `announce_generation` after reconciling and draining keepers.
+    #[cfg(any(all(test, feature = "worker-host"), feature = "controller"))]
+    pub(crate) fn restore_handed(
+        &self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        spec: RestoredSpec,
+        after: impl FnOnce(),
+    ) -> Result<bool, StaleGeneration> {
+        self.restored(cut, dropped, Door::Handed, spec, after)
     }
 
-    fn restored(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
+    fn restored(
+        &self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        door: Door,
+        spec: RestoredSpec,
+        after: impl FnOnce(),
+    ) -> Result<bool, StaleGeneration> {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is notified after them.
         let _released = self.releasing();
         let _restoring = self.restoring_leases();
         let mut turns = self.every_turn();
         let term = cut.at.term;
-        let Some(ended) = self.lay_snapshot(cut, false, dropped, door) else {
-            return false;
+        let Some((ended, before)) = self.lay_snapshot(cut, false, dropped, door, spec)? else {
+            return Ok(false);
         };
         self.rise(&mut turns, term);
+        after();
         self.empty(turns);
+        drop(before);
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
         self.leader_followed(term);
@@ -216,7 +245,7 @@ impl MemoryStore {
         if matches!(door, Door::Bare) {
             self.drain_keepers();
         }
-        true
+        Ok(true)
     }
 
     /// `false`, with the store as it was, if the journal refuses the snapshot's position.
@@ -231,7 +260,8 @@ impl MemoryStore {
 
     fn watched(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
         let _released = self.releasing();
-        let Some(ended) = self.lay_snapshot(cut, true, dropped, door) else {
+        let Ok(Some((ended, _))) = self.lay_snapshot(cut, true, dropped, door, RestoredSpec::None)
+        else {
             return false;
         };
         self.forget_gone(&ended);
@@ -242,13 +272,21 @@ impl MemoryStore {
         true
     }
 
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "controller builds validate and publish the snapshot generation"
+        )
+    )]
     fn lay_snapshot(
         &self,
         cut: StoreCheckpoint,
         keep_local: bool,
         mut dropped: Vec<WorkerRow>,
         door: Door,
-    ) -> Option<Vec<WorkerId>> {
+        spec: RestoredSpec,
+    ) -> Result<Option<LaidSnapshot>, StaleGeneration> {
         let mut workers = self.workers.lock();
         let mut previous;
         let mut handed: FxHashMap<WorkerId, &WorkerRow> = FxHashMap::default();
@@ -256,9 +294,21 @@ impl MemoryStore {
         {
             let mut health = self.health.lock();
             let mut loads = self.loads.lock();
+            #[cfg(feature = "controller")]
+            {
+                let standing = self.world.load().spec().generation();
+                let offered = match &spec {
+                    RestoredSpec::Unchanged(g) if standing > *g => Some(*g),
+                    RestoredSpec::Apply(n) if n.generation() <= standing => Some(n.generation()),
+                    _ => None,
+                };
+                if let Some(offered) = offered {
+                    return Err(StaleGeneration { standing, offered });
+                }
+            }
             if let Some(journal) = &self.journal {
                 if !journal.restart(cut.at) {
-                    return None;
+                    return Ok(None);
                 }
             }
             // Checked before the lay replaces the index it is checked against.
@@ -336,7 +386,29 @@ impl MemoryStore {
         for (old, new) in follows {
             self.pins_follow(old, new);
         }
-        self.swap_world(&workers);
+        #[cfg(feature = "controller")]
+        let (before, journaled) = match spec {
+            RestoredSpec::Apply(next) => {
+                let generation = next.generation();
+                let mut loads = self.loads.lock();
+                drop(loads.writer.lay(workers.rows.keys().copied()));
+                let (world, before) = loads.writer.apply(*next)?;
+                #[cfg(test)]
+                seam::turned();
+                loads.writer.replaced(self.world.swap(world));
+                (before, Some(generation))
+            }
+            RestoredSpec::None | RestoredSpec::Unchanged(_) => {
+                self.swap_world(&workers);
+                (None, None)
+            }
+        };
+        #[cfg(not(feature = "controller"))]
+        let before = {
+            let RestoredSpec::None = spec;
+            self.swap_world(&workers);
+            None
+        };
         #[cfg(feature = "controller")]
         {
             let revs = if self.world.load().spec().engine().keeps_loads() {
@@ -351,10 +423,13 @@ impl MemoryStore {
             Self::tell_members(&workers, |list| {
                 self.tell_engine_revised(list, RevisionChange::Snapshot(revs));
             });
+            if let (Some(generation), Some(journal)) = (journaled, &self.journal) {
+                journal.generation(None, generation);
+            }
         }
         #[cfg(not(feature = "controller"))]
         Self::tell_members(&workers, |list| self.tell_engine(list));
-        Some(ended)
+        Ok(Some((ended, before)))
     }
 
     /// A change that does not fit writes nothing and notifies the journal of nothing, so the caller
@@ -737,6 +812,12 @@ impl MemoryStore {
     #[cfg(feature = "controller")]
     pub(crate) fn drain_keepers(&self) {
         self.world.load().applied().drain_keepers();
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn announce_generation(&self, generation: u64) {
+        self.generations
+            .send_if_modified(|cur| (generation > *cur).then(|| *cur = generation).is_some());
     }
 
     fn apply_at(
@@ -2404,15 +2485,18 @@ impl Leases {
             self.remembered.forget(key);
             return None;
         }
-        let side = match found.decode {
-            Some(_) if found.record.state.is_issued() => Side::Prefill,
-            Some(_) => Side::Decode,
-            None => dispatch.side,
+        let matches = match found.decode {
+            Some(decode) => match dispatch.side {
+                Side::Prefill => found.record.state.is_issued(),
+                Side::Decode => decode.state.is_issued() || decode.state.is_chosen(),
+                Side::Single | Side::Encode => false,
+            },
+            None => true,
         };
-        if dispatch.side != side {
+        if !matches {
             return None;
         }
-        found.target_of(side, dispatch.target_index)?;
+        found.target_of(dispatch.side, dispatch.target_index)?;
         #[cfg(feature = "controller")]
         let offer = self.remembered.take_offer(key);
         let kept = self.remembered.take(key)?;
@@ -2424,7 +2508,7 @@ impl Leases {
         }
         let pair = found.decode.map(|side| {
             #[cfg(feature = "controller")]
-            let side = side.replayed(dispatch.side, dispatch.target_index);
+            let side = side.replayed(dispatch.side, dispatch.target_index, record.issued_at, at);
             (side, counts.of_side(&side))
         });
         let booked = counts.of(record.target);
@@ -2433,7 +2517,8 @@ impl Leases {
         self.dispatched(counts, key, dispatch, at)?;
         #[cfg(feature = "controller")]
         if let (Some(offer), Some((store, one))) = (offer, store) {
-            let ended = found.decode.and_then(|decode| match side {
+            let ended = found.decode.and_then(|decode| match dispatch.side {
+                // The prefill holds no part on the listing until its own dispatch, if one comes.
                 Side::Decode => Some(Side::Prefill),
                 _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
             });
@@ -2485,7 +2570,12 @@ impl Leases {
             decode.side.state = LeaseState::ISSUED;
             #[cfg(feature = "controller")]
             {
-                decode.side = decode.side.replayed(dispatch.side, dispatch.target_index);
+                decode.side = decode.side.replayed(
+                    dispatch.side,
+                    dispatch.target_index,
+                    held.record.issued_at,
+                    at,
+                );
             }
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);
@@ -3471,9 +3561,18 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
+            let own_side = if page.decode.is_some() {
+                Side::Prefill
+            } else {
+                Side::Single
+            };
+            let own = own.filter(|_| sent_own && takes_dispatch(&found, own_side));
+            let decode = decode.filter(|_| sent_decode && takes_dispatch(&found, Side::Decode));
+            if own.is_none() && decode.is_none() {
+                return Listed::Refused;
+            }
             leases.remembered.hold(key, found, keyed, said, now);
-            let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
-            return Listed::Sent(owed);
+            return Listed::Sent([own, decode]);
         }
         if known.is_none() && leases.remembered.keep(key, found, true, UNSAID, now) {
             leases.next_due.ask();
