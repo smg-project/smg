@@ -2802,15 +2802,10 @@ impl Tree {
         root_idx: usize,
         root_text: NodeText,
         parent: Option<&NodeRef>,
-        filter: ParentFilter<'_>,
+        pf: ParentFilter<'_>,
     ) -> Option<(NodeRef, TenantHashMap<usize>)> {
-        hook!(on_clone_start(filter.is_some()));
-        let lost: TenantHashMap<()> = filter.map_or_else(TenantHashMap::default, |(p, pt)| {
-            pt.keys()
-                .filter(|t| !p.tenant_last_access_time.contains_key(*t))
-                .map(|t| (TenantKey::clone(t), ()))
-                .collect()
-        });
+        hook!(on_clone_start(pf.is_some()));
+        let lost = std::cell::RefCell::new(TenantHashMap::<bool>::default());
         let mut deltas: TenantHashMap<usize> = TenantHashMap::default();
         let build_node = |node: &RemoteNode,
                           text: NodeText,
@@ -2819,8 +2814,13 @@ impl Tree {
          -> NodeRef {
             let chars = text.char_count();
             let tenant_map = new_tenant_map();
+            let mut lost = lost.borrow_mut();
             for (tenant_id, &epoch) in &node.tenants {
-                if lost.contains_key(tenant_id) {
+                if pf.is_some()
+                    && *lost
+                        .entry(TenantKey::clone(tenant_id))
+                        .or_insert_with(|| lost_on_parent(pf, tenant_id))
+                {
                     continue;
                 }
                 tenant_map.insert(TenantKey::clone(tenant_id), epoch);
@@ -2847,20 +2847,23 @@ impl Tree {
         let mut edges = Vec::new();
         while let Some((src_idx, dst)) = stack.pop() {
             for &(key, child_idx) in &remote_nodes[src_idx].children {
-                hook!(on_clone_child(filter.is_some()));
+                hook!(on_clone_child(pf.is_some()));
                 let child = &remote_nodes[child_idx];
                 let dst_child = build_node(child, child.text.clone_text(), Some(&dst), &mut deltas);
                 dst.children.insert(key, Arc::clone(&dst_child));
-                if !lost.is_empty() {
+                if pf.is_some() && dst_child.tenant_last_access_time.is_empty() {
                     edges.push((Arc::clone(&dst), key, Arc::clone(&dst_child)));
                 }
                 stack.push((child_idx, dst_child));
             }
         }
-        for (p, k, _) in edges.into_iter().rev().filter(|(_, _, c)| c.is_empty()) {
-            p.children.remove(&k);
+        let filtered = lost.into_inner().into_values().any(|v| v);
+        if filtered {
+            for (p, k, _) in edges.into_iter().rev().filter(|(_, _, c)| c.is_empty()) {
+                p.children.remove(&k);
+            }
         }
-        (lost.is_empty() || !root_clone.is_empty()).then_some((root_clone, deltas))
+        (!filtered || !root_clone.is_empty()).then_some((root_clone, deltas))
     }
 }
 
