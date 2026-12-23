@@ -7,6 +7,8 @@ use kv_index::{
 use super::*;
 use crate::common_proto::KvCacheCleared;
 
+mod deferred_tests;
+
 struct KvIndex {
     chain: ChainIndex,
     groups: GroupViews,
@@ -1550,5 +1552,3 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         );
     });
 }
-
-mod deferred_tests;

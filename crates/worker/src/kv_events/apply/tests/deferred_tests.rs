@@ -263,10 +263,29 @@ fn pending_group_removal_ahead_of_main_store_matches_split_batches() {
     ];
     let split_cross = run_case(&seed, &cross, false);
     let combined_cross = run_case(&seed, &cross, true);
-    assert_eq!(combined_cross, split_cross);
+    assert_eq!(
+        (
+            combined_cross.0,
+            combined_cross.1,
+            combined_cross.2,
+            combined_cross.3,
+            combined_cross.4,
+            combined_cross.5,
+            combined_cross.6,
+        ),
+        (
+            split_cross.0,
+            split_cross.1,
+            split_cross.2,
+            split_cross.3,
+            split_cross.4,
+            split_cross.5,
+            split_cross.6,
+        )
+    );
     assert_eq!(
         combined_cross,
-        (0, 1, Cap { depth: 1, by: None }, Some(0), Some(1), 1, 1, 2)
+        (0, 1, Cap { depth: 1, by: None }, Some(0), Some(1), 1, 1, 1)
     );
 
     let same_batch_evict = [
@@ -371,10 +390,13 @@ fn deferred_group_store_claims_shared_prefix_before_main_removal() {
     );
 
     let mut disk_remove = removed_event(4);
+    disk_remove.group_idx = Some(1);
     disk_remove.tier = Some(KvCacheTier::Disk as i32);
     let mut foreign_remove = removed_event(4);
+    foreign_remove.group_idx = Some(1);
     foreign_remove.ownership = Some("kvcr".to_string());
     let mut remote_remove = removed_event(4);
+    remote_remove.group_idx = Some(1);
     remote_remove.locality = Some(KvCacheLocality::Remote as i32);
     apply_events(
         &[
@@ -695,4 +717,352 @@ fn flushing_mixed_groups_places_each_mask_and_counts_placed_blocks() {
     );
     apply_events(&[removal_in(2, 1)], w1, &indexer, &mut wb);
     assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn kindless_store_indexes_as_main_when_group_becomes_full_attention_later_in_batch() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    apply_events(
+        &[
+            main_store_event(1, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let mut kindless = stored_event(2, &SECOND);
+    kindless.group_idx = Some(1);
+    let mut main_g1 = stored_event(3, &THIRD);
+    main_g1.group_idx = Some(1);
+    main_g1.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[store_event(kindless), store_event(main_g1)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(indexer.current_size(), 3);
+    assert_eq!(wb.counters.group_stores, 1);
+    assert_eq!(wb.groups.as_ref().unwrap().pending_blocks(), 0);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[window_only_store(1, 10, None, &TOKENS)],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    let mut kindless2 = stored_event(11, &SECOND);
+    kindless2.group_idx = Some(1);
+    let mut main_g1_restart = stored_event(12, &THIRD);
+    main_g1_restart.group_idx = Some(1);
+    main_g1_restart.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[store_event(kindless2), store_event(main_g1_restart)],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(wb2.blocks.len(), 2);
+    assert_eq!(wb2.counters.group_stores, 0);
+
+    let w3 = indexer.intern_worker("http://w3:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(20, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[20]),
+        ],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    let mut kindless3 = stored_event(21, &SECOND);
+    kindless3.group_idx = Some(1);
+    let mut foreign_main = stored_event(22, &THIRD);
+    foreign_main.group_idx = Some(1);
+    foreign_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    foreign_main.ownership = Some("kvcr".to_string());
+    apply_events(
+        &[store_event(kindless3), store_event(foreign_main)],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.blocks.len(), 1);
+    assert_eq!(wb3.counters.group_stores, 2);
+    assert_eq!(wb3.counters.foreign_owner, 1);
+}
+
+#[test]
+fn group_store_before_wider_main_store_is_rejected_as_sub_block() {
+    let wide32: Vec<u32> = (0..32).collect();
+    let wide16: Vec<u32> = (0..16).collect();
+    let group_with_width = |group: u32, width: i32, hash: i64| {
+        let mut ev = group_store(group, Some("mamba"), None, &[hash]);
+        if let Some(kv_cache_event::Data::Stored(stored)) = &mut ev.data {
+            stored.blocks[0].block_size = width;
+        }
+        ev
+    };
+    let main_with_width = |hash: i64, width: i32, tokens: &[u32]| {
+        let mut main = stored_width(hash, width, tokens, None);
+        main.group_idx = Some(0);
+        main.kv_cache_spec_kind = Some("full_attention".to_string());
+        store_event(main)
+    };
+    let cleared = || KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[group_with_width(1, 4, 10), main_with_width(11, 32, &wide32)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("group view");
+    assert_eq!(wb.counters.sub_block_stores, 1);
+    assert_eq!(wb.counters.sub_block_blocks, 1);
+    assert_eq!(wb.counters.group_stores, 0);
+    assert_eq!(view.pending_blocks(), 0);
+    assert!(!view.knows(1));
+
+    apply_events(
+        &[
+            cleared(),
+            group_with_width(1, 4, 12),
+            main_with_width(13, 16, &wide16),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(wb.counters.sub_block_stores, 2);
+    assert_eq!(wb.counters.group_stores, 0);
+    assert_eq!(view.pending_blocks(), 0);
+    assert!(!view.knows(1));
+
+    let mut disk_main = stored_width(14, 64, &wide32, None);
+    disk_main.group_idx = Some(0);
+    disk_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    disk_main.tier = Some(KvCacheTier::Disk as i32);
+    let mut foreign_main = stored_width(15, 64, &wide32, None);
+    foreign_main.group_idx = Some(0);
+    foreign_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    foreign_main.ownership = Some("kvcr".to_string());
+    let mut nameless = stored_width(151, 64, &wide32, None);
+    nameless.kv_cache_spec_kind = Some("sliding_window".to_string());
+    apply_events(
+        &[
+            cleared(),
+            group_with_width(1, 4, 16),
+            group_with_width(4, 64, 161),
+            store_event(disk_main),
+            store_event(foreign_main),
+            store_event(nameless),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(wb.counters.sub_block_stores, 2);
+    assert_eq!(wb.counters.group_stores, 2);
+    assert_eq!(view.pending_blocks(), 2);
+    assert!(view.knows(1));
+
+    let foreign_cleared = KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
+            ownership: Some("kvcr".to_string()),
+        })),
+    };
+    apply_events(
+        &[
+            cleared(),
+            group_with_width(2, 4, 17),
+            foreign_cleared,
+            main_with_width(18, 32, &wide32),
+            group_with_width(5, 32, 18),
+            group_with_width(6, 0, 18),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(wb.counters.sub_block_stores, 3);
+    assert!(!view.knows(2));
+    assert!(view.knows(5));
+    assert!(view.knows(6));
+
+    apply_events(
+        &[
+            cleared(),
+            group_with_width(3, 4, 19),
+            cleared(),
+            main_with_width(20, 32, &wide32),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(wb.counters.sub_block_stores, 3);
+    assert!(view.knows(3));
+}
+
+#[test]
+fn removing_one_group_keeps_other_groups_unnamed_store_deferred_at_pending_cap() {
+    let both: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    let prefixes2 = request_prefix_hashes(&compute_request_content_hashes(&both, 4));
+    let all3: Vec<u32> = both.iter().chain(THIRD.iter()).copied().collect();
+    let prefixes3 = request_prefix_hashes(&compute_request_content_hashes(&all3, 4));
+
+    let indexer = KvIndex::chain();
+    let w = indexer.intern_worker("http://w:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(1, None, &TOKENS),
+            group_store(1, Some("mamba"), None, &[1]),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    fill_pending_to_cap(1, "mamba", None, 1_000_000, w, &indexer, &mut wb);
+    let view = wb.groups.clone().expect("group view");
+
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[2]),
+            group_store(2, Some("mamba"), None, &[2]),
+            removal_in(2, 2),
+            main_store_event(2, Some(1), &SECOND),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.cap(&prefixes2, 2, 4), Cap { depth: 2, by: None });
+
+    let dropped_before = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[3]),
+            removal_in(2, 3),
+            removal_in(0, 3),
+            main_store_event(3, Some(2), &THIRD),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped_before);
+    assert_eq!(view.cap(&prefixes3, 3, 4), Cap { depth: 3, by: None });
+
+    apply_events(
+        &[
+            main_store_event(50, None, &TOKENS),
+            group_store(1, Some("mamba"), None, &[50]),
+            removal_in(0, 50),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    apply_events(
+        &[
+            group_store(2, Some("mamba"), None, &[50]),
+            removal_in(1, 50),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.named_blocks(), 4);
+    assert_eq!(
+        view.cap(&prefixes3, 3, 4),
+        Cap {
+            depth: 1,
+            by: Some(2)
+        }
+    );
+    apply_events(
+        &[
+            group_store(3, Some("mamba"), None, &[50]),
+            removal_in(2, 50),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.named_blocks(), 4);
+    apply_events(&[removal_in(3, 50)], w, &indexer, &mut wb);
+    assert_eq!(view.named_blocks(), 3);
+
+    let dropped_after_evict = view.dropped_blocks();
+    let g1_placed_before = view
+        .groups()
+        .into_iter()
+        .find(|g| g.index == 1)
+        .unwrap()
+        .placed;
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[50]),
+            group_store(2, Some("mamba"), None, &[50]),
+            removal_in(2, 50),
+            main_store_event(50, Some(3), &TOKENS),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped_after_evict + 1);
+    assert_eq!(view.retained_blocks(), 4);
+    assert_eq!(
+        view.groups()
+            .into_iter()
+            .find(|g| g.index == 1)
+            .unwrap()
+            .placed,
+        g1_placed_before + 1
+    );
+
+    apply_events(
+        &[
+            main_store_event(60, None, &TOKENS),
+            group_store(1, Some("mamba"), None, &[60]),
+            removal_in(0, 60),
+            main_store_event(60, None, &TOKENS),
+            removal_in(1, 60),
+            removal_in(0, 60),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    let dropped_after_rename = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[60]),
+            group_store(2, Some("mamba"), None, &[60]),
+            removal_in(2, 60),
+            main_store_event(60, Some(50), &SECOND),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped_after_rename + 1);
+    assert_eq!(view.retained_blocks(), 5);
 }

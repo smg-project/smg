@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -126,7 +126,7 @@ pub fn apply_event<I: BlockIndex>(
 #[derive(Default)]
 struct DeferredStores {
     entries: Vec<Option<(u16, SequenceHash)>>,
-    by_hash: HashMap<SequenceHash, Vec<usize>>,
+    by_hash: HashMap<SequenceHash, Vec<(u16, Vec<usize>)>>,
     indexed: usize,
 }
 
@@ -141,16 +141,21 @@ impl DeferredStores {
 
     fn index_pending(&mut self) {
         for idx in self.indexed..self.entries.len() {
-            if let Some((_, hash)) = self.entries[idx] {
-                self.by_hash.entry(hash).or_default().push(idx);
+            if let Some((mask, hash)) = self.entries[idx] {
+                let groups = self.by_hash.entry(hash).or_default();
+                if let Some((_, indices)) = groups.iter_mut().find(|(m, _)| *m == mask) {
+                    indices.push(idx);
+                } else {
+                    groups.push((mask, vec![idx]));
+                }
             }
         }
         self.indexed = self.entries.len();
     }
 
-    fn flush_hashes<I: BlockIndex>(
+    fn flush_removed<I: BlockIndex>(
         &mut self,
-        hashes: &[i64],
+        removed: &KvBlocksRemoved,
         worker_id: u32,
         indexer: &I,
         worker_blocks: &mut WorkerIndexState<I::Held>,
@@ -158,11 +163,31 @@ impl DeferredStores {
         if self.entries.is_empty() {
             return;
         }
+        let (is_main, group_mask_opt) = match removed.group_idx {
+            Some(group) if worker_blocks.shown.knows_group(group) => (
+                worker_blocks.shown.is_main_signal(group),
+                Some(group_mask(group)),
+            ),
+            _ => (true, None),
+        };
         self.index_pending();
         let mut matched = Vec::new();
-        for &hash in hashes {
-            if let Some(indices) = self.by_hash.remove(&SequenceHash::from(hash)) {
-                matched.extend(indices);
+        for &raw in &removed.block_hashes {
+            let hash = SequenceHash::from(raw);
+            if worker_blocks.flush_all_groups_for(hash, is_main, group_mask_opt) {
+                if let Some(groups) = self.by_hash.remove(&hash) {
+                    matched.extend(groups.into_iter().flat_map(|(_, indices)| indices));
+                }
+            } else if let Some(mask) = group_mask_opt {
+                if let Entry::Occupied(mut entry) = self.by_hash.entry(hash) {
+                    let groups = entry.get_mut();
+                    if let Some(pos) = groups.iter().position(|(m, _)| *m == mask) {
+                        matched.extend(groups.swap_remove(pos).1);
+                        if groups.is_empty() {
+                            entry.remove();
+                        }
+                    }
+                }
             }
         }
         if matched.is_empty() {
@@ -200,6 +225,32 @@ impl DeferredStores {
     }
 }
 
+fn effective_main_width(events: &[KvCacheEvent], shown: &GroupsShown, current: i32) -> i32 {
+    let mut width = current;
+    for event in events {
+        match &event.data {
+            Some(kv_cache_event::Data::Cleared(cleared))
+                if !foreign_owner(cleared.ownership.as_deref()) =>
+            {
+                break;
+            }
+            Some(kv_cache_event::Data::Stored(stored))
+                if !foreign(stored)
+                    && stored_tier(stored).is_some()
+                    && !shown.is_group_store(stored)
+                    && !matches!(
+                        (stored.kv_cache_spec_kind.as_deref(), stored.group_idx),
+                        (Some(kind), None) if !MAIN_ATTENTION_KINDS.contains(&kind)
+                    ) =>
+            {
+                width = width.max(store_width(stored).map_or(0, |w| w as i32));
+            }
+            _ => {}
+        }
+    }
+    width
+}
+
 fn flush_deferred<I: BlockIndex>(
     iter: impl Iterator<Item = (u16, SequenceHash)>,
     worker_id: u32,
@@ -223,8 +274,9 @@ fn flush_deferred<I: BlockIndex>(
     place_group_blocks(&view, cur_mask, &batch, worker_blocks);
 }
 
-/// Non-main cache group stores learn metadata in input order while deferring membership placement
-/// after main stores, flushing only matching hashes ahead of removals or all ahead of clears.
+/// Engines publish a non-main group's store ahead of the main store of the same blocks, so group
+/// stores learn metadata in input order and wait until after the batch's main stores to be placed;
+/// a removal first places the queued stores it affects, and a clear places all of them.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
@@ -248,7 +300,8 @@ pub fn apply_events<I: BlockIndex>(
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
     let mut deferred = DeferredStores::default();
-    for event in events {
+    let mut segment_width = None;
+    for (idx, event) in events.iter().enumerate() {
         match &event.data {
             Some(kv_cache_event::Data::Stored(stored))
                 if worker_blocks.shown.is_group_store(stored) =>
@@ -260,8 +313,22 @@ pub fn apply_events<I: BlockIndex>(
                     stored.locality,
                     stored.ownership.as_deref(),
                 ) {
-                    if prepare_group_stored(stored, mask, worker_id, indexer, worker_blocks)
-                        .is_some()
+                    let min_width = *segment_width.get_or_insert_with(|| {
+                        effective_main_width(
+                            &events[idx..],
+                            &worker_blocks.shown,
+                            worker_blocks.block_of_record,
+                        )
+                    });
+                    if prepare_group_stored(
+                        stored,
+                        mask,
+                        min_width,
+                        worker_id,
+                        indexer,
+                        worker_blocks,
+                    )
+                    .is_some()
                     {
                         deferred.push(mask, &stored.blocks);
                     }
@@ -273,12 +340,13 @@ pub fn apply_events<I: BlockIndex>(
                     && !remote(removed.locality)
                     && indexed_tier(removed.tier, removed.cache_level).is_some() =>
             {
-                deferred.flush_hashes(&removed.block_hashes, worker_id, indexer, worker_blocks);
+                deferred.flush_removed(removed, worker_id, indexer, worker_blocks);
             }
             Some(kv_cache_event::Data::Cleared(cleared))
                 if !foreign_owner(cleared.ownership.as_deref()) =>
             {
                 deferred.flush_all(worker_id, indexer, worker_blocks);
+                segment_width = None;
             }
             _ => {}
         }
@@ -454,8 +522,12 @@ fn apply_stored<I: BlockIndex>(
             .take(placed)
             .map(|block| (block.seq_hash, block.content_hash))
             .collect();
+        let unnamed = view.unnamed_blocks();
         worker_blocks.counters.group_blocks += view.main_stored(parent, &named) as u64;
         worker_blocks.counters.group_unnamed = view.unnamed_blocks();
+        if worker_blocks.counters.group_unnamed == unnamed {
+            worker_blocks.forget_lingering(&blocks[..placed]);
+        }
     }
     if blocks.capacity() > SCRATCH_CAP {
         blocks.clear();
@@ -484,6 +556,7 @@ fn note_cap_refusal<H: HeldBlocks>(
 fn prepare_group_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
     mask: u16,
+    min_width: i32,
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
@@ -497,7 +570,7 @@ fn prepare_group_stored<I: BlockIndex>(
         .first()
         .map_or(0, |block| block.block_size)
         .max(0);
-    if width > 0 && worker_blocks.block_of_record > 0 && width < worker_blocks.block_of_record {
+    if width > 0 && width < min_width {
         worker_blocks.counters.sub_block_stores += 1;
         worker_blocks.counters.sub_block_blocks += stored.blocks.len() as u64;
         return None;
@@ -537,7 +610,14 @@ fn apply_group_stored<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let Some(view) = prepare_group_stored(stored, mask, worker_id, indexer, worker_blocks) else {
+    let Some(view) = prepare_group_stored(
+        stored,
+        mask,
+        worker_blocks.block_of_record,
+        worker_id,
+        indexer,
+        worker_blocks,
+    ) else {
         return;
     };
     let hashes: Vec<SequenceHash> = stored
@@ -558,13 +638,13 @@ fn apply_group_removed<H: HeldBlocks>(
         return;
     }
     worker_blocks.counters.group_removals += 1;
-    if let Some(view) = &worker_blocks.groups {
+    if worker_blocks.groups.is_some() {
         let hashes: Vec<SequenceHash> = removed
             .block_hashes
             .iter()
             .map(|&hash| SequenceHash::from(hash))
             .collect();
-        view.removed(mask, &hashes);
+        worker_blocks.remove_group_blocks(mask, &hashes);
     }
 }
 
@@ -590,10 +670,9 @@ fn apply_removed<I: BlockIndex>(
         seq_hashes.extend(hashes.filter(|&seq_hash| worker_blocks.release(seq_hash, tier)));
     }
 
+    let lingering = worker_blocks.lingering_candidates(&seq_hashes);
     indexer.apply_removed(worker_id, &seq_hashes, &mut worker_blocks.blocks);
-    if let Some(view) = &worker_blocks.groups {
-        view.main_removed(&seq_hashes);
-    }
+    worker_blocks.finish_main_removed(&seq_hashes, lingering);
     if seq_hashes.capacity() > SCRATCH_CAP {
         seq_hashes.clear();
         seq_hashes.shrink_to(SCRATCH_CAP);
@@ -612,8 +691,7 @@ fn main_group_shown<I: BlockIndex>(
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
     worker_blocks.copies.clear();
     worker_blocks.counters.main_signal_dropped += signal.len() as u64;
-    let view = worker_blocks.view(indexer, worker_id);
-    view.restarted();
+    let view = worker_blocks.restart_view(indexer, worker_id);
     match group_count {
         1 if group_mask(group) != 0 => {
             view.waiting(group_mask(group), &signal);
@@ -992,6 +1070,7 @@ impl GroupsShown {
                     (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
                 {
                     if MAIN_ATTENTION_KINDS.contains(&kind) {
+                        self.admit(Some(kind), Some(group), false, None, None);
                         continue;
                     }
                     if self.main_shown || !tokenful(stored) {
@@ -1014,6 +1093,7 @@ impl GroupsShown {
 pub struct WorkerIndexState<H: HeldBlocks> {
     pub blocks: H,
     copies: HashMap<SequenceHash, Copies>,
+    lingering: HashSet<SequenceHash>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
     /// 0 until a store names a width.
@@ -1036,6 +1116,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             view.clear();
         }
         self.copies.clear();
+        self.lingering.clear();
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
     }
@@ -1186,6 +1267,81 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 if entry.get().none() {
                     entry.remove();
                 }
+            }
+        }
+    }
+
+    fn flush_all_groups_for(
+        &self,
+        hash: SequenceHash,
+        is_main: bool,
+        group_mask: Option<u16>,
+    ) -> bool {
+        (is_main && self.blocks.contains_key(hash))
+            || (group_mask.is_some() && self.lingering.contains(&hash))
+    }
+
+    fn restart_view<I: BlockIndex<Held = H>>(
+        &mut self,
+        indexer: &I,
+        worker_id: u32,
+    ) -> Arc<WorkerGroups> {
+        self.lingering.clear();
+        let view = self.view(indexer, worker_id);
+        view.restarted();
+        view
+    }
+
+    fn forget_lingering(&mut self, blocks: &[StoredBlock]) {
+        for block in blocks {
+            self.lingering.remove(&block.seq_hash);
+        }
+    }
+
+    fn lingering_candidates(&self, seq_hashes: &[SequenceHash]) -> Option<Vec<SequenceHash>> {
+        let view = self.groups.as_ref()?;
+        view.is_complete().then(|| {
+            let mut named: Vec<_> = seq_hashes
+                .iter()
+                .copied()
+                .filter(|&hash| self.blocks.contains_key(hash))
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            named
+        })
+    }
+
+    fn finish_main_removed(
+        &mut self,
+        seq_hashes: &[SequenceHash],
+        candidates: Option<Vec<SequenceHash>>,
+    ) {
+        let Some(view) = &self.groups else { return };
+        if let Some(named) = candidates {
+            for hash in named {
+                let before = view.named_blocks();
+                view.main_removed(&[hash]);
+                if view.named_blocks() == before {
+                    self.lingering.insert(hash);
+                }
+            }
+        } else {
+            view.main_removed(seq_hashes);
+        }
+    }
+
+    fn remove_group_blocks(&mut self, mask: u16, hashes: &[SequenceHash]) {
+        let Some(view) = &self.groups else { return };
+        if self.lingering.is_empty() {
+            view.removed(mask, hashes);
+            return;
+        }
+        for &hash in hashes {
+            let before = view.named_blocks();
+            view.removed(mask, &[hash]);
+            if view.named_blocks() < before {
+                self.lingering.remove(&hash);
             }
         }
     }

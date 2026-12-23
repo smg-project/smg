@@ -940,9 +940,9 @@ fn restarted_preserves_per_engine_copy_ownership_at_shared_prefix() {
     assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
     view.group_removed(1, &[engine(6)]);
     assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 1);
     view.group_removed(1, &[engine(5)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(6)]);
     assert_eq!(view.retained_blocks(), 0);
 }
 
