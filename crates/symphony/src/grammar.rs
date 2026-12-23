@@ -624,11 +624,12 @@ impl Count<'_> {
         }
     }
 
+    /// At least one call whether or not the request asks for one: an empty block is no answer.
     fn separated(&self, tags: Vec<Tag>) -> Grammar {
         Grammar::TagsWithSeparator {
             tags,
             separator: String::new(),
-            at_least_one: self.at_least_one,
+            at_least_one: true,
             stop_after_first: self.one,
         }
     }
@@ -796,9 +797,12 @@ impl Format {
                 };
                 (xtml::calls(markers, &ways_in, tags, &named, count)?, false)
             }
-            CallSyntax::Attributed(tags) => {
-                (attributed::calls(markers?, tags, &named, count)?, true)
-            }
+            // With no call owed this tag and a `Shaped` one take no prefix: an engine could end it
+            // inside the call's terminal and write the rest as free text, a call no tag constrains.
+            CallSyntax::Attributed(tags) => (
+                attributed::calls(markers?, tags, &named, count)?,
+                options.at_least_one,
+            ),
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
                 let ways_in = self.ways_into_block(markers, options);
@@ -844,8 +848,6 @@ impl Format {
             CallSyntax::NamedJson(marker) => {
                 (json::named_calls(self, marker, &named, count)?, false)
             }
-            // With no call owed the tag takes no prefix: an engine could end the prefix inside the
-            // call's terminal and write the rest as free text, a call no tag constrains.
             CallSyntax::Shaped(shape) => {
                 let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
                 (
@@ -3324,7 +3326,7 @@ mod tests {
                 .grammar_for(
                     &tools,
                     Options {
-                        at_least_one: false,
+                        at_least_one: true,
                         reasoning_open: true,
                         thought_closed: false,
                         one_call: false,
@@ -3333,21 +3335,18 @@ mod tests {
                 )
                 .expect("a grammar")
                 .payload();
+            // An owed call's prefix also excludes the thought's close, as its last entry.
+            let mut prefix = call["format"]["elements"][0].clone();
+            prefix["excludes"].as_array_mut().expect("excludes").pop();
             assert_eq!(
                 format
                     .answer_grammar_for(&shared_schema(), true, GrammarStart::Either)
                     .map(|grammar| grammar.payload()),
                 Some(value!({"format": {"type": "sequence", "elements": [
-                    call["format"]["elements"][0].clone(),
+                    prefix,
                     schema,
                 ]}})),
                 "{}",
-                format.name()
-            );
-            assert_eq!(
-                call["format"]["elements"][0]["type"],
-                "any_text",
-                "{}: the prefix of a call that is not owed",
                 format.name()
             );
         }

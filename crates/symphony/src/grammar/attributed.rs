@@ -10,7 +10,7 @@ use super::{
     calls,
     schema::{self, kind, Definitions},
     values::{Kind, Root, Source},
-    CallMarkers, Count, Grammar, Tag,
+    Block, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
     format::Whitespace,
@@ -64,11 +64,32 @@ pub(super) fn calls(
             ),
         );
     }
-    Some(Grammar::Sequence(vec![
-        Grammar::ConstString(format!("{}{}\n", tags.before_block, block.open)),
-        count.separated(tools.iter().map(|tool| invoke(tool, "", "")).collect()),
-        Grammar::ConstString(count.end(block.close)),
-    ]))
+    let invokes = tools.iter().map(|tool| invoke(tool, "", "")).collect();
+    Some(block_of_invokes(tags, block, None, invokes, count))
+}
+
+/// An owed call's block is written at once; any other opens from free text, as does an invoke the
+/// table reads outside a block (`bare`, its opener).
+fn block_of_invokes(
+    tags: &Tags,
+    block: &Block<'_>,
+    bare: Option<&str>,
+    invokes: Vec<Tag>,
+    count: Count<'_>,
+) -> Grammar {
+    let open = format!("{}\n", block.open);
+    if count.at_least_one {
+        Grammar::Sequence(vec![
+            Grammar::ConstString(format!("{}{open}", tags.before_block)),
+            count.separated(invokes),
+            Grammar::ConstString(count.end(block.close)),
+        ])
+    } else {
+        let mut outside = bare.map_or_else(Vec::new, |_| invokes.clone());
+        outside.push(Tag::new(open, count.separated(invokes), block.close));
+        let triggers = [Some(block.open), bare].into_iter().flatten();
+        count.triggered(triggers.map(str::to_string).collect(), outside)
+    }
 }
 
 fn string_attribute_calls(
@@ -134,11 +155,13 @@ fn string_attribute_calls(
             )
         })
         .collect();
-    Some(Grammar::Sequence(vec![
-        Grammar::ConstString(format!("{}{}\n", tags.before_block, block.open)),
-        count.separated(invokes),
-        Grammar::ConstString(count.end(block.close)),
-    ]))
+    Some(block_of_invokes(
+        tags,
+        block,
+        Some(markers.call_open),
+        invokes,
+        count,
+    ))
 }
 
 fn typed(string: bool, value: Grammar) -> Grammar {
@@ -264,7 +287,7 @@ mod tests {
     use openai_protocol::common::Tool;
     use serde_json::{json as value, Value};
 
-    use crate::{format::Format, formats, testing::tool};
+    use crate::{format::Format, formats, grammar::Options, testing::tool};
 
     fn strict_tool(name: &str, parameters: Value) -> Tool {
         let mut tool = tool(name, parameters);
@@ -275,6 +298,53 @@ mod tests {
     fn invokes(format: &Format, tools: &[Tool]) -> Value {
         let grammar = format.grammar(tools, true, false).expect("a grammar");
         grammar.payload()["format"]["elements"][1]["tags"].take()
+    }
+
+    #[test]
+    fn a_block_or_a_bare_invoke_opens_from_free_text_where_no_call_is_owed() {
+        let tools = [tool("ping", value!({"type": "object"}))];
+        for (format, bare) in [
+            (formats::minimax_m2(), None),
+            (formats::steptml(), None),
+            (formats::deepseek_v3_2(), Some("<｜DSML｜invoke name=\"")),
+            (formats::deepseek_v4(), Some("<｜DSML｜invoke name=\"")),
+            (formats::deepseek_v4_1(), Some("<｜DSML｜ invoke name=\"")),
+        ] {
+            for one_call in [false, true] {
+                let payload = |at_least_one, reasoning_open| {
+                    let options = Options {
+                        at_least_one,
+                        reasoning_open,
+                        one_call,
+                        ..Options::default()
+                    };
+                    let grammar = format.grammar_for(&tools, options).expect("a grammar");
+                    grammar.payload()["format"].take()
+                };
+                let owed = &payload(true, false)["elements"];
+                let begin = owed[0]["value"].as_str().expect("the opener").trim_start();
+                let mut triggers = vec![begin.trim_end()];
+                let mut tags = Vec::new();
+                if let Some(bare) = bare {
+                    triggers.push(bare);
+                    tags.push(owed[1]["tags"][0].clone());
+                }
+                tags.push(value!({"type": "tag", "begin": begin, "content": owed[1], "end": owed[2]["value"]}));
+                let mut expected = value!({
+                    "type": "triggered_tags",
+                    "triggers": triggers,
+                    "tags": tags,
+                    "at_least_one": false,
+                });
+                if one_call {
+                    expected["stop_after_first"] = Value::Bool(true);
+                }
+                for reasoning_open in [false, true] {
+                    let auto = payload(false, reasoning_open);
+                    assert_eq!(auto, expected, "{}", format.name());
+                }
+            }
+        }
     }
 
     #[test]
