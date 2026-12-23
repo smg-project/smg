@@ -1,6 +1,3 @@
-//! A gateway's failed ends under its own ids, said over its sessions: what one session may count
-//! on a worker's breaker, what a session that starts again counts, and what counts nothing.
-
 use super::*;
 
 /// Sends `ends` under own ids numbered from `first`, then a second hello, which the session
@@ -30,9 +27,9 @@ fn passes(bed: &Bed, served: WorkerId) -> bool {
 }
 
 const FAILED: (u16, Class) = (500, Class::ServerError);
+const OPEN: usize = CircuitBreakerConfig::DEFAULT.failure_threshold as usize;
+const OWN_CAP: usize = OPEN - 1;
 
-/// Four failed ends of one session leave the breaker closed. A gateway that connects again
-/// counts from nothing: its first failed end is the fifth in a row, and opens it by itself.
 #[tokio::test]
 async fn a_gateway_that_connects_again_opens_a_breaker_by_itself() {
     let mut bed = bed(PATIENT).await;
@@ -47,17 +44,19 @@ async fn a_gateway_that_connects_again_opens_a_breaker_by_itself() {
         WireModes::HTTP,
     );
 
-    says(&bed, 1, &[FAILED; 4], served).await;
-    assert!(passes(&bed, served), "one session's four open no breaker");
-    says(&bed, 5, &[FAILED], served).await;
+    says(&bed, 1, &[FAILED; OWN_CAP], served).await;
+    assert!(
+        passes(&bed, served),
+        "one session's {OWN_CAP} open no breaker"
+    );
+    let next = u64::from(CircuitBreakerConfig::DEFAULT.failure_threshold);
+    says(&bed, next, &[FAILED], served).await;
     assert!(
         !passes(&bed, served),
-        "the next session's first is the fifth"
+        "the next session's first is the {OPEN}th"
     );
 }
 
-/// A 429, a failed connect and a cancel said under own ids record nothing, whatever status
-/// each states: none starts the row again, and none adds to it.
 #[tokio::test]
 async fn a_429_a_failed_connect_and_a_cancel_under_own_ids_record_nothing() {
     let mut bed = bed(PATIENT).await;
@@ -82,8 +81,13 @@ async fn a_429_a_failed_connect_and_a_cancel_under_own_ids_record_nothing() {
         served,
     )
     .await;
-    says(&bed, 6, &[FAILED, FAILED], served).await;
-    assert!(passes(&bed, served), "four failures in a row, not more");
-    says(&bed, 8, &[FAILED], served).await;
-    assert!(!passes(&bed, served), "the fifth in a row");
+    let rest = [FAILED; OWN_CAP - 2];
+    says(&bed, 6, &rest, served).await;
+    assert!(
+        passes(&bed, served),
+        "{OWN_CAP} failures in a row, not more"
+    );
+    let next = 6 + u64::from(CircuitBreakerConfig::DEFAULT.failure_threshold) - 3;
+    says(&bed, next, &[FAILED], served).await;
+    assert!(!passes(&bed, served), "the {OPEN}th in a row");
 }

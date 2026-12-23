@@ -84,10 +84,6 @@ fn encode_path_activity_registers_every_path_and_reason_on_scrape() {
     );
 }
 
-/// One ready worker of the model `m`, and a gateway's policies with an
-/// engine over a policy document whose second binding names a shadow
-/// ([`shadowing_spec`]). `place` has the engine place requests of that
-/// model.
 struct Shadowing {
     workers: WorkerRegistry,
     policies: PolicyRegistry,
@@ -126,17 +122,6 @@ impl Shadowing {
     }
 }
 
-/// Grand Central's shadow counts on a scrape. The one binding that
-/// names a shadow has a zero series of each kind from the first scrape, by
-/// its place in the policy document and beside a single request. The
-/// binding ahead of it names none and has no series. A shadow that places
-/// on the one worker agrees with the live decision, and each such decision
-/// is added once, however many scrapes read it. A count read under another
-/// policy document starts from zero and is added whole: the series goes on
-/// from where it stood.
-///
-/// The series is new with Grand Central: a classic gateway counts no
-/// shadow, and publishes no such family.
 #[test]
 fn the_engines_shadow_counts_are_published_from_zero_and_added_by_their_growth() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -173,20 +158,6 @@ fn the_engines_shadow_counts_are_published_from_zero_and_added_by_their_growth()
     });
 }
 
-/// A pair binding's shadows on a scrape, by side. The policy document
-/// names a shadow for each side of its pair's binding and picks the decode
-/// behind its prefill, and the gateway's own loader takes it. From the
-/// first scrape the binding has a zero series of each kind beside its
-/// prefill side, beside its decode side and beside its decode decided
-/// again, and none beside a single request. A pair placed adds one
-/// decision beside each side, and its decode asked again adds one under
-/// `decode-again`. Each shadow is its live profile's twin over the one
-/// worker of its side, so it agrees.
-///
-/// Classic picks a pair's decode once, with its prefill
-/// (`model_gateway/src/routers/common/placement.rs:3071`, on main
-/// `9bfcf9bd2`). It asks no decode again and runs no second policy beside
-/// a side, so the series is the engine's own.
 #[test]
 fn a_pair_bindings_shadow_counts_are_published_by_side() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -211,8 +182,6 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
         let engine = policies.engine().expect("the engine that was set");
 
         let published = ShadowsPublished::default();
-        // The binding's series beside a single request, beside each side
-        // and beside the decode decided again.
         let scraped = || {
             record_policy_shadow_activity(engine, &published);
             let rendered = handle.render();
@@ -237,8 +206,6 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
         let pair = pair.expect("the engine places the pair");
         assert_eq!(scraped(), [[None; 4], agreed(1), agreed(1), agreed(0)]);
 
-        // The prefill is sent and its guard let go, and the decode is asked
-        // again behind it, as a route that sends the sides in turn asks.
         drop(pair.prefill.guard(None));
         let ahead = pair.decode.ahead(None);
         let (moved, guard) = decode_again(
@@ -258,18 +225,12 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
     });
 }
 
-/// The stage of the fault counts' case, as its table and its document name
-/// it.
 const FAULTY: &str = "of-the-case";
 
-/// Where [`PanicsAt`] panics: nowhere, at its score, or at the issue of a
-/// request's lease.
 const NOWHERE: u8 = 0;
 const AT_ITS_SCORE: u8 = 1;
 const AT_AN_ISSUE: u8 = 2;
 
-/// A scorer that panics where the case says. It takes every word of a
-/// lease, so the engine leases each pick under it and tells it the issue.
 #[derive(Debug)]
 struct PanicsAt(Arc<AtomicU8>);
 
@@ -297,8 +258,6 @@ impl Scorer for PanicsAt {
     }
 }
 
-/// A host's registry whose own code panics where the engine's upkeep
-/// subscribes to it.
 struct PanicsAtItsEvents;
 
 impl Members for PanicsAtItsEvents {
@@ -311,9 +270,6 @@ impl Members for PanicsAtItsEvents {
     }
 }
 
-/// Two ready workers of the model `m`, and a gateway's policies with an
-/// engine whose one scorer is [`PanicsAt`] and whose host's registry is
-/// [`PanicsAtItsEvents`]. `at` says where the scorer panics next.
 struct Faulty {
     workers: WorkerRegistry,
     policies: PolicyRegistry,
@@ -353,7 +309,6 @@ impl Faulty {
         }
     }
 
-    /// Whether the engine places one request of the model.
     fn places(&self) -> bool {
         let (inputs, pool) = (PlacementInputs::default(), RoutingPool::HttpRegular);
         let placed = select_single(
@@ -368,8 +323,6 @@ impl Faulty {
         placed.is_ok()
     }
 
-    /// One poll of the engine's own task: its first upkeep runs at that
-    /// poll, and subscribes to the host's registry.
     fn runs_one_upkeep(&self) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -382,15 +335,6 @@ impl Faulty {
     }
 }
 
-/// The panics Grand Central held and counted, on a scrape. Each kind
-/// has a zero series from the first scrape. A decision that panics is
-/// refused, and raises `decision`. A stage that panics at the issue of a
-/// request's lease costs that request nothing, and raises `event`. A panic
-/// of the host's own code in a step of the engine's upkeep raises `upkeep`.
-/// Each series stands at its count as read, however many scrapes read it.
-///
-/// The series is new with Grand Central: a classic gateway starts no
-/// engine, and publishes no such family.
 #[test]
 fn the_engines_fault_counts_are_published_from_zero_each_under_its_kind() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -448,7 +392,6 @@ fn tokenizer_activity_exports_monotonic_totals_without_double_counting() {
                 };
                 record_tokenizer_cache_activity_snapshot(snapshot);
                 record_tokenizer_cache_activity_snapshot(snapshot);
-                // An older concurrent scrape must not decrease counters either.
                 record_tokenizer_cache_activity_snapshot(CacheActivityStats {
                     hits: 0,
                     misses: 0,
@@ -525,8 +468,7 @@ fn cache_tree_setters_emit_per_model_gauges() {
 
     assert_metric(&rendered, "smg_cache_tree_chars", &["model=\"m\""], "120");
     assert_metric(&rendered, "smg_cache_tree_tokens", &["model=\"m\""], "64");
-    // Two tenant series (one per tree kind); series order within the
-    // family is exporter-defined, so match each line independently.
+    // Series order within the family is exporter-defined, so each line is matched independently.
     for (tree, value) in [("string", "3"), ("token", "2")] {
         let label = format!("tree=\"{tree}\"");
         assert!(
@@ -541,9 +483,8 @@ fn cache_tree_setters_emit_per_model_gauges() {
     }
 }
 
-/// The match ratio must render as a real histogram (`_bucket{le=...}`
-/// lines) once its buckets are registered the way `start_prometheus` does;
-/// without them the recorder falls back to a summary.
+/// The buckets are registered as `start_prometheus` registers them; without them the recorder
+/// falls back to a summary.
 #[test]
 fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
     let recorder = PrometheusBuilder::new()
@@ -599,11 +540,45 @@ fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
     );
 }
 
-/// The first-token and per-output-token families render on their own edges
-/// once the buckets are registered the way `start_prometheus` does: an 18 ms
-/// per-token time lands under the 20 ms edge there and under the 25 ms edge
-/// of the request-duration list `smg_router_tpot_seconds` keeps; a 120 ms
-/// first token under 150 ms there and under 250 ms on `smg_router_ttft_seconds`.
+/// A selection label at a second address keeps a kept handle of its own in each
+/// address-keyed map, and both handles count into the one series. Run it with
+/// `cargo test -p smg --lib a_selection_label_at_two_addresses`.
+#[test]
+fn a_selection_label_at_two_addresses_counts_into_one_series() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let copy: &'static str = String::from("cache_aware").leak();
+    let kept = metrics::with_local_recorder(&recorder, || {
+        handles::force_on_this_thread(Some(true));
+        for selection in ["cache_aware", copy] {
+            Metrics::record_worker_cache_aware_policy_branch(selection, "spill");
+            Metrics::record_cache_aware_match_ratio(selection, 0.5);
+            Metrics::record_selection_decision(PickClass {
+                selection,
+                outcome: "miss",
+            });
+        }
+        [
+            handles::CACHE_AWARE_BRANCHES.with_borrow(HashMap::len),
+            handles::CACHE_AWARE_MATCH_RATIO.with_borrow(HashMap::len),
+            handles::SELECTION_DECISIONS.with_borrow(HashMap::len),
+        ]
+    });
+    handles::reset();
+    assert_eq!(kept, [2, 2, 2], "a kept handle for each address");
+    let rendered = handle.render();
+    for series in [
+        "smg_cache_aware_policy_branch_total{selection=\"cache_aware\",branch=\"spill\"} 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache_aware\"} 2",
+        "smg_selection_decisions_total{selection=\"cache_aware\",outcome=\"miss\"} 2",
+    ] {
+        assert!(
+            rendered.lines().any(|l| l == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     let mut builder = PrometheusBuilder::new();
@@ -676,10 +651,6 @@ fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     }
 }
 
-/// A streamed answer from a cache-aware pick files its first token under
-/// the pick's class too, on the first-token edges (a 120 ms first token
-/// under 150 ms); an answer with no first token, or from no such pick,
-/// files nothing there.
 #[test]
 fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
     let mut builder = PrometheusBuilder::new();
@@ -732,11 +703,6 @@ fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
     assert_eq!(filed, 1, "{rendered}");
 }
 
-/// The dispatch wait renders as a histogram on the request-duration edges
-/// once the buckets are registered the way `start_prometheus` does. Its name
-/// ends in `_wait_seconds`, which no suffix matcher covers: without its own
-/// matcher the exporter renders a summary. A 7 ms wait lands under the 10 ms
-/// edge and not under the 5 ms one, beside the TTFT it is recorded with.
 #[test]
 fn the_dispatch_wait_renders_on_the_request_duration_edges() {
     let mut builder = PrometheusBuilder::new();
@@ -784,11 +750,6 @@ fn the_dispatch_wait_renders_on_the_request_duration_edges() {
     );
 }
 
-/// The dispatch wait without the upload renders beside the
-/// dispatch wait, a histogram on the same edges: its name has a matcher of
-/// its own, as the dispatch wait's has, and an operator's list replaces the
-/// edges of both. A 7 ms wait of which 1 ms is the body's upload lands
-/// under the 10 ms edge and not under the 5 ms one in both families.
 #[test]
 fn the_dispatch_wait_after_body_renders_on_the_dispatch_wait_edges() {
     let mut builder = PrometheusBuilder::new();
@@ -849,10 +810,6 @@ fn the_dispatch_wait_after_body_renders_on_the_dispatch_wait_edges() {
     assert_eq!(overridden[&after_body], custom);
 }
 
-/// An operator's `--prometheus-duration-buckets` list replaces the
-/// request-duration edges, the ones `smg_router_ttft_seconds` and
-/// `smg_router_tpot_seconds` share with it, and leaves the first-token and
-/// per-output-token families on their own edges.
 #[test]
 fn duration_bucket_override_leaves_the_token_timing_families_alone() {
     let custom = vec![0.5, 1.0];
@@ -1140,10 +1097,6 @@ fn test_metrics_endpoint_accessibility() {
     assert_eq!(socket_addr.to_string(), "127.0.0.1:29000");
 }
 
-// ========================================================================
-// String interning tests
-// ========================================================================
-
 #[test]
 fn test_bool_to_static_str() {
     assert_eq!(bool_to_static_str(true), "true");
@@ -1152,24 +1105,20 @@ fn test_bool_to_static_str() {
 
 #[test]
 fn test_status_code_to_static_str() {
-    // Common codes should return static strings
     assert_eq!(status_code_to_static_str(200), Some("200"));
     assert_eq!(status_code_to_static_str(404), Some("404"));
     assert_eq!(status_code_to_static_str(500), Some("500"));
 
-    // Uncommon codes should return None
     assert_eq!(status_code_to_static_str(418), None);
     assert_eq!(status_code_to_static_str(999), None);
 }
 
 #[test]
 fn test_status_code_to_cow() {
-    // Common codes should be borrowed
     let cow_200 = status_code_to_cow(200);
     assert!(matches!(cow_200, Cow::Borrowed(_)));
     assert_eq!(cow_200, "200");
 
-    // Uncommon codes should be owned
     let cow_418 = status_code_to_cow(418);
     assert!(matches!(cow_418, Cow::Owned(_)));
     assert_eq!(cow_418, "418");
@@ -1182,12 +1131,6 @@ fn test_method_to_static_str() {
     assert_eq!(method_to_static_str("UNKNOWN"), "OTHER");
 }
 
-// ========================================================================
-// PD disaggregation metric tests
-// ========================================================================
-
-/// Run `f` with a Prometheus recorder installed thread-locally and return
-/// the rendered /metrics text. Mirrors the helper in `runtime_metrics`.
 fn with_test_recorder<T>(f: impl FnOnce() -> T) -> (String, T) {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -1263,9 +1206,6 @@ fn test_record_pd_decode_ttft_emits_histogram() {
     );
 }
 
-/// The PD phase families say on `/metrics` what they bound: the relay
-/// family is the gateway's own gap and not the engines' KV transfer, and
-/// the prefill phase, the decode phase and the total name their anchors.
 #[test]
 fn pd_phase_families_describe_what_they_measure() {
     let (rendered, ()) = with_test_recorder(|| {
@@ -1306,11 +1246,6 @@ fn pd_phase_families_describe_what_they_measure() {
     );
 }
 
-/// The router's first-token and generation families say on `/metrics` where
-/// their clock starts: at the answering attempt's RPC dispatch (the prefill
-/// dispatch of a pair, after a pushed encode call), so a refused attempt's
-/// wait and its backoff are in the request duration (the backoff alone in the
-/// backoff histogram, the attempt in the retry count), not in them.
 #[test]
 fn router_stream_families_name_the_attempt_anchor() {
     let (rendered, ()) = with_test_recorder(|| {
@@ -1363,15 +1298,6 @@ fn router_stream_families_name_the_attempt_anchor() {
     }
 }
 
-/// The dispatch wait says on `/metrics` what its clock is (the request's
-/// entry at the edge to the answering attempt's RPC dispatch, where the TTFT
-/// clock starts), which answers it observes (streamed and collected, under
-/// the TTFT's labels) and which it does not (a background
-/// Responses request that is not streamed),
-/// that for a streamed answer the two add up to the time to first token from
-/// the request's receipt, and that its count also holds the collected
-/// answers. It says where a later turn of a tool loop counts from: that
-/// turn's start.
 #[test]
 fn the_dispatch_wait_help_names_its_clock_its_answers_and_its_sum_with_the_ttft() {
     let (rendered, ()) = with_test_recorder(|| {
@@ -1411,11 +1337,6 @@ fn the_dispatch_wait_help_names_its_clock_its_answers_and_its_sum_with_the_ttft(
     }
 }
 
-/// The dispatch wait without the upload says on `/metrics` what it takes off
-/// the dispatch wait (the time the read of the body waited for the client),
-/// that it is observed where the dispatch wait is under the same labels and
-/// buckets, what both families hold, what the dispatch wait alone holds and
-/// which requests read the same value in both.
 #[test]
 fn the_dispatch_wait_after_body_help_names_what_it_takes_off_and_what_each_family_holds() {
     let (rendered, ()) = with_test_recorder(|| {
@@ -1452,12 +1373,6 @@ fn the_dispatch_wait_after_body_help_names_what_it_takes_off_and_what_each_famil
     }
 }
 
-/// The dispatch wait without the upload is recorded beside the
-/// dispatch wait: once per answer that carries one, streamed or collected,
-/// under the same four labels, through a key built per record and through
-/// kept handles alike. An answer dispatched outside a request's entry stamp
-/// carries neither wait and records neither, and the dispatch wait reads
-/// what it is handed, whatever the other family reads.
 #[test]
 fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
     let records = || {
@@ -1519,11 +1434,6 @@ fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
     }
 }
 
-/// The dispatch wait is recorded whenever an answer carries one: once, under
-/// the TTFT's four labels. A streamed answer with a first token records both
-/// families. An answer with no first token (a collected one) records its
-/// wait alone, and one dispatched outside a request's entry stamp records
-/// its TTFT alone.
 #[test]
 fn the_dispatch_wait_is_recorded_whenever_an_answer_carries_one() {
     let record = |model_id: &str, ttft: Option<Duration>, dispatch_wait: Option<Duration>| {
@@ -1619,8 +1529,6 @@ fn test_record_pd_rendezvous_failure_by_side_and_phase() {
         WorkerMetrics::record_pd_rendezvous_failure(metrics_labels::WORKER_DECODE, "bootstrap");
         WorkerMetrics::record_pd_rendezvous_failure(metrics_labels::WORKER_DECODE, "bootstrap");
     });
-    // Two families: the injection series keeps its unlabelled shape, and
-    // the labelled rendezvous counts never join it.
     assert!(
         rendered.contains("smg_pd_bootstrap_failures_total 1"),
         "{rendered}"
@@ -1648,9 +1556,9 @@ fn test_record_pd_rendezvous_failure_by_side_and_phase() {
     );
 }
 
-/// With handles kept, the records update the recorder's own series: the
-/// rendered counts are those of the records. The keeping is this
-/// thread's say, so the test runs with the others.
+#[path = "response_codes.rs"]
+mod response_codes;
+
 #[test]
 fn kept_handles_update_the_recorders_series() {
     let rendered = render_with_recorder(|| {
@@ -1659,10 +1567,6 @@ fn kept_handles_update_the_recorders_series() {
             Metrics::record_http_request("POST", "/v1/chat/completions");
         }
         Metrics::record_http_request("GET", "/v1/models");
-        for _ in 0..2 {
-            Metrics::record_http_response("/v1/chat/completions", 200, "");
-        }
-        Metrics::record_http_response("/v1/chat/completions", 429, "rate_limited");
         Metrics::record_http_duration("POST", "/v1/chat/completions", Duration::from_millis(5));
         Metrics::record_http_rate_limit("allowed");
         Metrics::record_http_rate_limit("allowed");
@@ -1673,8 +1577,6 @@ fn kept_handles_update_the_recorders_series() {
     for expected in [
         "smg_http_requests_total{method=\"POST\",path=\"/v1/chat/completions\"} 3",
         "smg_http_requests_total{method=\"GET\",path=\"/v1/models\"} 1",
-        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\",error_code=\"\"} 2",
-        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"429\",error_code=\"rate_limited\"} 1",
         "smg_http_rate_limit_total{result=\"allowed\"} 2",
         "smg_http_connections_active 7",
         "smg_http_connections_rejected_total 1",
@@ -1689,8 +1591,6 @@ fn kept_handles_update_the_recorders_series() {
     ));
 }
 
-/// The cost of one HTTP record with and without the kept handles, for
-/// the Numbers table; run with `--ignored --nocapture`.
 #[test]
 #[ignore = "a timing, not a check"]
 #[expect(clippy::print_stdout, reason = "the timing is the output")]
@@ -1721,19 +1621,9 @@ fn time_per_http_record() {
     handles::reset();
 }
 
-/// The stream-timing set recorded through kept handles renders exactly
-/// as it does with a key built per record: the same series with the
-/// same values, and no series a stream had nothing for (no TTFT or
-/// TPOT for a model whose streams gave no token, no input tokens for an
-/// endpoint that reports none, no dispatch wait for an answer that
-/// carries none).
 #[test]
 fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     let records = || {
-        // The dispatch wait rides the first record, which has a first
-        // token, and the second, which has none and records its wait all
-        // the same; the third is a stream dispatched outside a request's
-        // entry stamp.
         for (ttft, dispatch_wait, output_tokens, input_tokens) in [
             (
                 Some(Duration::from_millis(10)),
@@ -1817,10 +1707,73 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     }
 }
 
-/// The selection series render the same through the kept handles a
-/// process with an installed recorder uses as through handles built for
-/// each record: the first-token family by class and model, the decisions
-/// by class, and the branch and match-ratio series by selection policy.
+/// Two addresses keep separate handles for the same series.
+#[test]
+fn a_static_label_at_two_addresses_counts_into_one_series() {
+    let copy = |label: &str| -> &'static str { String::from(label).leak() };
+    // An overlong model's handle is not kept, but its labels leave an empty bucket: count
+    // handles, not buckets.
+    let overlong: &str = &"m".repeat(257);
+    let streams = [("chat", "m"), (copy("chat"), "m"), ("generate", overlong)];
+    let labels = [
+        ("round_robin", "allowed", "pure_forward"),
+        (copy("round_robin"), copy("allowed"), copy("pure_forward")),
+    ];
+    let (mut kept, mut rounds) = ([0; 4], 0);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        // A spec another test applies mid-round may drop the selection handles: count again.
+        loop {
+            let specs = handles::SPECS_APPLIED.load(Ordering::Relaxed);
+            rounds += 1;
+            for (endpoint, model_id) in streams {
+                Metrics::record_streaming_metrics(StreamingMetricsParams {
+                    router_type: "grpc",
+                    backend_type: "regular",
+                    model_id,
+                    endpoint,
+                    ttft: None,
+                    dispatch_wait: None,
+                    dispatch_wait_after_body: None,
+                    generation_duration: Duration::from_millis(1),
+                    input_tokens: None,
+                    cached_tokens: None,
+                    output_tokens: 1,
+                    selection: None,
+                });
+            }
+            for (policy, result, reason) in labels {
+                Metrics::record_worker_selection("regular", "http", "m", policy);
+                Metrics::record_http_rate_limit(result);
+                Metrics::record_request_body_path("streamed", reason);
+            }
+            kept = [
+                handles::STREAMS.with_borrow(|maps| maps.values().map(HashMap::len).sum()),
+                selection_handles(),
+                handles::HTTP_RATE_LIMITS.with_borrow(HashMap::len),
+                handles::REQUEST_BODY_PATHS.with_borrow(HashMap::len),
+            ];
+            if handles::SPECS_APPLIED.load(Ordering::Relaxed) == specs {
+                break;
+            }
+        }
+        handles::reset();
+    });
+    assert_eq!(kept, [2, 2, 2, 2], "a kept handle for each address");
+    let count = 2 * rounds;
+    for series in [
+        format!("smg_router_generation_duration_seconds_count{{router_type=\"grpc\",backend_type=\"regular\",model=\"m\",endpoint=\"chat\"}} {count}"),
+        format!("smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",model=\"m\",policy=\"round_robin\"}} {count}"),
+        format!("smg_http_rate_limit_total{{result=\"allowed\"}} {count}"),
+        format!("smg_router_request_body_path_total{{path=\"streamed\",reason=\"pure_forward\"}} {count}"),
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn the_selection_series_render_the_same_through_kept_handles() {
     let deepest = PickClass {
@@ -1880,9 +1833,6 @@ fn the_selection_series_render_the_same_through_kept_handles() {
     }
 }
 
-/// The upkeep forgets a retired address once nothing holds the removed
-/// worker: the set is bounded by the removed workers still referenced, not
-/// by the process's history of removals.
 #[test]
 fn upkeep_forgets_the_retired_addresses_whose_workers_are_gone() {
     let workers = Arc::new(WorkerSeries::new(DistributionBuilder::new(
@@ -1907,12 +1857,6 @@ fn upkeep_forgets_the_retired_addresses_whose_workers_are_gone() {
     assert_eq!(workers.retired_len(), 0);
 }
 
-/// The cost of the router's per-request records with and without the
-/// kept handles, for the Numbers table: the request counter, the
-/// worker counter (through the per-worker store) and the duration
-/// histogram of a unary request, and the stream-timing set on top for a
-/// streamed one, without and with the dispatch wait a request under the
-/// edge's entry stamp records; run with `--ignored --nocapture`.
 #[test]
 #[ignore = "a timing, not a check"]
 #[expect(clippy::print_stdout, reason = "the timing is the output")]
@@ -2001,11 +1945,6 @@ fn time_per_router_record() {
     handles::reset();
 }
 
-/// The same unary records from eight threads at once, as runtime
-/// workers record them: the interner's and the registry's lock traffic
-/// between workers, which one thread cannot show. Thread time per
-/// request (the wall time of the eight threads, times eight, over the
-/// requests); run with `--ignored --nocapture` on eight free cores.
 #[test]
 #[ignore = "a timing, not a check"]
 #[expect(clippy::print_stdout, reason = "the timing is the output")]
@@ -2068,14 +2007,6 @@ fn time_per_router_record_contended() {
     time("handles kept per worker", true);
 }
 
-/// The chat path's remaining per-request records (the selection, the
-/// cache-aware decision, the index lookup, the routing-key source, the
-/// admission gauges, the body path, the early release, the images of a
-/// request) render the same
-/// through kept handles as through a key built per record: the same
-/// series with the same values. A second pass through kept handles,
-/// under another recorder, renders them again: the reset between the
-/// passes dropped every handle of the first.
 #[test]
 fn the_per_request_records_render_the_same_through_kept_handles() {
     let records = || {
@@ -2166,8 +2097,197 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
     }
 }
 
-/// The cost of the chat path's per-request records with and without the
-/// kept handles, for the Numbers table; run with `--ignored --nocapture`.
+fn spec_of_profile(profile: &str, generation: u64) -> (PolicySpec, AppliedSpec) {
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let stages = document.profiles.remove("round_robin");
+    document
+        .profiles
+        .insert(profile.to_owned(), stages.expect("the preset's profile"));
+    document.bindings[0].profile = Some(profile.into());
+    document.generation = generation;
+    let applied = AppliedSpec::validate(&document).expect("a valid policy document");
+    (document, applied)
+}
+
+fn gateway_under(model: &str, profile: &str) -> (WorkerRegistry, PolicyRegistry) {
+    let workers = WorkerRegistry::new();
+    let registered = workers.register(ready_worker("http://h:1", model));
+    assert!(registered.is_some(), "the worker registers");
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let (_, spec) = spec_of_profile(profile, 1);
+    policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+    (workers, policies)
+}
+
+fn reload(workers: &WorkerRegistry, policies: &PolicyRegistry, profile: &str, generation: u64) {
+    let engine = policies.engine().expect("the gateway's engine");
+    let (document, spec) = spec_of_profile(profile, generation);
+    let put = policies.put_pushed(engine, workers, document, spec);
+    put.expect("a spec above the standing one");
+}
+
+fn select_one(workers: &WorkerRegistry, policies: &PolicyRegistry, model: &str) {
+    let pool = RoutingPool::HttpRegular;
+    let inputs = PlacementInputs::default();
+    let placed = select_single(
+        workers,
+        policies,
+        model,
+        pool,
+        None,
+        inputs,
+        Stated::nothing,
+    );
+    placed.expect("the engine places the request");
+}
+
+fn selection_handles() -> usize {
+    handles::WORKER_SELECTIONS.with_borrow(handles::SelectionCache::len)
+}
+
+fn selections_line(model: &str, profile: &str, count: usize) -> String {
+    format!(
+        "smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",\
+         model=\"{model}\",policy=\"{profile}\"}} {count}"
+    )
+}
+
+#[test]
+fn reloads_that_rename_the_profile_leave_a_thread_one_selection_handle() {
+    let model = "m_handles_reloaded";
+    let (workers, policies) = gateway_under(model, "round_robin");
+    let renamed = [
+        "repro_profile_1",
+        "repro_profile_2",
+        "repro_profile_3",
+        "repro_profile_4",
+        "repro_profile_5",
+        "round_robin",
+    ];
+    let mut kept = Vec::new();
+    render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for (generation, profile) in (2..).zip(renamed) {
+            reload(&workers, &policies, profile, generation);
+            select_one(&workers, &policies, model);
+            kept.push(selection_handles());
+        }
+        handles::reset();
+    });
+    assert_eq!(kept, [1; 6], "the handles kept behind each reload");
+}
+
+#[test]
+fn a_selection_counted_behind_a_reload_lands_in_its_profiles_series() {
+    let model = "m_counts_reloaded";
+    let (workers, policies) = gateway_under(model, "returning_profile");
+    let mut kept = Vec::new();
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for _ in 0..2 {
+            select_one(&workers, &policies, model);
+        }
+        reload(&workers, &policies, "passing_profile", 2);
+        select_one(&workers, &policies, model);
+        kept.push(selection_handles());
+        reload(&workers, &policies, "returning_profile", 3);
+        for _ in 0..3 {
+            select_one(&workers, &policies, model);
+        }
+        kept.push(selection_handles());
+        handles::reset();
+    });
+    for expected in [
+        selections_line(model, "returning_profile", 5),
+        selections_line(model, "passing_profile", 1),
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    assert_eq!(kept, [1; 2], "each reload dropped the handle kept before");
+}
+
+#[test]
+fn a_reload_leaves_a_thread_the_handles_of_labels_it_holds() {
+    let selected = |model| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            model,
+            "held_profile",
+        );
+    };
+    let mut kept = 0;
+    render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        selected("m_held_a");
+        selected("m_held_b");
+        Metrics::policy_spec_applied();
+        selected("m_held_a");
+        kept = selection_handles();
+        handles::reset();
+    });
+    assert_eq!(kept, 2);
+}
+
+/// Runs in a process of its own: another test's spec would empty the cache midway.
+#[test]
+fn a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap() {
+    use std::{env, process::Command};
+
+    const NAME: &str = "observability::metrics::tests::\
+                        a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap";
+    const ALONE: &str = "SMG_GATEWAY_SELECTION_CAP_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+    let model = "m_handles_capped";
+    let profiles = handles::MAX_KEPT_PER_MAP + 5;
+    let selected = |profile: &'static str| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            model,
+            profile,
+        );
+    };
+    let (mut kept, mut left) = (0, 0);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for at in 0..profiles {
+            selected(Box::leak(format!("capped_profile_{at}").into_boxed_str()));
+        }
+        kept = selection_handles();
+        Metrics::policy_spec_applied();
+        selected("capped_profile_next");
+        left = selection_handles();
+        handles::reset();
+    });
+    assert_eq!(kept, handles::MAX_KEPT_PER_MAP);
+    assert_eq!(left, 1, "the handles left behind a later spec");
+    for at in 0..profiles {
+        let expected = selections_line(model, &format!("capped_profile_{at}"), 1);
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "a timing, not a check"]
 #[expect(clippy::print_stdout, reason = "the timing is the output")]
@@ -2336,7 +2456,6 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
         "absent cache_write_tokens must not materialize a series:\n{kept}"
     );
 
-    // Past MAX_KEPT_PER_MAP, new tuples fall back without growing the cache.
     let overflow = handles::MAX_KEPT_PER_MAP + 5;
     let capped = render_with_recorder(|| {
         handles::force_on_this_thread(Some(true));
@@ -2362,4 +2481,30 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
         }),
         "metrics past the cache cap must still be recorded"
     );
+}
+
+#[test]
+fn init_startup_series_registers_embeddings_and_classify_retry_series() {
+    let rendered = render_with_recorder(init_startup_series);
+    for worker_type in ["regular", "prefill", "decode"] {
+        let worker_label = format!("worker_type=\"{worker_type}\"");
+        for endpoint in ["embeddings", "classify"] {
+            let endpoint_label = format!("endpoint=\"{endpoint}\"");
+            for family in [
+                "smg_worker_retries_total",
+                "smg_worker_retries_exhausted_total",
+            ] {
+                let prefix = format!("{family}{{");
+                assert!(
+                    rendered.lines().any(|line| {
+                        line.starts_with(&prefix)
+                            && line.contains(&worker_label)
+                            && line.contains(&endpoint_label)
+                            && line.ends_with(" 0")
+                    }),
+                    "missing {family} for {worker_label} {endpoint_label}:\n{rendered}"
+                );
+            }
+        }
+    }
 }

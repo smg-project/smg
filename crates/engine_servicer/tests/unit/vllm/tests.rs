@@ -14,7 +14,7 @@ use engine_zmq_client::{
     codec::{decode_msgpack, tensor::WireTensor, OpaqueValue},
     mock_engine::{
         connect_to_frontend, default_ready_response, hello, EngineInbound, MockEngineInput,
-        MockEngineOutput, MOCK_DEADLINE,
+        MockEngineOutput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -51,8 +51,8 @@ use super::*;
 use crate::{
     kv_events::{self, KvEventRelay},
     testing::{
-        assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
-        next_batch, reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, bound_port, captured_logs, grpc_channel,
+        handshake_address, http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     tokenizer_bundle, ServicerError,
 };
@@ -75,9 +75,6 @@ fn model_info() -> VllmModelInfo {
     }
 }
 
-/// The model info of an engine with an encoder-cache connector in the given
-/// role (a Mooncake consumer's address per rank included, as the launcher
-/// reports them).
 fn ec_model_info(role: &str) -> VllmModelInfo {
     VllmModelInfo {
         supports_ec_transfer: true,
@@ -88,8 +85,6 @@ fn ec_model_info(role: &str) -> VllmModelInfo {
     }
 }
 
-/// The model info of an engine with a CPU encoder-cache connector in the
-/// given role.
 fn ec_cpu_model_info(role: &str) -> VllmModelInfo {
     VllmModelInfo {
         ec_connector: "ECCPUConnector".to_string(),
@@ -98,7 +93,6 @@ fn ec_cpu_model_info(role: &str) -> VllmModelInfo {
     }
 }
 
-/// A pixel-less batch naming its media by hash alone: a consumer's request.
 fn pixel_less_batch(hashes: &[&str]) -> vllm::MultimodalInputs {
     vllm::MultimodalInputs {
         mm_hashes: hashes.iter().map(|hash| hash.to_string()).collect(),
@@ -111,8 +105,6 @@ fn pixel_less_batch(hashes: &[&str]) -> vllm::MultimodalInputs {
     }
 }
 
-/// A prefill side's realistic payload: the grid tensor of two items and their
-/// hashes, no pixels (the encoder ran elsewhere).
 fn grid_only_batch(hashes: &[&str]) -> vllm::MultimodalInputs {
     let grid: Vec<u8> = [1i64, 2, 2, 1, 2, 2]
         .iter()
@@ -145,8 +137,6 @@ fn grid_only_batch(hashes: &[&str]) -> vllm::MultimodalInputs {
     }
 }
 
-/// A router-preprocessed image batch of two items whose pixels sit in a fresh
-/// `/dev/shm` file (read and unlinked once by the servicer).
 #[cfg(target_os = "linux")]
 fn shm_pixel_batch(tag: &str) -> vllm::MultimodalInputs {
     let name = format!(
@@ -187,7 +177,7 @@ fn shm_pixel_batch(tag: &str) -> vllm::MultimodalInputs {
     }
 }
 
-/// An int64 tensor with its bytes on the wire.
+#[cfg(target_os = "linux")]
 fn inline_i64_tensor(shape: Vec<u32>, values: &[i64]) -> vllm::TensorData {
     vllm::TensorData {
         shape,
@@ -202,8 +192,6 @@ fn inline_i64_tensor(shape: Vec<u32>, values: &[i64]) -> vllm::TensorData {
     }
 }
 
-/// An int64 tensor whose bytes sit in a fresh `/dev/shm` file (read and
-/// unlinked once by the servicer).
 #[cfg(target_os = "linux")]
 fn shm_i64_tensor(tag: &str, shape: Vec<u32>, values: &[i64]) -> vllm::TensorData {
     let name = format!(
@@ -259,18 +247,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     panic!("condition not met within 10s");
 }
 
-/// A channel to the servicer whose every request fails after [`MOCK_DEADLINE`]
-/// instead of waiting on a servicer that never answers.
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
-}
-
-/// A bound servicer, a handshaken mock engine, and a gRPC client.
 struct Harness {
     server: VllmServicerServer,
     engine_in: MockEngineInput,
@@ -295,9 +271,8 @@ async fn harness_with(
     started(dir, handshake, config, tokenizer).await
 }
 
-/// The mock engine's handshake, naming a vLLM release before the cap on
-/// distinct stop ids, so no test reads the `VLLM_MAX_STOP_TOKEN_IDS` of the
-/// shell that runs it.
+/// The handshake names a vLLM release before the cap on distinct stop ids, so no test reads the
+/// `VLLM_MAX_STOP_TOKEN_IDS` of the shell that runs it.
 fn ready_response() -> EngineCoreReadyResponse {
     EngineCoreReadyResponse {
         vllm_version: "0.33.0".to_string(),
@@ -305,10 +280,6 @@ fn ready_response() -> EngineCoreReadyResponse {
     }
 }
 
-/// The servicer started on `config` (with `tokenizer` when a test brings
-/// its own), one mock engine handshaken on `handshake` and waited for, the
-/// client connected: the single-engine harness [`harness_with`] and
-/// [`metrics_harness_with`] hand back.
 async fn started(
     dir: tempfile::TempDir,
     handshake: String,
@@ -335,9 +306,6 @@ async fn started(
     }
 }
 
-/// A bound servicer over two data-parallel ranks (two handshaken mock
-/// engines, independent ranks) and a gRPC client: the harness holds rank 0,
-/// the pair returned with it is rank 1.
 async fn two_rank_harness(model: VllmModelInfo) -> (Harness, MockEngineInput, MockEngineOutput) {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
@@ -413,10 +381,6 @@ fn generate_request(id: &str, stream: bool, stop: Vec<String>) -> vllm::Generate
     }
 }
 
-/// `VLLM_MAX_STOP_TOKEN_IDS` is read as a count, lowered or raised, on a
-/// connection the cap holds on. Unset, the client keeps vLLM's default. A
-/// value that is not a count fails the connection. Before 0.35 the engine
-/// does not read the variable, so neither does the servicer.
 #[test]
 fn vllm_max_stop_token_ids_is_read_as_a_count() {
     for (capped, value, max) in [
@@ -441,8 +405,6 @@ fn vllm_max_stop_token_ids_is_read_as_a_count() {
     );
 }
 
-/// Only the ranks this process launched take its cap: those the launcher
-/// counted, or where it counted none, every rank unless the link crosses hosts.
 #[test]
 fn only_the_ranks_launched_here_take_this_processs_stop_id_cap() {
     use EndpointLocality::{CrossHostTcp, LoopbackTcp, SameHost};
@@ -461,14 +423,6 @@ fn only_the_ranks_launched_here_take_this_processs_stop_id_cap() {
     }
 }
 
-/// The request line logged for every `Generate` spells the Python servicer's
-/// words, so a reader of the worker's log (the PD media placement, the rank
-/// pin) serves both servicers: the input kind by its field name, Python
-/// booleans, `None` for an unpinned request, `preprocessed_mm` true only for
-/// a batch that carries pixels or model-specific tensors (a bare identity
-/// payload of hashes alone reads false; a PD decode side built from the
-/// prefill's identity carries its grid tensors and reads true), the count of
-/// worker-side media references.
 #[test]
 fn the_request_line_spells_the_python_servicers_words() {
     let mut req = generate_request("r-1", true, Vec::new());
@@ -498,8 +452,6 @@ fn the_request_line_spells_the_python_servicers_words() {
         "Generate request r-1: input_type=tokenized, stream=False, preprocessed_mm=False, \
          media_refs=2, dp_rank=1"
     );
-    // An identity payload (hashes only) is not a preprocessed batch; pixels or
-    // model-specific tensors in any batch are.
     req.media_refs = None;
     req.mm_inputs = Some(vllm::MultimodalInputs {
         mm_hashes: vec!["h1".to_string()],
@@ -526,10 +478,6 @@ fn the_request_line_spells_the_python_servicers_words() {
     assert!(generate::request_line(&req).starts_with("Generate request r-1: input_type=None,"));
 }
 
-/// The line is a DEBUG event under its own target, so a worker-log reader
-/// raises that target alone and the production filter never pays for the
-/// formatting: a subscriber at DEBUG receives the line under the target, a
-/// subscriber at INFO receives nothing.
 #[test]
 fn the_request_line_is_a_debug_event_under_its_own_target() {
     fn captured(level: tracing::Level) -> String {
@@ -562,7 +510,6 @@ fn the_request_line_is_a_debug_event_under_its_own_target() {
     assert_eq!(captured(tracing::Level::INFO), "");
 }
 
-/// A `MakeWriter` over a shared buffer for the subscriber a test installs.
 struct LockedBuffer(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for LockedBuffer {
@@ -593,8 +540,6 @@ async fn recv_abort(engine: &mut MockEngineInput) -> Vec<String> {
     }
 }
 
-/// Answer the engine's one-time `get_supported_tasks` utility call, which
-/// the first pooling request of a connection makes before its submit.
 async fn answer_supported_tasks(
     engine_in: &mut MockEngineInput,
     engine_out: &mut MockEngineOutput,
@@ -612,7 +557,6 @@ async fn answer_supported_tasks(
         .expect("reply");
 }
 
-/// Nothing reaches the engine within a grace period.
 async fn assert_engine_idle(engine_in: &mut MockEngineInput) {
     assert!(
         tokio::time::timeout(Duration::from_millis(200), engine_in.recv())
@@ -681,15 +625,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let address = format!("http://{}", server.address());
-    let mut client = VllmEngineClient::connect(address.clone()).await.unwrap();
-    let mut health = HealthClient::new(
-        Channel::from_shared(address)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
 
     let before = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -740,10 +677,6 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
         .unwrap_err();
     assert_eq!(unknown.code(), Code::NotFound);
 
-    // Readiness held alone (the lifecycle owner's planned warm-up): health
-    // answers NOT_SERVING with its own message while admission stays open to
-    // the warm-up's own requests only, then the release restores SERVING and
-    // admits every request; the drain below closes admission.
     server.set_ready(false);
     let held = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -802,10 +735,6 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     assert!(!server.running());
 }
 
-/// Streaming: every engine tick is a delta chunk, the finish tick's delta
-/// goes out before the cumulative `Complete`, and the piggybacked scheduler
-/// stats feed `GetLoads` while the rank has work (the connector clears a
-/// rank's load once its last request finishes).
 #[tokio::test]
 async fn streams_chunks_then_a_cumulative_complete() {
     let mut h = harness(model_info(), None).await;
@@ -875,8 +804,6 @@ async fn streams_chunks_then_a_cumulative_complete() {
     assert_eq!(h.server.active_requests(), 0);
 }
 
-/// A non-streaming request gets the terminal `Complete` only, as from the
-/// Python servicer's `FINAL_ONLY` output kind.
 #[tokio::test]
 async fn non_streaming_yields_only_the_complete() {
     let mut h = harness(model_info(), None).await;
@@ -906,15 +833,10 @@ async fn non_streaming_yields_only_the_complete() {
     assert!(stream.message().bounded().await.unwrap().is_none());
 }
 
-/// EngineCore cannot match string stops: the servicer strips them from the
-/// engine request, backstops EOS from the tokenizer, matches the string on
-/// the decoded output, ends the choice with `matched_stop_str`, and aborts
-/// the engine-side request.
 #[tokio::test]
 async fn string_stops_are_matched_by_the_servicer() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     let mut h = harness(model_info(), Some(tokenizer)).await;
-    // "Hello world" is two mock tokens (1, 2), so it stays a string stop.
     let mut stream = h
         .client
         .generate(generate_request(
@@ -928,8 +850,6 @@ async fn string_stops_are_matched_by_the_servicer() {
 
     let request = recv_add(&mut h.engine_in).await;
     let sampling = request.sampling_params.as_ref().unwrap();
-    // The tokenizer's EOS (999) backstops a config without ids: primary id
-    // on `_eos_token_id`, and in the stop set.
     assert_eq!(sampling.eos_token_id, Some(999));
     assert!(sampling.all_stop_token_ids.contains(&999));
     h.engine_out
@@ -959,14 +879,9 @@ async fn string_stops_are_matched_by_the_servicer() {
         ))
     );
     assert!(stream.message().bounded().await.unwrap().is_none());
-    // The engine is still generating from its point of view: it gets the
-    // abort for the choice the servicer ended.
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r3".to_string()]);
 }
 
-/// A request's string stops are built once: every choice's matcher shares
-/// that build. The stop is one no other case sends, so the count is this
-/// request's alone.
 #[tokio::test]
 async fn four_choices_share_one_build_of_their_string_stops() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -986,10 +901,6 @@ async fn four_choices_share_one_build_of_their_string_stops() {
     assert_eq!(crate::stop_match::rule_builds(&stops), 1);
 }
 
-/// The servicer's own matched-stop terminal for a fan-out's second choice
-/// carries that choice's index, as the engine's completes do: the stop string
-/// matches on choice 1 while choice 0 is still open, and choice 0 then ends on
-/// the engine's own complete with index 0.
 #[tokio::test]
 async fn a_matched_stop_ends_the_second_choice_with_its_own_index() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -1059,17 +970,10 @@ async fn a_matched_stop_ends_the_second_choice_with_its_own_index() {
         (0, "length", vec![30])
     );
     assert!(stream.message().bounded().await.unwrap().is_none());
-    // The engine gets the abort for the choice the servicer ended, and only
-    // that one: nothing follows it.
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r8-1".to_string()]);
     assert_engine_idle(&mut h.engine_in).await;
 }
 
-/// A stop string that is one token (`world` is mock token 2) also reaches
-/// the engine as a stop id, so the engine finishes on the tick the string
-/// matches. The choice must end with the engine's own `Complete`, carrying
-/// every generated id, not an empty frontend-synthesized one; and the
-/// non-streaming shape must deliver exactly that one message.
 #[tokio::test]
 async fn an_engine_finish_on_the_matching_tick_keeps_the_engine_complete() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -1082,7 +986,6 @@ async fn an_engine_finish_on_the_matching_tick_keeps_the_engine_complete() {
             .expect("generate")
             .into_inner();
         let request = recv_add(&mut h.engine_in).await;
-        // Forwarded to the engine as a stop id (not just a string).
         let sampling = request.sampling_params.as_ref().unwrap();
         assert!(
             sampling.stop_token_ids.contains(&2),
@@ -1093,7 +996,6 @@ async fn an_engine_finish_on_the_matching_tick_keeps_the_engine_complete() {
             .send_outputs(&batch(id, vec![1], None, None))
             .await
             .unwrap();
-        // The engine stops on token 2 itself and reports the stop id.
         let mut finish = batch(id, vec![2], Some(EngineCoreFinishReason::Stop), None);
         if let EngineCoreOutputs::RequestBatch(batch) = &mut finish {
             batch.outputs[0].stop_reason = Some(StopReason::TokenId(2));
@@ -1122,8 +1024,6 @@ async fn an_engine_finish_on_the_matching_tick_keeps_the_engine_complete() {
     }
 }
 
-/// vLLM's failed compile is refused under the constraint trailer, naming the grammar, without
-/// paths; any other error is not.
 #[tokio::test]
 async fn a_grammar_the_engine_fails_to_compile_is_a_refused_constraint() {
     let mut h = harness(model_info(), None).await;
@@ -1208,8 +1108,6 @@ async fn a_grammar_the_engine_fails_to_compile_is_a_refused_constraint() {
     h.server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// Without a tokenizer there is nothing to match string stops with, so such
-/// a request is refused up front rather than silently generating past them.
 #[tokio::test]
 async fn string_stops_without_a_tokenizer_are_refused() {
     let mut h = harness(model_info(), None).await;
@@ -1225,7 +1123,6 @@ async fn string_stops_without_a_tokenizer_are_refused() {
     assert_eq!(status.code(), Code::FailedPrecondition);
 }
 
-/// `Abort` ends the response stream and reaches the engine.
 #[tokio::test]
 async fn abort_rpc_cancels_an_in_flight_stream() {
     let mut h = harness(model_info(), None).await;
@@ -1251,14 +1148,11 @@ async fn abort_rpc_cancels_an_in_flight_stream() {
         })
         .await
         .expect("abort");
-    // Ends as on the Python servicer: a terminal `abort` Complete with the
-    // output so far, then the stream closes; the engine side is aborted.
     let aborted = complete(stream.message().bounded().await.unwrap().unwrap());
     assert_eq!(aborted.finish_reason, "abort");
     assert_eq!(aborted.output_ids, vec![10]);
     assert!(stream.message().bounded().await.unwrap().is_none());
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r4".to_string()]);
-    // An unknown id is a no-op, not an error (idempotent cleanup).
     h.client
         .abort(vllm::AbortRequest {
             request_ids: vec!["r4".to_string(), "never".to_string()],
@@ -1267,9 +1161,6 @@ async fn abort_rpc_cancels_an_in_flight_stream() {
         .expect("abort of unknown ids");
 }
 
-/// A fan-out's open choices end on an `Abort` RPC with their own indexes: the
-/// terminal the servicer builds for the second choice carries index 1, as the
-/// engine's own completes do.
 #[tokio::test]
 async fn an_abort_ends_each_choice_of_a_fan_out_with_its_own_index() {
     let mut h = harness(model_info(), None).await;
@@ -1329,9 +1220,6 @@ async fn an_abort_ends_each_choice_of_a_fan_out_with_its_own_index() {
     assert_eq!(aborted, vec!["r7-0".to_string(), "r7-1".to_string()]);
 }
 
-/// PD disaggregation rides through as on the Python servicer: the request's
-/// connector params reach the engine's sampling params, and the finished
-/// output's params come back on the `Complete` (JSON plus the legacy mirror).
 #[tokio::test]
 async fn kv_transfer_params_pass_through_both_ways() {
     let mut h = harness(model_info(), None).await;
@@ -1383,9 +1271,6 @@ async fn kv_transfer_params_pass_through_both_ways() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The Router's W3C trace context (gRPC metadata) reaches the engine request
-/// as `trace_headers`, the field vLLM's own frontend fills for its tracer; a
-/// call without the context sets none.
 #[tokio::test]
 async fn trace_context_metadata_reaches_the_engine_request() {
     const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -1447,9 +1332,6 @@ async fn trace_context_metadata_reaches_the_engine_request() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A PD decode side refused before admission (here: string stops with no
-/// tokenizer) still tells the engine, so the connector releases the blocks
-/// the prefill side pinned: vLLM's immediately aborted one-token request.
 #[tokio::test]
 async fn a_refused_decode_side_notifies_the_engine() {
     let mut h = harness(model_info(), None).await;
@@ -1471,9 +1353,6 @@ async fn a_refused_decode_side_notifies_the_engine() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A decode side refused as a duplicate id sends no rejection notice: the id
-/// names a request that is still live, and the notice would reuse it. A bad
-/// salt does not change that.
 #[tokio::test]
 async fn a_duplicate_decode_side_sends_no_rejection_notice() {
     let mut h = harness(model_info(), None).await;
@@ -1504,9 +1383,6 @@ async fn a_duplicate_decode_side_sends_no_rejection_notice() {
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["pd3".to_string()]);
 }
 
-/// Router-preprocessed media serves every choice of an `n > 1` request: the
-/// `/dev/shm` payload is read (and unlinked) once, and each engine request
-/// carries the per-item features.
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn shm_media_serves_every_choice_of_a_fan_out() {
@@ -1580,10 +1456,6 @@ async fn shm_media_serves_every_choice_of_a_fan_out() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Without a media processor, references are refused up front in the Python
-/// servicer's words (the adapter would otherwise run the request text-only);
-/// Router-preprocessed batches, including extra modality batches, go
-/// through to the engine.
 #[tokio::test]
 async fn media_refs_are_refused_and_extra_batches_translated() {
     let mut h = harness(model_info(), None).await;
@@ -1598,8 +1470,6 @@ async fn media_refs_are_refused_and_extra_batches_translated() {
     );
     assert_engine_idle(&mut h.engine_in).await;
 
-    // A tensor-less identity batch (a grid-less PD decode side) rides the
-    // cache salt; an empty extra batch is simply nothing to attach.
     let mut request = generate_request("mm2", false, Vec::new());
     request.cache_salt = Some("tenant-a".to_string());
     request.mm_inputs = Some(vllm::MultimodalInputs {
@@ -1622,9 +1492,6 @@ async fn media_refs_are_refused_and_extra_batches_translated() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The request salt reaches the engine on each choice. It replaces the salt a
-/// media processor gave. A bad salt reaches neither the media stage nor the
-/// engine.
 #[tokio::test]
 async fn the_request_salt_reaches_the_engine_or_is_refused() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -1655,19 +1522,11 @@ async fn the_request_salt_reaches_the_engine_or_is_refused() {
     assert_eq!(status.code(), Code::InvalidArgument);
     assert!(status.message().contains("cache_salt"), "{status}");
     assert!(!status.message().contains("secret"), "{status}");
-    // The media stage never sees the refused request.
     assert_eq!(processor.requests().len(), 1);
     assert_engine_idle(&mut h.engine_in).await;
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// An encode-prefill-decode request carries encoder-cache transfer parameters:
-/// the encoder's request (a pull connector's empty object, or a push
-/// connector's consumer destination and transfer ids), or the prefill side's
-/// with the encoder's handles. This servicer runs no encoder-cache connector
-/// and advertises none, so each is refused before the engine sees it, naming
-/// the label the Router reads; an empty field is no parameters and the
-/// request goes through.
 #[tokio::test]
 async fn encoder_cache_transfer_parameters_are_refused_before_the_engine() {
     let mut h = harness(model_info(), None).await;
@@ -1693,8 +1552,6 @@ async fn encoder_cache_transfer_parameters_are_refused_before_the_engine() {
             "ec-prefill",
             r#"{"h1":{"peer_host":"10.0.0.1","peer_port":5600,"size_bytes":128}}"#,
         ),
-        // The encoder's request of a pull connector: an empty object, the payload
-        // the Router sends most often, is parameters all the same.
         ("ec-encode-pull", "{}"),
     ] {
         let mut request = generate_request(id, false, Vec::new());
@@ -1722,11 +1579,6 @@ async fn encoder_cache_transfer_parameters_are_refused_before_the_engine() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// With an encoder-cache connector in the engine, the four info fields are
-/// advertised as the launcher reports them, a request's transfer parameters go
-/// to the engine as the connector's extra argument (a pull connector's empty
-/// object included, beside no KV params) and the connector's answer comes
-/// back on the `Complete`, as the Python servicer carries them.
 #[tokio::test]
 async fn encoder_cache_transfer_parameters_pass_through_both_ways() {
     let mut h = harness(ec_model_info("ec_consumer"), None).await;
@@ -1791,12 +1643,6 @@ async fn encoder_cache_transfer_parameters_pass_through_both_ways() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A consumer's request (the prefill side of an encode-prefill-decode fleet)
-/// brings pixel-less batches: the engine fetches their encodings by the
-/// handles in the transfer parameters, so a request whose handles do not cover
-/// every item is refused before the engine, in the Python servicer's words
-/// (an empty object, a CPU handle without an address, a Mooncake transfer
-/// id short of one occurrence); one whose handles cover them goes through.
 #[tokio::test]
 async fn encoder_cache_consumer_needs_a_handle_for_every_pixel_less_item() {
     let mut h = harness(ec_cpu_model_info("ec_consumer"), None).await;
@@ -1845,10 +1691,6 @@ async fn encoder_cache_consumer_needs_a_handle_for_every_pixel_less_item() {
         "a pixel-less request carries no features"
     );
 
-    // The prefill side's realistic payload, grid tensors and hashes without
-    // pixels: admitted on the encoder-cache parameters alone (no KV
-    // parameters), as the Python servicer admits it, the grid riding to the
-    // engine as the items' features.
     let mut request = generate_request("ec-c-grid", false, Vec::new());
     request.input = Some(vllm::generate_request::Input::Tokenized(
         vllm::TokenizedInput {
@@ -1875,7 +1717,6 @@ async fn encoder_cache_consumer_needs_a_handle_for_every_pixel_less_item() {
     );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
-    // Mooncake consumes one transfer id per occurrence of a hash.
     let mut h = harness(ec_model_info("ec_consumer"), None).await;
     let mut request = generate_request("ec-m-short", false, Vec::new());
     request.mm_inputs = Some(pixel_less_batch(&["h1", "h1"]));
@@ -1903,10 +1744,6 @@ async fn encoder_cache_consumer_needs_a_handle_for_every_pixel_less_item() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// An encoder's request with router-preprocessed pixels: its `Complete` carries
-/// the media identity (the prompt's ids, the batch without its pixels) beside
-/// the connector's handles, and on a CPU connector a completion short of a
-/// handle for one of the items is refused instead of becoming a handoff.
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn encoder_cache_producer_completion_carries_the_identity_and_the_cpu_handles() {
@@ -1929,9 +1766,6 @@ async fn encoder_cache_producer_completion_carries_the_identity_and_the_cpu_hand
                 input_ids: vec![0; 9],
             },
         ));
-        // Beside the pixels: a grid inline (kept by the identity), a grid in
-        // shared memory (dropped: unlinked once read) and a non-grid tensor
-        // (dropped: not part of the identity), all batched one row per item.
         let mut mm = shm_pixel_batch(id);
         mm.model_specific_tensors.insert(
             "image_grid_thw".to_string(),
@@ -2010,9 +1844,151 @@ async fn encoder_cache_producer_completion_carries_the_identity_and_the_cpu_hand
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// vLLM checks string stops only once the output exceeds `min_tokens`, and
-/// the text up to that point never matches: the early "Hello world" is
-/// ignored, the later one ends the choice.
+#[tokio::test]
+async fn encoder_cache_producer_checks_handles_on_parked_complete_for_abort_and_shutdown() {
+    let mut h = harness(ec_cpu_model_info("ec_producer"), None).await;
+    let payload: Vec<u8> = (0..8).flat_map(|v| (v as f32).to_le_bytes()).collect();
+    let encoder_request = |id: &str| {
+        let mut request = generate_request(id, true, Vec::new());
+        request.input = Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![0; 9],
+            },
+        ));
+        request.mm_inputs = Some(vllm::MultimodalInputs {
+            pixel_values: Some(vllm::TensorData {
+                shape: vec![2, 4],
+                dtype: "float32".to_string(),
+                payload: Some(vllm::tensor_data::Payload::Inline(payload.clone().into())),
+            }),
+            mm_placeholders: vec![
+                vllm::PlaceholderRange {
+                    offset: 1,
+                    length: 3,
+                },
+                vllm::PlaceholderRange {
+                    offset: 6,
+                    length: 3,
+                },
+            ],
+            mm_hashes: vec!["h0".to_string(), "h1".to_string()],
+            batched_keys: vec!["pixel_values".to_string()],
+            modality: common::Modality::Image as i32,
+            ..Default::default()
+        });
+        request.ec_transfer_params_json = Some("{}".to_string());
+        request
+    };
+    let handles = |short: bool| {
+        let mut handles = serde_json::json!({
+            "h0": {"peer_host": "10.0.0.2", "peer_port": 5700, "size_bytes": 64},
+            "h1": {"peer_host": "10.0.0.2", "peer_port": 5700, "size_bytes": 64},
+        });
+        if short {
+            handles["h1"] = serde_json::json!({"size_bytes": 64});
+        }
+        handles
+    };
+
+    for (id, shutdown, params, expect_err) in [
+        ("ec-abort-short", false, Some(handles(true)), true),
+        ("ec-shutdown-short", true, Some(handles(true)), true),
+        ("ec-abort-missing", false, None, true),
+        ("ec-shutdown-missing", true, None, true),
+        ("ec-abort-full", false, Some(handles(false)), false),
+        ("ec-shutdown-full", true, Some(handles(false)), false),
+    ] {
+        let mut stream = generate::generate(&h.server.state, encoder_request(id), None)
+            .await
+            .expect("encoder request admitted");
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
+        let mut outputs = batch(id, vec![7], Some(EngineCoreFinishReason::Length), None);
+        if let EngineCoreOutputs::RequestBatch(batch) = &mut outputs {
+            batch.outputs[0].ec_transfer_params = params.map(Box::new);
+        }
+        h.engine_out.send_outputs(&outputs).await.unwrap();
+        assert_eq!(
+            chunk_tokens(stream.next().bounded().await.unwrap().unwrap()),
+            vec![7]
+        );
+        if shutdown {
+            h.server.state.shared.registry.cancel_all().unwrap();
+        } else {
+            assert_eq!(
+                h.server
+                    .state
+                    .shared
+                    .registry
+                    .abort(&[id.to_string()])
+                    .unwrap(),
+                1
+            );
+        }
+        let terminal = stream
+            .next()
+            .bounded()
+            .await
+            .expect("terminal response or status");
+        if expect_err {
+            let status = terminal.expect_err("incomplete handle must fail");
+            assert_eq!(status.code(), Code::Internal, "{id}");
+            assert!(
+                status
+                    .message()
+                    .contains("incomplete ECCPU transfer handle"),
+                "{id}: {}",
+                status.message()
+            );
+        } else {
+            let finished = complete(terminal.expect("valid handles succeed"));
+            assert_eq!(finished.finish_reason, "length", "{id}");
+            assert!(finished.media_identity.is_some(), "{id}");
+            let returned: serde_json::Value =
+                serde_json::from_str(finished.ec_transfer_params_json.as_deref().unwrap()).unwrap();
+            assert_eq!(returned["h1"]["peer_port"], 5700, "{id}");
+        }
+        assert!(stream.next().bounded().await.is_none(), "{id}");
+    }
+
+    let mut stream = generate::generate(&h.server.state, encoder_request("ec-abort-open"), None)
+        .await
+        .expect("open encoder request admitted");
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "ec-abort-open");
+    h.engine_out
+        .send_outputs(&batch("ec-abort-open", vec![7], None, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_tokens(stream.next().bounded().await.unwrap().unwrap()),
+        vec![7]
+    );
+    assert_eq!(
+        h.server
+            .state
+            .shared
+            .registry
+            .abort(&["ec-abort-open".to_string()])
+            .unwrap(),
+        1
+    );
+    let aborted = complete(
+        stream
+            .next()
+            .bounded()
+            .await
+            .unwrap()
+            .expect("open abort yields abort completion"),
+    );
+    assert_eq!(aborted.finish_reason, "abort");
+    assert!(stream.next().bounded().await.is_none());
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["ec-abort-open".to_string()]
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 #[tokio::test]
 async fn string_stops_wait_for_min_tokens() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -2051,9 +2027,6 @@ async fn string_stops_wait_for_min_tokens() {
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["mt1".to_string()]);
 }
 
-/// A stop may end just past the `min_tokens` window though it began inside
-/// it, as vLLM searches back by the stop's length: the "world world" matched
-/// at token 2 is dropped, the one ending at token 3 counts.
 #[tokio::test]
 async fn string_stops_may_span_the_min_tokens_boundary() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -2092,8 +2065,6 @@ async fn string_stops_may_span_the_min_tokens_boundary() {
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["mt2".to_string()]);
 }
 
-/// Per-request speculative-decoding counters ride the final output onto the
-/// `Complete`, summed as the Python servicer sums them.
 #[tokio::test]
 async fn spec_decode_counts_reach_the_complete() {
     let mut h = harness(model_info(), None).await;
@@ -2126,10 +2097,6 @@ async fn spec_decode_counts_reach_the_complete() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The grammar backend on every structured request is the engine's
-/// configured one (`auto` settles on xgrammar, the backend structural tags
-/// compile on), not a per-constraint guess: the engine pins one backend at
-/// first use.
 #[tokio::test]
 async fn structured_output_backend_follows_the_launcher_config() {
     use vllm::sampling_params::Constraint;
@@ -2160,11 +2127,6 @@ async fn structured_output_backend_follows_the_launcher_config() {
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
-    // `auto` is xgrammar for every constraint: a Lark grammar goes there
-    // unchanged (vLLM 0.30 parses Lark there) and a choice is lowered to the
-    // grammar xgrammar compiles; a schema with a feature xgrammar lacks is
-    // refused before the engine (below). The streams stay open so no abort
-    // interleaves with the engine's inbound requests.
     let mut h = harness(model_info(), None).await;
     let lark = "start: \"yes\" | \"no\"";
     let mut streams = Vec::new();
@@ -2201,27 +2163,18 @@ async fn structured_output_backend_follows_the_launcher_config() {
         assert_eq!(structured.backend, expected_backend, "{id}");
         assert_eq!(structured.constraint, expected_constraint, "{id}");
     }
-    // A schema with a feature xgrammar lacks is refused under `auto` before it
-    // reaches the engine, as vLLM's frontend refuses it under
-    // `backend=xgrammar`: xgrammar would compile it with the keyword dropped
-    // and the engine would answer off the schema.
     let mut request = generate_request("so3", true, Vec::new());
     request.sampling_params.as_mut().unwrap().constraint = Some(Constraint::JsonSchema(
         r#"{"type":"integer","multipleOf":3}"#.to_string(),
     ));
     let status = h.client.generate(request).await.expect_err("refused");
     assert_eq!(status.code(), Code::InvalidArgument);
-    // The refusal crosses the wire under its trailer, which a router answers
-    // as the request's 400 rather than a failure of the worker.
     assert!(smg_grpc_client::is_constraint_refusal(&status));
     assert!(
         status.message().contains("`multipleOf` at its root"),
         "{}",
         status.message()
     );
-    // The same keyword inside a forced call's structural tag (a parser with
-    // structural tags embeds each tool's parameters as a `json_schema`
-    // element) is refused under `auto` the same way, before the engine.
     let mut request = generate_request("so5", true, Vec::new());
     request.sampling_params.as_mut().unwrap().constraint = Some(Constraint::StructuralTag(
         serde_json::json!({"format": {"type": "triggered_tags", "triggers": ["<tool_call>"],
@@ -2244,8 +2197,6 @@ async fn structured_output_backend_follows_the_launcher_config() {
         "{}",
         status.message()
     );
-    // Nothing refused reached the engine: its next request is the next one
-    // served.
     let mut request = generate_request("so6", true, Vec::new());
     request.sampling_params.as_mut().unwrap().constraint = Some(Constraint::JsonObject(true));
     streams.push(
@@ -2260,10 +2211,6 @@ async fn structured_output_backend_follows_the_launcher_config() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `guidance` reads a structural tag by its `structures` and `triggers`: the
-/// triggered-tags format is refused before the engine, which would admit the
-/// request and fail it at grammar compile; a tag in that spelling still goes
-/// to the engine under the configured backend.
 #[tokio::test]
 async fn a_structural_tag_guidance_cannot_read_is_refused_before_the_engine() {
     use vllm::sampling_params::Constraint;
@@ -2291,7 +2238,6 @@ async fn a_structural_tag_guidance_cannot_read_is_refused_before_the_engine() {
         "{}",
         status.message()
     );
-    // Nothing refused reached the engine: its next request is a tag that backend reads.
     let by_structures = serde_json::json!({"type": "structural_tag",
         "structures": [{"begin": "<tool_call>", "schema": {"type": "object"},
                         "end": "</tool_call>"}],
@@ -2320,10 +2266,6 @@ async fn a_structural_tag_guidance_cannot_read_is_refused_before_the_engine() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `outlines` and `lm-format-enforcer` compile no structural tag: one is
-/// refused before the engine, which would admit the request and fail it at
-/// grammar compile. A choice, which both compile, still goes to the engine
-/// as a choice under the configured backend.
 #[tokio::test]
 async fn a_structural_tag_is_refused_under_a_backend_that_compiles_none() {
     use vllm::sampling_params::Constraint;
@@ -2358,7 +2300,6 @@ async fn a_structural_tag_is_refused_under_a_backend_that_compiles_none() {
             "{}",
             status.message()
         );
-        // Nothing refused reached the engine: its next request is the choice.
         let choices = vec!["a".to_string(), "b".to_string()];
         let mut request = generate_request("choice1", true, Vec::new());
         request.sampling_params.as_mut().unwrap().constraint =
@@ -2387,10 +2328,6 @@ async fn a_structural_tag_is_refused_under_a_backend_that_compiles_none() {
     }
 }
 
-/// Neither backend compiles an EBNF grammar, and `outlines` no bare JSON
-/// object: each is refused before the engine, naming what the backend
-/// compiles. The bare JSON object `lm-format-enforcer` compiles goes to the
-/// engine under it.
 #[tokio::test]
 async fn a_grammar_and_a_bare_json_object_go_by_what_the_backend_compiles() {
     use vllm::sampling_params::Constraint;
@@ -2432,7 +2369,6 @@ async fn a_grammar_and_a_bare_json_object_go_by_what_the_backend_compiles() {
         let answer = h.client.generate(request).await;
         if compiles_an_object {
             streams.push(answer.expect("generate").into_inner());
-            // Nothing refused reached the engine: its next request is the object.
             let engine_request = recv_add(&mut h.engine_in).await;
             assert_eq!(engine_request.request_id, "object1", "{configured}");
             let structured = engine_request
@@ -2453,7 +2389,6 @@ async fn a_grammar_and_a_bare_json_object_go_by_what_the_backend_compiles() {
             );
             assert!(status.message().contains(&refusal), "{}", status.message());
         }
-        // Nothing refused reached the engine: its next request is the regex.
         let mut request = generate_request("regex1", true, Vec::new());
         request.sampling_params.as_mut().unwrap().constraint =
             Some(Constraint::Regex("[0-9]+".to_string()));
@@ -2470,8 +2405,6 @@ async fn a_grammar_and_a_bare_json_object_go_by_what_the_backend_compiles() {
     }
 }
 
-/// The request id is the Router's cancellation handle, so a live duplicate
-/// is refused; dropping the first stream aborts its engine request.
 #[tokio::test]
 async fn duplicate_in_flight_request_ids_are_refused() {
     let mut h = harness(model_info(), None).await;
@@ -2492,8 +2425,6 @@ async fn duplicate_in_flight_request_ids_are_refused() {
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r5".to_string()]);
 }
 
-/// Metadata comes from the launcher's config and the handshake, in the
-/// shape the Router's discovery step reads off the Python servicer.
 #[tokio::test]
 async fn info_rpcs_report_config_and_handshake_facts() {
     let mut model = model_info();
@@ -2530,13 +2461,11 @@ async fn info_rpcs_report_config_and_handshake_facts() {
     assert_eq!(server.server_type, SERVER_TYPE);
     assert_eq!(server.data_parallel_size, 1);
     assert_eq!(server.block_size, i32::try_from(ready.block_size).unwrap());
-    // The launcher's dtype label wins (the spelling PD pairing compares).
     assert_eq!(server.model_dtype, "torch.bfloat16");
     assert_eq!(server.multimodal_encoder_dtype, "bfloat16");
     let labels = serde_json::to_value(&server).unwrap();
     assert_eq!(labels["multimodal_encoder_dtype"], "bfloat16");
     assert_eq!(server.active_requests, 0);
-    // PD identity and pairing facts, off the launcher's config.
     assert_eq!(server.kv_connector, "NixlConnector");
     assert_eq!(server.kv_role, "kv_producer");
     assert_eq!(server.kv_engine_id, "eng-a");
@@ -2544,15 +2473,11 @@ async fn info_rpcs_report_config_and_handshake_facts() {
     assert_eq!(server.shm_namespace_id, "boot:42");
     assert_eq!(server.cache_partition_fields, "cache_salt");
     assert_eq!(labels["cache_partition_fields"], "cache_salt");
-    // The running window the Router's PD admission gate bounds dispatch by:
-    // the handshake's, for a launcher that reported none.
     assert_eq!(
         server.max_num_seqs,
         i32::try_from(ready.max_num_seqs).unwrap()
     );
 
-    // Before any output batch, loads are zero-filled per rank (the Router
-    // reads an empty list as no report), stamped with the engine's version.
     let loads = h
         .client
         .get_loads(vllm::GetLoadsRequest::default())
@@ -2568,8 +2493,6 @@ async fn info_rpcs_report_config_and_handshake_facts() {
     );
     assert_eq!(loads.version, ready.vllm_version);
 
-    // With no KV-event publisher configured, the relay is the one RPC that
-    // still answers UNIMPLEMENTED.
     let status = h
         .client
         .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
@@ -2580,8 +2503,6 @@ async fn info_rpcs_report_config_and_handshake_facts() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Encoder metadata accepts only supported floats while PD pairing retains
-/// the selected model dtype, including the handshake fallback.
 #[tokio::test]
 async fn server_info_filters_encoder_dtype_without_changing_model_dtype() {
     let handshake_dtype = ready_response().dtype.as_str().to_string();
@@ -2620,11 +2541,6 @@ async fn server_info_filters_encoder_dtype_without_changing_model_dtype() {
     }
 }
 
-/// A launcher that says the engine's scheduler statistics are on makes the
-/// wire step-reporting from the first record (`engine_reports_steps`), before
-/// any batch: an engine that freezes on its first request is judged on the
-/// step-reporting path. Without the launcher's word the wire waits for its
-/// first stats-only step batch.
 #[tokio::test]
 async fn the_launchers_stats_flag_classifies_the_wire_before_its_first_batch() {
     let mut model = model_info();
@@ -2648,8 +2564,6 @@ async fn the_launchers_stats_flag_classifies_the_wire_before_its_first_batch() {
         .expect("clean stop");
 }
 
-/// The launcher's `--max-num-seqs` is the window `GetServerInfo` advertises
-/// and `GetLoads` reports, over the handshake's figure.
 #[tokio::test]
 async fn the_launchers_running_window_wins_over_the_handshakes() {
     let mut model = model_info();
@@ -2672,9 +2586,6 @@ async fn the_launchers_running_window_wins_over_the_handshakes() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The relay follows the publisher from the servicer's start, before any
-/// gateway subscribes: batches published with nobody listening are in its
-/// history, and the first subscription gets them as the engine's whole state.
 #[tokio::test]
 async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
@@ -2708,9 +2619,6 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Deferred requests survive the wire, adapter, gRPC poll and KV load record,
-/// remain rank-local (the other rank's zero-filled entry stays zero), and
-/// disappear when the engine drains its queues.
 #[tokio::test]
 async fn remote_kv_waiting_load_is_reported_per_rank() {
     let mut model = model_info();
@@ -2759,8 +2667,6 @@ async fn remote_kv_waiting_load_is_reported_per_rank() {
         assert_eq!(by_rank(1).num_waiting_reqs, expected_total);
         let record = kv_events::LoadSource::load(&source, Some(1)).unwrap();
         assert_eq!(record.waiting_requests, expected_record_total);
-        // Rank 0 has not reported: its entry and record stay zero-filled,
-        // never rank 1's queue.
         assert_eq!(by_rank(0).num_waiting_reqs, 0);
         assert_eq!(
             kv_events::LoadSource::load(&source, Some(0)).map(|record| record.waiting_requests),
@@ -2770,10 +2676,6 @@ async fn remote_kv_waiting_load_is_reported_per_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `GetLoads` with a rank named answers that rank's entry alone, as the
-/// other three wires and the Python servicer answer it; without one, every
-/// rank's; a rank this servicer does not serve answers no entry (the shape
-/// of the three filtering wires).
 #[tokio::test]
 async fn get_loads_answers_the_named_rank_alone() {
     let mut model = model_info();
@@ -2819,11 +2721,6 @@ async fn get_loads_answers_the_named_rank_alone() {
     );
 }
 
-/// Two ranks behind one servicer: the request the second rank serves is
-/// credited to that rank's hit rate and throughput, on the poll and on the
-/// pushed record, and the first rank reads idle rather than carrying the
-/// second's figures (or the second reading zero while it serves), from the
-/// second's first step on: a zero-filled entry, not a missing one.
 #[tokio::test]
 async fn a_second_rank_reports_its_own_hit_rate_and_throughput() {
     let mut model = model_info();
@@ -2836,8 +2733,6 @@ async fn a_second_rank_reports_its_own_hit_rate_and_throughput() {
     let added = recv_add(&mut rank1_in).await;
     assert_eq!(added.request_id, "r1");
 
-    // Rank 1 starts the request with its whole prompt cached and streams
-    // four tokens.
     let step = |running: u64| SchedulerStats {
         num_running_reqs: running,
         ..Default::default()
@@ -2864,9 +2759,6 @@ async fn a_second_rank_reports_its_own_hit_rate_and_throughput() {
         chunk_tokens(stream.message().bounded().await.unwrap().unwrap()),
         vec![10, 11, 12, 13]
     );
-    // Rank 0 has not reported a scheduler step: its entry, and the record a
-    // batch of its would carry, are zero-filled (an idle rank, not a gone
-    // one), never rank 1's figures.
     wait_until(|| {
         h.server
             .state
@@ -2901,7 +2793,6 @@ async fn a_second_rank_reports_its_own_hit_rate_and_throughput() {
             .collect::<Vec<_>>(),
         vec![(0, 0), (1, 1)]
     );
-    // Then rank 0 reports an idle step.
     h.engine_out
         .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 0,
@@ -2950,8 +2841,6 @@ async fn a_second_rank_reports_its_own_hit_rate_and_throughput() {
         "rank 0 served nothing: {rank0:?}"
     );
 
-    // The record the relay would stamp on rank 1's batches carries the
-    // same figures, and rank 0's its own.
     let record = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1's record");
     assert_eq!(record.running_requests, 1);
     assert_eq!(record.cache_hit_rate, Some(1.0));
@@ -2968,12 +2857,6 @@ async fn a_second_rank_reports_its_own_hit_rate_and_throughput() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Before the engine has reported a scheduler step, `GetLoads` answers one
-/// entry per rank from the handshake's figures; the servicer's own
-/// bookkeeping (what a rank cached and streamed, the work queued to it)
-/// rides on those entries too, so a rank that served a request before the
-/// engine's first snapshot reports its hit rate and throughput, not zeros,
-/// and every request submitted to it and not started counts as queued.
 #[tokio::test]
 async fn the_entries_before_the_first_snapshot_carry_the_servicers_own_figures() {
     let mut h = harness(model_info(), None).await;
@@ -2986,8 +2869,6 @@ async fn the_entries_before_the_first_snapshot_carry_the_servicers_own_figures()
     let added = recv_add(&mut h.engine_in).await;
     assert_eq!(added.request_id, "r1");
 
-    // The rank streams with one of three prompt tokens cached and sends no
-    // scheduler stats: the engine's snapshot is still empty.
     h.engine_out
         .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 0,
@@ -3010,8 +2891,6 @@ async fn the_entries_before_the_first_snapshot_carry_the_servicers_own_figures()
         chunk_tokens(stream.message().bounded().await.unwrap().unwrap()),
         vec![10, 11, 12, 13]
     );
-    // A second request the engine has not started: three prompt tokens
-    // pending, two of them uncached at the rank's hit rate.
     let second = h
         .client
         .generate(generate_request("r2", true, Vec::new()))
@@ -3054,8 +2933,6 @@ async fn the_entries_before_the_first_snapshot_carry_the_servicers_own_figures()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Exercise the production path: vLLM wire -> Rust servicer -> gRPC GetLoads,
-/// plus the record used by the KV-event relay. Only actual input work counts.
 #[tokio::test]
 async fn prefill_capacity_reaches_grpc_and_push_per_rank() {
     use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
@@ -3120,9 +2997,6 @@ async fn prefill_capacity_reaches_grpc_and_push_per_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Every relayed batch carries the servicer's load record: the figures
-/// `GetLoads` answers with, so the gateway reads the queue, running set, KV
-/// usage and window at every scheduler step.
 #[tokio::test]
 async fn relayed_batches_carry_the_servicers_load_record() {
     use zeromq::prelude::*;
@@ -3184,10 +3058,6 @@ async fn relayed_batches_carry_the_servicers_load_record() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The relay asks the engine's replay for the batches it missed before its
-/// subscription joined: a publisher already at sequence 3 when the servicer
-/// starts, whose replay covers 0..=3, leaves the window whole from the
-/// publisher's first batch, and the first gateway gets all four from it.
 #[tokio::test]
 async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_its_start() {
     use crate::testing::{publisher_and_replay_socket, replayed_from_the_publishers_start};
@@ -3223,9 +3093,6 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Representative tokenizer files plus ones the Python builder excludes.
-/// `tokenizer.json` is incompressible and larger than a chunk, so the bundle
-/// streams as several.
 fn write_tokenizer_dir(dir: &std::path::Path) -> Vec<(&'static str, Vec<u8>)> {
     let mut seed = 0x9E37_79B9_u32;
     let noise: Vec<u8> = (0..2 * tokenizer_bundle::CHUNK_SIZE)
@@ -3256,9 +3123,6 @@ fn write_tokenizer_dir(dir: &std::path::Path) -> Vec<(&'static str, Vec<u8>)> {
     files
 }
 
-/// `GetTokenizer` streams the Python builder's selection as a Deflate zip in
-/// `CHUNK_SIZE` frames with the fingerprint on the last one, and the Router's
-/// own bundle loader (sha256 check, zip validation, extraction) accepts it.
 #[tokio::test]
 async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     let dir = tempfile::tempdir().unwrap();
@@ -3267,11 +3131,8 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     let files = write_tokenizer_dir(&tokenizer_dir);
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(tokenizer_dir.to_string_lossy().into_owned());
-    // The bundle comes off the configured directory; no engine is needed.
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
 
     let mut stream = client
         .get_tokenizer(common::GetTokenizerRequest::default())
@@ -3291,16 +3152,13 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     assert!(!last.data.is_empty() && last.data.len() <= tokenizer_bundle::CHUNK_SIZE);
     assert_eq!(last.sha256.len(), 64);
 
-    // Reassembled as the Router does, then its own validation and extraction.
-    let bundle = StreamBundle {
-        sha256: last.sha256.clone(),
-        compressed_data: chunks
-            .iter()
-            .flat_map(|chunk| chunk.data.iter().copied())
-            .collect(),
-    };
+    let compressed_data: Vec<u8> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.data.iter().copied())
+        .collect();
+    let bundle = StreamBundle::from_bytes(&compressed_data, last.sha256.clone()).unwrap();
     validate_bundle_sha256(&bundle).expect("fingerprint matches");
-    let mut archive = ZipArchive::new(Cursor::new(bundle.compressed_data.as_slice())).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(compressed_data.as_slice())).unwrap();
     let names: Vec<String> = (0..archive.len())
         .map(|index| {
             let entry = archive.by_index(index).unwrap();
@@ -3332,9 +3190,6 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Without a tokenizer directory the RPC is refused as on the Python
-/// servicer; a configured directory with nothing to bundle is its
-/// `FileNotFoundError`, an internal error.
 #[tokio::test]
 async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -3344,9 +3199,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
         model_info(),
     ))
     .expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3364,9 +3217,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(missing.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3380,10 +3231,6 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A subscriber that wants the load records alone gets them with or without
-/// a relay (the servicer's own figures need none): `load_only` batches
-/// numbered 0, one per rank, with the engine's telemetry, and never an
-/// event; a rank's record follows its own clock.
 #[tokio::test]
 async fn loads_only_streams_each_ranks_record_without_a_relay() {
     let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model_info()).await;
@@ -3419,8 +3266,6 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
     }
     ranks.sort_unstable();
     assert_eq!(ranks, vec![0, 1], "one record per rank at the first tick");
-    // Rank 1 reports a scheduler step with work: its record moves, rank 0's
-    // does not, so the next batch is rank 1's alone.
     rank1_out
         .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 1,
@@ -3432,8 +3277,7 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
         }))
         .await
         .unwrap();
-    // Rank 1's moved record comes within a tick; a heartbeat of rank 0 may
-    // precede it on a slow box. Every batch is a record without events.
+    // A heartbeat of rank 0 may precede rank 1's moved record on a slow box.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let batch = tokio::time::timeout_at(deadline, stream.message())
@@ -3448,13 +3292,78 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
             break;
         }
     }
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The record the relay reads for a rank is the entry `GetLoads` lists for
-/// it, reported or not yet (the zero-filled entry with the servicer's own
-/// figures), rank 0 for a publisher that names no rank, and nothing for a
-/// rank past the connected ones.
+#[tokio::test]
+async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
+    let mut model = model_info();
+    model.kv_events_endpoint = "bogus://nowhere".to_string();
+    model.kv_events_topic = "kv".to_string();
+    let mut h = harness(model, None).await;
+
+    let status = match tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("events call resolves")
+    {
+        Err(status) => status,
+        Ok(response) => {
+            let mut stream = response.into_inner();
+            tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .expect("stream ends when relay dial fails")
+                .expect_err("failed relay terminates open events stream")
+        }
+    };
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("is down"), "{status}");
+
+    let latched = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("latched events call resolves")
+    .map(|_| ())
+    .expect_err("latched relay immediately refuses events subscription");
+    assert_eq!(latched.code(), Code::FailedPrecondition);
+    assert!(latched.message().contains("is down"), "{latched}");
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: true,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("loads_only call resolves")
+    .expect("loads_only still serves when relay is latched failed")
+    .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("load record arrives")
+        .expect("stream stays open")
+        .expect("a batch");
+    assert!(batch.events.is_empty());
+    assert!(batch.load.as_ref().is_some_and(|load| load.load_only));
+    drop(stream);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 #[tokio::test]
 async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model_info()).await;
@@ -3500,7 +3409,6 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     assert_eq!(ranks, [0, 1], "rank 0 is listed before its first step");
     assert!(answer.loads[0].is_placeholder);
     assert!(!answer.loads[1].is_placeholder);
-    // Pinned polls distinguish a reported rank from an unreported placeholder.
     let pinned_reported = h
         .client
         .get_loads(vllm::GetLoadsRequest {
@@ -3524,35 +3432,38 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
 
     let state = &h.server.state;
     let source = kv_events::LoadFromState(Arc::downgrade(state));
+    let rank0 = kv_events::LoadSource::load(&source, Some(0)).expect("rank 0 placeholder");
     assert_eq!(
-        kv_events::LoadSource::load(&source, Some(0))
-            .expect("rank 0 placeholder")
-            .dp_rank_count,
+        rank0.dp_rank_count,
         Some(0),
         "unreported placeholder marks dp_rank_count = 0 on the push path"
     );
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(1))
-            .expect("rank 1 reported")
-            .dp_rank_count,
-        Some(2)
-    );
+    assert_eq!(rank0.dp_rank_mask, Some(0b11));
+    let rank1 = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1 reported");
+    assert_eq!(rank1.dp_rank_count, Some(2));
+    assert_eq!(rank1.dp_rank_mask, Some(0b11));
     for load in &answer.loads {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =
             Some(u32::try_from(load.num_waiting_uncached_tokens).unwrap_or(0));
-        assert_eq!(
-            state.rank_load(Some(load.dp_rank)),
-            Some(expected),
-            "rank {}",
-            load.dp_rank
-        );
+        let actual = state
+            .rank_load(Some(load.dp_rank))
+            .expect("relay rank record");
+        if load.is_placeholder {
+            assert_eq!(actual.age_ms, 0, "rank {}", load.dp_rank);
+        } else {
+            assert!(
+                actual.age_ms > 0,
+                "rank {} must report sample age",
+                load.dp_rank
+            );
+            expected.age_ms = actual.age_ms;
+        }
+        assert_eq!(actual, expected, "rank {}", load.dp_rank);
     }
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(2)).is_none());
 
-    // Once rank 0 publishes its first snapshot, unpinned GetLoads and rank 0's
-    // pushed record both report verified managed width 2.
     h.engine_out
         .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 0,
@@ -3591,11 +3502,6 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `SubscribeKvEvents` without a publisher is UNIMPLEMENTED with the Python
-/// servicer's message. With one configured, the call resolves before any
-/// event (headers go out eagerly, as the Python relay's initial metadata),
-/// batches arrive under the publisher's sequence numbers, and stopping the
-/// servicer closes the subscription on the publisher's side.
 #[tokio::test]
 async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
     use zeromq::{prelude::*, PubSocket, SocketEvent};
@@ -3632,6 +3538,7 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
                 start_sequence_number: 0,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             }),
     )
     .await
@@ -3671,8 +3578,6 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
         }
     };
     assert_eq!(second.sequence_number, 1);
-    // The socket's rank (the relay follows rank 0's publisher here) wins over
-    // the rank the payload names.
     assert_eq!(second.dp_rank, Some(0));
     let stored = match &second.events[0].data {
         Some(common::kv_cache_event::Data::Stored(stored)) => stored,
@@ -3682,9 +3587,6 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
     assert_eq!(stored.blocks[0].block_hash, 42);
     assert_eq!(stored.blocks[0].token_ids, vec![100, 101]);
 
-    // The relay keeps its publisher subscription for the servicer's
-    // lifetime (its history outlives any one stream); stopping the servicer
-    // closes it.
     drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
     let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3700,7 +3602,6 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
     assert!(disconnected);
 }
 
-/// `FlushCache`, under the Python servicer's `admin.flush_cache` contract.
 mod flush_cache {
     use std::time::Instant;
 
@@ -3721,8 +3622,6 @@ mod flush_cache {
         common::FlushCacheRequest { timeout_s }
     }
 
-    /// Answer every reset the servicer issues with `answer` until it stops
-    /// asking; returns how many it issued.
     async fn answer_resets(
         engine_in: &mut MockEngineInput,
         engine_out: &mut MockEngineOutput,
@@ -3741,11 +3640,6 @@ mod flush_cache {
         answered
     }
 
-    /// `StartProfile` is vLLM's `profile(True)` as a utility call on every rank and
-    /// `StopProfile` its `profile(False)`; the engine's answer is the Python servicer's
-    /// success response; an option the engine takes only at its launch is refused before
-    /// any call; the engine's own failure (a profiler it was launched without) is INTERNAL
-    /// with its words.
     #[tokio::test]
     async fn starts_and_stops_the_profiler_through_utility_calls() {
         let mut h = harness(model_info(), None).await;
@@ -3780,7 +3674,6 @@ mod flush_cache {
             assert!(response.success, "{op_name}");
             assert_eq!(response.message, format!("{op_name} succeeded"));
         }
-        // Options the engine takes at its launch are refused before any call.
         let status = h
             .client
             .start_profile(common::StartProfileRequest {
@@ -3797,7 +3690,6 @@ mod flush_cache {
             status.message()
         );
         assert_engine_idle(&mut h.engine_in).await;
-        // The engine's own failure, in its words.
         let (response, ()) = tokio::join!(
             h.client
                 .start_profile(common::StartProfileRequest::default()),
@@ -3823,8 +3715,6 @@ mod flush_cache {
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
-    /// The RPC is vLLM's `reset_prefix_cache(False, False)` as a utility call;
-    /// `true` from the engine is the Python servicer's success response.
     #[tokio::test]
     async fn resets_the_prefix_cache_through_a_utility_call() {
         let mut h = harness(model_info(), None).await;
@@ -3851,8 +3741,6 @@ mod flush_cache {
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
-    /// `timeout_s == 0` is one attempt: an engine still holding KV blocks
-    /// answers `false`, which is the refusal response (OK status), not a retry.
     #[tokio::test]
     async fn an_immediate_attempt_reports_a_refusal() {
         let mut h = harness(model_info(), None).await;
@@ -3877,9 +3765,6 @@ mod flush_cache {
         );
     }
 
-    /// A positive `timeout_s` retries every 100 ms while the engine refuses,
-    /// then fails as DEADLINE_EXCEEDED; an engine that never answers runs out
-    /// the same budget.
     #[tokio::test]
     async fn retries_until_the_deadline_then_times_out() {
         let mut h = harness(model_info(), None).await;
@@ -3905,12 +3790,9 @@ mod flush_cache {
             .expect_err("deadline");
         assert_eq!(status.code(), Code::DeadlineExceeded);
         assert!(started.elapsed() >= Duration::from_millis(200));
-        // The unanswered call did reach the engine.
         assert_eq!(recv_utility(&mut h.engine_in).await.method, RESET_CALL);
     }
 
-    /// An engine-side failure is INTERNAL carrying the engine's message, as
-    /// the Python servicer reports an exception from the reset.
     #[tokio::test]
     async fn an_engine_failure_is_internal() {
         let mut h = harness(model_info(), None).await;
@@ -3931,8 +3813,6 @@ mod flush_cache {
         assert!(status.message().ends_with(failure), "{status:?}");
     }
 
-    /// A negative or non-finite `timeout_s` is refused before the engine is
-    /// asked.
     #[tokio::test]
     async fn rejects_an_invalid_timeout() {
         let mut h = harness(model_info(), None).await;
@@ -3977,7 +3857,6 @@ fn pooling_model_info() -> VllmModelInfo {
     }
 }
 
-/// One finished pooling output for `request_id`, encoded by the Rust side.
 fn pooled_batch(request_id: &str, values: Vec<f32>) -> EngineCoreOutputs {
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         outputs: vec![EngineCoreOutput {
@@ -4000,20 +3879,11 @@ fn unhex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// vLLM's own `MsgpackEncoder` bytes (vLLM 0.30.1rc1) for the finished
-/// pooling output of request `emb-1`: `tensor([0.25, -1.5, 3.0])` inline as a
-/// raw-view ext, finish reason STOP, as the engine answers an embedding
-/// request.
+/// Written by vLLM 0.30.1rc1's own `MsgpackEncoder` for `emb-1`, so not to be regenerated here.
 const VLLM_EMBED_OUTPUT_INLINE: &str = "980091dc0012a5656d622d3190c0c093a7666c6f617433329103c70c030000803e0000c0bf0000404000c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f62b42c091a5656d622d31c0c0";
-/// The same for `emb-2` with a 96-float tensor, which exceeds vLLM's 256-byte
-/// inline threshold and rides as aux frame 1 (the primary frame carries its
-/// index).
+/// `emb-2`'s 96 floats pass vLLM's 256-byte inline threshold, so they ride as aux frame 1.
 const VLLM_EMBED_OUTPUT_AUX_FRAME0: &str = "980091dc0012a5656d622d3290c0c093a7666c6f6174333291600100c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f6c03dc091a5656d622d32c0c0";
 
-/// `Embed` submits a pooling request (no sampling params, the verified
-/// `PoolingParams(task="embed")`) and answers from the engine's single
-/// finished output, decoded from vLLM's own wire bytes: an inline tensor and
-/// an aux-frame one.
 #[tokio::test]
 async fn embed_answers_from_the_engines_pooling_output() {
     let mut h = harness(pooling_model_info(), None).await;
@@ -4060,7 +3930,6 @@ async fn embed_answers_from_the_engines_pooling_output() {
     assert_eq!(response.embedding, values);
     assert_eq!(response.embedding_dim, 96);
     assert_eq!(response.prompt_tokens, 2);
-    // The registry entry is released with the answer.
     let info = h
         .client
         .get_server_info(vllm::GetServerInfoRequest::default())
@@ -4071,10 +3940,6 @@ async fn embed_answers_from_the_engines_pooling_output() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Pooling needs the prompt's ids: a request without tokenized input (the
-/// proto's only input form), with an empty one, or without an id is refused
-/// before the engine sees it, as the Python servicer's `ValueError` maps to
-/// INVALID_ARGUMENT.
 #[tokio::test]
 async fn embed_without_tokenized_input_is_invalid() {
     let mut h = harness(pooling_model_info(), None).await;
@@ -4089,7 +3954,6 @@ async fn embed_without_tokenized_input_is_invalid() {
         let status = h.client.embed(request).await.expect_err("refused");
         assert_eq!(status.code(), Code::InvalidArgument, "{}", status.message());
     }
-    // None of them reached the engine: the next Add is the first valid one.
     let (response, request) =
         tokio::join!(h.client.embed(embed_request("emb-5", vec![1])), async {
             answer_supported_tasks(&mut h.engine_in, &mut h.engine_out, &["embed"]).await;
@@ -4107,8 +3971,6 @@ async fn embed_without_tokenized_input_is_invalid() {
     );
 }
 
-/// `Abort` ends a waiting `Embed` as it ends a generate stream: the RPC
-/// answers ABORTED and the engine-side request is aborted.
 #[tokio::test]
 async fn abort_rpc_cancels_an_in_flight_embed() {
     let mut h = harness(pooling_model_info(), None).await;
@@ -4132,11 +3994,6 @@ async fn abort_rpc_cancels_an_in_flight_embed() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A generation runner serves no pooling task and a pooling runner no
-/// generation task: both refusals are vLLM's frontend's, before the engine
-/// (whose own check would take it down) sees anything. A pooling runner
-/// without the `embed` task is refused with the engine's own task list,
-/// fetched once per connection.
 #[tokio::test]
 async fn embed_and_generate_are_refused_on_the_wrong_runner() {
     let mut h = harness(model_info(), None).await;
@@ -4168,7 +4025,6 @@ async fn embed_and_generate_are_refused_on_the_wrong_runner() {
         status.message(),
         "Unsupported task: 'embed' Supported tasks: [\"classify\"]"
     );
-    // Cached: the second refusal makes no engine call.
     let status = h
         .client
         .embed(embed_request("emb-9", vec![1]))
@@ -4179,9 +4035,6 @@ async fn embed_and_generate_are_refused_on_the_wrong_runner() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The launcher's pooler config reaches the engine's pooling params the way
-/// vLLM's frontend merges it: an activation turned off and a Matryoshka
-/// dimension ride every `Embed`.
 #[tokio::test]
 async fn embed_params_carry_the_pooler_config() {
     let mut model = pooling_model_info();
@@ -4208,10 +4061,6 @@ async fn embed_params_carry_the_pooler_config() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-// ---------------------------------------------------------------------------
-// Worker-side media processing (`media_refs`)
-// ---------------------------------------------------------------------------
-
 fn media_refs(urls: &[&str]) -> vllm::MediaRefs {
     vllm::MediaRefs {
         items: urls
@@ -4225,8 +4074,6 @@ fn media_refs(urls: &[&str]) -> vllm::MediaRefs {
     }
 }
 
-/// `mm_features` the way vLLM's encoder writes one image item whose pixel
-/// tensor went to aux frame 1.
 fn encoded_features() -> Bytes {
     let features = serde_json::json!([{
         "data": {"pixel_values": {
@@ -4253,13 +4100,9 @@ fn processed_media() -> ProcessedMedia {
     }
 }
 
-/// A scripted processor: one outcome for every request, the requests it was
-/// handed, an optional delay, a switchable probe, and whether it applies
-/// per-item hints (as smg's pipeline does) or not (as the bridge does).
 struct MockMediaProcessor {
     outcome: Mutex<Result<ProcessedMedia, MediaError>>,
     requests: Mutex<Vec<MediaRequest>>,
-    /// When each request's processing began.
     started: Mutex<Vec<Instant>>,
     delay: Duration,
     probe_ok: AtomicBool,
@@ -4274,14 +4117,10 @@ impl MockMediaProcessor {
         Self::slow(outcome, Duration::ZERO, 4)
     }
 
-    /// A processor that takes audio references as well, as the engine's own
-    /// processors do behind the Python bridge.
     fn taking_audio(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
         Self::build(outcome, Duration::ZERO, 4, ALL_MODALITIES)
     }
 
-    /// A processor that applies a reference's per-item hints and detail, as
-    /// smg's pipeline does.
     fn applying_hints(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
         let mut processor = Self::unshared(outcome, Duration::ZERO, 4, PIXEL_MODALITIES);
         processor.applies_item_hints = true;
@@ -4289,16 +4128,12 @@ impl MockMediaProcessor {
         Arc::new(processor)
     }
 
-    /// A processor that applies sizing/sampling hints alone, modeling an older
-    /// servicer before `mm_item_detail`.
     fn applying_sizing_hints_only(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
         let mut processor = Self::unshared(outcome, Duration::ZERO, 4, PIXEL_MODALITIES);
         processor.applies_item_hints = true;
         Arc::new(processor)
     }
 
-    /// A processor that takes audio and claims detail support, used to verify
-    /// that the servicer still refuses `detail` on audio items.
     fn taking_audio_and_detail(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
         let mut processor = Self::unshared(outcome, Duration::ZERO, 4, ALL_MODALITIES);
         processor.applies_item_detail = true;
@@ -4396,10 +4231,6 @@ impl MediaProcessor for MockMediaProcessor {
     }
 }
 
-/// A processor that answers in the Router's batch shape (smg's own pipeline)
-/// has its batches translated for the engine as a Router request's are: one
-/// typed feature per item, the pixels in the dtype the pipeline wrote (raw
-/// `uint8` here), and the expanded prompt.
 #[tokio::test]
 async fn media_processed_as_router_batches_is_translated_for_the_engine() {
     let batch = vllm::MultimodalInputs {
@@ -4453,10 +4284,6 @@ async fn media_processed_as_router_batches_is_translated_for_the_engine() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A request with references is handed to the processor as the Router sent
-/// it; what comes back reaches the engine as is: the expanded prompt, the
-/// encoder's `mm_features` bytes in the payload, its aux frames after it, and
-/// the cache salt.
 #[tokio::test]
 async fn media_refs_are_processed_worker_side_and_relayed_as_encoded() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -4509,12 +4336,6 @@ async fn media_refs_are_processed_worker_side_and_relayed_as_encoded() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// An audio reference is the processor's to take: the engine's own
-/// processors behind the Python bridge take it as the Python servicer does,
-/// and the item reaches them under the `audio` name, with the request served
-/// as any other; a processor of pixels refuses it before any work, naming
-/// the modes that take it (the refusal case sits with the malformed ones
-/// below).
 #[tokio::test]
 async fn audio_refs_reach_a_processor_that_takes_them() {
     let processor = MockMediaProcessor::taking_audio(Ok(processed_media()));
@@ -4559,9 +4380,6 @@ async fn audio_refs_reach_a_processor_that_takes_them() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The Python servicer's own refusals, before the processor runs: references
-/// next to preprocessed batches or without tokenized input, a modality the
-/// configured processor does not take, an empty reference.
 #[tokio::test]
 async fn malformed_media_refs_are_refused_before_processing() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -4600,11 +4418,6 @@ async fn malformed_media_refs_are_refused_before_processing() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A processor's verdict becomes the Python servicer's status: a caller
-/// error INVALID_ARGUMENT, a retryable one UNAVAILABLE (the Router re-selects
-/// a worker), a failure INTERNAL; a failure of the request's media keeps the
-/// code its fault would have had and carries the fault and the API's code as
-/// trailers; a refused PD decode side still notifies the engine.
 #[tokio::test]
 async fn media_processor_errors_map_to_statuses() {
     for (outcome, code, fault, media_code) in [
@@ -4682,9 +4495,6 @@ async fn media_processor_errors_map_to_statuses() {
     }
 }
 
-/// The in-flight cap as the Python servicer applies it: `max_inflight`
-/// requests process at once, as many again wait, the next is shed with a
-/// retryable refusal.
 #[tokio::test]
 async fn media_processing_is_capped_and_sheds_beyond_the_cap() {
     let processor = MockMediaProcessor::slow(Ok(processed_media()), Duration::from_millis(1500), 1);
@@ -4696,7 +4506,6 @@ async fn media_processing_is_capped_and_sheds_beyond_the_cap() {
     };
     let mut first_client = h.client.clone();
     let mut second_client = h.client.clone();
-    // Staggered: one in flight, one waiting, and the third is shed at once.
     let (first, second, third) = tokio::join!(
         first_client.generate(request("mr7")),
         async {
@@ -4727,8 +4536,6 @@ async fn media_processing_is_capped_and_sheds_beyond_the_cap() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A PD prefill side asks the processor for the media identity and returns
-/// it on every `Complete`, so the decode side is served without pixels.
 #[tokio::test]
 async fn a_pd_prefill_side_returns_the_media_identity() {
     let identity = vllm::MediaIdentity {
@@ -4771,9 +4578,6 @@ async fn a_pd_prefill_side_returns_the_media_identity() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Device-side pixel normalization is a fact of the engine's config,
-/// advertised whether or not this worker processes media itself: the Router
-/// preprocessing for it needs it to send raw pixels.
 #[tokio::test]
 async fn server_info_advertises_device_side_normalization() {
     let mut model = model_info();
@@ -4789,9 +4593,6 @@ async fn server_info_advertises_device_side_normalization() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The engine's per-prompt media limits are a fact of its config, advertised
-/// whatever processes media so the Router's own pipeline holds requests to
-/// them; an engine without them (a text model) advertises none.
 #[tokio::test]
 async fn server_info_advertises_the_engines_item_limits() {
     let mut model = model_info();
@@ -4817,9 +4618,6 @@ async fn server_info_advertises_the_engines_item_limits() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The engine's encoder budget is a fact of its config, advertised whatever
-/// processes media so the Router's own pipeline refuses an item the engine
-/// could never place; an engine without one (a text model) advertises none.
 #[tokio::test]
 async fn server_info_advertises_the_engines_encoder_budget() {
     let mut model = model_info();
@@ -4877,10 +4675,6 @@ async fn server_info_advertises_where_the_engine_starts_a_grammar() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The vocabulary of structural-tag nodes the engine's grammar compiler takes
-/// is a fact of the installation the launcher read: advertised so the Router
-/// spells such a worker's structural tags in the older vocabulary; a launcher
-/// that reported none advertises none.
 #[tokio::test]
 async fn server_info_advertises_the_structural_tag_vocabulary() {
     let mut model = model_info();
@@ -4906,8 +4700,6 @@ async fn server_info_advertises_the_structural_tag_vocabulary() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `GetServerInfo` advertises the processor only while it answers its probe
-/// and the engine takes multimodal input, as the Python servicer does.
 #[tokio::test]
 async fn server_info_advertises_a_serving_media_processor() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -4934,7 +4726,6 @@ async fn server_info_advertises_a_serving_media_processor() {
     assert_eq!(info.mm_media_ref_schemes, "");
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
-    // A text-only engine never advertises one.
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
     let mut h = harness_with(model_info(), None, Some(processor)).await;
     let info = h
@@ -4947,9 +4738,6 @@ async fn server_info_advertises_a_serving_media_processor() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `GetServerInfo` says the worker applies per-item hints only for a
-/// processor that applies them, and only while that processor is
-/// advertised; one that does not never says so.
 #[tokio::test]
 async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_them() {
     let mut vision = model_info();
@@ -4996,8 +4784,6 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A reference's per-item hints reach a processor that applies them as the
-/// Router sent them.
 #[tokio::test]
 async fn hinted_refs_reach_a_processor_that_applies_hints() {
     let processor = MockMediaProcessor::applying_hints(Ok(processed_media()));
@@ -5105,9 +4891,6 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A processor that applies no per-item hints refuses a reference that
-/// carries one before any work, naming the reason and the mode that applies
-/// them, instead of serving the media unsized.
 #[tokio::test]
 async fn a_processor_that_applies_no_hints_refuses_a_hinted_reference() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -5139,9 +4922,6 @@ async fn a_processor_that_applies_no_hints_refuses_a_hinted_reference() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A processor that applies no per-item `detail` (including one that applies
-/// sizing hints alone) refuses a reference carrying `detail`, and a capable
-/// processor refuses invalid `detail` values or `detail` on audio.
 #[tokio::test]
 async fn detail_refs_require_capability_valid_values_and_visual_modality() {
     let sizing_only = MockMediaProcessor::applying_sizing_hints_only(Ok(processed_media()));
@@ -5223,8 +5003,6 @@ fn media_request(id: &str) -> vllm::GenerateRequest {
     request
 }
 
-/// A caller that gives up while queued behind the cap leaves no phantom
-/// waiter behind: the next request is admitted, not shed.
 #[tokio::test]
 async fn a_cancelled_wait_frees_its_place_in_the_queue() {
     let processor = MockMediaProcessor::slow(Ok(processed_media()), Duration::from_millis(1500), 1);
@@ -5235,7 +5013,6 @@ async fn a_cancelled_wait_frees_its_place_in_the_queue() {
         first_client.generate(media_request("mr14")),
         async {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            // Queued behind the one slot, then abandoned mid-wait.
             let _ = tokio::time::timeout(
                 Duration::from_millis(100),
                 second_client.generate(media_request("mr15")),
@@ -5258,8 +5035,6 @@ async fn a_cancelled_wait_frees_its_place_in_the_queue() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A caller that gives up mid-processing does not free the slot early: the
-/// processor finishes first, so the cap bounds the work actually in flight.
 #[tokio::test]
 async fn an_abandoned_request_keeps_its_slot_until_the_processor_finishes() {
     let processor = MockMediaProcessor::slow(Ok(processed_media()), Duration::from_millis(1200), 1);
@@ -5267,7 +5042,6 @@ async fn an_abandoned_request_keeps_its_slot_until_the_processor_finishes() {
     let mut first_client = h.client.clone();
     let ((), second) = tokio::join!(
         async {
-            // Abandoned at 200 ms; the processor runs on until 1200 ms.
             let _ = tokio::time::timeout(
                 Duration::from_millis(200),
                 first_client.generate(media_request("mr17")),
@@ -5287,15 +5061,11 @@ async fn an_abandoned_request_keeps_its_slot_until_the_processor_finishes() {
         "the second request waited for the abandoned slot: {:?}",
         started[1].duration_since(started[0])
     );
-    // Only the request whose caller stayed reached the engine.
     assert_eq!(recv_add(&mut h.engine_in).await.request_id, "mr18");
     assert_engine_idle(&mut h.engine_in).await;
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A PD decode side abandoned while its media is still being fetched sends
-/// the rejection notice all the same, as the Python servicer shields it
-/// through cancellation.
 #[tokio::test]
 async fn a_cancelled_decode_side_still_notifies_the_engine() {
     let processor = MockMediaProcessor::slow(Ok(processed_media()), Duration::from_millis(1500), 4);
@@ -5318,9 +5088,6 @@ async fn a_cancelled_decode_side_still_notifies_the_engine() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// vLLM refuses `n > 1` under greedy sampling on the request as a whole;
-/// the fan-out hands each choice `n = 1`, so the check runs before it, and
-/// nothing reaches the engine.
 #[tokio::test]
 async fn greedy_sampling_with_several_choices_is_refused_before_the_fan_out() {
     let mut h = harness(model_info(), None).await;
@@ -5339,8 +5106,6 @@ async fn greedy_sampling_with_several_choices_is_refused_before_the_fan_out() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A PD decode side refused past its media stage (here: by the engine wire's
-/// sampling validation) still owes the notice: the engine never held it.
 #[tokio::test]
 async fn a_decode_side_refused_after_its_media_still_notifies_the_engine() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -5356,16 +5121,11 @@ async fn a_decode_side_refused_after_its_media_still_notifies_the_engine() {
     let notice = recv_add(&mut h.engine_in).await;
     assert_eq!(notice.request_id, "mr20");
     assert!(notice.abort_immediately);
-    // The notice's own stream is dropped once the add is out (the engine
-    // finishes that request by itself), which sends its abort; nothing else
-    // follows: one notice, no retry under the refused id.
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["mr20".to_string()]);
     assert_engine_idle(&mut h.engine_in).await;
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Once admitted, a decode side whose caller leaves is aborted, not refused:
-/// the engine holds it, and a notice under its id would reuse it.
 #[tokio::test]
 async fn a_caller_leaving_an_admitted_decode_side_sends_no_notice() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -5386,8 +5146,6 @@ async fn a_caller_leaving_an_admitted_decode_side_sends_no_notice() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// An engine that never dials in fails the link at the configured bound, the
-/// server stays up to report it, and `stop` releases the handshake endpoint.
 #[tokio::test]
 async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -5418,9 +5176,6 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
     assert_handshake_released(&handshake).await;
 }
 
-/// A stop while the link is still waiting for its engine releases the
-/// handshake endpoint too: the connect that was waiting ends with the server,
-/// and its endpoint file does not outlive `stop`.
 #[tokio::test]
 async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
     let dir = tempfile::tempdir().unwrap();
@@ -5449,8 +5204,6 @@ async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let endpoint = handshake.trim_start_matches("ipc://").to_string();
-    // A bound-then-dropped listener leaves its socket file behind, as a
-    // process that died without cleanup does.
     drop(UnixListener::bind(&endpoint).unwrap());
     let config = config(dir.path(), &handshake, model_info());
     let server = VllmServicerServer::start(config).unwrap();
@@ -5473,10 +5226,6 @@ async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {
     );
 }
 
-/// Between HELLO and READY a real engine loads its model, and nothing crosses
-/// the wire meanwhile. The lifecycle owner's reports that the engine process
-/// is alive keep the link waiting well past the silence bound, and the start
-/// then completes.
 #[tokio::test]
 async fn a_slow_engine_stays_linked_while_the_launcher_reports_it_alive() {
     let dir = tempfile::tempdir().unwrap();
@@ -5485,11 +5234,7 @@ async fn a_slow_engine_stays_linked_while_the_launcher_reports_it_alive() {
     let mut config = config(dir.path(), &handshake, model_info());
     config.servicer.engine_startup_timeout = silence;
     let server = Arc::new(VllmServicerServer::start(config).unwrap());
-    // The launcher reports through the whole start, as it polls the process
-    // it launched: the silence bound then meets the engine's quiet load
-    // alone, not the time this host takes over the dial-in or over READY.
     let _alive = reported_alive(server.clone(), VllmServicerServer::note_engine_alive);
-    // The engine dials in at once, then "loads" for four silences.
     let loading = hello(&handshake, EngineId::from_engine_index(0))
         .bounded()
         .await
@@ -5513,8 +5258,6 @@ async fn a_slow_engine_stays_linked_while_the_launcher_reports_it_alive() {
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// An engine that dials in and then falls silent, with nobody reporting it
-/// alive, fails the link at the silence bound as before.
 #[tokio::test]
 async fn an_engine_that_falls_silent_after_hello_fails_the_link_at_the_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -5523,9 +5266,6 @@ async fn an_engine_that_falls_silent_after_hello_fails_the_link_at_the_bound() {
     let mut config = config(dir.path(), &handshake, model_info());
     config.servicer.engine_startup_timeout = silence;
     let server = Arc::new(VllmServicerServer::start(config).unwrap());
-    // Reported alive until HELLO is answered: the silence under test starts
-    // there, whatever time this host takes over the dial-in, and counts
-    // from a sign of life no earlier than `before_hello`.
     let alive = reported_alive(server.clone(), VllmServicerServer::note_engine_alive);
     let before_hello = Instant::now();
     let _loading = hello(&handshake, EngineId::from_engine_index(0))
@@ -5551,7 +5291,6 @@ async fn an_engine_that_falls_silent_after_hello_fails_the_link_at_the_bound() {
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// The ceiling bounds a start however alive the engine is reported.
 #[tokio::test]
 async fn the_startup_ceiling_bounds_a_start_the_launcher_keeps_reporting_alive() {
     let dir = tempfile::tempdir().unwrap();
@@ -5564,8 +5303,7 @@ async fn the_startup_ceiling_bounds_a_start_the_launcher_keeps_reporting_alive()
     // Read before the start, which the ceiling counts from.
     let started = Instant::now();
     let server = Arc::new(VllmServicerServer::start(config).unwrap());
-    // The engine does not dial in: a dial-in would race the ceiling at this
-    // host's pace, and the ceiling bounds every wait of the handshake alike.
+    // The engine does not dial in: a dial-in would race the ceiling at this host's pace.
     let _alive = reported_alive(server.clone(), VllmServicerServer::note_engine_alive);
     let deadline = started + Duration::from_secs(10);
     let error = loop {
@@ -5581,10 +5319,6 @@ async fn the_startup_ceiling_bounds_a_start_the_launcher_keeps_reporting_alive()
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// Many streams on one connection keep their own chunk sequences: every
-/// engine step carries one token for each of them, and each stream sees
-/// exactly its tokens, in order, then its own `Complete` with the full output
-/// and finish reason.
 #[tokio::test]
 async fn concurrent_streams_keep_their_own_chunk_sequences() {
     const STREAMS: usize = 48;
@@ -5605,9 +5339,8 @@ async fn concurrent_streams_keep_their_own_chunk_sequences() {
                 .expect("generate")
                 .into_inner(),
         );
-        // Drain each ADD before opening the next stream: a socket buffer need
-        // not hold all 48 requests (in particular on macOS). All streams remain
-        // live together, and no output is sent until every request is received.
+        // Drain each ADD before opening the next stream: a socket buffer need not hold all 48
+        // requests (in particular on macOS).
         ids.insert(recv_add(&mut h.engine_in).await.request_id);
     }
     assert_eq!(ids.len(), STREAMS);
@@ -5662,10 +5395,6 @@ async fn concurrent_streams_keep_their_own_chunk_sequences() {
     }
 }
 
-/// A shutdown with a stream still open is the engine side going away under
-/// the request, not an abort the caller asked for: the stream ends with
-/// `UNAVAILABLE` (the status the Router counts and logs as the worker's
-/// failure), never with a `Complete` whose finish reason is `abort`.
 #[tokio::test]
 async fn a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion() {
     let mut h = harness(model_info(), None).await;
@@ -5699,10 +5428,6 @@ async fn a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion
     assert!(!h.server.running());
 }
 
-/// A request the engine finished on the tick before the shutdown keeps its
-/// completion: the finish tick's chunk went out and its `Complete` was
-/// parked for the next poll when `stop()` landed, so the stream ends with
-/// that `Complete` and no status (nothing was cut), never with `UNAVAILABLE`.
 #[tokio::test]
 async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     let mut h = harness(model_info(), None).await;
@@ -5741,12 +5466,9 @@ async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     assert!(!h.server.running());
 }
 
-/// The engine's own `Complete` went out and the shutdown lands before the
-/// poll that would have ended the stream (the gap h2 backpressure opens):
-/// the choice has ended and is not open, so the stream ends cleanly, never
-/// with `UNAVAILABLE` after a completion. Driven poll by poll with no
-/// transport in between, so nothing races; without the choice dropping its
-/// engine stream as the `Complete` goes out, this ends with a status.
+/// Driven poll by poll with no transport, so the shutdown lands between the `Complete` and the
+/// poll that ends the stream; without the choice dropping its engine stream as the `Complete`
+/// goes out, this ends with a status.
 #[tokio::test]
 async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let mut h = harness(model_info(), None).await;
@@ -5774,8 +5496,6 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let done = complete(stream.next().bounded().await.unwrap().unwrap());
     assert_eq!(done.finish_reason, "length");
     assert_eq!(done.output_ids, vec![10]);
-    // The shutdown lands between the completion and the poll that ends the
-    // stream: `cancel_all` is what `stop()` fires first.
     h.server
         .state
         .shared
@@ -5789,8 +5509,6 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Expanded media must be refused before normal engine admission; a PD request
-/// still releases its remote prefill through the abort-only notice.
 #[tokio::test]
 async fn expanded_context_rejection_preserves_pd_cleanup() {
     for remote_prefill in [false, true] {
@@ -5824,8 +5542,6 @@ async fn expanded_context_rejection_preserves_pd_cleanup() {
         }
         assert_engine_idle(&mut h.engine_in).await;
         assert!(h.server.engine_ready());
-        // Reusing the rejected id proves registration and media permits were
-        // released, and a healthy request can still reach the engine.
         *processor.outcome.lock().unwrap() = Ok(processed_media());
         let _stream = h
             .client
@@ -5840,7 +5556,6 @@ async fn expanded_context_rejection_preserves_pd_cleanup() {
     }
 }
 
-/// Refusing a decode request during drain still releases its remote prefill blocks.
 #[tokio::test]
 async fn drain_refuses_new_decode_requests_but_keeps_the_rejection_notice() {
     let mut h = harness(model_info(), None).await;
@@ -5858,11 +5573,6 @@ async fn drain_refuses_new_decode_requests_but_keeps_the_rejection_notice() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A PD decode side on `connector`, with the request the adapter refuses
-/// after admission closed and before the engine got it (a negative
-/// temperature fails its own check of the sampling params): the refusal
-/// path of the notice. The Mooncake flag is what the launcher hands for a
-/// top-level connector of that name.
 fn decode_side_on(connector: &str) -> VllmModelInfo {
     let mut model = model_info();
     model.kv_connector = connector.to_string();
@@ -5873,10 +5583,6 @@ fn decode_side_on(connector: &str) -> VllmModelInfo {
     model
 }
 
-/// A PD decode side behind a `MultiConnector` whose projection stays at the
-/// wrapper (a second P2P child beside the mover, an empty child engine id, a
-/// malformed sibling: the launcher reports the wrapper's own name), with
-/// `runs_mooncake` as the launcher reads it off the raw config.
 fn wrapper_projected_decode_side(runs_mooncake: bool) -> VllmModelInfo {
     let mut model = decode_side_on("MultiConnector");
     model.kv_engine_id = "eng-d".to_string();
@@ -5892,8 +5598,6 @@ fn refused_decode_request(id: &str) -> vllm::GenerateRequest {
     request
 }
 
-/// On the NIXL connector a decode side refused before the engine got it
-/// still sends the rejection notice.
 #[tokio::test]
 async fn a_nixl_decode_side_refused_before_the_engine_still_sends_the_notice() {
     let mut h = harness(decode_side_on("NixlConnector"), None).await;
@@ -5907,7 +5611,6 @@ async fn a_nixl_decode_side_refused_before_the_engine_still_sends_the_notice() {
     assert_eq!(notice.request_id, "pd-nixl");
     assert!(notice.abort_immediately);
     assert_eq!(notice.prompt_token_ids.as_deref(), Some(&[0][..]));
-    // The notice's own stream is dropped once the add is out.
     assert_eq!(
         recv_abort(&mut h.engine_in).await,
         vec!["pd-nixl".to_string()]
@@ -5916,9 +5619,6 @@ async fn a_nixl_decode_side_refused_before_the_engine_still_sends_the_notice() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On the Mooncake connector the same refusal sends no notice (the decode
-/// engine would die on it) and logs one warning line that names the request
-/// and the reason; the refused id is free again.
 #[tokio::test]
 async fn a_mooncake_decode_side_withholds_the_notice_with_one_warning_line() {
     let logs = captured_logs();
@@ -5951,11 +5651,6 @@ async fn a_mooncake_decode_side_withholds_the_notice_with_one_warning_line() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A decode side behind a wrapper whose projection stays at the wrapper
-/// withholds the notice when a Mooncake child runs under it: the flag the
-/// launcher reads off the raw config decides, not the projected name (the
-/// wrapper hands the notice's allocation to every child and merges every
-/// child's finished transfers, so the Mooncake child would die on it).
 #[tokio::test]
 async fn a_wrapper_projected_decode_side_that_runs_mooncake_withholds_the_notice() {
     let logs = captured_logs();
@@ -5978,8 +5673,6 @@ async fn a_wrapper_projected_decode_side_that_runs_mooncake_withholds_the_notice
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The same wrapper-projected decode side without a Mooncake child (NIXL
-/// beside a store) still sends the notice.
 #[tokio::test]
 async fn a_wrapper_projected_decode_side_without_a_mooncake_child_still_sends_the_notice() {
     let mut h = harness(wrapper_projected_decode_side(false), None).await;
@@ -6000,9 +5693,6 @@ async fn a_wrapper_projected_decode_side_without_a_mooncake_child_still_sends_th
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A Mooncake decode side abandoned while its media is still being fetched
-/// (the notice the drop guard sends on every other connector) withholds it
-/// too.
 #[tokio::test]
 async fn a_cancelled_mooncake_decode_side_withholds_the_notice() {
     let logs = captured_logs();
@@ -6012,7 +5702,6 @@ async fn a_cancelled_mooncake_decode_side_withholds_the_notice() {
     request.kv_transfer_params_json =
         Some(r#"{"do_remote_prefill":true,"remote_block_ids":[3]}"#.to_string());
     let _ = tokio::time::timeout(Duration::from_millis(200), h.client.generate(request)).await;
-    // The guard fires when the abandoned request's future is dropped.
     wait_until(|| !logs.lines_containing("mr-mooncake").is_empty()).await;
     assert_engine_idle(&mut h.engine_in).await;
     let lines = logs.lines_containing("mr-mooncake");
@@ -6025,12 +5714,6 @@ async fn a_cancelled_mooncake_decode_side_withholds_the_notice() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The configured engine-silence bound and prefill allowance reach the
-/// engine's link: with a 300 ms window and one token per second allowed for
-/// the prompt pending prefill (three tokens: three seconds), an engine that
-/// reads a request and never answers is given up on at the window plus the
-/// allowance, well under the crate's five-minute default, and the stream
-/// ends with the engine's death.
 #[tokio::test]
 async fn the_configured_silence_bound_and_prefill_allowance_reach_the_engine_link() {
     let dir = tempfile::tempdir().unwrap();
@@ -6077,17 +5760,10 @@ async fn the_configured_silence_bound_and_prefill_allowance_reach_the_engine_lin
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Metrics: the `/metrics` listener and the families the request path records.
-// ---------------------------------------------------------------------------
-
-/// A bound servicer with its metrics listener on an ephemeral port, a
-/// handshaken mock engine and a gRPC client.
 async fn metrics_harness(model: VllmModelInfo, tokenizer: Option<Arc<dyn Tokenizer>>) -> Harness {
     metrics_harness_with(model, tokenizer, None).await
 }
 
-/// [`metrics_harness`] with a worker-side media processor.
 async fn metrics_harness_with(
     model: VllmModelInfo,
     tokenizer: Option<Arc<dyn Tokenizer>>,
@@ -6101,7 +5777,6 @@ async fn metrics_harness_with(
     started(dir, handshake, config, tokenizer).await
 }
 
-/// One scrape of the servicer's metrics listener.
 fn scrape(server: &VllmServicerServer) -> String {
     let address = server
         .metrics_address()
@@ -6113,9 +5788,6 @@ fn scrape(server: &VllmServicerServer) -> String {
     body
 }
 
-/// Worker-side media is measured at the gate: the references a request
-/// carries by modality (a refused request's too), the wait and the
-/// processing time, and the outcome.
 #[tokio::test]
 async fn media_processing_records_its_families() {
     let processor = MockMediaProcessor::answering(Ok(processed_media()));
@@ -6176,9 +5848,6 @@ async fn media_processing_records_its_families() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A processor that refuses for a spent budget answers RESOURCE_EXHAUSTED and
-/// counts as refused, as a request shed at the gate does, never as a failed
-/// processor.
 #[tokio::test]
 async fn a_spent_media_budget_is_refused_not_failed() {
     let processor = MockMediaProcessor::answering(Err(MediaError::ResourceExhausted(
@@ -6210,7 +5879,6 @@ async fn a_spent_media_budget_is_refused_not_failed() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The value of the sample of `name` whose labels contain `labels`.
 fn sample(body: &str, name: &str, labels: &str) -> f64 {
     let prefix = format!("{name}{{");
     body.lines()
@@ -6222,8 +5890,6 @@ fn sample(body: &str, name: &str, labels: &str) -> f64 {
         .unwrap_or_else(|| panic!("no sample {name}{{{labels}}} in:\n{body}"))
 }
 
-/// A batch whose output carries the engine's prefill figures (the prompt
-/// and the cached tokens it reports at a request's first output).
 fn batch_with_prefill(
     request_id: &str,
     tokens: Vec<u32>,
@@ -6242,10 +5908,6 @@ fn batch_with_prefill(
     outputs
 }
 
-/// The exposition after the scripted sequence of
-/// `the_scrape_pins_the_families_after_a_scripted_sequence`: every family,
-/// type, label set and value, the histogram buckets aside (their edges are
-/// pinned apart) and the clock-dependent values replaced by `<v>`.
 const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
@@ -6253,6 +5915,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
+# HELP smg_servicer_prompt_tokens_cached_by_source_total Prompt tokens found cached at admission, by the cache tier that supplied them, as vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or external_unspecified (no tier named, one this servicer does not know, or a vLLM before 0.32).
 # HELP smg_servicer_prompt_tokens_cached_total Prompt tokens the engine served from its prefix cache.
 # HELP smg_servicer_prompt_tokens_total Prompt tokens as the engine reported them at each request's first output.
 # HELP smg_servicer_request_errors_total Requests that failed with a gRPC status, by code.
@@ -6274,6 +5937,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_metrics_dropped_total counter
 # TYPE smg_servicer_metrics_scrape_seconds gauge
 # TYPE smg_servicer_metrics_scrapes_total counter
+# TYPE smg_servicer_prompt_tokens_cached_by_source_total counter
 # TYPE smg_servicer_prompt_tokens_cached_total counter
 # TYPE smg_servicer_prompt_tokens_total counter
 # TYPE smg_servicer_request_errors_total counter
@@ -6298,6 +5962,11 @@ smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="inter_toke
 smg_servicer_metrics_scrape_seconds{model="served",wire="vllm"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="200"} 0
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="500"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="device"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="host"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="p2p"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="disk"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="external_unspecified"} 0
 smg_servicer_prompt_tokens_cached_total{model="served",wire="vllm",rank="0"} 1
 smg_servicer_prompt_tokens_total{model="served",wire="vllm",rank="0"} 15
 smg_servicer_request_errors_total{model="served",wire="vllm",code="unavailable"} 1
@@ -6355,17 +6024,9 @@ smg_servicer_media_requests_total{model="served",wire="vllm",outcome="transient"
 smg_servicer_media_requests_total{model="served",wire="vllm",outcome="unavailable"} 0
 "#;
 
-/// One streamed request (three chunks, the engine's stop), one non-streamed
-/// (the budget), one the caller aborts, one duplicate id refused, one a
-/// shutdown cuts: the scrape's families, types, label sets and values are
-/// exactly these. Every request that produced an output counts a prompt:
-/// the engine's figure where its output reported one, the request's own
-/// three ids otherwise.
 #[tokio::test]
 async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     let mut h = metrics_harness(model_info(), None).await;
-    // Streamed: three single-token chunks, the engine's stop on the last;
-    // the prompt reported at the first output with one cached token.
     let mut s1 = h
         .client
         .generate(generate_request("s1", true, Vec::new()))
@@ -6398,7 +6059,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
         "stop"
     );
     assert!(s1.message().bounded().await.unwrap().is_none());
-    // Non-streamed: one two-token batch that ends on the budget.
     let mut n1 = h
         .client
         .generate(generate_request("n1", false, Vec::new()))
@@ -6421,7 +6081,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
         "length"
     );
     assert!(n1.message().bounded().await.unwrap().is_none());
-    // The caller's abort after the first chunk.
     let mut a1 = h
         .client
         .generate(generate_request("a1", true, Vec::new()))
@@ -6446,8 +6105,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     );
     assert!(a1.message().bounded().await.unwrap().is_none());
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["a1".to_string()]);
-    // A duplicate id refused while the first is in flight; the first then
-    // ends on the engine's stop.
     let mut d1 = h
         .client
         .generate(generate_request("d1", true, Vec::new()))
@@ -6473,8 +6130,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     chunk_tokens(d1.message().bounded().await.unwrap().unwrap());
     complete(d1.message().bounded().await.unwrap().unwrap());
     assert!(d1.message().bounded().await.unwrap().is_none());
-    // A shutdown cuts a request still open: the drain announced, every
-    // registered cancellation fired, the stream ends with the status.
     let mut c1 = h
         .client
         .generate(generate_request("c1", true, Vec::new()))
@@ -6497,6 +6152,70 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     let body = scrape(&h.server);
     assert_bucket_edges(&body, 4096);
     assert_golden(&body, GOLDEN_SCRAPE);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// vLLM 0.35.0's bytes for a stats-only step with a connector: `CONNECTOR_TIERS` of
+/// `engine_zmq_client`'s `protocol::cache_hits` tests.
+const VLLM_CONNECTOR_TIERS_STEP: &str = "990090de0014b06e756d5f72756e6e696e675f7265717303b06e756d5f77616974696e675f7265717300b86e756d5f736b69707065645f77616974696e675f7265717300b26e756d5f707265656d707465645f7265717300ba6e756d5f6b765f66657463685f726571735f62795f737461676580ac737465705f636f756e74657200ac63757272656e745f7761766500ae6b765f63616368655f7573616765cb3fd0000000000000b1697465726174696f6e5f7265636f72647390af7175657565645f776f726b6c6f6164c0b27072656669785f63616368655f737461747388a57265736574c2a8726571756573747301a771756572696573cd0200a468697473cd0100b2707265656d707465645f726571756573747300b1707265656d707465645f7175657269657300ae707265656d707465645f6869747300ae686974735f62795f736f7572636580bc636f6e6e6563746f725f7072656669785f63616368655f737461747388a57265736574c2a8726571756573747303a771756572696573cd0160a468697473cce0b2707265656d707465645f726571756573747301b1707265656d707465645f7175657269657340ae707265656d707465645f6869747340ae686974735f62795f736f7572636584a4686f7374cc80a46469736b20a370327030b465787465726e616c5f756e73706563696669656410b86b765f63616368655f6576696374696f6e5f6576656e747390b3737065635f6465636f64696e675f7374617473c0b26b765f636f6e6e6563746f725f7374617473c0b265635f636f6e6e6563746f725f7374617473c0b577616974696e675f6c6f72615f616461707465727380b572756e6e696e675f6c6f72615f616461707465727380af6375646167726170685f7374617473c0aa706572665f7374617473c0cb3ff8000000000000c0c0c0c0c0";
+
+#[tokio::test]
+async fn the_scrape_counts_cached_prompt_tokens_by_source() {
+    let mut h = metrics_harness(model_info(), None).await;
+    for _ in 0..2 {
+        h.engine_out
+            .send_frames(vec![Bytes::from(unhex(VLLM_CONNECTOR_TIERS_STEP))])
+            .await
+            .unwrap();
+    }
+    let family = "smg_servicer_prompt_tokens_cached_by_source_total";
+    wait_until(|| sample(&scrape(&h.server), family, "source=\"device\"") == 512.0).await;
+    for body in [scrape(&h.server), scrape(&h.server)] {
+        for (source, tokens) in [
+            ("device", 512.0),
+            ("host", 256.0),
+            ("p2p", 96.0),
+            ("disk", 64.0),
+            ("external_unspecified", 32.0),
+        ] {
+            assert_eq!(
+                sample(&body, family, &format!("rank=\"0\",source=\"{source}\"")),
+                tokens,
+                "{source}"
+            );
+        }
+    }
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_the_engines_statistics_there_is_no_cached_by_source_family() {
+    let mut model = model_info();
+    model.log_stats = Some(false);
+    let h = metrics_harness(model, None).await;
+    let body = scrape(&h.server);
+    assert!(body.contains("smg_servicer_prompt_tokens_cached_total"));
+    assert!(!body.contains("smg_servicer_prompt_tokens_cached_by_source_total"));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_a_metrics_endpoint_the_cached_prompt_tokens_are_not_kept() {
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_frames(vec![Bytes::from(unhex(VLLM_CONNECTOR_TIERS_STEP))])
+        .await
+        .unwrap();
+    let client = h.server.state.shared.engine().expect("connected");
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 3)
+    })
+    .await;
+    assert!(client.take_cache_hits().is_empty());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -6558,8 +6277,6 @@ async fn a_string_stop_counts_as_the_servicers_own_stop() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A fan-out (`n = 2`) is one request: one count, one first-token latency,
-/// one end-to-end latency, the tokens of both choices.
 #[tokio::test]
 async fn a_fan_out_counts_one_request_and_one_ttft() {
     let mut h = metrics_harness(model_info(), None).await;
@@ -6632,8 +6349,6 @@ async fn a_fan_out_counts_one_request_and_one_ttft() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A choice aborted after one token has an end-to-end latency but no mean
-/// time per output token (there is no second token to measure to).
 #[tokio::test]
 async fn an_aborted_choice_records_e2e_but_no_tpot_when_one_token() {
     let mut h = metrics_harness(model_info(), None).await;
@@ -6695,9 +6410,6 @@ async fn an_aborted_choice_records_e2e_but_no_tpot_when_one_token() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The in-flight gauge reads the registry at scrape: one while a stream is
-/// open, zero once the caller dropped it (which counts as the caller's
-/// abort).
 #[tokio::test]
 async fn the_active_gauge_falls_when_the_stream_drops() {
     let mut h = metrics_harness(model_info(), None).await;
@@ -6736,9 +6448,6 @@ async fn the_active_gauge_falls_when_the_stream_drops() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The listener is bound before the engine connects, so a scrape during the
-/// engine's start answers `starting`; once the engine is up it answers
-/// `serving`, a readiness hold `warming_up`, and the drain `draining`.
 #[tokio::test]
 async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
     let dir = tempfile::tempdir().unwrap();
@@ -6765,8 +6474,6 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
         sample(&body, "smg_servicer_state", "state=\"serving\""),
         1.0
     );
-    // Readiness held (the planned warm-up, admitting its own requests only)
-    // is not a drain: the drain is read off the registry.
     server.set_ready(false);
     let body = scrape(&server);
     assert_eq!(
@@ -6796,8 +6503,6 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A metrics port that cannot be bound is a startup error naming the
-/// listener: the operator asked for the port.
 #[test]
 fn a_busy_metrics_port_is_a_startup_error() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6813,8 +6518,6 @@ fn a_busy_metrics_port_is_a_startup_error() {
     assert!(text.contains("failed to bind"), "{text}");
 }
 
-/// A scraper holding a connection does not hold the stop: the listener
-/// closes with the servicer, inside the budget, and the port refuses after.
 #[tokio::test]
 async fn stop_closes_the_listener_inside_the_budget_with_a_scraper_connected() {
     use std::io::{Read, Write};
@@ -6826,9 +6529,6 @@ async fn stop_closes_the_listener_inside_the_budget_with_a_scraper_connected() {
     let mut first = [0u8; 12];
     held.read_exact(&mut first).unwrap();
     assert!(first.starts_with(b"HTTP/1.1 200"));
-    // The budget is five seconds; the gRPC server spends its drain grace
-    // on the connected gRPC client first, the metrics listener closes at
-    // once after it, and the whole stays inside the budget.
     let started = Instant::now();
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
     assert!(
@@ -6845,8 +6545,6 @@ async fn stop_closes_the_listener_inside_the_budget_with_a_scraper_connected() {
     );
 }
 
-/// Two servicers in one process keep two registries: each scrape carries
-/// its own model and nothing of the other's.
 #[tokio::test]
 async fn a_process_hosting_two_servicers_keeps_two_registries() {
     let first = metrics_harness(model_info(), None).await;
@@ -6874,10 +6572,6 @@ async fn a_process_hosting_two_servicers_keeps_two_registries() {
         .expect("clean stop");
 }
 
-/// Readiness held for the lifecycle owner's planned warm-up: a request that
-/// is not the warm-up's own is refused as not serving before anything of it
-/// reaches the engine (the engine's next admission is the warm-up's), the
-/// warm-up's own request is served, and the release admits the other again.
 #[tokio::test]
 async fn a_request_that_is_not_the_warm_ups_is_refused_while_readiness_is_held() {
     let mut h = harness(model_info(), None).await;
@@ -6935,11 +6629,6 @@ async fn a_request_that_is_not_the_warm_ups_is_refused_while_readiness_is_held()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A data-parallel engine whose ranks were launched independently: each
-/// rank's handshake says a data-parallel size of one while the servicer
-/// serves two. `GetServerInfo` advertises the two (the gateway registers
-/// the worker as that many rank workers) and the zero-filled `GetLoads`
-/// before the first snapshot names both ranks.
 #[tokio::test]
 async fn server_info_and_the_zero_filled_loads_count_the_connected_ranks() {
     let mut model = model_info();
@@ -6972,11 +6661,6 @@ async fn server_info_and_the_zero_filled_loads_count_the_connected_ranks() {
     );
 }
 
-/// 256 engine-timed prefills that share one scheduled-to-first-output
-/// interval read the capacity of the whole batch: 256 x 2 computed tokens
-/// over the half second they share, counted once (the reference for the
-/// wires that measure on the servicer's clock; a ring of per-request
-/// samples read the newest 64 of them over the same half second).
 #[tokio::test]
 async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch() {
     use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
@@ -7027,11 +6711,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Multi-node DP over `tcp://`: one leader servicer binds its handshake and
-/// ephemeral data-plane sockets over TCP, delivers leader `parallel_config` in
-/// `INIT`, routes pinned requests to each rank, and discovers each rank's
-/// KV-event publisher endpoint from `EngineCoreReadyResponse.kv_events_config`
-/// rather than assuming contiguous loopback ports.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
     use engine_zmq_client::{codec::OpaqueValue, protocol::handshake::KvEventsConfig};
@@ -7048,8 +6727,6 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
     let mut pub1 = PubSocket::new();
     let pub1_ep = pub1.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
 
-    // Reserve a free TCP port for the servicer's handshake, then release it
-    // right before the servicer binds it.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
     let handshake_port = listener.local_addr().unwrap().port();
     let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
@@ -7080,9 +6757,6 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
     })
     .expect("tcp servicer starts");
 
-    // Rank 0 uses the default empty topic ("") while rank 1 uses "kv": each
-    // rank must receive its own subscription filter so neither publisher's
-    // events are dropped by a mismatched shared topic.
     let kv_cfg = |endpoint: &str, topic: &str| KvEventsConfig {
         enable_kv_cache_events: true,
         publisher: "zmq".to_string(),
@@ -7117,9 +6791,6 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
 
     let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
 
-    // 1. Pinned requests route to the exact engine over TCP, and a multi-rank
-    //    lockstep group (`data_parallel_size > 1`) broadcasts `StartDpWave` to
-    //    both ranks alongside the first add.
     let mut req0 = generate_request("tcp-r0", true, Vec::new());
     req0.data_parallel_rank = Some(0);
     let mut stream0 = client.generate(req0).await.unwrap().into_inner();
@@ -7183,8 +6854,6 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         .unwrap();
     while stream1.message().bounded().await.unwrap().is_some() {}
 
-    // 2. SubscribeKvEvents receives batches from both handshake-discovered PUB
-    //    sockets, each stamped with its rank.
     let mut kv_stream = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             start_sequence_number: 0,
@@ -7280,13 +6949,10 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
     );
 
+    drop(kv_stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On multi-rank `tcp://` transport, if any connected rank reports a wildcard
-/// KV-event endpoint (such as `tcp://*:5557`), the servicer refuses to install
-/// a partial or loopback-rewritten relay and does not fall back to single-host
-/// port offsetting.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_relay() {
     use engine_zmq_client::protocol::handshake::KvEventsConfig;
@@ -7353,9 +7019,6 @@ async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_r
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On `tcp://` transport, when `kv_events_endpoint` is `tcp://*:0` and
-/// connected engines omit `kv_events_config` at handshake, the servicer does
-/// not fall back to dialing bogus port `0`/`1` sockets.
 #[tokio::test]
 async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_kv_events() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
@@ -7379,9 +7042,6 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
     })
     .expect("tcp servicer starts");
 
-    // Before handshake completes, a TCP servicer's KV relay is Pending:
-    // full SubscribeKvEvents returns retryable UNAVAILABLE (never permanent
-    // UNIMPLEMENTED), while loads_only still streams immediately.
     assert!(
         !server.kv_relay_subscribed(),
         "pending TCP KV relay must not report subscribed before handshake"
@@ -7392,13 +7052,14 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let _engine = connect_to_frontend(
         &tcp_addr,
@@ -7431,10 +7092,6 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Same-host `ipc://` DP>=2 launches keep their boot-time `KvEventRelay`
-/// untouched at handshake (even if every rank reports the un-offset base
-/// endpoint), and `Server::start` does not pin an extra `Arc` if a relay is
-/// later replaced via `install_kv_relay`.
 #[tokio::test]
 async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched_and_drops_replaced_relay() {
     use engine_zmq_client::protocol::handshake::KvEventsConfig;
@@ -7467,9 +7124,6 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched_and_drops_replaced
     assert_eq!(boot_relay.sources()[1].endpoint, "tcp://127.0.0.1:45558");
     drop(boot_relay);
 
-    // Both same-host DP ranks report the un-offset fixed base endpoint: the
-    // boot relay must remain untouched instead of being replaced with duplicate
-    // rank-0 subscriptions.
     let dial = |rank: u32| {
         connect_to_frontend(
             &handshake,
@@ -7507,8 +7161,6 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched_and_drops_replaced
     );
     drop(after);
 
-    // Verify `Server::start` moved the boot relay instead of retaining an
-    // extra `Arc`: replacing it via `install_kv_relay` drops it immediately.
     let replacement = KvEventRelay::for_publisher("tcp://127.0.0.1:45560", None, "replaced", 1)
         .expect("replacement relay");
     server.state.shared.install_kv_relay(replacement);
@@ -7520,10 +7172,6 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched_and_drops_replaced
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On `tcp://` transport, if the engine handshake fails while the KV relay is
-/// still `Pending`, `SubscribeKvEvents` surfaces the engine connection failure
-/// reason (matching other RPCs via `Shared::engine`) instead of claiming the
-/// engine is still connecting.
 #[tokio::test]
 async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_handshake_fails() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
@@ -7570,4 +7218,580 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
     );
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 1;
+    cfg.model.data_parallel_size = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    let (_engine_in, mut engine_out) = engine.split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let polled_before = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("polled before snapshot")
+        .into_inner();
+    let polled_ranks_before: Vec<i32> = polled_before.loads.iter().map(|l| l.dp_rank).collect();
+    assert_eq!(polled_ranks_before, [1]);
+    assert_eq!(polled_before.dp_rank_count, 1);
+    assert!(!polled_before.dp_rank_count_verified);
+
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let placeholder = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("placeholder in time")
+        .expect("stream ok")
+        .expect("placeholder batch");
+    assert_eq!(placeholder.dp_rank, Some(1));
+    let load = placeholder.load.expect("placeholder EngineLoad");
+    assert_eq!(load.dp_rank_count, Some(0));
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+
+    engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 3,
+                num_waiting_reqs: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = tokio::time::timeout_at(deadline, stream.message())
+            .await
+            .expect("reported rank 1 in time")
+            .expect("stream ok")
+            .expect("reported batch");
+        assert_eq!(batch.dp_rank, Some(1));
+        let load = batch.load.expect("reported EngineLoad");
+        assert_eq!(load.dp_rank_mask, Some(0b10));
+        if load.dp_rank_count == Some(1) && load.running_requests == 3 {
+            break;
+        }
+    }
+    let polled_after = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("polled after snapshot")
+        .into_inner();
+    let polled_ranks_after: Vec<i32> = polled_after.loads.iter().map(|l| l.dp_rank).collect();
+    assert_eq!(polled_ranks_after, [1]);
+    assert_eq!(polled_after.dp_rank_count, 1);
+    assert!(polled_after.dp_rank_count_verified);
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn same_host_kv_subscription_emits_heartbeats_for_lone_nonzero_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.kv_events_endpoint = format!("ipc://{}/kv.sock", dir.path().display());
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("kv stream subscribes")
+        .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("heartbeat arrives for lone nonzero rank")
+        .expect("stream ok")
+        .expect("batch item");
+    assert_eq!(batch.dp_rank, Some(1));
+    let load = batch.load.expect("EngineLoad");
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn lone_opaque_vllm_rank_keeps_queued_tokens_on_pending_unpinned_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 1;
+    cfg.model.data_parallel_size = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from(b"opaque-r1"),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            kv_cache_size_tokens: Some(64_000),
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("opaque rank 1 handshake");
+    let (mut engine_in, _engine_out) = engine.split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let stream = client
+        .generate(generate_request("r1", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    let added = recv_add(&mut engine_in).await;
+    assert_eq!(added.request_id, "r1");
+
+    let loads = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert_eq!(loads.loads.len(), 1);
+    assert_eq!(loads.loads[0].dp_rank, 1);
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 3);
+    assert_eq!(loads.loads[0].max_total_num_tokens, 64_000);
+
+    let mut load_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let pushed = tokio::time::timeout(Duration::from_secs(5), load_stream.message())
+        .await
+        .expect("placeholder in time")
+        .expect("stream ok")
+        .expect("placeholder batch");
+    assert_eq!(pushed.dp_rank, Some(1));
+    let pushed_load = pushed.load.expect("EngineLoad");
+    assert_eq!(pushed_load.max_total_num_tokens, Some(64_000));
+    assert_eq!(pushed_load.dp_rank_mask, Some(0b10));
+    drop(load_stream);
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let (eng1, eng2) = tokio::join!(
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(1),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 1,
+                kv_cache_size_tokens: Some(32_000),
+                ..ready_response()
+            },
+        ),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from(b"opaque-r2"),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 2,
+                kv_cache_size_tokens: Some(64_000),
+                ..ready_response()
+            },
+        ),
+    );
+    let (mut eng1_in, _eng1_out) = eng1.expect("indexed rank 1").split();
+    let (mut eng2_in, mut eng2_out) = eng2.expect("opaque rank 2").split();
+    wait_until(|| server.engine_ready()).await;
+
+    async fn next_add(rx: &mut MockEngineInput) -> String {
+        loop {
+            match rx.recv().bounded().await.unwrap() {
+                EngineInbound::Add(req) => return req.request_id,
+                EngineInbound::StartDpWave { .. } => continue,
+                other => panic!("expected Add, got {other:?}"),
+            }
+        }
+    }
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut pinned = generate_request("r1", true, Vec::new());
+    pinned.data_parallel_rank = Some(1);
+    let s1 = client
+        .generate(pinned)
+        .await
+        .expect("pinned rank 1")
+        .into_inner();
+    assert_eq!(next_add(&mut eng1_in).await, "r1");
+
+    let mut unpinned = generate_request("r2", true, Vec::new());
+    if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = unpinned.input.as_mut() {
+        tokenized.input_ids.push(42);
+    }
+    let mut s2 = client
+        .generate(unpinned)
+        .await
+        .expect("unpinned opaque rank 2")
+        .into_inner();
+    assert_eq!(next_add(&mut eng2_in).await, "r2");
+
+    let loads = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let by_rank: Vec<(i32, i32)> = loads
+        .loads
+        .iter()
+        .map(|l| (l.dp_rank, l.num_waiting_uncached_tokens))
+        .collect();
+    assert_eq!(by_rank, vec![(1, 3), (2, 4)]);
+
+    // Stream tokens with prefill_stats on r2 to verify per-choice ChoiceLoad credits rank 2.
+    eng2_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "r2".into(),
+                new_token_ids: vec![10, 11],
+                prefill_stats: Some(PrefillStats {
+                    num_prompt_tokens: 4,
+                    num_cached_tokens: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            scheduler_stats: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_tokens(s2.message().bounded().await.unwrap().unwrap()),
+        vec![10, 11]
+    );
+    let after = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads after choice output")
+        .into_inner();
+    let r1 = after.loads.iter().find(|l| l.dp_rank == 1).unwrap();
+    let r2 = after.loads.iter().find(|l| l.dp_rank == 2).unwrap();
+    assert_eq!(r1.max_total_num_tokens, 32_000);
+    assert_eq!(r2.max_total_num_tokens, 64_000);
+    assert_eq!(r1.cache_hit_rate, 0.0);
+    assert_eq!(r1.gen_throughput, 0.0);
+    assert!((r2.cache_hit_rate - 0.5).abs() < 1e-9, "{r2:?}");
+    assert!(r2.gen_throughput > 0.0, "{r2:?}");
+    drop(s1);
+    drop(s2);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let cold = kv_events::LoadSource::load(&source, Some(0)).expect("cold placeholder");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+
+    let mut wave1 = h
+        .client
+        .generate(generate_request("w1", true, Vec::new()))
+        .await
+        .expect("wave 1")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_pending = kv_events::LoadSource::load(&source, Some(0)).expect("cold pending");
+    assert_eq!(
+        (cold_pending.age_ms, cold_pending.dp_rank_count),
+        (0, Some(0))
+    );
+    assert!(cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0);
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![10],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let busy_stale = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert_eq!(busy_stale.running_requests, 1);
+    assert!(
+        busy_stale.age_ms >= 100,
+        "cached busy vLLM snapshot must age between batches: {busy_stale:?}"
+    );
+
+    let before_refresh = Instant::now();
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![11],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    let refreshed = kv_events::LoadSource::load(&source, Some(0)).expect("refreshed busy");
+    let refresh_ceiling = u32::try_from(before_refresh.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        refreshed.age_ms <= refresh_ceiling,
+        "fresh batch must reset age: got {} > {refresh_ceiling}",
+        refreshed.age_ms
+    );
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![12],
+            Some(EngineCoreFinishReason::Stop),
+            Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    while wave1.message().bounded().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = kv_events::LoadSource::load(&source, Some(0)).expect("confirmed idle");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle vLLM rank must stay fresh: {idle:?}"
+    );
+
+    let _wave2 = h
+        .client
+        .generate(generate_request("w2", true, Vec::new()))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let post_idle = kv_events::LoadSource::load(&source, Some(0)).expect("wave 2 cached idle");
+    assert_eq!(post_idle.running_requests, 0);
+    assert!(
+        post_idle.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn unindexed_engine_pushed_placeholder_stays_untouched_from_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let engine = connect_to_frontend(&handshake, EngineId::from(b"unindexed"), ready_response())
+        .await
+        .expect("unindexed mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let (mut engine_in, _engine_out) = engine.split();
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+
+    let _pending = client
+        .generate(generate_request("u1", true, Vec::new()))
+        .await
+        .expect("generate on unindexed engine")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("unindexed placeholder");
+    assert_eq!(pushed.age_ms, 0);
+    assert_eq!(pushed.dp_rank_count, Some(0));
+    assert_eq!(pushed.waiting_uncached_tokens, Some(3));
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn open_loads_only_stream_terminates_and_rank_load_clears_on_engine_death() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 2,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("send stats");
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let mut stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let initial = next_batch(&mut stream).await;
+    assert_eq!(initial.load.as_ref().map(|l| l.running_requests), Some(2));
+
+    h.engine_out
+        .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .expect("send dead sentinel");
+    wait_until(|| {
+        !h.server
+            .state
+            .shared
+            .engine()
+            .expect("engine set")
+            .is_alive()
+    })
+    .await;
+
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("vllm loads_only resolves after terminal disconnect");
+    match next {
+        Err(status) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(status.message(), "engine is not alive");
+        }
+        other => panic!("vllm loads_only must terminate with Unavailable, got {other:?}"),
+    }
+    assert!(h.server.state.rank_load_with_status(Some(0)).is_none());
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 2,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("send stats");
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let state = Arc::clone(&h.server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            h.engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| {
+                !h.server
+                    .state
+                    .shared
+                    .engine()
+                    .expect("engine set")
+                    .is_alive()
+            })
+            .await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

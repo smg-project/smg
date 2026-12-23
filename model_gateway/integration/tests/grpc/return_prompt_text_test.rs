@@ -1,11 +1,3 @@
-//! `return_prompt_text` on chat completions over gRPC workers: when the
-//! request asks, the answer carries the prompt as the gateway rendered it for
-//! the model, at the top level of a collected answer and on the first event
-//! of a stream alone; a request that does not ask reads no such key. Run
-//! against the mock engine on each wire, on the regular route and on the
-//! prefill and decode route, for a model whose stream goes out as it is
-//! written and for one whose stream is re-sliced on its way out.
-
 use std::{sync::Arc, time::Duration};
 
 use common::grpc_harness::{
@@ -20,15 +12,10 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use super::{events, read};
 use crate::common;
 
-/// A model on the wire that sends a stream's events as they are written.
 const MODEL: &str = "return-prompt-text-test-model";
 
-/// A model on the wire that re-slices a stream's events on their way out
-/// (`routers::common::sse_rechunk`).
 const RESLICED_MODEL: &str = "MiniMax-M3";
 
-/// What the mock tokenizer's template renders for the test's one user turn:
-/// a line per message, then the assistant's opening.
 const PROMPT: &str = "user: say \"hi\"\nassistant: ";
 
 #[tokio::test]
@@ -80,9 +67,6 @@ async fn a_chat_answer_carries_the_rendered_prompt_only_when_the_request_asks() 
                     "messages": [{"role": "user", "content": "say \"hi\""}],
                 });
                 if stream {
-                    // Usage on every chunk: the stream's first event carries
-                    // a usage snapshot, which the re-sliced wire keeps on
-                    // that event and repeats on the slices of its text.
                     body["stream_options"] =
                         json!({"include_usage": true, "continuous_usage_stats": true});
                 }
@@ -91,8 +75,6 @@ async fn a_chat_answer_carries_the_rendered_prompt_only_when_the_request_asks() 
                 }
                 let request = serde_json::from_value(body).unwrap();
                 let answer = read(router.route_chat(None, &tenant, Arc::new(request), model)).await;
-                // A collected answer is one object; a stream is its events,
-                // the first of them the one that opens the choice.
                 let events = if stream {
                     events(&answer)
                 } else {

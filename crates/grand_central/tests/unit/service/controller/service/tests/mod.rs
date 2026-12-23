@@ -28,7 +28,7 @@ use crate::{
             config::Scope,
             decision_slots::{tests as bed, DecideCounter, Job, TERM_MARK},
             gateways::tests::PATIENT,
-            policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
+            policy::generations::{tests::LEAST_LOAD, Format},
             principal::{
                 gateway_id,
                 tests::{stating, told, NO_PRINCIPAL},
@@ -59,6 +59,7 @@ mod admission;
 mod explain;
 mod policy_spec;
 mod regimes;
+mod settings;
 mod sheds;
 mod snapshots;
 mod step_down;
@@ -69,7 +70,6 @@ const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 
 impl Shared {
-    /// Only the first `door` captures standby notifications here, without an election thread.
     pub(in crate::service::controller) fn told_through(&self, door: election::ElectionNotifier) {
         let _ = self.election.set(door);
     }
@@ -80,7 +80,6 @@ fn service(scopes: &[Scope]) -> (Elector, watch::Sender<ElectionObservation>, Se
     (elector, standing, service)
 }
 
-/// The returned writer sets this service's lag. Its fence belongs to the in-memory candidate.
 fn service_written(
     scopes: &[Scope],
 ) -> (
@@ -98,7 +97,6 @@ fn service_written(
     written_in(elector, scopes, StageRegistry::builtin())
 }
 
-/// An uncontested `alone` take opens the fence immediately for one renew deadline.
 fn service_alone(scopes: &[Scope]) -> (Elector, watch::Sender<ElectionObservation>, Service) {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     over(elector, scopes)
@@ -133,7 +131,6 @@ fn written_in(
     written_as((ID, ADDRESS), elector, scopes, catalog)
 }
 
-/// Give each replica its own identity so its answers distinguish it from the others.
 fn written_as(
     (id, address): (&str, &str),
     elector: Elector,
@@ -163,7 +160,6 @@ fn written_as(
     (elector, standing, service, writer)
 }
 
-/// Carry `last` across calls to catch term regressions between polls.
 fn answers_until(
     service: &Service,
     last: &mut u64,
@@ -190,7 +186,6 @@ fn answers_until(
     }
 }
 
-/// A preinstalled callback wins and could count sends against the wrong worker objects or none.
 #[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "before its replica's")]
@@ -213,7 +208,6 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
     );
 }
 
-/// The sweep needs the engine's prefix trees for evictions and worker KV tables for size warnings.
 #[tokio::test]
 async fn the_services_sweep_keeps_the_trees_and_reads_the_tables_of_its_holder() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
@@ -241,7 +235,6 @@ async fn the_services_sweep_keeps_the_trees_and_reads_the_tables_of_its_holder()
     assert!(Arc::ptr_eq(read, &written));
 }
 
-/// Calls must update the same holder decisions read. No follower thread propagates changes here.
 #[tokio::test]
 async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     use crate::{
@@ -315,7 +308,6 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     assert_eq!(named(), BTreeSet::from([ids[2]]));
 }
 
-/// The handover must preserve outstanding leases while the new term starts its own ID sequence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() {
     let settings = ElectionSettings {
@@ -393,7 +385,6 @@ async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() 
         .expect("the election thread ends within 20 s of its stop");
 }
 
-/// The deciders' notifier must hold a weak reference so it cannot keep the election alive.
 #[tokio::test]
 async fn an_election_dropped_without_a_stop_ends_while_the_deciders_hold_its_door() {
     let settings = ElectionSettings {
@@ -423,7 +414,6 @@ async fn an_election_dropped_without_a_stop_ends_while_the_deciders_hold_its_doo
         assert!(matches!(led, Ok(Ok(_))), "the first take");
     }
 
-    // The thread's end drops the standing's sender: no look follows it.
     drop(running);
     let ended = async { while looks.changed().await.is_ok() {} };
     tokio::time::timeout(patience, ended)
@@ -433,7 +423,6 @@ async fn an_election_dropped_without_a_stop_ends_while_the_deciders_hold_its_doo
     assert!(looks.borrow().holder.is_empty(), "the lease is given up");
 }
 
-/// Apply the deferred spec under the fence after the stamp so only a leading take publishes it.
 #[tokio::test]
 async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
     let settings = ElectionSettings {
@@ -450,7 +439,6 @@ async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
         &elector,
         bed::unserved(stood),
         bed::followed((store, log, feed)),
-        // A file lease models a lease another replica can take.
         (
             Arc::new(StageRegistry::builtin()),
             &LeasePlace::File("shared".into()),
@@ -486,20 +474,13 @@ async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
         .expect("the election thread ends within 20 s of its stop");
 }
 
-/// Who may take the lease a leader hands over at its term's mark.
 #[derive(Clone, Copy, Debug)]
 enum Place {
-    /// The leader is alone over a lease of its own.
     Alone,
-    /// One replica over a shared lease, and no standby.
     Shared,
-    /// A shared lease a standby looks at.
     Standby,
 }
 
-/// Measure from the burst containing the mark to the last old-term burst, then to the
-/// standby's open fence or this replica's first observed new-term pick. Count `Busy`
-/// answers from this replica in bursts after the marked one.
 async fn left_with_no_leader(
     place: Place,
     settings: ElectionSettings,
@@ -598,7 +579,6 @@ async fn left_with_no_leader(
     (last.duration_since(marked), led.duration_since(last), busy)
 }
 
-/// Run by name with `--ignored` for the Numbers table. The test sets no target handover time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn the_time_a_terms_mark_leaves_with_no_leader() {
@@ -665,8 +645,6 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
         removed.elapsed()
     );
 
-    // Retry the read and write together if a renewal intervenes. The restored record must stand
-    // for its duration before this replica can lead above term 2.
     let restored = (0..100).any(|_| {
         let stored = hand.read().expect("the store reads");
         hand.write(stored.as_ref(), &kept)
@@ -719,7 +697,6 @@ fn answer(controller_id: &str, address: &str, term: u64, is_leader: bool) -> pro
     }
 }
 
-/// `message` as a call the listener's layer placed `subject` on.
 fn from<T>(subject: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);
     request.extensions_mut().insert(told(subject));
@@ -743,7 +720,6 @@ impl Follows {
     }
 }
 
-/// A single `NotLeader` detail carries the address, empty when no leader is named.
 fn holder(refused: &tonic::Status) -> String {
     let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
     assert_eq!(
@@ -757,9 +733,6 @@ fn holder(refused: &tonic::Status) -> String {
     named.leader_address
 }
 
-/// This replica never took the lease or applied a leader's frame. A synced standby may
-/// serve worker watches and operator snapshots. Writes, Explain and replication batches
-/// require the leader, as do regime streams in this build.
 fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
     const NOT_LEADING: (Code, &str) = (Code::FailedPrecondition, "this replica does not lead");
     match call {
@@ -775,7 +748,6 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
     }
 }
 
-/// A lease whose every write takes `slow`.
 struct WritesSlowly {
     lease: MemoryLease,
     slow: Duration,
@@ -800,7 +772,6 @@ impl LeaseBackend for WritesSlowly {
     }
 }
 
-/// The fence can hold the new term before the election publishes the take.
 #[test]
 fn a_take_newer_than_the_last_look_names_nobody() {
     const OTHER: &str = "controller-1@10.0.0.8:30100";
@@ -812,7 +783,6 @@ fn a_take_newer_than_the_last_look_names_nobody() {
     let lease = MemoryLease::new();
     let mut other =
         Elector::new(Box::new(lease.clone()), OTHER, settings).expect("the settings are in order");
-    // This replica's writes outlive its renew deadline.
     let mut elector = Elector::new(
         Box::new(WritesSlowly {
             lease: lease.clone(),
@@ -857,8 +827,6 @@ fn a_take_newer_than_the_last_look_names_nobody() {
         answer("controller-1", "10.0.0.8:30100", 1, false)
     );
 
-    // The slow write misses the renew deadline. The fence starts closed and the previous
-    // holder never held term 2.
     thread::sleep(settings.duration + Duration::from_millis(20));
     assert_eq!(
         elector.tick(Instant::now()).expect("the take"),
@@ -884,8 +852,8 @@ fn a_replica_whose_fence_is_open_names_itself_under_the_fences_term() {
         answer("", "", 0, false)
     );
 
-    // On this empty shared lease, the first renewal opens the fence after one renew deadline.
-    // Time it from the later of the supplied instant and the clock reading when the write returns.
+    // On this empty shared lease, the first renewal opens the fence after one renew deadline,
+    // timed from the later of the supplied instant and the clock reading when the write returns.
     let took = Instant::now() + ElectionSettings::default().renew_period;
     assert_eq!(
         elector.tick(took).expect("the take"),
@@ -900,11 +868,9 @@ fn a_replica_whose_fence_is_open_names_itself_under_the_fences_term() {
     );
     assert_eq!(service.leader_info(taken), answer(ID, ADDRESS, 1, true));
 
-    // The record still names this replica after its fence closes.
     let late = taken + ElectionSettings::default().renew_deadline + Duration::from_millis(1);
     assert_eq!(service.leader_info(late), answer("", "", 1, false));
 
-    // An open fence takes precedence over a stale standing.
     standing.send_replace(ElectionObservation::default());
     assert_eq!(service.leader_info(taken), answer(ID, ADDRESS, 1, true));
 }
@@ -955,7 +921,6 @@ fn a_follower_names_the_holder_its_last_look_saw() {
         service.leader_info(now),
         answer("controller-1", "10.0.0.8:30100", 4, false)
     );
-    // `Credit` uses `known_term`, which must agree with the term on `Busy`.
     let deciders = &service.shared.deciders;
     assert_eq!(deciders.busy(vec![1], Reason::NotLeader).term, 4);
     assert_eq!(deciders.known_term(), 4);
@@ -966,7 +931,6 @@ fn a_follower_names_the_holder_its_last_look_saw() {
         answer("controller-9", "", 5, false)
     );
 
-    // A free lease or failed look preserves the highest term seen.
     standing.send_replace(saw("", 5));
     assert_eq!(service.leader_info(now), answer("", "", 5, false));
     standing.send_replace(ElectionObservation {
@@ -978,7 +942,6 @@ fn a_follower_names_the_holder_its_last_look_saw() {
     assert_eq!(service.leader_info(now), answer("", "", 5, false));
 }
 
-/// A standby uses the full election identity, even without an address, to time stream retries.
 #[test]
 fn the_shared_state_says_the_identity_its_elector_elects_under() {
     let (_elector, _standing, service) = service(&[Scope::Replication]);
@@ -988,7 +951,6 @@ fn the_shared_state_says_the_identity_its_elector_elects_under() {
     assert_eq!(service.shared.identity(), "controller-9");
 }
 
-/// Both endpoints count as leading. Just outside them the record still names this replica.
 #[test]
 fn a_refused_call_names_its_holder_by_the_fence_at_the_calls_own_instant() {
     const NANOSECOND: Duration = Duration::from_nanos(1);
@@ -1034,10 +996,8 @@ fn a_follower_says_its_lag_and_reads_synced_under_the_bound() {
     assert!(!at_it.synced);
     assert_eq!(lag(&at_it), u32::try_from(within.as_millis()).ok());
 
-    // A leader follows nobody, so even a recent frame gives it no sync state.
     let took = Instant::now();
     elector.tick(took).expect("the take");
-    // The wait runs from the take's own read, a moment after `took`.
     let wait = ElectionSettings::default().renew_deadline + Duration::from_secs(1);
     let now = took + wait;
     elector.tick(now).expect("the renewal");
@@ -1067,13 +1027,11 @@ fn a_follower_under_a_bound_its_clock_cannot_add_reads_synced() {
     let service = Service::new(vec![Scope::Replication], Arc::new(shared));
     let at = Instant::now();
     writer.applied(at);
-    // Follower sync depends on lag alone, regardless of whom the standing names.
     let standings = [
         (ElectionObservation::default(), "", 0),
         (saw("", 4), "", 4),
         (saw("controller-1@10.0.0.8:30100", 4), "10.0.0.8:30100", 4),
     ];
-    // The frame age in milliseconds saturates at the field maximum.
     let day = Duration::from_secs(86_400);
     for (seen, address, term) in standings {
         standing.send_replace(seen);
@@ -1125,13 +1083,10 @@ async fn leader_answers_on_every_listener_and_for_every_model() {
     }
 }
 
-/// Control listener with an hour's renew deadline and no spec source. A follower sees
-/// `controller-1` as the holder.
 fn electing(leads: bool) -> (Elector, watch::Sender<ElectionObservation>, Service) {
     electing_in(leads, StageRegistry::builtin())
 }
 
-/// The settings of an election no case outlasts: an hour's deadline.
 fn outlasting() -> ElectionSettings {
     let hour = Duration::from_secs(3600);
     ElectionSettings {
@@ -1158,7 +1113,6 @@ fn electing_in(
     (elector, standing, control)
 }
 
-/// `electing` with the file spec `LEAST_LOAD` applied as generation 1.
 fn sourced(leads: bool) -> (Elector, watch::Sender<ElectionObservation>, Service) {
     let (elector, standing, control) = electing(leads);
     control
@@ -1186,10 +1140,8 @@ fn apply(
     )
 }
 
-/// A document that would run: valid, and not the standing one.
 const RANDOM: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
-/// A take at or below a followed term leaves writes without a term until a later take.
 #[tokio::test]
 async fn a_take_that_started_no_term_serves_no_watch_or_membership_call() {
     for followed in [1, 5] {
@@ -1229,7 +1181,6 @@ async fn a_take_that_started_no_term_serves_no_watch_or_membership_call() {
         refused(service.patch_worker(patch).await.err(), "a patch");
         let removal = from("operator-a", proto::DeregisterWorkerRequest::default());
         refused(service.deregister_worker(removal).await.err(), "a removal");
-        // A snapshot header would name a term the store does not lead.
         let snapshot = from("operator-a", proto::SnapshotRequest::default());
         refused(service.get_snapshot(snapshot).await.err(), "a snapshot");
         assert_eq!(service.shared.log.head(), place);
@@ -1249,28 +1200,28 @@ async fn a_take_that_started_no_term_serves_no_spec_call() {
     control.shared.store.set_term(1);
     standing.send_replace(saw(IDENTITY, 1));
     let stands = control.shared.generations.standing();
-    let answers = [
+    let dry = control
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (dry.code(), dry.message()),
+        (Code::Unavailable, super::NO_TERM_LED)
+    );
+    for write in [
         control
             .apply_policy_spec(apply(proto::ApplyMode::Enforce, RANDOM, "yaml", ""))
             .await,
         control
-            .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
-            .await,
-        control
             .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
             .await,
-    ];
-    for answer in answers {
-        let refused = answer.expect_err("refused");
-        assert_eq!(
-            (refused.code(), refused.message()),
-            (Code::Unavailable, super::NO_TERM_LED)
-        );
+    ] {
+        let refused = write.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
     }
     assert_eq!(control.shared.generations.standing(), stands);
 }
 
-/// Use a socket because the replication handler takes a stream of frames.
 #[tokio::test]
 async fn a_take_that_started_no_term_serves_no_standbys_stream() {
     let (mut elector, _standing, service) = service_alone(&[Scope::Replication]);
@@ -1286,7 +1237,6 @@ async fn a_take_that_started_no_term_serves_no_standbys_stream() {
         .await
         .expect("a loopback port");
     let addr = listener.local_addr().expect("the bound address");
-    // Aborted at its drop, at the end of the case.
     let mut serving = JoinSet::new();
     serving.spawn(
         Server::builder()
@@ -1301,7 +1251,6 @@ async fn a_take_that_started_no_term_serves_no_standbys_stream() {
     let mut client = Grpc::new(channel);
     client.ready().await.expect("the channel is ready");
     let path = PathAndQuery::from_static("/smg.policy.v1.GrandCentral/Replicate");
-    // An empty message opens the stream: the lead is read before a frame.
     let refused = client
         .unary(stating("standby-a"), path, ProstCodec::<(), ()>::default())
         .await
@@ -1312,7 +1261,6 @@ async fn a_take_that_started_no_term_serves_no_standbys_stream() {
     );
 }
 
-/// The fence still reads the earlier term while the log leads the later one.
 #[tokio::test]
 async fn a_call_under_a_take_its_store_has_passed_is_told_to_retry() {
     let (mut elector, _standing, service) = service_alone(&[Scope::Gateway]);
@@ -1355,7 +1303,6 @@ async fn the_presence_tables_task_ends_at_the_stop_it_is_handed() {
     );
 }
 
-/// `electing` with a spec store in the returned empty directory.
 fn stored(
     leads: bool,
 ) -> (
@@ -1375,7 +1322,6 @@ fn stored(
     (dir, elector, standing, control)
 }
 
-/// Only an absent `TakeLeft` allows fallback to the dial, as with older leaders.
 #[test]
 fn a_successors_name_binds_to_a_whole_take_left_or_to_the_dial_where_none_is_sent() {
     use super::{nomination, Any, NOT_LEADER, TAKE_LEFT};

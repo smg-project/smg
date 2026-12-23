@@ -1,5 +1,3 @@
-//! These worker health tests need the gateway's gRPC client, retry rule or connector logic.
-
 use axum::http::StatusCode;
 use openai_protocol::worker::{ResilienceUpdate, RuntimeType, WorkerType};
 use smg_grpc_client::{h2, is_transport_failure};
@@ -21,10 +19,8 @@ use crate::routers::{
     grpc::{backend_client::BasicWorkerBuilder, test_engine::mock_engine_on_wire},
 };
 
-/// The liveness check uses the status code. The client looks for HTTP/2 errors in the source chain.
 #[test]
 fn a_connection_code_and_a_transport_failure_are_different_questions() {
-    // A worker can reply `Unavailable` when it cannot take work.
     let answered = tonic::Status::unavailable("shutting down");
     assert!(is_connection_code(answered.code()));
     assert!(!is_transport_failure(&answered));
@@ -43,8 +39,6 @@ fn a_connection_code_and_a_transport_failure_are_different_questions() {
 
 #[test]
 fn partial_retryable_override_leaves_capacity_pushback_retryable() {
-    // A worker's retryable codes replace the defaults. Omitting 429 leaves it
-    // retryable because the router checks retryability globally.
     let overrides = ResilienceUpdate {
         retryable_status_codes: Some(vec![500, 502]),
         ..Default::default()
@@ -112,7 +106,6 @@ async fn the_engine_id_read_answers_the_id_an_engine_reports() {
     engine.abort();
 }
 
-/// For vLLM prefill with no bootstrap port, probe the default exactly when decode gets it.
 #[test]
 fn the_default_port_decision_follows_the_connector_mode_the_request_path_mints() {
     for connector in [

@@ -1,5 +1,3 @@
-//! As in `restored::restored_behind`, every worker and rank counts as listed.
-
 use std::{
     sync::{mpsc, Arc},
     thread,
@@ -58,8 +56,6 @@ fn stands(store: &MemoryStore, id: u64) -> Option<(LeaseState, LeaseState)> {
     Some((pair.record.state, pair.decode?.state))
 }
 
-/// Join sides by lease ID regardless of their order on the page. Here no call issues the
-/// chosen decode, so stages hear its issue only on dispatch.
 #[test]
 fn a_listed_pair_is_filed_by_its_prefills_dispatch_and_its_decode_follows() {
     let bed = Bed::new();
@@ -99,7 +95,6 @@ fn a_listed_pair_is_filed_by_its_prefills_dispatch_and_its_decode_follows() {
     );
 }
 
-/// Without a prior record, a lone decode implies a completed prefill with no known worker.
 #[test]
 fn a_decode_listed_alone_is_filed_under_a_prefill_that_ended() {
     let bed = Bed::new();
@@ -131,8 +126,6 @@ fn a_decode_listed_alone_is_filed_under_a_prefill_that_ended() {
     );
 }
 
-/// Remember two waiting sides together. Skip the lease if its only listed side is prefill
-/// or if the pages pair a waiting prefill with a dispatched decode.
 #[test]
 fn a_waiting_pair_is_filed_by_its_prefills_own_dispatch() {
     let bed = Bed::new();
@@ -160,8 +153,6 @@ fn a_waiting_pair_is_filed_by_its_prefills_own_dispatch() {
     }
 }
 
-/// A listed pair side establishes that the gateway reports pairs. Expire its unlisted
-/// dispatched sides individually and leave waiting sides to their deadlines.
 #[test]
 fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     let bed = Bed::new();
@@ -182,7 +173,6 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     assert_eq!([1, 2].map(|id| stands(&bed.store, id)), [Some(held); 2]);
     let _ = bed.told();
 
-    // `chosen` must not hide a listed prefill.
     let at = bed.now + Duration::from_secs(1);
     let mut prefill = side(2, proto::Side::Prefill, true);
     prefill.chosen = true;
@@ -194,7 +184,6 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
-/// With `states_all`, pages listing only pins rule out pairs. Older gateways may omit pairs.
 #[test]
 fn a_dispatched_side_no_page_lists_is_released_where_the_hello_states_all() {
     use super::restored::restored_behind;
@@ -230,8 +219,6 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_hello_states_all() {
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
-/// For a dispatch owed on file, renew the deadline if either side waits. A chosen decode alone
-/// does not qualify. Dispatching a lone decode leaves a waiting prefill until the new deadline.
 #[test]
 fn a_pair_on_file_is_handed_each_dispatch_its_page_states_that_still_moves_a_side() {
     let bed = Bed::new();
@@ -285,14 +272,11 @@ fn a_pair_on_file_is_handed_each_dispatch_its_page_states_that_still_moves_a_sid
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
-/// A page reporting dispatch can revive a side released at its deadline beside an in-flight
-/// side. As with a late dispatch, stages hear the issue again before dispatch.
 #[test]
 fn a_side_the_deadline_ended_beside_one_in_flight_is_taken_up_by_its_pages_dispatch() {
     let bed = Bed::new();
     let hand = open(&bed.store, GATEWAY);
     let places = (SERVED, DECODE);
-    // The call issues pair one's decode after prefill dispatch. Pair two sends decode first.
     issued_pair(
         &bed.store,
         (1, GENERATION),
@@ -339,8 +323,6 @@ fn a_side_the_deadline_ended_beside_one_in_flight_is_taken_up_by_its_pages_dispa
     );
 }
 
-/// Keep the remembered pair outside the eviction limit until the busy file applies the
-/// queued dispatch on its next take.
 #[test]
 fn a_side_taken_up_outlasts_every_lay_behind_it_while_another_thread_works() {
     let store = Arc::new(MemoryStore::new());
@@ -389,8 +371,6 @@ fn a_side_taken_up_outlasts_every_lay_behind_it_while_another_thread_works() {
     assert_eq!(stands(&store, 1), Some((sent, held)));
 }
 
-/// If only decode is listed and the remembered prefill still waits, mark prefill complete
-/// but keep its worker. Skip the pair instead if the remembered decode already ended.
 #[test]
 fn a_remembered_pair_whose_prefill_waits_is_filed_by_its_decode_listed_alone() {
     let bed = Bed::new();
@@ -445,7 +425,6 @@ fn a_remembered_pair_whose_prefill_waits_is_filed_by_its_decode_listed_alone() {
     assert_eq!(stands(&bed.store, 2), Some((LeaseState::Completed, sent)));
 }
 
-/// With no remembered prefill worker, the bucket stage charges only the decode at issue.
 #[test]
 fn a_decode_restored_alone_is_booked_on_its_own_worker_at_the_issue() {
     const SIZE: u32 = 3_000;

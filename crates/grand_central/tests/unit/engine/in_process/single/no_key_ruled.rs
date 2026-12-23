@@ -1,11 +1,9 @@
-//! For one-pick profiles under a sessions rule, the shortcut needs an explicit answer of no key.
-
 use super::{
     no_key::{answered_to, decided_for, engine_of, placing, Says},
     *,
 };
 
-/// With eight workers, about one run in 640 misses a worker in 64 draws, versus one in 1e14 at 256.
+/// Eight workers: one is missed about once in 1e14 runs at 256 draws, once in 640 at 64.
 const ROUNDS: u32 = 256;
 
 const ASSIGNMENTS: [Assignment; 4] = [
@@ -15,7 +13,6 @@ const ASSIGNMENTS: [Assignment; 4] = [
     Assignment::MinGroup,
 ];
 
-/// The gateway's sticky override uses `Delegate` and `Untold`.
 fn ruled(preset: &str, assignment: Assignment, rule_placed: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
@@ -70,8 +67,6 @@ fn a_request_with_no_key_under_a_rule_is_its_profiles_one_pick_with_none_made() 
     }
 }
 
-/// As in gateway selection, both paths must share the list's round-robin counter under `Delegate`.
-/// Check order independently of shortcut use on both sides of the draw threshold.
 #[test]
 fn a_request_with_no_key_and_a_new_key_take_turns_of_one_rotation() {
     let sizes = [3_usize, 8, 64];
@@ -112,7 +107,6 @@ fn a_request_with_no_key_and_a_new_key_take_turns_of_one_rotation() {
     );
 }
 
-/// With `Delegate`, announcing a key must not change its initial placement or later pin.
 #[test]
 fn a_request_that_states_a_key_under_such_a_rule_stays_its_rules() {
     for preset in ["round_robin", "random"] {
@@ -143,7 +137,6 @@ fn a_request_that_states_a_key_under_such_a_rule_stays_its_rules() {
     }
 }
 
-/// A silent maker may supply a key.
 #[test]
 fn a_maker_that_does_not_say_is_made_and_decided_whole() {
     let engine = engine_of(&ruled(
@@ -181,7 +174,6 @@ fn a_list_with_nobody_ready_under_a_rule_takes_the_whole_pass() {
     );
 }
 
-/// A shadow or stages needing more than one pick require building even an unkeyed request.
 #[test]
 fn no_ruled_place_that_asks_more_asks_the_maker() {
     let delegate = Assignment::Delegate;
@@ -216,7 +208,6 @@ fn no_ruled_place_that_asks_more_asks_the_maker() {
     }
 }
 
-/// Even a picker on another binding can require lease events. The unkeyed pick carries no session.
 #[test]
 fn a_request_with_no_key_under_a_rule_is_told_to_the_stages() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {

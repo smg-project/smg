@@ -1,5 +1,3 @@
-//! These cases read each frame back as the controller reads it: a build
-//! that holds the controller runs them.
 #![cfg(feature = "controller")]
 
 use std::time::{Duration, Instant};
@@ -33,18 +31,8 @@ use crate::{
     },
 };
 
-/// What a controller has left of a request's budget where it makes the
-/// request of a frame.
 const LEFT: Duration = Duration::from_micros(1_500);
 
-/// Every field a host states of a request crosses the wire, and the
-/// controller makes its request of the frame. Four things of that
-/// request are the controller's own. Its budget is what the controller
-/// has left. It says no wire: the wires the host states are read on
-/// the frame, where it is checked. Its block hashes are cut at the
-/// depth the deciding document reads, and of a subset hint it states
-/// a 0 alone. The case's three hashes and its hint of 0 are inside
-/// both, and the frame is read for each as it crossed.
 #[test]
 fn the_controller_reads_every_request_field_as_the_host_stated_it() {
     let mut asked = Request {
@@ -121,8 +109,6 @@ fn the_controller_reads_every_request_field_as_the_host_stated_it() {
     ] {
         asked.facts.tenant = tenant;
         asked.facts.session_key = session;
-        // The request's own id handed the first turn's key, and no
-        // other turn's.
         asked.facts.session_key_from_rid = session == Identity::hashed(17);
         asked.facts.phase = phase;
         asked.facts.hash_kind = hash_kind;
@@ -190,12 +176,6 @@ fn the_controller_reads_every_request_field_as_the_host_stated_it() {
     }
 }
 
-/// A frame states one count. A request of text alone states its text's
-/// length and no count of tokens: it is sent as its bytes over four,
-/// the count a frame stated before a request told its sizes apart. A
-/// text of two-byte characters is sent by its bytes, and so is a text
-/// whose characters nothing counted. A stated count of tokens is sent
-/// as stated, whatever length stands beside it.
 #[test]
 fn a_frame_states_the_length_of_a_request_of_text_as_its_count() {
     let sent = |prompt_tokens, (prompt_chars, prompt_bytes): (u32, u32)| {
@@ -214,16 +194,11 @@ fn a_frame_states_the_length_of_a_request_of_text_as_its_count() {
         let facts = facts.expect("the frame's facts");
         facts.prompt_tokens
     };
-    // 52 one-byte characters, 26 two-byte characters, a text of 52
-    // bytes under a document that counts no characters, a count of
-    // tokens beside a text, and nothing.
     let texts = [sent(0, (52, 52)), sent(0, (26, 52)), sent(0, (0, 52))];
     assert_eq!(texts, [13, 13, 13]);
     assert_eq!((sent(13, (400, 400)), sent(0, (0, 0))), (13, 0));
 }
 
-/// A list longer than a frame holds is copied no further than a frame's
-/// worth, and the rest is counted for the link's cut.
 #[test]
 fn a_request_copies_no_more_hashes_than_a_frame_holds() {
     let blocks = vec![7; MAX_HASHES + 1_000];
@@ -243,10 +218,6 @@ fn a_request_copies_no_more_hashes_than_a_frame_holds() {
     assert_eq!(left_out, 1_000);
 }
 
-/// The places a request states on the ring its host lent cross as it
-/// states them, in their order, and the controller keeps them as they
-/// came. A list longer than the field's range crosses as its first 64: a
-/// frame the controller reads. A request that states none sends none.
 #[test]
 fn a_requests_places_on_its_hosts_ring_cross_inside_their_range() {
     use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
@@ -273,9 +244,6 @@ fn a_requests_places_on_its_hosts_ring_cross_inside_their_range() {
     assert_eq!(crossed(&long), long[..MAX_RING_POSITIONS]);
 }
 
-/// An empty text is a key at the door in process, and the controller
-/// reads an empty text as no key. The empty key crosses as its hash, so
-/// the controller decides over the same tenant and session.
 #[test]
 fn an_empty_plain_key_reads_over_the_link_as_the_key_it_is() {
     let asked = Request {
@@ -299,8 +267,6 @@ fn an_empty_plain_key_reads_over_the_link_as_the_key_it_is() {
     });
 }
 
-/// A request at the prefill phase, as the engine's entry for an encode
-/// request takes it, under `session`.
 fn at_prefill(session: Identity<'_>) -> Request<'_> {
     Request {
         id: b"a request",
@@ -315,14 +281,6 @@ fn at_prefill(session: Identity<'_>) -> Request<'_> {
     }
 }
 
-/// An encode request's frame states the encode phase and the items,
-/// and the controller reads it at the prefill phase with the items its
-/// host stated, in their order: a plain key, an empty text as the key
-/// it is, a key that is none at its place, and a fingerprint. The
-/// items' one key crosses as stated too: one that is none is stated
-/// with no form and read as a one key, and a host that states none is
-/// read as stating none. A request that states no item at all is an
-/// encode request all the same.
 #[test]
 fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
     let keys = [
@@ -380,12 +338,6 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
     assert!(read.one.is_none() && !read.references && !read.decode_images);
 }
 
-/// The frame of an encode request states the encode phase, and the
-/// controller decides it at the prefill phase. A session key in its
-/// hash form crosses as the session's value under the phase the frame
-/// states, so the controller reads back the key its host holds: the
-/// encode frame and the plain pair's frame of one request name one
-/// session to the engine, under each form of the key.
 #[test]
 fn an_encode_frame_and_a_pairs_frame_of_one_key_name_one_session() {
     for session in [
@@ -424,11 +376,6 @@ fn an_encode_frame_and_a_pairs_frame_of_one_key_name_one_session() {
     }
 }
 
-/// A request that names its worker states the number its target source
-/// answered for it, and the controller reads that number off the frame.
-/// A text that is no number crosses as the widest number, which reaches
-/// no worker of any list. A request that names no worker states no
-/// number, as the frame of a host older than the field.
 #[test]
 fn a_request_that_names_its_worker_states_its_number_on_the_frame() {
     let asked = Request {
@@ -453,12 +400,6 @@ fn a_request_that_names_its_worker_states_its_number_on_the_frame() {
     assert_eq!(read(None), (None, None), "names no worker");
 }
 
-/// A frame made of a request alone states no size of its body
-/// (`DecideRequest.body_tokens`), as a handle's own ask goes out and as
-/// the frame of a host older than the field does: the field is then no
-/// byte of the frame. A size the frame states is read by the controller
-/// as it came, and costs the field's tag and the number's own bytes. The
-/// count the facts state for the prompt stands beside it unchanged.
 #[test]
 fn a_frame_states_the_size_of_its_body_apart_from_its_facts_count() {
     use prost::Message as _;
@@ -500,10 +441,6 @@ fn a_frame_states_the_size_of_its_body_apart_from_its_facts_count() {
     assert!(numbered.encode_to_vec().ends_with(&[12 << 3, 1]));
 }
 
-/// An encode request that names its worker states the number on its frame
-/// as a pair's request does, beside its items, and the controller reads
-/// both off the one frame. A text that is no number crosses as the widest
-/// number, and a request that names no worker states none.
 #[test]
 fn an_encode_request_that_names_its_worker_states_its_number_on_its_frame() {
     let keys = [Identity::plain("image-a")];
@@ -527,10 +464,6 @@ fn an_encode_request_that_names_its_worker_states_its_number_on_its_frame() {
     assert_eq!(read(None), (None, None), "names no worker");
 }
 
-/// A request that states a hard demand states each part on its frame
-/// (`DecideRequest.demands`), and the controller makes its request with
-/// the same demand. A request that demands nothing states no message,
-/// as the frame of a host older than the field.
 #[test]
 fn a_requests_demands_cross_the_wire_part_by_part() {
     let read = |demands: Demands| {
@@ -586,7 +519,6 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         media_detail: true,
     };
     assert_eq!(read(whole), (Some(stated), whole));
-    // One part alone is a demand: it is stated, and comes back alone.
     let none = Demands::default();
     let parts = [
         Demands { runtime: 1, ..none },
@@ -813,14 +745,6 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
     assert!(read.lease.is_none());
 }
 
-/// The amount that a rate limit under `count-only` had no room for crosses
-/// the wire beside the decision, a pick, a shed or a queue, and is read as
-/// its controller said it. The decision beside it reads as it does beside
-/// none. An answer that states none carries no byte for the field: such is
-/// each answer of a controller older than the field, and a gateway reads
-/// it as none. An answer that states one carries the field's two bytes,
-/// which a gateway older than the field passes over. An amount that this
-/// build does not know reads as none too.
 #[test]
 fn the_amount_a_counted_limit_lacked_crosses_beside_each_outcome() {
     use prost::Message as _;
@@ -888,11 +812,6 @@ fn the_amount_a_counted_limit_lacked_crosses_beside_each_outcome() {
     assert_eq!(limit_amount(99), None, "an amount of a newer build");
 }
 
-/// A shed keeps the stage a demand sheds its pool under, each by its name:
-/// a host answers by it, as it does in process. A stage of the
-/// controller's own document reads `controller`. So does a text that only
-/// looks like a kept name, a demand's stage or one of the engine's four
-/// own (the cases behind this one hold those four by name).
 #[test]
 fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers() {
     use crate::engine::demands::UnmetDemand;
@@ -946,11 +865,6 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
     }
 }
 
-/// A shed keeps the engine's own decline of a request no binding takes, by
-/// its name ([`decision::BINDING`]). A host answers that request as one its
-/// own document binds nowhere, as it does in process, and no stage of a
-/// document bears the name. The decline crosses under the reason the
-/// engine declines by, and for no side.
 #[test]
 fn a_shed_keeps_the_engines_decline_of_an_unbound_request() {
     let unbound = Shed {
@@ -973,12 +887,6 @@ fn a_shed_keeps_the_engines_decline_of_an_unbound_request() {
     );
 }
 
-/// A shed keeps the name the engine sheds a request under where the worker
-/// it names cannot take it ([`decision::TARGET_WORKER`]), under either
-/// reason the engine gives: no endpoint where the number reaches no row,
-/// and a decline where it stands beside no places. A host answers a shed
-/// under the name as a decline whatever its reason, as it does in process,
-/// and no stage of a document bears the name.
 #[test]
 fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
     for reason in [ShedReason::NoEndpoints, ShedReason::PolicyDeclined] {
@@ -1003,11 +911,6 @@ fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
     }
 }
 
-/// A shed keeps the name the engine declines a request under where its
-/// binding cannot take the profile it names
-/// ([`decision::PROFILE_OVERRIDE`]): a controller says it of a frame that
-/// names such a profile. A host answers the request as its own engine's
-/// call declines it in process, and no stage of a document bears the name.
 #[test]
 fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
     let named = Shed {
@@ -1030,13 +933,6 @@ fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
     );
 }
 
-/// A shed keeps the name a request is shed under where a limit of its
-/// admission refuses it ([`decision::ADMISSION_LIMIT`]), with the reason
-/// and the retry hint its controller's engine gave. A host answers that
-/// its caller is over a rate limit, as it does in process, and no stage
-/// of a document bears the name. The amount that the controller's engine
-/// named crosses with it, each amount as itself, and a shed that names
-/// none reads none.
 #[test]
 fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
     for amount in [
@@ -1070,10 +966,6 @@ fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
     }
 }
 
-/// A shed whose amount this build does not know is read, with no amount.
-/// A newer controller's word for a budget costs an older host that word
-/// alone: the limit's answer stands. The number is the one past this
-/// build's newest amount, as an older build meets the newest.
 #[test]
 fn a_shed_whose_amount_this_build_does_not_know_reads_none() {
     let limited = Shed {
@@ -1103,9 +995,6 @@ fn a_shed_whose_amount_this_build_does_not_know_reads_none() {
     );
 }
 
-/// A shed made ahead of every profile goes out with the mark over a
-/// zero position. Its record names no profile, and a decision under the
-/// first profile still names that one.
 #[test]
 fn a_shed_made_ahead_of_every_profile_names_none_over_a_link() {
     let now = Instant::now();
@@ -1195,15 +1084,10 @@ fn a_pair_requires_a_prefill_and_decode_under_one_id_and_span() {
     }
 }
 
-/// [`decided_asking`] for a frame that asked both sides of a pair at once.
 fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutcome, Unread> {
     decided_asking(told, now, Asks::Whole).map(|(decided, _)| decided)
 }
 
-/// A pair's pick under the prefill's lease alone is read for a frame that
-/// stated the later decode, and its decode then stands chosen. For a frame
-/// that asked both sides it cannot be read. A controller that answers a
-/// later decode's frame both sides is read as it answers a whole pair.
 #[test]
 fn a_pick_under_the_prefills_lease_alone_is_read_behind_a_later_decode() {
     let now = Instant::now();
@@ -1230,10 +1114,6 @@ fn a_pick_under_the_prefills_lease_alone_is_read_behind_a_later_decode() {
     assert!(!later && read.pair(), "both sides were issued");
 }
 
-/// A decode call's pick comes under the decode side's lease alone, under
-/// the id the call named. Under another id it cannot be read, and neither
-/// can a first frame's answer be read as a decode call's, nor a decode
-/// call's as a first frame's.
 #[test]
 fn a_decode_calls_pick_is_read_under_the_lease_its_call_named() {
     let now = Instant::now();
@@ -1295,7 +1175,6 @@ fn a_dispatch_deadline_outside_the_hosts_clock_is_unreadable() {
     assert_eq!(error.path, "leases.dispatch_ttl_ms");
 }
 
-/// An encoder as an answer names it.
 fn encoder(id: u64, dp_rank: u32) -> proto::Target {
     proto::Target {
         id,
@@ -1304,15 +1183,6 @@ fn encoder(id: u64, dp_rank: u32) -> proto::Target {
     }
 }
 
-/// The encoders an answer names are read onto the host's room in the
-/// keys' order, each by its worker and its rank, at position 0. An
-/// answer by chunks names fewer encoders than keys, and the room names
-/// the run of items each takes. The one key's encoder is read alone,
-/// and the room says so, also where the request's one key has no form.
-/// A decision
-/// that picks nothing places nothing, whatever stands beside it, and a
-/// pick of a request with no key wants no encoder. Each read empties
-/// what the room held.
 #[test]
 fn an_answers_encoders_are_read_in_the_keys_order() {
     let keys = [Identity::hashed(1), Identity::NONE, Identity::hashed(3)];
@@ -1331,35 +1201,39 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
     let each = proto::EncodePlaced {
         encoders: vec![encoder(9, 2), encoder(4, 0), encoder(9, 1)],
         one: false,
+        overload_lifted: false,
     };
     placed(Some(&each), &picked, &items, &mut room).expect("an encoder a key");
     assert_eq!(room.encoders(), [named(9, 2), named(4, 0), named(9, 1)]);
-    assert!(!room.one());
+    assert!(!room.one() && !room.overload_lifted());
 
     let chunks = proto::EncodePlaced {
         encoders: vec![encoder(9, 2), encoder(4, 0)],
         one: false,
+        overload_lifted: true,
     };
     placed(Some(&chunks), &picked, &items, &mut room).expect("an encoder a chunk");
     let runs: Vec<_> = room.runs(keys.len()).collect();
     assert_eq!(runs, [(&named(9, 2), 0..2), (&named(4, 0), 2..3)]);
-    assert!(!room.one());
+    assert!(!room.one() && room.overload_lifted());
 
     let one = proto::EncodePlaced {
         encoders: vec![encoder(4, 6)],
         one: true,
+        overload_lifted: true,
     };
     placed(Some(&one), &picked, &items, &mut room).expect("the one key's encoder");
     assert_eq!(room.encoders(), [named(4, 6)]);
-    assert!(room.one());
+    assert!(room.one() && room.overload_lifted());
     let formless = EncodeItems {
         one: Some(Identity::NONE),
         ..items
     };
     placed(Some(&each), &picked, &formless, &mut room).expect("an encoder a key");
+    assert!(!room.overload_lifted());
     placed(Some(&one), &picked, &formless, &mut room).expect("the one key's encoder");
     assert_eq!(room.encoders(), [named(4, 6)]);
-    assert!(room.one());
+    assert!(room.one() && room.overload_lifted());
 
     let shed = Decision::Shed(Shed {
         reason: ShedReason::NoEndpoints,
@@ -1371,22 +1245,14 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
         trace: trace(Survivors::counted(0)),
     });
     placed(Some(&one), &shed, &items, &mut room).expect("a shed places nothing");
-    assert!(room.encoders().is_empty() && !room.one());
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
 
     placed(Some(&one), &picked, &items, &mut room).expect("the one key's encoder");
     let keyless = EncodeItems::default();
     placed(None, &picked, &keyless, &mut room).expect("no key, no encoder");
-    assert!(room.encoders().is_empty() && !room.one());
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
 }
 
-/// By the contract the encoders are one where the answer says so, else
-/// no more than the keys: one a key or one a chunk of keys. An encoder
-/// names no pair. An answer that says
-/// otherwise is named by its field and leaves the room empty, also
-/// where the room held an earlier answer's encoders. So are a pick
-/// that names no encoder for its keys, and an answer that says the one
-/// key was placed where the request stated none, or stated no item for
-/// it to stand for: no engine writes that.
 #[test]
 fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
     let keys = [Identity::hashed(1), Identity::hashed(2)];
@@ -1400,6 +1266,7 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
     let told = |ids: &[u64], one| proto::EncodePlaced {
         encoders: ids.iter().map(|&id| encoder(id, 0)).collect(),
         one,
+        overload_lifted: false,
     };
     let paired = proto::EncodePlaced {
         encoders: vec![
@@ -1410,10 +1277,12 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
             },
         ],
         one: false,
+        overload_lifted: false,
     };
     let ranked = proto::EncodePlaced {
         encoders: vec![encoder(9, 0), encoder(4, 65_536)],
         one: false,
+        overload_lifted: false,
     };
     let cases = [
         (None, items, "encode"),
@@ -1429,20 +1298,35 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
         let whole = proto::EncodePlaced {
             encoders: vec![encoder(9, 0), encoder(4, 0)],
             one: false,
+            overload_lifted: true,
         };
         placed(Some(&whole), &picked, &items, &mut room).expect("an encoder a key");
         let error = placed(told.as_ref(), &picked, &items, &mut room)
             .expect_err("the answer does not fit its request");
         assert_eq!(error.path, path, "{told:?}");
         assert!(!error.why.is_empty());
-        assert!(room.encoders().is_empty() && !room.one(), "{path}");
+        assert!(
+            room.encoders().is_empty() && !room.one() && !room.overload_lifted(),
+            "{path}"
+        );
     }
     let keyless = EncodeItems { keys: &[], ..items };
     placed(Some(&told(&[9, 4], false)), &picked, &items, &mut room).expect("an encoder a key");
     let error = placed(Some(&told(&[9], true)), &picked, &keyless, &mut room)
         .expect_err("the one key stands for no item");
     assert_eq!(error.path, "encode.one");
-    assert!(room.encoders().is_empty() && !room.one());
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
+
+    let keyless_lifted = proto::EncodePlaced {
+        encoders: Vec::new(),
+        one: false,
+        overload_lifted: true,
+    };
+    placed(Some(&told(&[9, 4], false)), &picked, &items, &mut room).expect("an encoder a key");
+    let error = placed(Some(&keyless_lifted), &picked, &keyless, &mut room)
+        .expect_err("overload_lifted stands for no item");
+    assert_eq!(error.path, "encode.overload_lifted");
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
 }
 
 #[test]
@@ -1508,8 +1392,7 @@ fn unreadable_fields_are_named_by_path() {
     }
     let checks: [(_, fn(&mut proto::Trace)); 6] = [
         ("trace.profile", |trace| trace.profile = 65_536),
-        // The mark's own number is no position, and the mark stands
-        // over no position but zero.
+        // The mark's own number is no position, and the mark stands over no position but zero.
         ("trace.profile", |trace| trace.profile = 65_535),
         ("trace.profile", |trace| {
             trace.no_profile = true;

@@ -1,5 +1,3 @@
-//! The reach helpers' cases.
-
 use std::{
     future::pending,
     sync::{
@@ -30,8 +28,6 @@ impl Drop for DropFlag {
     }
 }
 
-/// `app` served on a listener of its own, over HTTP/1.1 and over HTTP/2 by
-/// prior knowledge, at the address answered: one that states no scheme.
 async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -47,8 +43,6 @@ async fn serve(app: axum::Router) -> String {
     address.to_string()
 }
 
-/// A worker-directed client that speaks HTTP/2 by prior knowledge, as the
-/// detection step's probe does where the host speaks HTTP/2 to its workers.
 fn http2_client() -> Arc<Client> {
     ProbingHost::new(true, ScriptedConnector::default())
         .worker_client_cache()
@@ -56,7 +50,6 @@ fn http2_client() -> Arc<Client> {
         .expect("a client")
 }
 
-/// A health route that answers 200 under the one header `name: value`.
 fn health_under(name: &'static str, value: &'static str) -> axum::Router {
     let answer = move || async move { ([(name, value)], "ok") };
     axum::Router::new().route("/health", axum::routing::get(answer))
@@ -84,9 +77,6 @@ fn http_health_url_rejects_grpc_schemes() {
     assert!(http_health_url("grpcs://localhost:30001").is_err());
 }
 
-/// An address registered with a query, at a port nobody listens on: the
-/// failure does not repeat the query. The HTTP client's own error text
-/// ends with the request URL, the query kept.
 #[tokio::test]
 async fn a_failed_http_probe_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -99,11 +89,6 @@ async fn a_failed_http_probe_goes_without_the_clients_url() {
     assert!(!err.contains("s3cret"), "{err}");
 }
 
-/// A gRPC server answers the health route's GET with the HTTP status 200
-/// and states its refusal in its headers: the case's server is a gRPC
-/// server's own router, with no service. Its port is no HTTP worker's,
-/// asked over HTTP/2 by prior knowledge or over HTTP/1.1. The refusal says
-/// why and names no part of the request.
 #[tokio::test]
 async fn a_grpc_servers_answer_is_no_http_workers() {
     let address = serve(Routes::default().into_axum_router()).await;
@@ -119,11 +104,6 @@ async fn a_grpc_servers_answer_is_no_http_workers() {
     }
 }
 
-/// Either header marks a 2xx answer as a gRPC server's: a gRPC content
-/// type, whatever codec it names and in any case, or a gRPC status, a
-/// healthy one too. A health route that answers 200 under neither is an
-/// HTTP worker's, as it was: so is one whose content type only begins like
-/// the gRPC one, and one whose header only ends like the status's name.
 #[tokio::test]
 async fn either_grpc_header_marks_an_answer_and_no_other_does() {
     let client = worker_client();
@@ -142,15 +122,10 @@ async fn either_grpc_header_marks_an_answer_and_no_other_does() {
     }
 }
 
-/// A health route that answers every request with `status`, and a
-/// `Location` where `status` is a redirect.
 fn health_answering(status: StatusCode) -> axum::Router {
     axum::Router::new().fallback(move || async move { (status, [(LOCATION, "/elsewhere")]) })
 }
 
-/// A worker client follows no redirect, so a health route that answers with
-/// one has given no health answer: the probe fails on it, as on any answer
-/// but a 2xx, and passes on a 2xx.
 #[tokio::test]
 async fn a_redirect_answer_of_the_health_route_is_not_reachable() {
     let client = worker_client_builder().build().expect("a worker client");
@@ -182,10 +157,6 @@ fn grpc_reachable_url_accepts_grpc_grpcs_and_bare_urls() {
     );
 }
 
-/// A scheme refusal names the address masked: a secret in the URL's
-/// userinfo reaches no failure message through it (the detection step's
-/// auto-detect arm runs both probes and appends their refusals to its
-/// failure message).
 #[test]
 fn a_scheme_refusal_names_the_address_masked() {
     for refusal in [
@@ -202,13 +173,6 @@ fn a_scheme_refusal_names_the_address_masked() {
     assert!(unknown.contains("'ftp'"), "{unknown}");
 }
 
-/// A scheme is read at the start of an address alone. An address with
-/// none may hold a `://` further in, in a path or a query: both probes
-/// dial it as they dial any address with no scheme. Read as a scheme,
-/// what stood before that `://` was refused by name, a userinfo in it,
-/// in the detection step's failure message, which a log line carries.
-/// A word of scheme characters is a scheme, known or not, and one the
-/// probes do not know is still refused by name.
 #[test]
 fn a_scheme_is_read_at_the_start_of_a_probed_address_alone() {
     for url in [
@@ -294,9 +258,6 @@ fn the_not_healthy_error_carries_the_engines_reason_when_it_gives_one() {
     );
 }
 
-/// An endpoint whose dial fails is asked no health call. The reach ends at
-/// the dial with its reason, so an unreachable worker costs one dial and no
-/// connect a runtime.
 #[tokio::test]
 async fn a_dial_that_fails_asks_no_connect() {
     let connector = ScriptedConnector::default().refusing_the_dial("nothing listens there");
@@ -309,10 +270,6 @@ async fn a_dial_that_fails_asks_no_connect() {
     assert_eq!(connector.connects(), 0);
 }
 
-/// An engine that answers its health call but reports itself not healthy
-/// (its model still loading, say) is not reachable yet. The single check
-/// fails with the engine's reason, the fan-out names the runtime before that
-/// reason, and both pass once the engine reports healthy.
 #[tokio::test]
 async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     let (runtime, another) = (GRPC_RUNTIMES[4], GRPC_RUNTIMES[0]);
@@ -573,9 +530,6 @@ async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
     }
 }
 
-/// The keyed gRPC reach check makes each runtime's health connection with
-/// the worker's API key; the plain one, and the key-free transport dial,
-/// bring none.
 #[tokio::test]
 async fn the_keyed_grpc_reach_check_connects_with_the_key() {
     let connector = CountingConnector::default();
@@ -607,4 +561,108 @@ async fn a_keyed_reach_checks_the_original_address_and_key_before_the_transport_
         assert!(error.contains(reason), "{url} {error}");
         assert!(!error.contains("secret"));
     }
+}
+
+#[tokio::test]
+async fn connect_grpc_for_probe_and_reach_honor_connector_tls_for_keyed_grpcs() {
+    use crate::identity::metadata::{
+        KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        KEYED_GRPC_NEEDS_TLS, UNSENT_KEY,
+    };
+
+    let dial = EngineDial::for_key(Some("secret"));
+
+    let tls = CountingConnector::default().with_tls();
+    connect_grpc_for_probe(&tls, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
+        .await
+        .expect("TLS-capable connector accepts keyed grpcs://");
+    assert_eq!(tls.connects(), 1);
+    assert_eq!(tls.keys(), [Some("secret".to_owned())]);
+
+    let healthy = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let tls_reach = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(GRPC_RUNTIMES[0], Arc::clone(&healthy));
+    try_grpc_reachable_with(&tls_reach, "grpcs://engine:9000", 5, &dial)
+        .await
+        .expect("TLS-capable connector reaches keyed grpcs://");
+    let reach_dials = tls_reach.dials();
+    assert!(!reach_dials.is_empty());
+    assert!(
+        reach_dials
+            .iter()
+            .all(|(url, key)| url == "grpcs://engine:9000" && key.as_deref() == Some("secret")),
+        "{reach_dials:?}"
+    );
+
+    let plain = CountingConnector::default();
+    let plain_err = connect_grpc_for_probe(&plain, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain.connects(), 0);
+
+    let plain_reach =
+        ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], Arc::clone(&healthy));
+    let plain_reach_err = try_grpc_reachable_with(&plain_reach, "grpcs://engine:9000", 5, &dial)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs:// reach probe");
+    assert_eq!(plain_reach_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain_reach.connects(), 0);
+
+    let tls_refusal = CountingConnector::default().with_tls();
+    for (url, key, expected) in [
+        (
+            "GRPCS://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "Grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "https://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "GRPC://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "grpcs:engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            " grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        ("grpcs://engine:9000", "secret ", UNSENT_KEY),
+    ] {
+        let case_dial = EngineDial::for_key(Some(key));
+        let err = connect_grpc_for_probe(&tls_refusal, url, RuntimeType::Vllm, &case_dial)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(err, expected, "{url}");
+        let reach_err = try_grpc_reachable_with(&tls_refusal, url, 5, &case_dial)
+            .await
+            .expect_err("refused");
+        assert_eq!(reach_err, expected, "{url}");
+    }
+    assert_eq!(tls_refusal.connects(), 0);
 }

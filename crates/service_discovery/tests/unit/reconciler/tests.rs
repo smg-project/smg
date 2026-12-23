@@ -15,7 +15,6 @@ fn key(url: &str) -> EndpointKey {
     endpoint_key(url).expect(url)
 }
 
-/// A published worker with nothing but an endpoint and an instance id.
 fn published(url: &str, discovery_id: &str) -> DiscoveredWorker {
     DiscoveredWorker {
         discovery_id: discovery_id.to_string(),
@@ -41,9 +40,6 @@ fn owned(url: &str, discovery_id: &str) -> OwnedWorker {
     owned_rank(url, discovery_id, url, 1)
 }
 
-/// One rank of a DP group: same endpoint and instance, its own registry id
-/// and revision. Registered from the record `published(url, discovery_id)`
-/// builds, so it is current against that record.
 fn owned_rank(url: &str, discovery_id: &str, worker_id: &str, revision: u64) -> OwnedWorker {
     OwnedWorker {
         worker_id: WorkerId::from_string(worker_id.to_string()),
@@ -55,9 +51,6 @@ fn owned_rank(url: &str, discovery_id: &str, worker_id: &str, revision: u64) -> 
     }
 }
 
-/// What `canonical_host_port` used to assert, now served by the shared
-/// parser — plus the spellings it got wrong: an uppercase scheme kept its
-/// prefix, and `@` inside a path or userinfo truncated the key.
 #[test]
 fn ownership_grouping_uses_the_shared_canonical_key() {
     for spelling in [
@@ -103,12 +96,6 @@ fn test_compute_actions_unchanged_instance_is_kept() {
     assert!(actions.remove.is_empty());
 }
 
-/// The same instance republished with another configuration is updated:
-/// a corrected bootstrap port, model or KV setting reaches the registry
-/// instead of waiting for the instance itself to be recreated. Only the
-/// add is submitted. It is an Upsert that replaces the registration in
-/// place; a removal beside it would delete the updated worker once its
-/// drain ended.
 #[test]
 fn test_compute_actions_same_instance_configuration_change_is_updated_in_place() {
     let registered = [owned("10.0.0.1:8080", "u1")];
@@ -125,8 +112,6 @@ fn test_compute_actions_same_instance_configuration_change_is_updated_in_place()
     }
 }
 
-/// Every rank of a DP group carries the same labels, so a configuration
-/// change updates the group with the one add for its endpoint.
 #[test]
 fn test_compute_actions_configuration_change_updates_a_dp_group_with_one_add() {
     let registered = [
@@ -140,10 +125,6 @@ fn test_compute_actions_configuration_change_updates_a_dp_group_with_one_add() {
     assert_eq!(actions.add.len(), 1);
 }
 
-/// An update that lands at a different URL (here, the published spelling
-/// gained an explicit scheme) leaves the old registration beside the new.
-/// Once the new one is current, the old one is removed, and its URL is not
-/// the current one's, so the removal cannot reach the current worker.
 #[test]
 fn test_compute_actions_removes_a_stale_registration_beside_a_current_one() {
     let desired = desired_state_of(&[published("grpc://10.0.0.1:8080", "u1")]);
@@ -169,11 +150,6 @@ fn test_compute_actions_removes_workers_no_longer_published() {
 
 #[test]
 fn test_compute_actions_new_instance_at_same_endpoint_is_replaced() {
-    // A new instance at an unchanged address — for Kubernetes, a Pod
-    // recreated at a stable IP, not a container restarting inside one — is
-    // removed and the new one registered.
-    // The removal also covers a scheme-flipped sibling the Upsert cannot
-    // replace.
     let desired = desired_state_of(&[published("10.0.0.1:8080", "new")]);
     let registered = [owned("10.0.0.1:8080", "old")];
     let actions = compute_actions(&desired, &registered);
@@ -196,10 +172,6 @@ fn test_compute_actions_dp_ranks_removed_once() {
     assert!(actions.add.is_empty());
 }
 
-/// The group collapses to one removal job, but every rank must keep its
-/// own revision. Carrying a single revision retained only the ranks that
-/// happened to share it and left the others registered against an instance
-/// that was already gone.
 #[test]
 fn dp_ranks_keep_their_own_revision_when_diverged() {
     let registered = [
@@ -246,9 +218,6 @@ fn register_with_labels(host: &TestHost, url: &str, labels: &[(&str, &str)]) {
     host.registry.register(worker).unwrap();
 }
 
-/// Ownership is the provider label alone: a manual worker carries none,
-/// and a worker another provider registered is not this provider's to
-/// remove.
 #[test]
 fn owned_workers_are_scoped_by_provider_label_and_origin() {
     let host = TestHost::without_a_queue();
@@ -276,8 +245,6 @@ fn owned_workers_are_scoped_by_provider_label_and_origin() {
     assert_eq!(owned[0].discovery_id.as_deref(), Some("uid-1:8080"));
 }
 
-/// The fingerprint stamped at registration is read back, and a worker
-/// carrying the current one is kept.
 #[test]
 fn owned_workers_read_back_the_spec_hash() {
     let host = TestHost::without_a_queue();
@@ -299,11 +266,6 @@ fn owned_workers_read_back_the_spec_hash() {
     assert!(actions.remove.is_empty());
 }
 
-/// A worker that left the published list and is listed again while its
-/// removal still drains it is registered again at that pass, under that
-/// removal's hold of the address, and nothing is queued to remove it: the
-/// removal in flight is pinned to the registration it selected. A worker a
-/// `DELETE` drains stays that removal's.
 #[tokio::test]
 async fn a_worker_listed_again_while_it_drains_is_registered_again() {
     let (host, jobs) = TestHost::recording();
@@ -317,8 +279,6 @@ async fn a_worker_listed_again_while_it_drains_is_registered_again() {
             (DISCOVERY_SPEC_HASH_LABEL, &worker.fingerprint()),
         ],
     );
-    // What the removal's drain step writes while its window runs, and the
-    // hold of that removal: asked under the form the address is published in.
     for registered in host.registry.get_all() {
         registered.set_status(WorkerStatus::Draining);
     }
@@ -328,13 +288,10 @@ async fn a_worker_listed_again_while_it_drains_is_registered_again() {
     reconcile(&desired, DiscoveryKind::File, &*host, time::Instant::now()).await;
     assert!(matches!(jobs.queued().as_slice(), [Queued::Add { .. }]));
 
-    // A `DELETE` queues its removal under the worker's own URL.
     jobs.hold_for_another_job("http://10.0.0.1:8080");
     reconcile(&desired, DiscoveryKind::File, &*host, time::Instant::now()).await;
     assert_eq!(jobs.queued().len(), 1);
 
-    // A rank the drain did not mark (it was not `Ready`) does not hide its
-    // draining sibling: their endpoint is added again.
     let mut marked = owned_rank("10.0.0.1:8080", "f-1", "w@0", 4);
     marked.drain = Drain::Reclaimable;
     let mut ranks = [marked, owned_rank("10.0.0.1:8080", "f-1", "w@1", 9)];
@@ -342,16 +299,12 @@ async fn a_worker_listed_again_while_it_drains_is_registered_again() {
     assert!(actions.remove.is_empty());
     assert_eq!(actions.add.len(), 1);
 
-    // A sibling a `DELETE` drains keeps their endpoint as it stands: that add
-    // would put the rank back in service before its removal ends.
     ranks[1].drain = Drain::Final;
     let actions = compute_actions(&desired, &ranks);
     assert!(actions.remove.is_empty());
     assert!(actions.add.is_empty());
 }
 
-/// An owned worker missing its fingerprint label cannot be shown current,
-/// so it is updated in place and comes back labelled properly.
 #[test]
 fn an_owned_worker_without_a_spec_hash_is_updated_in_place() {
     let host = TestHost::without_a_queue();
@@ -372,8 +325,6 @@ fn an_owned_worker_without_a_spec_hash_is_updated_in_place() {
     assert_eq!(actions.add.len(), 1);
 }
 
-/// An owned worker missing its id label cannot match anything published,
-/// so it is replaced and comes back labelled properly.
 #[test]
 fn an_owned_worker_without_an_id_is_replaced() {
     let host = TestHost::without_a_queue();
@@ -391,11 +342,6 @@ fn an_owned_worker_without_an_id_is_replaced() {
     assert_eq!(actions.add.len(), 1);
 }
 
-/// The case a defaulted `""` got wrong. Kubernetes never publishes an empty
-/// id, but a provider with an optional id field could, and `"" == ""` then
-/// matched it to an owned worker whose label was missing — so that worker
-/// was never replaced or relabelled. Snapshot validation will reject an
-/// empty id outright; this keeps the diff correct even without it.
 #[test]
 fn an_empty_published_id_does_not_match_a_missing_label() {
     let host = TestHost::without_a_queue();
@@ -414,9 +360,6 @@ fn an_empty_published_id_does_not_match_a_missing_label() {
 
 #[test]
 fn owned_workers_exclude_mesh_imported_workers() {
-    // A peer's discovered worker arrives via mesh sync carrying the peer's
-    // provider label; it is absent from this node's snapshot, so without
-    // the Local-origin filter the reconciler would remove it every pass.
     let host = TestHost::without_a_queue();
 
     let mut spec = WorkerSpec::new("http://10.0.0.3:8080");
@@ -438,10 +381,6 @@ fn owned_workers_exclude_mesh_imported_workers() {
     assert!(owned_workers(&*host, DiscoveryKind::Kubernetes).is_empty());
 }
 
-/// Workers published under different pairing protocols never pair under
-/// strict mode, and workers under one protocol do. Nothing else tells the
-/// two rollouts here apart: without the protocol a prefill of one would pair
-/// with a decode of the other.
 #[test]
 fn workers_of_different_pairing_protocols_never_pair_under_strict_mode() {
     let host = TestHost::without_a_queue();
@@ -512,11 +451,8 @@ fn build_worker_spec_carries_the_record_and_stamps_provenance() {
         spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str),
         Some("uid-1:8081")
     );
-    // What the host stamps: its credential and its budget of attempts.
     assert_eq!(spec.api_key.as_deref(), Some(STAMPED_API_KEY));
     assert_eq!(spec.max_connection_attempts, STAMPED_ATTEMPTS);
-    // Taken from the record, so the API key and retry budget injected into
-    // the spec cannot move it.
     assert_eq!(
         spec.labels.get(DISCOVERY_SPEC_HASH_LABEL),
         Some(&worker.fingerprint())
@@ -555,9 +491,6 @@ fn build_worker_spec_trims_a_padded_model_override() {
     );
 }
 
-/// Compatibility labels are opaque here: any key a provider supplies is
-/// written verbatim. The keys below are deliberately not Kubernetes' — the
-/// reconciler has no notion of which provider's labels it is carrying.
 #[test]
 fn compat_labels_are_written_verbatim_but_cannot_claim_provenance() {
     let host = TestHost::without_a_queue();
@@ -592,8 +525,6 @@ fn compat_labels_are_written_verbatim_but_cannot_claim_provenance() {
         .contains_key(&format!("{DISCOVERY_LABEL_PREFIX}extra")));
 }
 
-/// `?actions` is how a reconcile pass gets debugged, and these structs
-/// derive `Debug`. A provider-published credential must not come out.
 #[test]
 fn debug_output_masks_a_provider_published_credential() {
     let desired = desired_state_of(&[published("http://user:pass@10.0.0.1:8080", "u1")]);
@@ -621,9 +552,6 @@ async fn test_reconcile_without_job_queue_is_safe() {
     .await;
 }
 
-/// A prefill worker discovered without a bootstrap annotation carries no
-/// bootstrap port into its spec: its host hands it the default port on the
-/// request path.
 #[test]
 fn a_discovered_prefill_worker_without_a_bootstrap_annotation_carries_no_port() {
     let host = TestHost::without_a_queue();
@@ -636,7 +564,6 @@ fn a_discovered_prefill_worker_without_a_bootstrap_annotation_carries_no_port() 
     assert_eq!(spec.bootstrap_port, None, "no annotation, no port");
 }
 
-/// One pass of the Kubernetes provider over `desired`, against `host`.
 async fn pass(desired: &DesiredState, host: &TestHost) {
     reconcile(
         desired,
@@ -647,7 +574,6 @@ async fn pass(desired: &DesiredState, host: &TestHost) {
     .await;
 }
 
-/// Run `scenario` to its end and return the scrape of what it recorded.
 fn scrape_of(scenario: impl std::future::Future<Output = ()>) -> String {
     render_with_recorder(|| {
         Builder::new_current_thread()
@@ -657,8 +583,6 @@ fn scrape_of(scenario: impl std::future::Future<Output = ()>) -> String {
     })
 }
 
-/// A worker the Kubernetes provider registered at `url` and no longer
-/// publishes.
 fn register_an_unpublished_worker(host: &TestHost, url: &str) {
     register_with_labels(
         host,
@@ -693,8 +617,6 @@ async fn the_reconciler_asks_as_discovery() {
     ));
 }
 
-/// What a pass hands the queue is the spec its host stamped, the credential
-/// and the budget of attempts on it, under an Upsert.
 #[tokio::test]
 async fn a_pass_registers_the_spec_its_host_stamped() {
     let (host, jobs) = TestHost::recording();
@@ -715,11 +637,6 @@ async fn a_pass_registers_the_spec_its_host_stamped() {
     );
 }
 
-/// A pass asks nothing for an address whose job is in flight, and asks once
-/// that job has ended. It reads a removal's address by its lookup form and
-/// an addition's as the provider published it: the forms the two jobs are
-/// queued under. Neither hold is a registration's, so the queue would take
-/// the addition: that nothing is asked is the pass's own read.
 #[tokio::test]
 async fn a_pass_leaves_an_address_whose_job_is_in_flight() {
     let (host, jobs) = TestHost::recording();
@@ -744,9 +661,6 @@ async fn a_pass_leaves_an_address_whose_job_is_in_flight() {
     assert_eq!(spec.url, "http://10.0.0.1:8080");
 }
 
-/// A registration that takes the address after the pass asked about it keeps
-/// it: the queue refuses the pass's addition, the pass counts it as neither
-/// a success nor a failure, and the next pass adds what is still missing.
 #[test]
 fn an_addition_the_queue_refuses_is_left_to_the_next_pass() {
     let (host, jobs) = TestHost::recording();
@@ -772,8 +686,6 @@ fn an_addition_the_queue_refuses_is_left_to_the_next_pass() {
     );
 }
 
-/// A pass counts what the queue took, by source: a registration, a removal,
-/// and the workers the provider published.
 #[test]
 fn a_pass_counts_what_the_queue_took() {
     let (host, jobs) = TestHost::recording();
@@ -808,7 +720,6 @@ fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
     use smg_worker::{registry::RemoteWorkerState, test_support::BasicWorkerBuilder};
 
     let (host, _jobs) = TestHost::applying();
-    // Owned by InferencePool -> kept in desired.
     host.registry.register_or_replace(Arc::new(
         BasicWorkerBuilder::new("http://10.0.0.1:8000")
             .label(
@@ -817,11 +728,9 @@ fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
             )
             .build(),
     ));
-    // Manual worker (no provider label) -> foreign, dropped from desired.
     host.registry.register_or_replace(Arc::new(
         BasicWorkerBuilder::new("http://10.0.0.2:8000").build(),
     ));
-    // Classic Kubernetes worker -> foreign, dropped from desired.
     host.registry.register_or_replace(Arc::new(
         BasicWorkerBuilder::new("http://10.0.0.3:8000")
             .label(
@@ -830,8 +739,7 @@ fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
             )
             .build(),
     ));
-    // Mesh-imported worker -> foreign, dropped. (InferencePool-labeled workers
-    // are refused at mesh import itself, so use a regular mesh worker here.)
+    // InferencePool-labeled workers are refused at mesh import, so a regular mesh worker is used.
     let mesh_worker = BasicWorkerBuilder::new("http://10.0.0.4:8000").build();
     host.registry.on_remote_worker_state(&RemoteWorkerState {
         worker_id: "peer-w4".to_owned(),
@@ -877,8 +785,6 @@ fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
 async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_update() {
     let (host, jobs) = TestHost::recording();
 
-    // 1. Brand-new InferencePool endpoint registers with CreateOnly so a racing
-    //    manual/foreign POST /workers cannot be overwritten at commit time.
     let initial = published("http://10.0.0.10:8000", "ml/pool-a:uid-1:8000");
     reconcile(
         &desired_state_of(slice::from_ref(&initial)),
@@ -896,7 +802,6 @@ async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_u
         assert_eq!(*mode, WorkerRegistrationMode::CreateOnly);
     }
 
-    // Simulate the worker now being owned by InferencePool discovery in the registry.
     register_with_labels(
         &host,
         "http://10.0.0.10:8000",
@@ -907,8 +812,6 @@ async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_u
         ],
     );
 
-    // 2. Updating an already-owned InferencePool endpoint (fingerprint changed)
-    //    uses Upsert so the reconciler updates it in place.
     let updated = DiscoveredWorker {
         model_id_override: Some("llama-v2".to_string()),
         ..initial
@@ -926,6 +829,196 @@ async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_u
     };
     assert_eq!(spec.url, "http://10.0.0.10:8000");
     assert_eq!(*mode, WorkerRegistrationMode::Upsert);
+}
+
+#[tokio::test]
+async fn a_mismatched_discovery_id_stays_visible_for_removal_and_keeps_host_refresh_across_a_b_a() {
+    use parking_lot::Mutex;
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobs};
+
+    struct RefreshingHost {
+        inner: Arc<TestHost>,
+        owed: Mutex<HashSet<EndpointKey>>,
+    }
+
+    impl DiscoveryHost for RefreshingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.inner.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.inner.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.inner.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.inner.jobs()
+        }
+
+        fn take_refresh(&self, endpoint: &EndpointKey, _discovery_id: &str) -> bool {
+            self.owed.lock().remove(endpoint)
+        }
+    }
+
+    let (inner, jobs) = TestHost::recording();
+    let worker_a = published("10.0.0.1:8080", "pod-a:8080");
+    let worker_b = published("10.0.0.1:8080", "pod-b:8080");
+    register_with_labels(
+        &inner,
+        "http://10.0.0.1:8080",
+        &[
+            (DISCOVERY_PROVIDER_LABEL, "file"),
+            (DISCOVERY_ID_LABEL, "pod-a:8080"),
+            (DISCOVERY_SPEC_HASH_LABEL, &worker_a.fingerprint()),
+        ],
+    );
+    let host = RefreshingHost {
+        inner,
+        owed: Mutex::new(HashSet::from([key("10.0.0.1:8080")])),
+    };
+
+    reconcile(
+        &desired_state_of(slice::from_ref(&worker_b)),
+        DiscoveryKind::File,
+        &host,
+        time::Instant::now(),
+    )
+    .await;
+    assert!(
+        matches!(
+            jobs.queued().as_slice(),
+            [Queued::Remove { .. }, Queued::Add { spec, .. }]
+                if spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str) == Some("pod-b:8080")
+        ),
+        "mismatched pass must queue removal of A and add of B: {:?}",
+        jobs.queued()
+    );
+    assert!(
+        host.owed.lock().contains(&key("10.0.0.1:8080")),
+        "mismatched pass must not consume A's refresh"
+    );
+
+    reconcile(
+        &desired_state_of(slice::from_ref(&worker_a)),
+        DiscoveryKind::File,
+        &host,
+        time::Instant::now(),
+    )
+    .await;
+    assert!(
+        matches!(
+            jobs.queued().as_slice(),
+            [Queued::Remove { .. }, Queued::Add { .. }, Queued::Add { spec, .. }]
+                if spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str) == Some("pod-a:8080")
+        ),
+        "reverting to A must consume refresh and queue add of A: {:?}",
+        jobs.queued()
+    );
+    assert!(host.owed.lock().is_empty());
+
+    reconcile(
+        &desired_state_of(slice::from_ref(&worker_a)),
+        DiscoveryKind::File,
+        &host,
+        time::Instant::now(),
+    )
+    .await;
+    assert_eq!(jobs.queued().len(), 3, "refresh runs for one pass only");
+}
+
+#[tokio::test]
+async fn reconcile_with_refresh_adds_desired_removes_unpublished_and_skips_final_drain_owed_workers(
+) {
+    use parking_lot::Mutex;
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobs};
+
+    struct RefreshingHost {
+        inner: Arc<TestHost>,
+        owed: Mutex<HashSet<EndpointKey>>,
+    }
+
+    impl DiscoveryHost for RefreshingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.inner.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.inner.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.inner.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.inner.jobs()
+        }
+
+        fn take_refresh(&self, endpoint: &EndpointKey, _discovery_id: &str) -> bool {
+            self.owed.lock().remove(endpoint)
+        }
+    }
+
+    let (inner, jobs) = TestHost::recording();
+    let desired_worker = published("http://10.0.0.1:8000", "inst-1");
+    let unpublished_worker = published("http://10.0.0.2:8000", "inst-2");
+    let draining_worker = published("10.0.0.3:8000", "inst-3");
+    for (url, worker) in [
+        ("http://10.0.0.1:8000", &desired_worker),
+        ("http://10.0.0.2:8000", &unpublished_worker),
+        ("http://10.0.0.3:8000", &draining_worker),
+    ] {
+        register_with_labels(
+            &inner,
+            url,
+            &[
+                (DISCOVERY_PROVIDER_LABEL, "file"),
+                (DISCOVERY_ID_LABEL, &worker.discovery_id),
+                (DISCOVERY_SPEC_HASH_LABEL, &worker.fingerprint()),
+            ],
+        );
+    }
+    inner
+        .registry
+        .get_by_url("http://10.0.0.3:8000")
+        .expect("draining worker")
+        .set_status(WorkerStatus::Draining);
+    jobs.hold_for_another_job("http://10.0.0.3:8000");
+
+    let host = RefreshingHost {
+        inner,
+        owed: Mutex::new(HashSet::from([
+            key("http://10.0.0.1:8000"),
+            key("http://10.0.0.2:8000"),
+            key("http://10.0.0.3:8000"),
+        ])),
+    };
+    let desired = desired_state_of(&[desired_worker, draining_worker]);
+
+    reconcile(&desired, DiscoveryKind::File, &host, time::Instant::now()).await;
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for queued in jobs.queued() {
+        match queued {
+            Queued::Add { spec, .. } => added.push(key(&spec.url)),
+            Queued::Remove { url, .. } => removed.push(key(&url)),
+        }
+    }
+    assert_eq!(added, vec![key("http://10.0.0.1:8000")]);
+    assert_eq!(removed, vec![key("http://10.0.0.2:8000")]);
+    assert!(
+        !host.owed.lock().contains(&key("http://10.0.0.1:8000")),
+        "desired worker consumed its refresh mark"
+    );
+    assert!(
+        host.owed.lock().contains(&key("http://10.0.0.2:8000"))
+            && host.owed.lock().contains(&key("http://10.0.0.3:8000")),
+        "unpublished and final-drain workers must not consume refresh marks"
+    );
 }
 
 mod found_passes;

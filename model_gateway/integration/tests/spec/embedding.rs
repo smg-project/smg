@@ -99,13 +99,9 @@ fn test_embedding_generation_request_trait_mixed_array_ignores_nested() {
         rid: None,
         other: Default::default(),
     };
-    // Only top-level string elements are extracted
     assert_eq!(req.extract_text_for_routing(), "a");
 }
 
-/// A key the type does not model rides in `other` and is written back, so the
-/// relay forwards the body as the client wrote it; the typed fields stay out of
-/// the map.
 #[test]
 fn test_embedding_request_keeps_the_fields_it_does_not_model() {
     let sent = json!({
@@ -124,7 +120,6 @@ fn test_embedding_request_keeps_the_fields_it_does_not_model() {
     assert_eq!(serde_json::to_value(&req).unwrap(), sent);
 }
 
-/// The classify request keeps its unmodelled fields the same way.
 #[test]
 fn test_classify_request_keeps_the_fields_it_does_not_model() {
     let sent =

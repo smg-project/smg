@@ -1,7 +1,4 @@
-//! These cache-aware pairs can defer hashing only for token IDs with a prompt entry and a
-//! count that fits `u32`. Both lists must report trees under the current spec, so the first
-//! call on fresh lists hashes up front. After deferral, a side that cannot use its tree reads
-//! and writes the sent-prefix record using the blocks hashed by the decision.
+use std::borrow::Cow;
 
 use kv_index::TokenTree;
 
@@ -9,6 +6,7 @@ use super::{
     super::prompt_entry::{holders, Entry},
     *,
 };
+use crate::engine::decision_engine::TokenKey;
 
 struct SideTrees([Arc<TokenTree>; 2]);
 
@@ -31,7 +29,6 @@ impl CacheIndexes for SideTrees {
     }
 }
 
-/// On later turns both matches exceed the classic gateway's threshold, so it keeps the pair too.
 #[test]
 fn a_pairs_conversation_placed_by_the_one_call_goes_back_to_its_pair() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -83,7 +80,6 @@ fn lent(pages: [usize; 2]) -> (&'static InProcess, [Arc<TokenTree>; 2]) {
     (engine, trees)
 }
 
-/// Initial block hash count and whether the decision later hashed the whole prompt.
 fn hashed_by(call: &Call) -> (usize, bool) {
     let mut stated = RequestFacts::default();
     let made = call.hashes.get().expect("the call made its request");
@@ -92,7 +88,6 @@ fn hashed_by(call: &Call) -> (usize, bool) {
     (stated.block_hashes.len(), late)
 }
 
-/// Returns worker positions, the `hashed_by` result and the prefill's overlap in blocks.
 fn asked(
     engine: &'static InProcess,
     lists: &Lists,
@@ -111,7 +106,6 @@ fn asked(
     (lists.places(&placed), hashed_by(&call), stated)
 }
 
-/// The pick must report prefill overlap in blocks even without hashing.
 #[test]
 fn a_pair_inside_its_sides_trees_is_made_with_no_block_hashed() {
     let (engine, trees) = lent([16; 2]);
@@ -140,7 +134,6 @@ fn a_pair_inside_its_sides_trees_is_made_with_no_block_hashed() {
     assert_eq!(held, pair.map(|id| vec![id]));
 }
 
-/// The entry is queried only at the prefill page size, so the decode cannot use its larger pages.
 #[test]
 fn a_side_that_walks_no_tree_is_read_the_list_its_decision_hashes() {
     let (engine, trees) = lent([16, 32]);
@@ -197,7 +190,6 @@ fn a_pair_that_walks_no_tree_is_hashed_at_its_making() {
     assert!(hashed.0 > 0 && !hashed.1, "a text: hashed at its making");
 }
 
-/// An entry can be present without supplying a key for either tree.
 struct Unnamed;
 
 impl PromptEntry for Unnamed {
@@ -241,7 +233,6 @@ fn a_pair_whose_entry_names_nothing_reads_the_record_by_the_list_its_decision_ha
     assert_eq!(held, [vec![], vec![]], "no tree was walked for it");
 }
 
-/// The cells still hold the first spec's values, so the new spec cannot use them to skip hashing.
 #[test]
 fn a_lists_word_is_read_under_the_decisions_own_document() {
     let (engine, trees) = lent([16; 2]);
@@ -290,7 +281,6 @@ impl CacheIndexes for OneTree {
     }
 }
 
-/// Hashing up front for the other side saves an extra copy of the request facts.
 #[test]
 fn a_pair_one_side_of_which_holds_a_tree_is_hashed_at_its_making() {
     for side in [Phase::Prefill, Phase::Decode] {
@@ -332,7 +322,6 @@ fn a_pair_one_side_of_which_holds_a_tree_is_hashed_at_its_making() {
     }
 }
 
-/// Models a controller before the first stored block, with an optional model block size.
 struct NoTree(Arc<kv_index::ChainIndex>, Option<u32>);
 
 impl CacheIndexes for NoTree {
@@ -345,9 +334,6 @@ impl CacheIndexes for NoTree {
     }
 }
 
-/// Keep pairs in flight so load favors the other workers on a second call without a match.
-/// Sent prefixes use whole blocks at the host's size in tokens, defaulting to the view's page
-/// size. Classic uses whole pages at the view's size (`model_gateway/src/policies/cache_aware.rs`).
 fn pairs_lent_no_tree(size: Option<u32>, page: u32, prompts: [&[u32]; 3]) -> [(usize, usize); 3] {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
     let mut document = pair.expect("the pair presets");
@@ -381,7 +367,6 @@ fn pairs_lent_no_tree(size: Option<u32>, page: u32, prompts: [&[u32]; 3]) -> [(u
     })
 }
 
-/// Both policies agree here if the host omits the block size or it matches the page size.
 #[test]
 fn a_pairs_side_lent_no_tree_sticks_by_the_whole_blocks_its_prompt_was_hashed_by() {
     let run = |first: u32, count: u32| -> Vec<u32> { (first..first + count).collect() };
@@ -413,4 +398,96 @@ fn a_pairs_side_lent_no_tree_sticks_by_the_whole_blocks_its_prompt_was_hashed_by
         let spread = pairs_lent_no_tree(size, page, apart.each_ref().map(Vec::as_slice));
         assert_eq!(spread[1], others(spread[0]), "{size:?}, {page}: by load");
     }
+}
+
+struct MarkedEntry<'a> {
+    tokens: &'a [u32],
+    prefill: &'a [u32],
+}
+
+impl PromptEntry for MarkedEntry<'_> {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
+    }
+
+    fn prefill_token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        Some(TokenKey::of(Cow::Borrowed(self.prefill), 0))
+    }
+}
+
+#[test]
+fn a_salted_placed_pair_without_a_tree_matches_unchanged_prefill_blocks() {
+    let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
+    let mut document = pair.expect("the pair presets");
+    document.generation = 1;
+    document.view.block_size = Some(16);
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(4, 4);
+    let classes = lists.every();
+    let mut seeds = HashSeeds::PLAIN;
+    seeds.event = 0x9e37_79b9_7f4a_7c15;
+    seeds.partition = 0x517c_c1b7_2722_0a95;
+
+    let unmarked: Vec<u32> = (1_000..1_064).collect();
+    let mut marked: Vec<u32> = (1_000..1_032).collect();
+    marked.extend(2_000..2_032);
+    let other: Vec<u32> = (3_000..3_064).collect();
+
+    let warm = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&unmarked),
+            seeds,
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let first = lists.places(&engine.place(&warm).expect("a placement"));
+    for _ in 0..3 {
+        lists.prefills[first.0].increment_load();
+        lists.decodes[first.1].increment_load();
+    }
+
+    let marked_entry = MarkedEntry {
+        tokens: &unmarked,
+        prefill: &marked,
+    };
+    let marked_request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&unmarked),
+            entry: Some(&marked_entry),
+            seeds,
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placed = engine.place(&marked_request).expect("a placement");
+    assert_eq!(
+        lists.places(&placed),
+        first,
+        "salted marked prefill must hit the pair holding its unchanged leading blocks"
+    );
+    assert_eq!(placed.overlap.blocks, 2);
+    assert_eq!(placed.overlap.of, 4);
+
+    let other_entry = MarkedEntry {
+        tokens: &unmarked,
+        prefill: &other,
+    };
+    let other_request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&unmarked),
+            entry: Some(&other_entry),
+            seeds,
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let missed = engine.place(&other_request).expect("a placement");
+    let missed_pair = lists.places(&missed);
+    assert_ne!(
+        missed_pair.0, first.0,
+        "distinct salted prefill key must miss loaded prefill holder"
+    );
+    assert_eq!(missed_pair.1, first.1, "decode stays on unmarked raw key");
+    assert_eq!(missed.overlap.blocks, 0);
 }

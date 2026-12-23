@@ -1,11 +1,3 @@
-//! The index overlap check reads each key once. Validation should scale linearly with
-//! the number of keys here. At 13–14 bytes per key, even 9,000 fit the 128 KiB limit.
-//!
-//! With `in-process`, time validation and apply after growing a supplied spec by one
-//! profile per generation or adding one labelled model per generation as a gateway does.
-//! The labelled case builds each profile's stages and compares them with the current ones.
-//!
-//! No pull request gate runs this target. Adding rows to `decision` can affect its timings.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a document that fails to parse is a bug the unit tests catch"
@@ -17,7 +9,6 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smg_grand_central::document::PolicySpec;
 
 /// Must match the controller's `MAX_DOCUMENT_BYTES`, available with the `operator` feature.
-/// The document manager test checks the byte limit in the refusal message.
 const FILE_BOUND: usize = 128 << 10;
 
 /// Use different literal lengths for prefixes and suffixes to avoid an overlap rejection.
@@ -41,7 +32,6 @@ fn indexed(entries: usize) -> (PolicySpec, usize) {
 
 fn spec_validate_index(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/spec");
-    // Ten samples: a row is one loop over the keys, the same at every run.
     group.sample_size(10);
     for entries in [1_000, 4_000, 9_000] {
         let (spec, bytes) = indexed(entries);
@@ -75,7 +65,6 @@ fn grown(profiles: usize, generation: u64) -> PolicySpec {
     document
 }
 
-/// The default main policy is `random`. Each labelled model gets its own round-robin profile.
 #[cfg(feature = "in-process")]
 fn labelled(models: usize, generation: u64) -> PolicySpec {
     use smg_grand_central::document::RoutingSettings;
@@ -89,9 +78,6 @@ fn labelled(models: usize, generation: u64) -> PolicySpec {
     document
 }
 
-/// Build inside the row so excluded rows skip setup. The initial profiles share a
-/// generation. Each addition has its own. Timed applies retain every profile without
-/// keeping earlier spec generations.
 #[cfg(feature = "in-process")]
 fn apply_row(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,

@@ -45,8 +45,12 @@ jobs:
     runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
     permissions:
       contents: read
+      pull-requests: read # the labels the comment check reads
     steps:
       - uses: actions/checkout@v7
+        with:
+          # the merge commit's parents too: the comment check compares with the first
+          fetch-depth: 2
 
       # The cluster runners share one NAT egress IP and GitHub intermittently
       # 401s anonymous git from it, even for public repos — pre-commit's
@@ -64,6 +68,48 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+
+      # The limits on Rust comments (CONTRIBUTING.md, "Comments"). COMMENT_LIMIT is the mode.
+      # warn: a result over the limits, or a check that cannot run, passes with a warning.
+      # block: either fails this job and so finish, and no other job: nothing else needs this
+      # one. The label comments-ok then lets one pull request over the limits through; it is
+      # read when the step runs, since a rerun keeps the event the run started with.
+      - name: Check the amount of Rust comments
+        if: github.event_name == 'pull_request'
+        env:
+          COMMENT_LIMIT: warn
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          errors=$(mktemp) || errors=/dev/null
+          status=0
+          base=$(scripts/ci_change_base.sh pull_request "" "$HEAD_SHA" 2> "$errors") || true
+          if [ -z "$base" ]; then
+            echo "no commit to compare with" >> "$errors"
+            status=2
+          elif [ "$COMMENT_LIMIT" = warn ]; then
+            python3 scripts/check_comment_limit.py --warn "$base" HEAD 2> "$errors" || status=$?
+          else
+            python3 scripts/check_comment_limit.py "$base" HEAD 2> "$errors" || status=$?
+          fi
+          cat "$errors" >&2
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          elif [ "$COMMENT_LIMIT" = warn ]; then
+            echo "::warning::the comment check could not run (exit $status): $(tail -n 1 "$errors")"
+            exit 0
+          elif [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+          if ! labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name'); then
+            echo "cannot read the labels of the pull request"
+            exit 1
+          fi
+          if ! grep -qx comments-ok <<< "$labels"; then
+            exit 1
+          fi
+          echo "the label comments-ok lets this pull request through" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install pre-commit
         run: pip install pre-commit
@@ -512,6 +558,31 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
 
+      # These shards have slow tests spread over many binaries. Run them
+      # together under one thread limit. A runner without the download
+      # still runs the same tests with Cargo.
+      - name: Install cargo-nextest
+        if: contains(matrix.needs, 'nextest')
+        run: |
+          version=0.9.154
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
+            aarch64) sha=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;;
+            *) echo "::warning::No nextest binary for $arch, using cargo test"; exit 0 ;;
+          esac
+          dir=$(mktemp -d)
+          asset="cargo-nextest-$version-$arch-unknown-linux-gnu.tar.gz"
+          if ! curl -fsSL --max-time 30 -o "$dir/$asset" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/$asset"; then
+            echo "::warning::Could not download nextest, using cargo test"
+            exit 0
+          fi
+          echo "$sha  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir" cargo-nextest
+          echo "$dir" >> "$GITHUB_PATH"
+          echo "SMG_CI_NEXTEST=1" >> "$GITHUB_ENV"
+
       - name: Build the Rust tests
         id: build-rust-tests
         timeout-minutes: 40
@@ -846,7 +917,7 @@ jobs:
           retention-days: 30
 
   detect-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
@@ -993,6 +1064,9 @@ jobs:
               - 'clients/**/*.rs'
               - 'examples/**/*.rs'
               - 'deploy/helm/smg/templates/grafana-dashboard.yaml'
+            rust-gateway-integration:
+              - *rust-gateway
+              - '.config/nextest.toml'
             rust-bindings:
               - *rust-gateway
               - 'bindings/python/Cargo.toml'
@@ -1000,6 +1074,7 @@ jobs:
               - 'bindings/python/src/**'
             rust-tokenizer:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/tokenizer/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
@@ -1007,9 +1082,11 @@ jobs:
               - 'crates/workflow/**'
             rust-multimodal:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/multimodal/**'
             rust-symphony:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/symphony/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
@@ -1042,6 +1119,7 @@ jobs:
               - 'crates/mcp/**'
             rust-engine:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
@@ -1056,6 +1134,9 @@ jobs:
               # The harness's coverage test holds its known gaps file to Grand
               # Central's spec schema, which it reads from that crate's folder.
               - 'crates/grand_central/policyspec.schema.json'
+              # The perf harness's preset test holds its cell table to Grand
+              # Central's list of presets, which it reads from this file.
+              - 'crates/grand_central/src/names.rs'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
@@ -1063,6 +1144,7 @@ jobs:
               - 'crates/kv_index/**'
             rust-kv:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/kv_index/**'
               - 'crates/mesh/**'
               - 'crates/mm_rdma/**'
@@ -1311,6 +1393,7 @@ jobs:
               ("Cargo.toml",                                     FULL),
               ("Cargo.lock",                                     FULL),
               ("rust-toolchain.toml",                            FULL),
+              (".config/nextest.toml",                          NONE),
               (".cargo/audit.toml",                              NONE),
               (".cargo/**",                                      FULL),
               # this workflow, the GPU job and the actions the lanes run; an engine's
@@ -2614,7 +2697,7 @@ jobs:
     # created, so a wait for a runner here is a wait for every later head.
     # The job reads this file and the results of the jobs above, nothing of
     # a pool.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -2713,7 +2796,7 @@ jobs:
     needs: [benchmarks]
     # A hosted runner, for the reason `finish` has one: once the benchmarks
     # ended, this job runs on a cancelled run too.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: always() && contains(fromJSON('["success", "failure"]'), needs.benchmarks.result)
     permissions:
       contents: read

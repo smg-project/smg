@@ -1,0 +1,30 @@
+# One worker may carry 128 tokens that it still has to compute. The load
+# limit counts a send at its tokens less what the picked worker holds of
+# them, and never under the floor: the mean prefill of the profile's
+# least-load, 16. prefix-affinity names the worker that holds a prompt, from
+# the prompts sent. A report sampled within 600 seconds of a send leaves it
+# counted, so every send of the cell counts. The scheduler counts only:
+# every request is placed.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - prefix-affinity
+      - least-load: { mean_prefill_tokens: 16 }
+    pick: best
+    sent_report_delay_ms: 600000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 128
+          metrics: [{ name: sent.uncached_tokens }]
+    scheduler:
+      mode: count-only
+      retry_after_s: { min: 1, max: 1 }
+      queues: [{ size: 1, timeout_ms: 1000 }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

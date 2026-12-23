@@ -28,8 +28,6 @@ fn app(auth_config: AuthConfig) -> Router {
         .route_layer(from_fn_with_state(auth_config, auth_middleware))
 }
 
-/// Whether the request still carries an `Authorization` header when it
-/// reaches the route.
 async fn authorization_seen(request: Request<Body>) -> impl IntoResponse {
     if request.headers().contains_key(header::AUTHORIZATION) {
         "present"
@@ -44,7 +42,6 @@ fn header_reporting_app(auth_config: AuthConfig) -> Router {
         .route_layer(from_fn_with_state(auth_config, auth_middleware))
 }
 
-/// The provider key headers the route still sees, by name and value.
 async fn provider_keys_seen(request: Request<Body>) -> impl IntoResponse {
     PROVIDER_KEY_HEADERS
         .iter()
@@ -59,10 +56,6 @@ async fn provider_keys_seen(request: Request<Body>) -> impl IntoResponse {
         .join(" ")
 }
 
-/// A gateway key presented under a provider's own header name beside the
-/// bearer ends at the middleware too, wherever it sits among a repeated
-/// header's values; a caller's own provider key in those headers (bring
-/// your own key) stays.
 #[tokio::test]
 async fn a_gateway_key_under_a_providers_header_name_ends_at_the_middleware_too() {
     let app = || {
@@ -94,9 +87,8 @@ async fn a_gateway_key_under_a_providers_header_name_ends_at_the_middleware_too(
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(text_of(response).await, "x-api-key=providers-own-key");
 
-    // The caller's own key first, the gateway's key in a later value of
-    // the same header: the whole name goes, since one value is the
-    // gateway's and a header is removed by name.
+    // The caller's own key first, the gateway's key in a later value of the same header: the whole
+    // name goes, since one value is the gateway's and a header is removed by name.
     let repeated = Request::builder()
         .uri("/")
         .header(header::AUTHORIZATION, "Bearer shared-secret")
@@ -122,9 +114,6 @@ async fn authorization_after(auth_config: AuthConfig, bearer: Option<&str>) -> S
     text_of(response).await
 }
 
-/// A matched gateway key ends at the middleware: the route sees the
-/// caller's identity and no `Authorization` header, so nothing downstream
-/// forwards the gateway's key to an upstream as the caller's credential.
 #[tokio::test]
 async fn a_matched_gateway_key_does_not_travel_past_the_middleware() {
     let shared = AuthConfig::new(Some("shared-secret".to_string()));
@@ -146,9 +135,6 @@ async fn a_matched_gateway_key_does_not_travel_past_the_middleware() {
     );
 }
 
-/// The credential a route sends upstream, as the HTTP router and the
-/// external router compute it (`header_utils::extract_auth_header`:
-/// the caller's header, else the upstream's configured key).
 async fn upstream_credential(request: Request<Body>) -> impl IntoResponse {
     let configured = "provider-key".to_string();
     extract_auth_header(Some(request.headers()), Some(&configured))
@@ -156,7 +142,6 @@ async fn upstream_credential(request: Request<Body>) -> impl IntoResponse {
         .unwrap_or_else(|| "none".to_string())
 }
 
-/// The same credential for an upstream configured without a key.
 async fn upstream_credential_without_a_key(request: Request<Body>) -> impl IntoResponse {
     extract_auth_header(Some(request.headers()), None)
         .and_then(|value| value.to_str().ok().map(str::to_string))
@@ -179,10 +164,6 @@ async fn upstream_credential_after(auth_config: AuthConfig, bearer: Option<&str>
     text_of(response).await
 }
 
-/// What leaves for the upstream: under gateway auth the configured
-/// provider key, never the gateway key the caller presented; without
-/// gateway auth the caller's own key, as before, and the configured key
-/// when the caller sent none.
 #[tokio::test]
 async fn the_upstream_gets_its_configured_key_under_gateway_auth_and_the_callers_without() {
     let gateway = AuthConfig::with_tenant_keys(
@@ -208,9 +189,8 @@ async fn the_upstream_gets_its_configured_key_under_gateway_auth_and_the_callers
         upstream_credential_after(AuthConfig::new(None), None).await,
         "Bearer provider-key"
     );
-    // An upstream configured without a key is reached with none under
-    // gateway auth: a worker that served on the forwarded gateway key is
-    // registered with its own key from now.
+    // An upstream configured without a key is reached with none under gateway auth: a worker that
+    // served on the forwarded gateway key is registered with its own key from now.
     assert_eq!(
         upstream_credential_without_a_key_after(
             AuthConfig::new(Some("shared-secret".to_string())),
@@ -239,9 +219,6 @@ async fn upstream_credential_without_a_key_after(
     text_of(response).await
 }
 
-/// With no key configured the middleware authenticates nothing and leaves
-/// the header where it is: a caller's own upstream key still passes
-/// through.
 #[tokio::test]
 async fn without_a_configured_key_the_header_stays_on_the_request() {
     assert_eq!(

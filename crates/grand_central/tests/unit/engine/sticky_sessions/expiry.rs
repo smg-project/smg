@@ -1,6 +1,3 @@
-//! Lookups check each key's expiry even between sweeps. A shared table takes the shortest
-//! nonzero sweep interval so a slow rule cannot delay reclamation for a faster one.
-
 use super::*;
 
 #[test]
@@ -43,14 +40,12 @@ fn a_long_sweep_rule_does_not_defer_another_rules_expiry() {
     assert_eq!(table.pins(s(1)), Some([WorkerId(1), WorkerId(0)]));
 }
 
-/// Changing to a nonzero interval makes a pass due at once. Zero keeps the old one for prior keys.
 #[test]
 fn a_table_takes_a_new_documents_two_times_and_keeps_its_keys() {
     let pin = |table: &SessionTable, key: u64, at: u64| {
         table.lookup(mixed(key), at, &RULE);
         table.dispatched(mixed(key), SessionVerdict::Pinned, WorkerId(key), 0);
     };
-    // With no interval, the first idle pass is due only at `u64::MAX`.
     let table = SessionTable::new(0).with_shards(8);
     pin(&table, 1, 0);
     table.sweep_due(5_000);
@@ -84,7 +79,6 @@ fn a_table_takes_a_new_documents_two_times_and_keeps_its_keys() {
     assert_eq!(table.len(), 0, "the shorter interval's pass is due at once");
 }
 
-/// Next sweep and next pass over idle keys, in microseconds.
 fn instants(table: &SessionTable) -> (u64, u64) {
     let read = |word: &AtomicU64| word.load(Ordering::Relaxed);
     (
@@ -93,7 +87,6 @@ fn instants(table: &SessionTable) -> (u64, u64) {
     )
 }
 
-/// If the absent list is locked, the request leaves the sweep due for a later call.
 #[test]
 fn a_requests_sweep_takes_no_turn_and_waits_for_none_while_the_list_is_locked() {
     use std::sync::{mpsc, Arc};
@@ -123,7 +116,6 @@ fn a_requests_sweep_takes_no_turn_and_waits_for_none_while_the_list_is_locked() 
     assert_eq!(table.len(), 2, "the key past its end left");
 }
 
-/// Read the interval first so a change between reads pairs the new due time with the old interval.
 #[test]
 fn a_requests_sweep_whose_turn_moved_ahead_of_the_lock_leaves_it() {
     const OLD: u64 = 1_000_000;
@@ -131,7 +123,6 @@ fn a_requests_sweep_whose_turn_moved_ahead_of_the_lock_leaves_it() {
     table.lookup(mixed(4), 10, &RULE);
     table.dispatched(mixed(4), SessionVerdict::Pinned, WorkerId(1), 0);
     assert_eq!(instants(&table), (1_000_010, 1_000_010));
-    // The request saw the old turn due before the spec changed.
     let new = RULE.sweep_micros;
     table.set_times(new, 7_000);
     assert_eq!(instants(&table), (0, 0));
@@ -144,7 +135,6 @@ fn a_requests_sweep_whose_turn_moved_ahead_of_the_lock_leaves_it() {
     assert_eq!(instants(&table), (0, 0), "the document's pass stays due");
     table.sweep_where_free((0, new), 500);
     assert_eq!(instants(&table), (600, 600));
-    // Time the absence from the sweep that sees the leave.
     table.left(WorkerId(1));
     assert_eq!(instants(&table), (0, 600));
     table.sweep_where_free((600, new), 650);
@@ -152,7 +142,6 @@ fn a_requests_sweep_whose_turn_moved_ahead_of_the_lock_leaves_it() {
     table.sweep_where_free((0, new), 700);
     assert_eq!(*table.absent.lock(), [(WorkerId(1), 7_700)]);
     assert_eq!(instants(&table), (800, 800));
-    // A second request saw the same leave before the first took the turn.
     table.sweep_where_free((0, new), 900);
     assert_eq!(instants(&table), (800, 800), "a turn is taken once");
     table.sweep_as_read(750);
@@ -161,7 +150,6 @@ fn a_requests_sweep_whose_turn_moved_ahead_of_the_lock_leaves_it() {
     assert_eq!(instants(&table), (1_000, 1_000));
 }
 
-/// A due timer rechecks under the lock. Both settings in `set_times` wait for that same lock.
 #[test]
 fn a_timers_sweep_and_new_times_wait_for_the_lists_lock() {
     use std::sync::Arc;
@@ -172,7 +160,6 @@ fn a_timers_sweep_and_new_times_wait_for_the_lists_lock() {
     table.lookup(mixed(4), 20, &RULE);
     assert_eq!(instants(&table), (1_000_010, 1_000_010));
     // A slow thread may hide a missing wait if it hasn't reached the lock by the last yield.
-    // It cannot make a call that waits fail this check.
     let behind_the_lock = |call: fn(&SessionTable), writes: Writes| {
         let started = Arc::new(AtomicBool::new(false));
         let mut absent = table.absent.lock();
@@ -200,7 +187,6 @@ fn a_timers_sweep_and_new_times_wait_for_the_lists_lock() {
         waited
     };
     let times = (LONG, ABSENT_WORKER_PIN_TTL_MICROS);
-    // The sweep must stamp a leave recorded while it waited.
     let leaves: Writes = |table, absent| {
         absent.push((WorkerId(9), 0));
         table.next_sweep_micros.store(0, Ordering::Relaxed);
@@ -211,7 +197,6 @@ fn a_timers_sweep_and_new_times_wait_for_the_lists_lock() {
     let ends = 1_000_020 + ABSENT_WORKER_PIN_TTL_MICROS;
     assert_eq!(*table.absent.lock(), [(WorkerId(9), ends)], "the leave too");
     assert_eq!(instants(&table), (2_000_020, 2_000_020));
-    // Another sweep took the pass while this one waited.
     table.lookup(mixed(5), 2_000_030, &RULE);
     let taken: Writes = |table, _| {
         table.next_pass_micros.store(4_000_000, Ordering::Relaxed);
@@ -228,7 +213,6 @@ fn a_timers_sweep_and_new_times_wait_for_the_lists_lock() {
     assert_eq!(times, (RULE.sweep_micros, 7_000));
 }
 
-/// On renewal, keep an expiry in `[idle_end, idle_end + new_interval)`. Otherwise use the new rule.
 #[test]
 fn a_key_renewed_under_a_new_interval_keeps_an_end_inside_it() {
     const SECOND: u64 = 1_000_000;
@@ -255,7 +239,6 @@ fn a_key_is_held_with_the_instant_its_rule_forgets_it() {
     assert_eq!(table.held(s(1)), None);
     table.lookup(s(1), 50, &RULE);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
-    // Idle time ends at 1,050 µs. A lookup can still renew the key before expiry at 1,100 µs.
     assert_eq!(
         table.held(s(1)),
         Some(([WorkerId(1), WorkerId(0)], SessionExpiry::At(1_100)))
@@ -281,7 +264,6 @@ fn a_key_is_held_with_the_instant_its_rule_forgets_it() {
     );
 }
 
-/// `pins_at` and `pins_and_idle_at` must agree with a decision's view of the live pins.
 #[test]
 fn a_keys_pins_are_read_as_they_are_with_nothing_written() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -294,7 +276,6 @@ fn a_keys_pins_are_read_as_they_are_with_nothing_written() {
     assert_eq!(table.pins_at(s(1), 1_100), [WorkerId(0); 2], "its end");
     assert_eq!(table.pins_at(s(1), u64::MAX), [WorkerId(0); 2]);
     assert_eq!(table.held(s(1)), held, "nothing renewed or forgotten");
-    // Even without a TTL, `pins_at` returns no pins at `u64::MAX` or for an unread key.
     let for_ever = SessionRule {
         ttl_micros: None,
         sweep_micros: 0,
@@ -311,7 +292,6 @@ fn a_keys_pins_are_read_as_they_are_with_nothing_written() {
     assert_eq!(table.pins_at(s(3), 50), [WorkerId(0); 2]);
 }
 
-/// For a current pin, idle time here counts microseconds since the last decision read the key.
 #[test]
 fn an_operators_read_tells_a_keys_pins_and_its_idle_time_with_nothing_written() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -341,7 +321,6 @@ fn an_expired_key_is_forgotten_at_its_lookup_before_any_sweep() {
     assert_eq!(rarely.lookup(s(1), 2_000, &RULE), [WorkerId(0); 2]);
 }
 
-/// With a TTL, use the idle end if the interval is zero or rounding would give `u64::MAX` (never).
 #[test]
 fn a_keys_end_is_never_rounded_to_no_end() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -355,14 +334,13 @@ fn a_keys_end_is_never_rounded_to_no_end() {
         table.held(s(key)).map(|(_, ends)| ends)
     };
     assert_eq!(ends(1, 10, 0), Some(SessionExpiry::At(70)));
-    // The clock's last instant is a multiple of five.
+    // u64::MAX is a multiple of 5, so rounding lands on it and the guard must refuse it.
     assert_eq!(
         ends(2, u64::MAX - 63, 5),
         Some(SessionExpiry::At(u64::MAX - 3))
     );
 }
 
-/// This boundary case gives one key two rules. The engine normally uses one rule per key.
 #[test]
 fn an_end_another_rule_wrote_stays_inside_one_interval_alone() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -378,12 +356,10 @@ fn an_end_another_rule_wrote_stays_inside_one_interval_alone() {
     // The old expiry is 10 µs past the new idle end. Rounding afresh would give 1,100 µs.
     assert_eq!(ends(1, 30, 1_000, 70), Some(SessionExpiry::At(1_050)));
     assert_eq!(ends(1, 40, 1_000, 100), Some(SessionExpiry::At(1_050)));
-    // An end exactly one interval above the new idle end is replaced.
     assert_eq!(ends(2, 0, 1_100, 0), Some(SessionExpiry::At(1_100)));
     assert_eq!(ends(2, 0, 1_000, 100), Some(SessionExpiry::At(1_000)));
 }
 
-/// Recorded rows never advance time, so compare request and host sweeps to a model of the gateway.
 #[test]
 fn a_keys_pins_end_as_an_entry_of_the_gateways_sticky_map_does() {
     let mut seed = 7_u64;
@@ -403,7 +379,6 @@ fn a_keys_pins_end_as_an_entry_of_the_gateways_sticky_map_does() {
             ..RULE
         };
         let table = SessionTable::new(interval).with_shards(1);
-        // Only ticks evict entries idle for at least the TTL. Each use renews without a TTL check.
         let (mut used, mut tick) = (None, interval);
         let mut now = 0;
         for _ in 0..2 + draw(39) {
@@ -414,7 +389,6 @@ fn a_keys_pins_end_as_an_entry_of_the_gateways_sticky_map_does() {
             }
             let kept = table.lookup(s(1), now, &rule) != [WorkerId(0); 2];
             table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
-            // A tick at a use's instant runs ahead of the use.
             while tick <= now {
                 if used.is_some_and(|used| tick - used >= idle) {
                     used = None;
@@ -448,7 +422,6 @@ fn an_older_lookup_cannot_shorten_a_newer_touch() {
     assert_eq!(table.lookup(s(7), 1_600, &RULE), [WorkerId(2), WorkerId(1)]);
 }
 
-/// An unclaimed key can be live even with no pins.
 #[test]
 fn the_pass_keeps_a_key_read_and_not_yet_claimed() {
     let rule = SessionRule {
@@ -473,7 +446,6 @@ fn a_hosts_sweep_drops_the_keys_past_their_end_with_no_read() {
     table.dispatched(mixed(1), SessionVerdict::Pinned, WorkerId(1), 0);
     table.lookup(mixed(2), 900, &RULE);
     table.dispatched(mixed(2), SessionVerdict::Pinned, WorkerId(2), 0);
-    // The read at 900 µs set the next pass for 1,000 µs. The timer at 950 µs walks no shards.
     table.sweep_due(950);
     assert_eq!(table.len(), 2);
     table.sweep_due(1_100);

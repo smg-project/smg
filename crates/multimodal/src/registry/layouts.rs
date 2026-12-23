@@ -1,22 +1,9 @@
-//! The field-layout tables more than one registry entry declares, and the
-//! grid-patch tower's legacy field map beside its per-modality table.
-//!
-//! A tower that patchifies its images ships the pixels of a batch flat over
-//! the patches, with each item's grid and patch count one row per item
-//! beside them; a tower that keeps whole images ships one row per image with
-//! its sizes beside it. Each table the entries share is written once here, so
-//! a tensor added to it reaches every entry that declares the table.
-
 use std::collections::HashMap;
 
 use crate::types::{EncoderFieldLayouts, FieldLayout, Modality};
 
-/// The per-modality layouts of a tower patchified over `*_grid_thw` grids: a
-/// video batch is sliced by `patches_per_video` and carries its grids and
-/// frame spacing, an image batch by `patches_per_image` with its grids. One
-/// map per modality: a video batch must not advertise the image sizes key, or
-/// the other way round, or a request carrying both is sliced by a tensor the
-/// batch does not have.
+/// One map per modality: a video batch must not advertise the image sizes key, or the reverse, or a
+/// request carrying both is sliced by a tensor the batch lacks.
 pub(super) fn grid_patch_layouts_for(modality: Modality) -> EncoderFieldLayouts {
     match modality {
         Modality::Video => EncoderFieldLayouts::new(
@@ -37,9 +24,6 @@ pub(super) fn grid_patch_layouts_for(modality: Modality) -> EncoderFieldLayouts 
     }
 }
 
-/// The same tower's legacy field map: the image pixels flat over
-/// `patches_per_image`, the image and video grids, counts and frame spacing
-/// one row per item.
 pub(super) fn grid_patch_fields() -> HashMap<String, FieldLayout> {
     HashMap::from([
         (
@@ -54,9 +38,6 @@ pub(super) fn grid_patch_fields() -> HashMap<String, FieldLayout> {
     ])
 }
 
-/// The field map of a tower patchified over one `grid_thws` tensor: the
-/// pixels flat over `patches_per_image`, the grids and counts one row per
-/// image.
 pub(super) fn grid_thws_patch_fields() -> HashMap<String, FieldLayout> {
     HashMap::from([
         (
@@ -68,8 +49,6 @@ pub(super) fn grid_thws_patch_fields() -> HashMap<String, FieldLayout> {
     ])
 }
 
-/// The field map of a tower that keeps whole images: one row per image for
-/// the pixels and for `image_sizes`.
 pub(super) fn batched_with_image_sizes() -> HashMap<String, FieldLayout> {
     HashMap::from([
         ("pixel_values".to_string(), FieldLayout::Batched),

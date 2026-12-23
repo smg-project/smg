@@ -51,7 +51,6 @@ mod parked {
 
     fn status_write_parked(c: &mut Criterion) {
         let mut group = c.benchmark_group("policy_store_journal/status_write_parked");
-        // Short: the untimed waits add half again to the run Criterion plans.
         group.warm_up_time(Duration::from_millis(100));
         group.measurement_time(Duration::from_millis(500));
         for n in SIZES {
@@ -60,7 +59,6 @@ mod parked {
             let id = ids[n / 2];
             let (mut from, mut to) = (WorkerStatus::Ready, WorkerStatus::NotReady);
             let mut epoch = MemoryStore::epoch(&store);
-            // Started by the first routine: a filtered run or a listing starts none.
             let mut feed: Option<ParkedFeed> = None;
             group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
                 let feed =
@@ -88,7 +86,6 @@ mod parked {
         group.finish();
     }
 
-    /// `n` ready members in a store whose log's listener wakes `feed_wake`.
     fn pool(n: usize, feed_wake: Arc<Notify>) -> (MemoryStore, Vec<WorkerId>) {
         let log = Log::new(WATCHED).on_watched(move || feed_wake.notify_one());
         let store = MemoryStore::journaled(Arc::new(log) as _);
@@ -145,7 +142,6 @@ mod parked {
         store.follow(Position::default(), epoch, change, None);
     }
 
-    /// The watch feed's task, alone on a current-thread runtime's thread.
     struct ParkedFeed {
         writing: Arc<AtomicU64>,
         /// The epoch the task last woke for, as the park hook saw it: the
@@ -157,7 +153,6 @@ mod parked {
     }
 
     impl ParkedFeed {
-        /// The feed of a store whose last write is `epoch`.
         fn start(wake: Arc<Notify>, epoch: u64) -> Self {
             let cpus = thread::available_parallelism()
                 .expect("the bench reads how many CPUs it may use")
@@ -206,13 +201,10 @@ mod parked {
             }
         }
 
-        /// Tells the task that the next write is `epoch`.
         fn writes(&self, epoch: u64) {
             self.writing.store(epoch, Ordering::Release);
         }
 
-        /// Returns once the feed's task has woken for the write of `epoch`
-        /// and its thread has parked again and sleeps there.
         fn wait_blocked(&self, epoch: u64) {
             self.wait_for(epoch, "park once its task woke", || {
                 self.parked_after.load(Ordering::Acquire) == epoch
@@ -220,7 +212,6 @@ mod parked {
             self.wait_for(epoch, "sleep in its park", || self.sleeps());
         }
 
-        /// Spins until `done`; panics if the feed's thread ends or [`PATIENCE`] passes.
         fn wait_for(&self, epoch: u64, what: &str, mut done: impl FnMut() -> bool) {
             let deadline = Instant::now() + PATIENCE;
             while !done() {
@@ -236,7 +227,6 @@ mod parked {
             }
         }
 
-        /// The thread sleeps (`S`): after the park hook, only in the park.
         fn sleeps(&self) -> bool {
             let stat = fs::read_to_string(&self.stat).expect("the feed's stat");
             // The state follows the thread's name, which ends at the last `)`.
@@ -256,6 +246,5 @@ mod parked {
 #[cfg(target_os = "linux")]
 criterion::criterion_main!(parked::benches);
 
-/// The wait for the park reads the thread's state in `/proc`.
 #[cfg(not(target_os = "linux"))]
 fn main() {}

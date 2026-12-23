@@ -1,5 +1,3 @@
-//! Bindings share the rate limits of their named admission. Counter arithmetic lives in `limits`.
-
 use std::time::{Duration, Instant};
 
 use super::Admitted;
@@ -11,7 +9,6 @@ use crate::{
     },
 };
 
-/// Requests per minute with the entire budget on this host.
 fn requests(by: RateLimitBy, requests: u32) -> Limit {
     Limit::new(by, Some(requests), None, 1.0)
 }
@@ -30,10 +27,9 @@ fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
     limits
 }
 
-/// Rate limits alone activate an admission without a hold.
 #[test]
 fn a_bindings_limits_are_those_of_the_admission_it_names() {
-    let mut admitted = Admitted::new(3, u64::MAX);
+    let mut admitted = Admitted::new(3);
     assert!(!admitted.has_limits() && !admitted.has_load_limits());
     let two = vec![
         requests(RateLimitBy::Admission, 3),
@@ -71,10 +67,9 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
     assert_eq!(counted(&admitted, "second"), [(1, 0, 1)]);
 }
 
-/// Any enforcing limit sets the list's flag. Otherwise requests are charged limit by limit.
 #[test]
 fn a_lists_word_says_whether_a_limit_of_it_enforces() {
-    let mut admitted = Admitted::new(4, u64::MAX);
+    let mut admitted = Admitted::new(4);
     let counts = || requests(RateLimitBy::Admission, 3);
     let refuses = |by: RateLimitBy| requests(by, 3).enforcing(true);
     admitted.limit("counting", vec![counts(), counts()], [0]);
@@ -96,11 +91,10 @@ fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     assert_eq!(word(4), None, "past the bindings");
 }
 
-/// Rate limits need no load report. A request count by admission needs neither size nor tenant.
 #[test]
 fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
     let asked = |limit: Limit| {
-        let mut admitted = Admitted::new(1, u64::MAX);
+        let mut admitted = Admitted::new(1);
         admitted.limit("budget", vec![limit], [0]);
         (admitted.needs(), admitted.limits_by_tenant())
     };
@@ -112,10 +106,9 @@ fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
     assert_eq!(asked(by_tenant), ((false, false), true));
 }
 
-/// These limits keep spending and counts when the admission name, list position and key match.
 #[test]
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
-    let mut standing = Admitted::new(1, u64::MAX);
+    let mut standing = Admitted::new(1);
     let stood = vec![
         requests(RateLimitBy::Admission, 3),
         requests(RateLimitBy::Admission, 3),
@@ -126,7 +119,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
         assert_eq!(passed.count(), 3, "three of four find room");
     }
 
-    let mut next = Admitted::new(2, u64::MAX);
+    let mut next = Admitted::new(2);
     let kept = vec![
         requests(RateLimitBy::Admission, 5),
         requests(RateLimitBy::Tenant, 3),
@@ -157,12 +150,11 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     assert_eq!(counted(&next, "budget")[0], (5, 4, 1));
 }
 
-/// Among tenant counters, the sweep keeps those still below full after refill at the minute rate.
 #[test]
 fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     let clock = DecisionClock::new();
     let start = Instant::now();
-    let mut admitted = Admitted::new(1, u64::MAX);
+    let mut admitted = Admitted::new(1);
     admitted.limit("budget", vec![requests(RateLimitBy::Tenant, 60)], [0]);
     let limit = &admitted.limits_of(0)[0];
     let at = |seconds: u64| start + Duration::from_secs(seconds);

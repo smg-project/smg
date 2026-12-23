@@ -1,8 +1,3 @@
-//! `sglang.grpc.scheduler.SglangScheduler` over the shared state: each RPC
-//! delegates to its handler module. What the Python servicer does not serve
-//! either (LoRA loading) answers UNIMPLEMENTED here; the scheduler's KV-event
-//! publisher is relayed as for the other engines.
-
 use std::sync::Arc;
 
 use smg_grpc_client::{
@@ -31,7 +26,6 @@ fn no_control_wire(rpc: &str) -> Status {
 
 // Ordinary text uses the existing Generate/Abort lifecycle even in an EPD pool.
 // Media and the private control envelope still require the fenced control RPC.
-/// Separate native text generation from envelopes that require prepared-input ownership.
 fn requires_managed_control(request: &sg::GenerateRequest) -> bool {
     request.mm_inputs.is_some()
         || !request.extra_mm_inputs.is_empty()
@@ -96,9 +90,8 @@ impl SglangScheduler for SglangService {
         request: Request<sg::AbortRequest>,
     ) -> Result<Response<sg::AbortResponse>, Status> {
         let request = request.into_inner();
-        // The choices of an `n > 1` request live under the one registration,
-        // so aborting the parent id ends every choice. An unknown or finished
-        // id is reported as the Python servicer reports it.
+        // The choices of an `n > 1` request live under one registration, so aborting the parent id
+        // ends every choice.
         let found = self
             .state
             .shared

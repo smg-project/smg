@@ -54,6 +54,10 @@ If only some tenant keys are invalid, it warns and keeps the valid keys and the 
 It also refuses a spec larger than the 131,072 bytes that `--policy-spec` reads, and says the size.
 A scheduler file of several thousand tenants prints more than that, so such a gateway runs its built spec and cannot move it into a file.
 
+`--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
+It names the omitted families and the refusal that left them out.
+A start with the same flags and `--grand-central on` warns once and answers those requests 501; under `off`, the built-in policies serve them.
+
 ## The four flags
 
 | Flag | What it does | Default |
@@ -118,25 +122,24 @@ Otherwise each threshold becomes a load limit for every role in the plan, under 
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.
-The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
+A worker that reaches a limit regains capacity once its load falls to 90 percent of that limit (`reopen_at_percent: 90`).
+Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below the limit.
 
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
 
 With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
-The gateway ignores that switch in supplied overload blocks, even where it defaults to true.
-One startup warning names all such switches.
+A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
+Under a controller, the gateway honors that switch for default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
 A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
-A supplied `view.max_report_age_ms` still limits how long a load record counts.
-An expired record can leave the pool without capacity and cause HTTP 503 when shedding is on.
-
-Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+On a standalone gateway, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+Under a controller, followed workers' vetoes count in `smg_workers_overloaded` while the link stands and, with shedding on, filter EPD `/readiness`.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
 
 The command line refuses a replaced flag once you type it, even at its default value.
@@ -299,7 +302,7 @@ Three signs show that Grand Central places the gateway's requests.
 At the start, one log line begins `Grand Central decides in process`.
 While the gateway runs, `/policy/explain/{id}` answers each caller it admits with a record, or with a 404 whose code is not `GRAND_CENTRAL_OFF`.
 [Reading a decision](#reading-a-decision) says whom the route answers.
-Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name.
+Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name (or `other` past the process-wide profile label limit; [the metrics page](metrics.md#the-selections-policy-label) has every case).
 
 A restart reads the spec again.
 At the stop signal the gateway fails `/readiness`, and still takes new connections for five seconds by default (`--shutdown-settle-secs`), and never for more than half of `--shutdown-grace-period-secs`.
@@ -320,9 +323,16 @@ A gateway learns that count from one source, and with none it takes the whole.
 | Source | When | What it counts | A dead gateway leaves the count |
 |---|---|---|---|
 | Kubernetes (`--router-selector`) | With Kubernetes discovery. The mesh's count is then not read. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
-| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and the other members `Alive` or `Suspected`, one per address. | At its second failed probe, when it turns `Down`: 2 to 4 seconds for an exited process, 20 to 80 seconds for a hung host. |
+| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and the other members `Alive` or `Suspected`, one per address. | At its second failed probe, when it turns `Down`: 1 to 3 seconds for an exited process, 20 to 80 seconds for a hung host. |
 
-A gateway probes one member a second, and a hung host takes 10 seconds a dial and up to three relays.
+Under the mesh, the time from a peer's loss to the new share has three parts:
+
+- **Mesh detection:** a gateway probes one member a second and marks a dead peer `Down` at its second failed probe.
+  That takes 1 to 3 seconds for an exited process, or 20 to 80 seconds for a hung host (10 seconds a dial and up to three relays).
+- **The notice:** the mesh wakes the gateway count as soon as membership changes, adding no poll wait.
+  A 30-second safety read stays as a backstop.
+- **Engine upkeep:** the engine applies the new count on its next 1-second upkeep sweep, adding up to 1 second.
+
 Two member names at one address count once: a gateway that restarts on its socket takes a new name.
 A pod watch never writes a ready pod over a gateway's own live entry, and its entry counts once the gateway answers for it.
 The count never falls under 1.
@@ -352,6 +362,7 @@ It refuses to start on any of these, and names the field:
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
+| Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `candidate.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
 
 The table is not the whole list.
 For a field's own rules, see [the policy spec's page](policy-spec.md).
@@ -379,6 +390,7 @@ Most of the gateway's metrics keep their names, and the shipped dashboard reads 
 The request, HTTP, worker health, cache-event and prefill-decode families are unchanged.
 `smg_worker_selection_total{policy}` stays.
 Under your own spec its `policy` label holds the profile's name, for a single request and for each side of a pair.
+Past the process-wide profile label limit it collapses to `other`; [the metrics page](metrics.md#the-selections-policy-label) has every case.
 
 Some families are new with Grand Central:
 
@@ -391,6 +403,7 @@ Some families are new with Grand Central:
 | `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways its `--router-selector` or, without one, its mesh counts, or its controller's count. It reads 0 with neither. |
+| `smg_policy_session_table_full_total` | Keyed decisions a full session table turned away at lookup. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.

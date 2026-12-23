@@ -1,47 +1,38 @@
-//! The folder `tests/specs`: whole specs, one a file, through the parser
-//! and the validator. A spec the validator takes stands in [`DIGESTS`]
-//! beside its digest, and one that is refused stands in [`REFUSALS`] beside
-//! the refusal's words. Each digest pins the canonical JSON of its spec.
-//! A file with no row and a row with no file both fail the case.
+//! Each spec file in `tests/specs` must have a row in [`DIGESTS`] or [`REFUSALS`], and each row a
+//! file.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
 use smg_grand_central::document::PolicySpec;
 
-/// The specs the validator takes, each beside its digest.
 const DIGESTS: &[(&str, &str)] = &[
     (
         "admission-bare-key.yaml",
-        "sha256:c723b62ee0441f9338b60302452fdac8bbcde8e584cbbac4c28e3cba50a30f33",
+        "sha256:2059651ae799e2a8b87b369bece343fce46a102f351fdc7e71358fe7951a1eb1",
     ),
     (
         "one-profile.yaml",
-        "sha256:b4007a1f2c4771477242f793bfa293febfae52e62c894d1cd5ea6dfb2bdb4b18",
+        "sha256:ecd550ee37486c71cbae1817f075ae165d9823e45a2599f52db99cf87fba9437",
     ),
     (
         "pair-and-single.yaml",
-        "sha256:7b7eaab4869e65ae517fc7121c4fe24cd56a2022a305ff639cbc60bb76d3eb40",
+        "sha256:332785c1887841d0fa9e7058a6269da7f7104abfc3d8967369a6430255ceb60c",
     ),
     (
         "single-and-overload.yaml",
-        "sha256:88d55c45bbc072a2103dbb0c56b6aa5971caa125015fbe1b582afd5b1442d5e7",
+        "sha256:291d767c2abcb2cb50902cae18c511ddfc0d5014b1d4b758dcf96f6065023d04",
     ),
-    // One model's pair binding and its single binding, beside two
-    // admissions that no binding names: both are off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:8b42820fe5384e9720bf3516873f337020b9cb46fc2149a0d370adee6e939ea1",
+        "sha256:a6b99a3f7a4f5ef61bc0a60b6d35495f021c9b7ed11ac4428da4913754ffa623",
     ),
 ];
 
-/// The specs that are refused, each beside the refusal's words: the
-/// parser's, or the validator's.
 const REFUSALS: &[(&str, &str)] = &[(
     "no-api-version.yaml",
     "missing field `apiVersion` at line 2 column 1",
 )];
 
-/// A spec's digest, or the words it is refused in.
 fn verdict(text: &str) -> Result<String, String> {
     let spec: PolicySpec = serde_yaml::from_str(text).map_err(|err| err.to_string())?;
     spec.validate().map_err(|err| err.to_string())?;

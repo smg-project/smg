@@ -1,9 +1,3 @@
-//! The media connector's host policy against local one-shot origins: an
-//! allow-list bounds every host a fetch touches, redirect targets included; a
-//! URL that names or resolves to a loopback or otherwise non-public address
-//! is refused before anything is connected, unless private media hosts are
-//! allowed; a redirect is followed only to an `http`/`https` target the
-//! policy passes, at most ten times. Every refusal is the request's fault.
 #![allow(clippy::expect_used, clippy::print_stderr)]
 
 use std::{
@@ -28,8 +22,6 @@ use crate::common;
 const TINY_PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
-/// An origin on `bind` answering every request with `respond(port, n)` for
-/// its `n`th request; the counter is the requests it answered.
 fn serve(
     bind: &str,
     respond: impl Fn(u16, usize) -> Vec<u8> + Send + 'static,
@@ -50,7 +42,6 @@ fn serve(
     Some((port, hits))
 }
 
-/// The tiny PNG on 127.0.0.1 (or on `bind`).
 fn serve_png_on(bind: &str) -> Option<(u16, Arc<AtomicUsize>)> {
     serve(bind, |_, _| {
         let body = STANDARD.decode(TINY_PNG_B64).expect("png");
@@ -69,11 +60,8 @@ fn serve_png() -> (u16, Arc<AtomicUsize>) {
     serve_png_on("127.0.0.1:0").expect("bind loopback")
 }
 
-/// The PNG origin on 127.0.0.1 and, where the host has an IPv6 loopback, on
-/// [::1] at the same port: a name resolves to either family first, and a
-/// by-name fetch must find this origin whichever it tries. `[::1]:port` can
-/// be held by another socket while `127.0.0.1:port` is free, so the pair is
-/// drawn again until both bind.
+/// A name resolves to either family first, so the origin serves both loopbacks on one port;
+/// `[::1]:port` can be held while `127.0.0.1:port` is free, so the port is drawn again.
 fn serve_png_on_both_loopbacks() -> (u16, Arc<AtomicUsize>, Option<Arc<AtomicUsize>>) {
     if TcpListener::bind("[::1]:0").is_err() {
         let (port, hits) = serve_png();
@@ -87,8 +75,6 @@ fn serve_png_on_both_loopbacks() -> (u16, Arc<AtomicUsize>, Option<Arc<AtomicUsi
         .expect("a port free on both loopbacks in sixteen draws")
 }
 
-/// A redirector on 127.0.0.1: every request answers `status` with
-/// `Location: <target(port, n)>`.
 fn serve_redirect(
     status: u16,
     target: impl Fn(u16, usize) -> String + Send + 'static,
@@ -124,8 +110,6 @@ async fn fetch(connector: &MediaConnector, url: String) -> Result<(u32, u32), Me
         .map(|frame| (frame.size().width, frame.size().height))
 }
 
-/// The allow-list refuses a URL outside it by name before anything is
-/// connected: the origin sees no request.
 #[tokio::test]
 async fn a_url_outside_the_allow_list_is_refused_before_connecting() {
     let (port, hits) = serve_png();
@@ -147,8 +131,6 @@ async fn a_url_outside_the_allow_list_is_refused_before_connecting() {
     );
 }
 
-/// A redirect from an allow-listed host to a host outside the list is
-/// refused, naming the target; the target sees no request.
 #[tokio::test]
 async fn a_redirect_from_an_allowed_host_to_another_host_is_refused() {
     let (png_port, png_hits) = serve_png();
@@ -182,8 +164,6 @@ async fn a_redirect_from_an_allowed_host_to_another_host_is_refused() {
     );
 }
 
-/// A redirect whose target passes the policy is followed, for each of the
-/// redirect statuses a client follows, and the media arrives.
 #[tokio::test]
 async fn a_redirect_within_the_policy_is_followed() {
     for status in [301, 302, 303, 307, 308] {
@@ -203,9 +183,6 @@ async fn a_redirect_within_the_policy_is_followed() {
     }
 }
 
-/// Without the opt-in, a URL on a loopback address is refused before
-/// anything is connected, whether it names the address or a name that
-/// resolves to it.
 #[tokio::test]
 async fn a_loopback_target_is_refused_unless_private_hosts_are_allowed() {
     let (port, hits, hits6) = serve_png_on_both_loopbacks();
@@ -267,7 +244,6 @@ async fn a_loopback_target_is_refused_unless_private_hosts_are_allowed() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was connected");
 
-    // The opt-in, for a deployment whose media origin is internal.
     let open = connector(None, true);
     assert_eq!(
         fetch(&open, format!("http://127.0.0.1:{port}/img.png"))
@@ -290,8 +266,6 @@ async fn a_loopback_target_is_refused_unless_private_hosts_are_allowed() {
     assert_eq!(served, 2, "both opt-in fetches reached the origin");
 }
 
-/// A chain of more than ten redirects is refused where a client's default
-/// would stop too, and the chain's URL is named.
 #[tokio::test]
 async fn a_redirect_chain_longer_than_ten_hops_is_refused() {
     let (port, hits) = serve_redirect(302, |port, n| {
@@ -319,7 +293,6 @@ async fn a_redirect_chain_longer_than_ten_hops_is_refused() {
     );
 }
 
-/// A redirect to a target that is no media URL (a file, for one) is refused.
 #[tokio::test]
 async fn a_redirect_to_a_non_http_target_is_refused() {
     let (port, hits) = serve_redirect(302, |_, _| "file:///etc/hostname".to_string());

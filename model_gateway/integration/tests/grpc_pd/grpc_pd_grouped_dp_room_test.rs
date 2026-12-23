@@ -1,13 +1,3 @@
-//! A sticky key's PD bootstrap rooms under `--grouped-dp-sticky`, through the
-//! gRPC router to a scripted TokenSpeed prefill/decode pair that records every
-//! request it gets.
-//!
-//! The prefill worker stands in for a grouped ZMQ prefill worker of
-//! [`ENGINES`] engines, as no CPU mock speaks TokenSpeed's ZMQ wire: it is a
-//! gRPC worker given that `dp_size` and no rank (registration gives a
-//! `dp_size` without a rank only to a ZMQ worker). A gRPC connection counts
-//! no engines, so the pin sizes the ranks by the `dp_size`.
-
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -32,14 +22,10 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use crate::common;
 
 const MODEL: &str = "pd-grouped-dp-room-model";
-/// The prefill worker's engines: the modulus a pinned room carries its rank by.
 const ENGINES: i64 = 4;
 
-/// What a scripted engine records: every request it got.
 type Requests = Arc<Mutex<Vec<GenerateRequest>>>;
 
-/// A scripted TokenSpeed engine answering one token, served in-process; its
-/// port and its record.
 async fn scripted_engine() -> (u16, Requests) {
     let requests = Requests::default();
     let port = serve_engine(
@@ -55,8 +41,6 @@ async fn scripted_engine() -> (u16, Requests) {
     (port, requests)
 }
 
-/// The bootstrap rooms of the requests `requests` recorded, sorted, and the
-/// record emptied.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -76,8 +60,6 @@ fn take_rooms(requests: &Requests) -> Vec<i64> {
     rooms
 }
 
-/// A PD router under `sticky` over a scripted prefill worker grouped with
-/// [`ENGINES`] engines and a scripted decode worker; their records.
 async fn pd_router(sticky: GroupedDpSticky) -> (Box<dyn RouterTrait>, Requests, Requests) {
     let (prefill_port, prefill) = scripted_engine().await;
     let (decode_port, decode) = scripted_engine().await;
@@ -107,7 +89,6 @@ async fn pd_router(sticky: GroupedDpSticky) -> (Box<dyn RouterTrait>, Requests, 
     (grpc_router(&app_context, workers).await, prefill, decode)
 }
 
-/// Complete a prompt in `n` samples under routing key `key`.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -132,11 +113,6 @@ async fn complete(router: &dyn RouterTrait, key: &str, n: u32) {
     assert_eq!(response.status(), http::StatusCode::OK, "{key}, n={n}");
 }
 
-/// Under `hash` every room a sticky key's PD requests carry, a single
-/// sample's and each sample's of an n>1 request, is in the residue class of
-/// the key's prefill rank `xxh3(key) % 4`, and the decode side gets the same
-/// rooms. Under `off` (today's behavior) one key's rooms fall on several
-/// ranks.
 #[tokio::test]
 async fn a_sticky_keys_pd_rooms_carry_its_prefill_rank() {
     let (router, prefill, decode) = pd_router(GroupedDpSticky::Hash).await;

@@ -1,10 +1,5 @@
 use super::*;
 
-// ── validate_bounds ─────────────────────────────────────────────────
-
-/// The factory's check holds the bounds only: a connection string the
-/// driver understands but the CLI's URL check does not (a key=value
-/// string, a socket path) passes it, and a zero bound does not.
 #[test]
 fn validate_bounds_leaves_the_connection_string_to_the_driver() {
     let postgres = PostgresConfig {
@@ -39,8 +34,6 @@ fn validate_bounds_leaves_the_connection_string_to_the_driver() {
     };
     assert!(zero.validate_bounds().unwrap_err().contains("pool_max"));
 }
-
-// ── PostgresConfig::validate ────────────────────────────────────────
 
 #[test]
 fn postgres_valid_url_succeeds() {
@@ -98,7 +91,6 @@ fn postgres_non_postgres_scheme_fails() {
 
 #[test]
 fn postgres_missing_host_fails() {
-    // `postgres:///mydb` is a valid URL with no host
     let cfg = PostgresConfig {
         db_url: "postgres:///mydb".to_string(),
         pool_max: 16,
@@ -143,8 +135,6 @@ fn postgres_pool_max_zero_fails() {
         "unexpected error message: {err}"
     );
 }
-
-// ── RedisConfig::validate ───────────────────────────────────────────
 
 #[test]
 fn redis_valid_url_succeeds() {
@@ -236,11 +226,6 @@ fn redis_pool_max_zero_fails() {
     );
 }
 
-// ── pool_max ────────────────────────────────────────────────────────
-
-/// A configuration that leaves `pool_max` out parses to the crate's
-/// default for either store, as one without `op_timeout_secs` does: the
-/// CLI passes the field, a file or a binding built by hand need not.
 #[test]
 fn pool_max_defaults_to_sixteen_when_left_out() {
     let pg: PostgresConfig =
@@ -257,8 +242,6 @@ fn pool_max_defaults_to_sixteen_when_left_out() {
             .expect("a Postgres config with pool_max");
     assert_eq!(pg.pool_max, 4, "a set value is kept");
 }
-
-// ── op_timeout_secs ─────────────────────────────────────────────────
 
 #[test]
 fn op_timeout_defaults_to_five_seconds_and_reads_the_configured_value() {
@@ -289,8 +272,6 @@ fn op_timeout_defaults_to_five_seconds_and_reads_the_configured_value() {
     assert_eq!(oracle.op_timeout(), Duration::from_secs(9));
 }
 
-/// An Oracle configuration with the connection fields alone, and the
-/// bound when given: the Oracle key is the same key as the other two.
 fn oracle_json(op_timeout_secs: Option<u64>) -> serde_json::Value {
     let mut config = serde_json::json!({
         "connect_descriptor": "tcps://h:1522/s",
@@ -354,8 +335,6 @@ fn redis_retention_zero_fails() {
         "unexpected error message: {err}"
     );
 }
-
-// ── HistoryBackend ──────────────────────────────────────────────────
 
 #[test]
 fn history_backend_default_is_memory() {

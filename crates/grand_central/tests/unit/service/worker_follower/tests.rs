@@ -29,8 +29,8 @@ use tonic::{
 
 use super::{
     named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
-    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollower, WorkerFollowerSettings,
-    FIRST_RETRY, REDIRECTS,
+    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollowerSettings, FIRST_RETRY,
+    REDIRECTS,
 };
 use crate::{
     document::{
@@ -68,7 +68,6 @@ fn settings(address: SocketAddr) -> WorkerFollowerSettings {
     WorkerFollowerSettings::of(address.to_string(), None, "test-gateway".to_owned())
 }
 
-/// A settled callback finds one entry per store member and no extras.
 struct Calls {
     settled: AtomicUsize,
     missed: AtomicUsize,
@@ -141,7 +140,6 @@ async fn register(control: &mut GrandCentralClient<Channel>, port: u16) -> proto
     row
 }
 
-/// Read the holder's rows because the store keeps no copy of them.
 fn rows(objects: &Objects<Members>, store: &MemoryStore) -> Vec<(WorkerId, String, WorkerStatus)> {
     let (_, rows) = objects.all_rows(store);
     let mut rows: Vec<_> = rows
@@ -162,11 +160,9 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-/// A controller that leads, served until it is stopped.
 struct Serving {
     address: SocketAddr,
     control: GrandCentralClient<Channel>,
-    /// Tests change worker health through the controller's own store and holder.
     store: Arc<MemoryStore>,
     workers: Arc<Objects<Members>>,
     stop: oneshot::Sender<()>,
@@ -178,7 +174,6 @@ impl Serving {
         Self::running(None).await
     }
 
-    /// With a spec file, the controller pushes its spec to each session.
     async fn running(spec: Option<&std::path::Path>) -> Self {
         time::timeout(WAIT, async {
             let mut controller = Controller::bind(valid()).await.unwrap();
@@ -227,7 +222,6 @@ impl Serving {
     }
 }
 
-/// Limit immediate redirects so two replicas cannot send the keeper back and forth without delay.
 #[test]
 fn a_named_leader_is_followed_at_once_twice_and_then_waited_for() {
     let named = |leader: &str| DialError::from(Error::NotLeader(leader.to_owned()));
@@ -264,7 +258,6 @@ fn the_retry_wait_doubles_from_a_quarter_second_to_five_seconds() {
     }
 }
 
-/// Until a stream reaches a position, only the first explicit restart skips the wait.
 #[test]
 fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
     let word = Some(WatchPositionLost::Required);
@@ -280,7 +273,6 @@ fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
     );
 }
 
-/// For an unreadable TLS file the retry warning must include the setting, path and system error.
 #[tokio::test]
 async fn a_file_that_cannot_be_read_is_reported_under_its_setting() {
     let missing = tempfile::tempdir().unwrap().path().join("ca.pem");
@@ -321,12 +313,10 @@ impl Authority {
         }
     }
 
-    /// A certificate for `127.0.0.1` and its key, as PEM.
     fn issue(&self, name: &str) -> (String, String) {
         self.issue_to("127.0.0.1", name)
     }
 
-    /// A certificate that names `host` alone, and its key, as PEM.
     fn issue_to(&self, host: &str, name: &str) -> (String, String) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec![host.to_owned()]).unwrap();
@@ -380,16 +370,12 @@ async fn a_keeper_authenticates_with_the_configured_tls_files() {
     .expect("the keeper takes a snapshot over mutual TLS within five seconds");
 }
 
-/// A block that decodes and is no certificate.
 const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
 fn root_at(path: &std::path::Path) -> PemFile {
     PemFile::of("--root-file", path.to_str().unwrap().to_owned())
 }
 
-/// Use an authority certificate for `root`. Each path comes with its expected error suffix
-/// or `None` if usable. A decodable non-certificate beside the root is harmless, but a
-/// truncated PEM block invalidates the file.
 fn root_files(dir: &std::path::Path, root: &str) -> Vec<(std::path::PathBuf, Option<String>)> {
     let missing = dir.join("missing.pem");
     let reason = std::fs::read(&missing).unwrap_err();
@@ -412,7 +398,6 @@ fn root_files(dir: &std::path::Path, root: &str) -> Vec<(std::path::PathBuf, Opt
     files
 }
 
-/// The error must identify the fault without exposing file contents.
 #[test]
 fn the_check_of_a_root_file_refuses_in_words_of_its_setting_and_its_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -425,14 +410,12 @@ fn the_check_of_a_root_file_refuses_in_words_of_its_setting_and_its_path() {
     }
 }
 
-/// The server certificate names `host` alone. The server requests no client certificate.
 async fn leading_as(authority: &Authority, host: &str) -> Leading {
     let (cert, key) = authority.issue_to(host, "controller");
     let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
     Leading::under(Some(tls), |_| quiet()).await
 }
 
-/// The flag reports whether the endpoint built, even if the subsequent connection failed.
 async fn dial(address: SocketAddr, root: &std::path::Path) -> (bool, Result<(), String>) {
     let settings = WorkerFollowerSettings {
         tls: Some(Tls::of(root_at(root), None)),
@@ -450,8 +433,6 @@ async fn dial(address: SocketAddr, root: &std::path::Path) -> (bool, Result<(), 
     }
 }
 
-/// A file with no certificate can still yield an endpoint with an empty trust store.
-/// The root check must reject it because the dial cannot verify the controller.
 #[tokio::test]
 async fn the_check_passes_the_root_files_a_dial_reaches_its_controller_under() {
     time::timeout(WAIT, async {
@@ -471,7 +452,6 @@ async fn the_check_passes_the_root_files_a_dial_reaches_its_controller_under() {
     .expect("six dials end within five seconds");
 }
 
-/// Both controllers share a trusted issuer, isolating host verification during connection.
 #[tokio::test]
 async fn a_dial_reaches_no_controller_whose_certificate_lacks_the_dialed_host() {
     time::timeout(WAIT, async {
@@ -492,6 +472,112 @@ async fn a_dial_reaches_no_controller_whose_certificate_lacks_the_dialed_host() 
     })
     .await
     .expect("two dials end within five seconds");
+}
+
+#[test]
+fn client_identity_check_validates_files_key_match_and_subject() {
+    let authority = Authority::mint("controller-ca");
+    let (cert_pem, key_pem) = authority.issue("gw-check");
+    let (_, other_key_pem) = authority.issue("gw-other");
+    let (bad_subject_pem, bad_subject_key_pem) = authority.issue("has space");
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let cert = write("cert.pem", &cert_pem);
+    let key = write("key.pem", &key_pem);
+    let other_key = write("other.key", &other_key_pem);
+    let bad_subj_cert = write("space.pem", &bad_subject_pem);
+    let bad_subj_key = write("space.key", &bad_subject_key_pem);
+    let hollow = write("hollow.pem", NO_CERTIFICATE);
+    let empty = write("empty.pem", "not pem\n");
+    let two_keys = write("two.key", &format!("{key_pem}\n{other_key_pem}"));
+    let id = |c: &str, k: &str| {
+        ClientIdentity::of(
+            PemFile::of("--client-cert", c.to_owned()),
+            PemFile::of("--client-key", k.to_owned()),
+        )
+    };
+
+    assert_eq!(id(&cert, &key).check().unwrap(), "gw-check");
+
+    let err = id(&dir.path().join("missing.pem").display().to_string(), &key)
+        .check()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--client-cert"), "{err}");
+
+    let err = id(&empty, &key).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("holds no certificate"),
+        "{err}"
+    );
+    assert!(!err.contains("not pem"), "{err}");
+
+    let err = id(&hollow, &key).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("holds no valid certificate"),
+        "{err}"
+    );
+
+    let err = id(&bad_subj_cert, &bad_subj_key)
+        .check()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("holds no single valid principal subject"),
+        "{err}"
+    );
+
+    let err = id(&cert, &empty).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-key") && err.contains("holds no private key"),
+        "{err}"
+    );
+    assert!(!err.contains("not pem"), "{err}");
+
+    let err = id(&cert, &two_keys).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-key") && err.contains("more than one private key"),
+        "{err}"
+    );
+
+    let err = id(&cert, &other_key).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-key") && err.contains("does not match the client certificate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn client_identity_check_rejects_malformed_intermediate_and_accepts_valid_chain() {
+    let authority = Authority::mint("controller-ca");
+    let (cert_pem, key_pem) = authority.issue("gw-check");
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let key = write("key.pem", &key_pem);
+    let valid_chain = write("valid-chain.pem", &format!("{cert_pem}\n{}", authority.pem));
+    let bad_chain = write("bad-chain.pem", &format!("{cert_pem}\n{NO_CERTIFICATE}"));
+    let id = |c: &str| {
+        ClientIdentity::of(
+            PemFile::of("--client-cert", c.to_owned()),
+            PemFile::of("--client-key", key.clone()),
+        )
+    };
+
+    assert_eq!(id(&valid_chain).check().unwrap(), "gw-check");
+
+    let err = id(&bad_chain).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("invalid intermediate certificate"),
+        "{err}"
+    );
 }
 
 fn grpc<T: prost::Message>(
@@ -522,7 +608,6 @@ fn grpc<T: prost::Message>(
         .unwrap()
 }
 
-/// Each gRPC message needs its own flag and length prefix.
 fn framed<T: prost::Message>(messages: impl IntoIterator<Item = T>) -> axum::body::Bytes {
     let mut bytes = Vec::new();
     for message in messages {
@@ -556,9 +641,14 @@ const WELCOMED_AMONG: u32 = 3;
 
 /// The principal must echo the gateway name in `settings`.
 fn welcome() -> proto::ControllerFrame {
+    welcome_as(proto::principal::Method::AsTold)
+}
+
+fn welcome_as(method: proto::principal::Method) -> proto::ControllerFrame {
     let welcome = proto::Welcome {
         principal: Some(proto::Principal {
             subject: "test-gateway".to_owned(),
+            method: method.into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -600,7 +690,6 @@ fn rows_by_reach() -> proto::WorkerEvent {
     worker_wire::event(Event::Snapshot(page), 7, cut.epoch, 1)
 }
 
-/// The keeper passes the gateway identity from the welcome to the holder before opening the watch.
 #[tokio::test]
 async fn a_keeper_holds_no_object_for_a_row_that_names_another_gateway() {
     let mut leader = Leading::start(|turn| match turn {
@@ -652,7 +741,6 @@ async fn a_keepers_link_is_there_ahead_of_a_session_and_leaves_an_ask_to_its_hos
     assert!(progress.has_changed().is_err(), "the task is gone");
 }
 
-/// An ask of the model the fixtures register.
 fn ask() -> proto::DecideRequest {
     proto::DecideRequest {
         request_id: b"asked".to_vec(),
@@ -776,31 +864,6 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
 }
 
-#[tokio::test]
-async fn a_follower_is_a_keeper_under_its_older_name() {
-    let mut controller = Serving::start().await;
-    let first = time::timeout(WAIT, register(&mut controller.control, 31013))
-        .await
-        .unwrap();
-    let store = Arc::new(MemoryStore::new());
-    let (objects, call, calls) = owner(&store);
-    let follower = WorkerFollower::start(
-        settings(controller.address),
-        Arc::clone(&store),
-        objects,
-        call,
-    );
-    until("the first snapshot", || follower.has_first_snapshot()).await;
-    assert!(calls.settled.load(Relaxed) > 0);
-    assert!(store.holds(WorkerId(first.id)));
-
-    time::timeout(WAIT, follower.stop())
-        .await
-        .expect("the stop returns");
-    assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
-    controller.stop().await;
-}
-
 /// With breaker reporting enabled, the return to Ready puts the open breaker on trial.
 /// The controller must see the lift before the veto expires.
 #[tokio::test]
@@ -823,9 +886,8 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
     };
     until("the worker told ready", || ready().is_some()).await;
 
-    // Match the worker default used in `watcher::tests::opens`.
     let refused = ready().expect("the row's object");
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         refused.record_circuit_breaker_outcome(false);
     }
     assert_eq!(refused.circuit_breaker_state(), CircuitState::Open);
@@ -849,8 +911,6 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
     controller.stop().await;
 }
 
-/// The restarted controller renumbers the worker. To restore the lease, the link sends
-/// the key from the watch alongside the old worker ID on the lease page.
 #[tokio::test]
 async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers_key() {
     let file = reads_pushes::spec_file(RANDOM);
@@ -910,7 +970,6 @@ async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers
     second.stop().await;
 }
 
-/// Frames follow the initial messages. Send trailers to end the response.
 type Frames =
     mpsc::UnboundedSender<Result<http_body::Frame<axum::body::Bytes>, std::convert::Infallible>>;
 
@@ -952,8 +1011,6 @@ fn not_leader(leader: SocketAddr) -> proto::ControllerFrame {
 
 type Served = JoinSet<Result<(), tonic::transport::Error>>;
 
-/// The test controls when welcomed sessions end. Decide streams stay open without answers.
-/// `watch` selects each response by watch index.
 struct Leading {
     address: SocketAddr,
     sessions: mpsc::UnboundedReceiver<Frames>,
@@ -962,7 +1019,6 @@ struct Leading {
 }
 
 impl Leading {
-    /// Serves until it is dropped. `watch` answers the watch of each turn.
     async fn start(watch: fn(usize) -> axum::response::Response) -> Self {
         Self::under(None, watch).await
     }
@@ -980,6 +1036,11 @@ impl Leading {
         let (asked, watches) = mpsc::unbounded_channel();
         let hellos = Arc::new(AtomicUsize::new(0));
         let turns = Arc::new(AtomicUsize::new(0));
+        let method = if tls.is_some() {
+            proto::principal::Method::Mtls
+        } else {
+            proto::principal::Method::AsTold
+        };
         let routes = Router::new().fallback(move |request: HttpRequest| {
             let (opened, asked) = (opened.clone(), asked.clone());
             let (hellos, turns) = (hellos.clone(), turns.clone());
@@ -990,7 +1051,7 @@ impl Leading {
                 }
                 if path.ends_with("/Session") {
                     hellos.fetch_add(1, Relaxed);
-                    let (frames, response) = held([welcome()]);
+                    let (frames, response) = held([welcome_as(method)]);
                     opened.send(frames).unwrap();
                     return response;
                 }
@@ -1024,7 +1085,6 @@ impl Leading {
         }
     }
 
-    /// Returns the resume sequence, term and number of sessions opened by the time of the watch.
     async fn watch(&mut self) -> (u64, u64, usize) {
         time::timeout(WAIT, self.watches.recv())
             .await
@@ -1040,12 +1100,10 @@ impl Leading {
     }
 }
 
-/// A watch stream that tells nothing and stays open.
 fn quiet() -> axum::response::Response {
     grpc::<proto::WorkerEvent>([], "")
 }
 
-/// Here a redirect goes straight to the leader. A clean end waits before retrying the seed.
 #[tokio::test]
 async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     let mut leader = Leading::start(|turn| match turn {
@@ -1113,12 +1171,9 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     keeper.stop().await;
 }
 
-/// With no position reached, the first restart order skips the accumulated wait without
-/// resetting it. The test assumes only keeper waits advance the paused clock.
 #[tokio::test(start_paused = true)]
 async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_time() {
     let mut leader = Leading::start(|turn| match turn {
-        // Three empty streams bring the next delay to two seconds.
         0..=2 => grpc::<proto::WorkerEvent>([], "0"),
         3..=5 => grpc([worker_wire::start_again(Position::default())], "0"),
         _ => quiet(),
@@ -1145,9 +1200,7 @@ async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_tim
 #[tokio::test]
 async fn a_failed_watch_opens_again_on_the_session_that_stands() {
     let mut leader = Leading::start(|turn| match turn {
-        // A snapshot, then the stream's own error.
         0 => grpc([snapshot(7, true)], "14"),
-        // A watch the replica refuses.
         1 => grpc::<proto::WorkerEvent>([], "7"),
         _ => quiet(),
     })
@@ -1174,8 +1227,6 @@ async fn a_failed_watch_opens_again_on_the_session_that_stands() {
     keeper.stop().await;
 }
 
-/// After a clean end, retry a partial snapshot after the delay. A completed snapshot lets
-/// the watcher resume on the same session unless the controller requests a new snapshot.
 #[tokio::test]
 async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
     let logs = CapturedLogs::start();
@@ -1184,7 +1235,6 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
         let mut leader = Leading::start(|turn| match turn {
             0 => grpc([snapshot(1, false)], "0"),
             1 => grpc([snapshot(2, true)], "0"),
-            // The place is gone: the controller asks for a snapshot.
             2 => grpc(
                 [proto::WorkerEvent {
                     event: Some(Event::SnapshotRequired(proto::SnapshotRequired::default())),
@@ -1195,7 +1245,6 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
             _ => quiet(),
         })
         .await;
-        // With no leader named, the retry warning must still identify the dialed replica.
         let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let seed_address = seed.local_addr().unwrap();
         let seeds = Arc::new(AtomicUsize::new(0));
@@ -1267,7 +1316,6 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
     );
 }
 
-/// On replacement, the warning must retain the retry prefix and include the cause and gateway name.
 #[tokio::test]
 async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
     let logs = CapturedLogs::start();
@@ -1293,4 +1341,224 @@ async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
     first.stop().await;
     second.stop().await;
     serving.stop().await;
+}
+
+#[tokio::test]
+async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
+    use std::sync::atomic::AtomicBool;
+
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |setting, name, pem: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, pem).unwrap();
+        PemFile::of(setting, path.to_str().unwrap().to_owned())
+    };
+    let authority = Authority::mint("controller-ca");
+    let (server, server_key) = authority.issue("controller");
+    let (client, client_key) = authority.issue("test-gateway");
+    let tls = ServerTlsConfig::new().identity(Identity::from_pem(server, server_key));
+
+    let saw_as_told = Arc::new(AtomicBool::new(false));
+    let turn = Arc::new(AtomicUsize::new(0));
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let routes = Router::new().fallback({
+        let (saw_as_told, turn) = (Arc::clone(&saw_as_told), Arc::clone(&turn));
+        move |request: HttpRequest| {
+            let (saw_as_told, turn) = (Arc::clone(&saw_as_told), Arc::clone(&turn));
+            async move {
+                if request.headers().contains_key(PRINCIPAL_ENTRY) {
+                    saw_as_told.store(true, Relaxed);
+                }
+                let path = request.uri().path();
+                if path.ends_with("/Leader") {
+                    return grpc([leads()], "0");
+                }
+                if path.ends_with("/Decide") {
+                    return grpc::<proto::DecideAnswer>([], "");
+                }
+                assert!(path.ends_with("/Session"));
+                let principal = match turn.fetch_add(1, Relaxed) {
+                    0 => None,
+                    1 => Some((proto::principal::Method::AsTold, "test-gateway")),
+                    2 => Some((proto::principal::Method::Mtls, "other-gateway")),
+                    _ => Some((proto::principal::Method::Mtls, "test-gateway")),
+                }
+                .map(|(method, subject)| proto::Principal {
+                    subject: subject.to_owned(),
+                    method: method.into(),
+                    ..Default::default()
+                });
+                let frame = proto::ControllerFrame {
+                    term: 1,
+                    frame: Some(proto::controller_frame::Frame::Welcome(proto::Welcome {
+                        principal,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                grpc([frame], "")
+            }
+        }
+    });
+    let mut served = Served::new();
+    served.spawn(
+        Server::builder()
+            .tls_config(tls)
+            .unwrap()
+            .add_routes(Routes::from(routes))
+            .serve_with_incoming(TcpIncoming::from(socket).with_nodelay(Some(true))),
+    );
+
+    let dial = WorkerFollowerSettings {
+        tls: Some(Tls::of(
+            write("--tls-ca-cert", "ca.pem", &authority.pem),
+            Some(ClientIdentity::of(
+                write("--tls-cert", "client.pem", &client),
+                write("--tls-key", "client.key", &client_key),
+            )),
+        )),
+        ..settings(address)
+    };
+    let link = super::Link::idle();
+    let err = dial
+        .redial(&link, &dial.address)
+        .await
+        .expect_err("welcome with no principal must be refused on an mTLS-configured link");
+    assert!(
+        matches!(
+            &err,
+            DialError::Client(Error::InvalidPrincipal(why)) if why.contains("missing principal")
+        ),
+        "missing principal must report InvalidPrincipal: {err}"
+    );
+    assert!(
+        !link.stands(),
+        "link must not activate after welcome with no principal"
+    );
+
+    let err = dial
+        .redial(&link, &dial.address)
+        .await
+        .expect_err("AsTold welcome must be refused on an mTLS-configured link");
+    assert!(
+        matches!(
+            &err,
+            DialError::Client(Error::InvalidPrincipal(why))
+                if why.contains("METHOD_MTLS") && why.contains("METHOD_AS_TOLD")
+        ),
+        "wrong method must name METHOD_MTLS and METHOD_AS_TOLD: {err}"
+    );
+    assert!(
+        !link.stands(),
+        "link must not activate after AsTold welcome"
+    );
+
+    let err = dial
+        .redial(&link, &dial.address)
+        .await
+        .expect_err("mismatched mTLS subject must be refused");
+    assert!(
+        matches!(
+            &err,
+            DialError::Client(Error::InvalidPrincipal(why))
+                if why.contains("test-gateway") && why.contains("other-gateway")
+        ),
+        "mismatched subject must name expected and actual subject: {err}"
+    );
+    assert!(
+        !link.stands(),
+        "link must not activate after mismatched mTLS subject"
+    );
+
+    dial.redial(&link, &dial.address)
+        .await
+        .expect("matching Method::Mtls welcome succeeds");
+    time::sleep(Duration::from_millis(20)).await;
+    assert!(link.stands(), "link activates on matching mTLS welcome");
+    assert!(
+        !saw_as_told.load(Relaxed),
+        "mTLS-configured link must not send x-smg-principal"
+    );
+}
+
+#[tokio::test]
+async fn an_mtls_replaced_session_warning_names_the_certificate_subject() {
+    use crate::service::controller::Tls as ControllerTls;
+
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let write_path = |name: &str, pem: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, pem).unwrap();
+        path
+    };
+    let authority = Authority::mint("controller-ca");
+    let (server, server_key) = authority.issue("controller");
+    let (client, client_key) = authority.issue("test-gateway");
+    let ca_path = write_path("ca.pem", &authority.pem);
+    let server_cert = write_path("server.pem", &server);
+    let server_key = write_path("server.key", &server_key);
+    let client_cert = write_path("client.pem", &client);
+    let client_key = write_path("client.key", &client_key);
+
+    let mut config = valid();
+    for listener in &mut config.listeners {
+        if listener.name == "gateway" {
+            listener.tls = Some(ControllerTls::of(
+                server_cert.clone(),
+                server_key.clone(),
+                Some(ca_path.clone()),
+            ));
+        }
+    }
+    let controller = Controller::bind(config).await.unwrap();
+    let address = controller.addresses().of(Scope::Gateway).unwrap();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and joins the controller"
+    )]
+    let task = tokio::spawn(async move {
+        controller
+            .serve(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+
+    let logs = CapturedLogs::start();
+    let said = || {
+        let text = logs.text();
+        text.lines()
+            .filter(|line| line.contains("another gateway states this gateway's name"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let dial = || WorkerFollowerSettings {
+        tls: Some(Tls::of(
+            PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+            Some(ClientIdentity::of(
+                PemFile::of("--tls-cert", client_cert.display().to_string()),
+                PemFile::of("--tls-key", client_key.display().to_string()),
+            )),
+        )),
+        ..settings(address)
+    };
+    let (first, _) = keeping(dial(), &Arc::new(MemoryStore::new()));
+    until("first mTLS keeper snapshot", || first.has_first_snapshot()).await;
+    let (second, _) = keeping(dial(), &Arc::new(MemoryStore::new()));
+    until("replaced mTLS keeper warning", || !said().is_empty()).await;
+    let line = said().remove(0);
+    assert!(line.contains("certificate subject"), "{line}");
+    assert!(!line.contains("host name and its listen port"), "{line}");
+
+    first.stop().await;
+    second.stop().await;
+    stop.send(()).unwrap();
+    time::timeout(WAIT, task).await.unwrap().unwrap();
 }

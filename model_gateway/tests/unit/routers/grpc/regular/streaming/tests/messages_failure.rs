@@ -1,8 +1,3 @@
-//! A Messages stream whose later chunk cannot be decoded fails as the chat
-//! stream does, after every event written ahead of the failure has left: the
-//! loop flushes what it wrote since its last frame before it returns the
-//! failure, as it does ahead of an upstream failure.
-
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -15,7 +10,6 @@ use super::{
 };
 use crate::routers::common::sse::sse_channel;
 
-/// The events of the SSE frames, in order.
 fn events_of(frames: &[Bytes]) -> Vec<Value> {
     frames
         .iter()
@@ -30,7 +24,6 @@ fn events_of(frames: &[Bytes]) -> Vec<Value> {
         .collect()
 }
 
-/// The text deltas of the Messages events, in order.
 fn text_of(events: &[Value]) -> String {
     events
         .iter()
@@ -39,16 +32,9 @@ fn text_of(events: &[Value]) -> String {
         .collect()
 }
 
-/// A chunk the tokenizer cannot decode after the first token fails the
-/// stream, and every event written ahead of it reaches the client first: the
-/// second chunk's delta, buffered behind the first token's frame because the
-/// failing chunk was ready in the same poll, is flushed before the loop
-/// returns.
 #[tokio::test]
 async fn a_chunk_that_fails_to_decode_after_the_first_token_flushes_the_events_written_ahead_of_it()
 {
-    // The first token on its own; then, once its frame left, a second chunk
-    // and a chunk no tokenizer decodes, ready together.
     let (gate, gated) = oneshot::channel();
     let (stream, server) = staged_stream(
         vec![
@@ -84,8 +70,6 @@ async fn a_chunk_that_fails_to_decode_after_the_first_token_flushes_the_events_w
     };
     let reader = async {
         let mut frames = Vec::new();
-        // `message_start`, then the first token's frame: the reader opens the
-        // gate only after both left.
         for _ in 0..2 {
             frames.push(rx.recv().await.expect("a frame").expect("a write"));
         }

@@ -1,6 +1,5 @@
-//! State the request for `InProcess::place_asked` and again for `Asked::place` after the wait.
-//! The controller names rows. The host places on its own objects. Each unanswered `Host::frame`
-//! ask holds its ID and uses one credit, so give pending asks distinct IDs.
+//! Each unanswered `Host::frame` ask holds its ID and uses one credit, so pending asks need
+//! distinct IDs.
 
 mod held;
 
@@ -47,31 +46,25 @@ mod profiles;
 mod put_out;
 mod vetoes;
 
-/// The peer answers one-byte IDs.
 const ID: &str = "\u{1}";
-/// The host's wait for a controller answer.
 const WAIT: Duration = Duration::from_millis(200);
-/// Test timeout for an expected event.
 const PATIENCE: Duration = Duration::from_secs(20);
 const LEASE: u64 = 73;
 /// Allow ordinary tests to finish within the dispatch span. It starts at frame creation,
 /// so a zero span in a deadline test expires immediately.
 const SPAN_MS: u32 = 60_000;
 
-/// The host's list and the worker objects corresponding to rows reported by the watch.
 struct Host {
     engine: &'static InProcess,
     link: Link,
     store: MemoryStore,
     objects: Objects<Members>,
-    /// Each row's id, in the list's order.
     rows: Vec<WorkerId>,
     workers: Arc<[Arc<dyn Worker>]>,
     list: PublishedList,
 }
 
 impl Host {
-    /// Ready workers serving `MODEL` over HTTP, reachable from anywhere.
     fn of(engine: InProcess, workers: usize, peer: &Peer) -> Self {
         Self::serving(engine, workers, peer, |_| vec![MODEL.to_owned()])
     }
@@ -99,7 +92,6 @@ impl Host {
         })
     }
 
-    /// `state` gets the list index before the row is written.
     fn stating(
         engine: InProcess,
         workers: usize,
@@ -143,7 +135,6 @@ impl Host {
         }
     }
 
-    /// A host that decides by turns where it decides itself.
     fn new(workers: usize, peer: &Peer) -> Self {
         Self::of(preset("round_robin"), workers, peer)
     }
@@ -155,7 +146,6 @@ impl Host {
         }
     }
 
-    /// The future can cross threads without borrowing the request.
     fn ask(&self, request: &PlaceRequest<'_>) -> impl Future<Output = Asked<'_, Members>> + Send {
         self.engine
             .place_asked(&self.link, &self.objects, request, WAIT)
@@ -210,7 +200,6 @@ impl Host {
         sent
     }
 
-    /// A local round-robin placement here owes only a completion, and only with a session.
     fn decided_itself(&self, placement: &Placement<'_>) -> bool {
         let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
         placement.profile == "round_robin"
@@ -220,7 +209,6 @@ impl Host {
     }
 }
 
-/// A pick of the workers `rows` name, best first, under one lease.
 fn pick_of(rows: &[WorkerId]) -> Answer {
     let target = |row: &WorkerId| proto::Target {
         id: row.0,
@@ -253,7 +241,6 @@ fn silent(peer: &mut Peer) -> bool {
     poll(pin!(peer.reports.next())).is_pending()
 }
 
-/// Count the send locally for a placement made in the controller's stead.
 fn sent(placement: Placement<'_>) -> Placement<'_> {
     let owed = placement.without_controller();
     let answer = Placed::from(Arc::clone(&placement.worker)).counting(owed);
@@ -269,7 +256,6 @@ fn released(reason: Reason) -> Frame {
     })
 }
 
-/// Here the wait sets the budget. Completions use row IDs and placements use local IDs.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_pick_is_placed_on_the_hosts_own_object() {
     let mut peer = Peer::new(1);
@@ -311,7 +297,6 @@ async fn a_controllers_pick_is_placed_on_the_hosts_own_object() {
     assert!(silent(&mut peer), "an ended request owes nothing");
 }
 
-/// Dropping the side must preserve the reported outcome instead of reporting cancellation.
 #[tokio::test(start_paused = true)]
 async fn a_side_of_a_controllers_placement_reports_its_end() {
     let mut peer = Peer::new(1);
@@ -370,7 +355,6 @@ async fn an_ask_holds_nothing_of_its_request() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[0]));
 }
 
-/// Only ready workers still listed after the wait reach the route's rule.
 #[tokio::test(start_paused = true)]
 async fn a_target_that_does_not_hold_is_passed_over() {
     let mut peer = Peer::new(1);
@@ -405,8 +389,6 @@ async fn a_target_that_does_not_hold_is_passed_over() {
     assert_eq!((sent.lease_id, sent.target_index), (LEASE, 3));
 }
 
-/// One row lookup suffices if the list still holds the entry's object.
-/// On a list miss, try the registry by the entry's ID unless a row is leaving.
 #[tokio::test(start_paused = true)]
 async fn a_target_is_placed_on_the_object_its_list_holds() {
     for lends_own in [true, false] {
@@ -422,7 +404,6 @@ async fn a_target_is_placed_on_the_object_its_list_holds() {
         assert!(Arc::ptr_eq(&listed, &other), "another writer's object");
         let held = host.objects.object_of(host.rows[0]).expect("the entry's");
         assert!(Arc::ptr_eq(&held, &own), "the entry's own stands");
-        // As an engine holds each that picked it: ready, in its list.
         own.set_status(WorkerStatus::Ready);
         other.set_status(WorkerStatus::Ready);
 
@@ -492,7 +473,6 @@ async fn a_target_of_a_next_lifes_row_is_not_placed_on_the_old_lifes_object() {
             thread::yield_now();
         }
         let answer = asked.place_saying(&host.request());
-        // The end that ran out of patience took its receiver with it.
         places.send(()).ok();
         let late = end.join().expect("the end returned");
         assert!(hold.join().expect("the hold ended").is_some());
@@ -533,7 +513,6 @@ async fn an_answer_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     assert!(silent(&mut peer));
 }
 
-/// Here only the send count needs tracking locally, so the placement needs no lease.
 #[tokio::test(start_paused = true)]
 async fn a_request_its_host_placed_under_no_lease_counts_its_send_and_tells_its_end() {
     let mut peer = Peer::new(4);
@@ -562,7 +541,6 @@ async fn a_request_its_host_placed_under_no_lease_counts_its_send_and_tells_its_
     assert!(silent(&mut peer));
 }
 
-/// Leave `encoders` in place. Even empty, it carries the send count and completion here.
 #[tokio::test(start_paused = true)]
 async fn a_placement_whose_encoders_were_taken_out_counts_no_send_and_tells_nothing() {
     let mut peer = Peer::new(4);
@@ -586,7 +564,6 @@ async fn a_placement_whose_encoders_were_taken_out_counts_no_send_and_tells_noth
     assert!(silent(&mut peer));
 }
 
-/// With no explicit send, count it before reporting the end when the side and handle are gone.
 #[tokio::test(start_paused = true)]
 async fn a_side_kept_under_no_lease_counts_its_send_at_its_reported_end() {
     let mut peer = Peer::new(4);
@@ -622,7 +599,6 @@ fn paired() -> InProcess {
     engine_of(&document)
 }
 
-/// For this single request the controller's shed or queue is final.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_shed_is_the_requests_answer() {
     let mut peer = Peer::new(2);
@@ -647,7 +623,6 @@ async fn a_controllers_shed_is_the_requests_answer() {
     };
     assert_eq!(asked.place(&host.request()).err(), Some(answer));
 
-    // Release the controller ticket even though the host cannot hold the request.
     let numbered = proto::Queue {
         ticket: 7,
         ..proto::Queue::default()
@@ -663,7 +638,6 @@ async fn a_controllers_shed_is_the_requests_answer() {
     assert!(silent(&mut peer), "neither answer holds a lease");
 }
 
-/// A zero retry hint travels as zero and reads as no retry.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_refusal_under_a_limit_is_read_as_a_limits() {
     let mut peer = Peer::new(2);
@@ -697,7 +671,6 @@ async fn a_controllers_refusal_under_a_limit_is_read_as_a_limits() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
-/// An omitted limit amount clears the previous value. A shed under another name leaves it intact.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_refusal_under_a_limit_names_its_amount() {
     use crate::engine::LimitAmount;
@@ -745,7 +718,6 @@ async fn a_controllers_refusal_under_a_limit_names_its_amount() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
-/// Only a local refusal can supply a local block, even for the same limit.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_refusal_writes_no_block() {
     use crate::{
@@ -767,7 +739,7 @@ async fn a_controllers_refusal_writes_no_block() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
 
-    let mut peer = Peer::new(3);
+    let mut peer = Peer::new(4);
     peer.read_hello().await;
     let host = Host::of(engine, 2, &peer);
     let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
@@ -778,13 +750,30 @@ async fn a_controllers_refusal_writes_no_block() {
     let own = request.refusal_block().map(|block| block.status().as_u16());
     assert_eq!(own, Some(529), "the block of the host's own limit");
     request.refusal_block_kept = Some(&kept[1]);
-    for (name, sent) in [
-        (ADMISSION_LIMIT, proto::LimitAmount::Requests),
-        (ADMISSION, proto::LimitAmount::Unspecified),
-        ("capacity", proto::LimitAmount::Unspecified),
+    for (reason, name, sent) in [
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION,
+            proto::LimitAmount::Unspecified,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            "capacity",
+            proto::LimitAmount::Unspecified,
+        ),
+        (
+            proto::ShedReason::Saturated,
+            "not-overloaded",
+            proto::LimitAmount::Unspecified,
+        ),
     ] {
         let shed = proto::Shed {
-            reason: proto::ShedReason::FlowLimit.into(),
+            reason: reason.into(),
             emptied_by: name.to_owned(),
             retry_after_secs: 7,
             amount: sent.into(),
@@ -801,7 +790,6 @@ async fn a_controllers_refusal_writes_no_block() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
-/// Only a pick the host gives up carries a `GivenUp` reason.
 #[tokio::test(start_paused = true)]
 async fn the_word_of_an_answer_given_up_is_said_of_a_pick_alone() {
     let mut peer = Peer::new(3);
@@ -869,7 +857,6 @@ fn placed_by<'a>(
     }
 }
 
-/// `place_by` must preserve the second half's result and its reason for giving up a pick.
 #[tokio::test(start_paused = true)]
 async fn the_one_placing_call_places_by_an_answer_as_the_second_half_does() {
     for by_one_call in [false, true] {
@@ -982,7 +969,6 @@ fn limited() -> InProcess {
     engine_of(&document)
 }
 
-/// Here the host charges its share and gives the retry delay in seconds when the limit is full.
 #[tokio::test(start_paused = true)]
 async fn a_host_its_controller_leaves_alone_counts_its_own_share_of_a_limit() {
     let mut peer = Peer::new(2);
@@ -1039,7 +1025,6 @@ async fn a_host_reads_why_its_controller_gave_no_answer() {
     assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
     let asked = host.ask(&host.request()).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::InFlight)));
-    // Three asks left on a stream of three: the next has no credit.
     let other = PlaceRequest {
         request_id: Some("\u{2}"),
         ..host.request()
@@ -1061,7 +1046,6 @@ async fn a_host_reads_why_its_controller_gave_no_answer() {
     assert!(host.decided_itself(&placement));
 }
 
-/// A held answer or an ask skipped by local policy gives no link cause, even with no valid target.
 #[tokio::test(start_paused = true)]
 async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     let mut old = Peer::speaking(1, 1);
@@ -1122,7 +1106,6 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
     assert!(host.ask(&no_list).await.unavailable().is_none());
 
-    // Both plain rings read the worker number, so the host must place these items itself.
     let mut peer = Peer::new(3);
     peer.read_hello().await;
     let ring = "consistent_hashing";
@@ -1146,11 +1129,11 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
         }),
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
-    assert!(host.ask(&naming).await.unavailable().is_none());
-    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
+    let sent = host.frame(&mut peer, &naming);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
     peer.end_session().await;
-    assert!(host.ask(&naming).await.unavailable().is_none());
-    // The same items under no number are a request the call asks.
+    let ended = host.ask(&naming).await;
+    assert!(matches!(ended.unavailable(), Some(Unavailable::Ended)));
     let no_header: [(&str, &str); 0] = [];
     let unnamed = PlaceRequest {
         headers: &no_header,
@@ -1196,7 +1179,6 @@ async fn tells_its_one_end(host: &Host, peer: &mut Peer, placement: &mut Placeme
     assert!(silent(peer), "its end is told once");
 }
 
-/// Check expiry before targets and abandon the expired lease before local placement.
 #[tokio::test(start_paused = true)]
 async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_decides() {
     let mut peer = Peer::new(4);
@@ -1221,7 +1203,6 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
     tells_its_one_end(&host, &mut peer, &mut placement).await;
 
-    // Release both sides together. Both local completions share one host ID.
     let pair = PairHost::of(paired(), 2, 0, &peer);
     let stated = PairHost::request("\u{2}", pair.lists(&Open));
     let late = spanning(pairs_of(&[pair.rows(1)]), 0);
@@ -1256,7 +1237,6 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     assert_eq!(placement.profile, "controller");
     assert!(silent(&mut peer), "its lease stands");
 
-    // A deferred decode leaves only the prefill lease to release by name.
     let mut peer = Peer::speaking(1, 2);
     peer.read_hello().await;
     let pair = PairHost::of(later(), 2, 0, &peer);
@@ -1287,7 +1267,6 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     assert!(silent(&mut peer));
 }
 
-/// Reading a shed or queue before placement must leave the refusal intact.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_refusal_is_read_ahead_of_the_placing() {
     let mut peer = Peer::new(4);
@@ -1336,7 +1315,6 @@ async fn a_controllers_refusal_is_read_ahead_of_the_placing() {
     assert!(silent(&mut peer));
 }
 
-/// Offsets separate the gateway's head and text positions. The controller places the request here.
 #[derive(Debug)]
 struct ByLength;
 
@@ -1357,7 +1335,6 @@ impl LentRing for ByLength {
     }
 }
 
-/// Rows are ordered by prefill, decode, then encoder. By default only equal positions pair.
 struct PairHost {
     host: Host,
     sides: usize,
@@ -1391,7 +1368,6 @@ impl PairHost {
         }
     }
 
-    /// A later decode answer may name any decode for the sent prefill.
     fn paired_with_all(mut self) -> Self {
         let all: Vec<u32> = (0..).take(self.sides).collect();
         let partners = (0..self.sides).map(|_| &all[..]);
@@ -1404,7 +1380,6 @@ impl PairHost {
         (self.host.rows[at], &self.host.workers[at])
     }
 
-    /// All places start open and unmasked, subject to `admission`.
     fn lists<'a>(&'a self, admission: &'a dyn PairAdmission) -> PairLists<'a> {
         PairLists::of(
             self.prefills.lent(),
@@ -1431,12 +1406,10 @@ impl PairHost {
     }
 }
 
-/// Best pair first, both sides under one lease.
 fn pairs_of(rows: &[(WorkerId, WorkerId)]) -> Answer {
     pairs_under(rows, &[proto::Side::Prefill, proto::Side::Decode])
 }
 
-/// For the initial answer with deferred decode, pass only the prefill side.
 fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
     let target = |(prefill, decode): &(WorkerId, WorkerId)| proto::Target {
         id: prefill.0,
@@ -1490,7 +1463,6 @@ fn released_whole(reason: Reason) -> Frame {
     })
 }
 
-/// `rows` follow key order unless one encoder takes all items as `one`.
 fn placed_on(rows: &[WorkerId], one: bool) -> proto::EncodePlaced {
     let encoder = |row: &WorkerId| proto::Target {
         id: row.0,
@@ -1500,17 +1472,16 @@ fn placed_on(rows: &[WorkerId], one: bool) -> proto::EncodePlaced {
     proto::EncodePlaced {
         encoders: rows.iter().map(encoder).collect(),
         one,
+        overload_lifted: false,
     }
 }
 
-/// What a host says of an encoder that hands to the prefills of class 1.
 const HANDS: EncoderFacts = EncoderFacts {
     class: 1,
     handoff: EncodeHandoff::Rendezvous,
     references: false,
 };
 
-/// Binds the encode plan so the host can place the request locally.
 fn encoding() -> InProcess {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let mut document = presets.expect("presets");
@@ -1532,7 +1503,6 @@ fn later() -> InProcess {
     engine_of(&document)
 }
 
-/// Pair zero with prefill sent and decode still chosen.
 async fn chosen<'a>(
     pair: &'a PairHost,
     peer: &mut Peer,
@@ -1553,12 +1523,9 @@ fn out_of_turn(refused: DecodeRefused) -> Unplaced {
     Unplaced::Refused(DecisionRefused::Decode(refused))
 }
 
-/// Controller wire numbers for gRPC and HTTP when registration supplies no runtime.
 const TOLD: u32 = 16_777_218;
 const TOLD_OTHER: u32 = 16_777_217;
 
-/// Each tuple gives the controller's wire number, registered runtime and host runtime, in order.
-/// Zero means absent. The host's list uses its own numbering.
 fn held_host(peer: &Peer, rows: [(u32, u32, u32); 3]) -> (Host, PublishedList) {
     let host = Host::stating(preset("round_robin"), 3, peer, |at, facts| {
         (facts.wire_number, facts.demand_facts.runtime) = (rows[at].0, rows[at].1);
@@ -1576,7 +1543,6 @@ fn numbered(workers: &Arc<[Arc<dyn Worker>]>, own: &[u32]) -> PublishedList {
     })
 }
 
-/// `held` uses the host's runtime numbering.
 fn held_to(list: &PublishedList, held: u32) -> PlaceRequest<'_> {
     PlaceRequest {
         request_id: Some(ID),
@@ -1592,8 +1558,6 @@ fn demanded(sent: proto::DecideRequest) -> u32 {
     sent.demands.map_or(0, |demands| demands.runtime)
 }
 
-/// For a held runtime use its registration number or else the controller's wire number.
-/// Without list facts the host passes the demand through unchanged.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_is_asked_by_the_number_its_controller_reads_the_held_rows_by() {
     let mut peer = Peer::speaking(9, 3);
@@ -1621,7 +1585,6 @@ async fn a_held_request_is_asked_by_the_number_its_controller_reads_the_held_row
     assert_eq!(framed(&host, &mut peer, &list, 5, "g"), 7);
 }
 
-/// With list facts, asking for a runtime needs one number identifying exactly its held workers.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
     let mut peer = Peer::speaking(2, 3);
@@ -1650,7 +1613,6 @@ async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
         assert_eq!(placement.profile, "round_robin", "{case}");
     }
 
-    // A held worker the holder keeps no row for: another writer's object.
     let rows = [(TOLD, 0, 5), (TOLD, 0, 5), (TOLD_OTHER, 0, 9)];
     let (host, _) = held_host(&peer, rows);
     let stray = ready_worker("http://stray-0:8000", MODEL);
@@ -1662,7 +1624,6 @@ async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
     assert!(poll(pin!(peer.requests.next())).is_pending(), "no row");
     drop(asked);
 
-    // No answer could name a matching worker, and the host cannot place locally either.
     let rows = [(TOLD, 0, 5), (TOLD, 0, 5), (TOLD_OTHER, 0, 9)];
     let (host, list) = held_host(&peer, rows);
     let request = held_to(&list, 4);
@@ -1672,7 +1633,6 @@ async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
     assert!(asked.place(&request).is_err(), "nobody held: no placement");
 }
 
-/// Recheck the host's runtime numbers at placement, including when falling back locally.
 #[tokio::test(start_paused = true)]
 async fn an_answers_target_off_the_requests_hold_is_passed_over() {
     let mut peer = Peer::speaking(3, 3);
@@ -1709,4 +1669,53 @@ async fn an_answers_target_off_the_requests_hold_is_passed_over() {
     assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
     assert!(placed.is_err(), "nobody held: no placement");
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn asked_session_survives_link_close_after_reply() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.session().expect("open session");
+    let host = Host::new(2, &peer);
+    let mut ask = pin!(host.ask(&host.request()));
+    assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    let sent = timeout(PATIENCE, peer.requests.next())
+        .await
+        .expect("request leaves")
+        .expect("request frame");
+    let [id] = sent.request_id[..] else {
+        panic!("single-byte request id");
+    };
+    let next_term = host.link.term_floor() + 1;
+    let shed = Answer::Decision(proto::Decision {
+        outcome: Some(proto::decision::Outcome::Shed(proto::Shed {
+            reason: proto::ShedReason::NoEndpoints.into(),
+            emptied_by: "healthy".to_owned(),
+            ..proto::Shed::default()
+        })),
+        ..proto::Decision::default()
+    });
+    peer.answer(id, next_term, shed);
+    timeout(PATIENCE, async {
+        while host.link.term_floor() < next_term {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decide reader delivers reply");
+    peer.end_session().await;
+    assert_eq!(
+        peer.link.session(),
+        None,
+        "link ended before waiter resumed"
+    );
+    let asked = timeout(PATIENCE, ask)
+        .await
+        .expect("delivered reply resolves");
+    assert!(asked.shed_no_endpoints(), "delivered shed preserved");
+    assert_eq!(
+        asked.session(),
+        Some(session),
+        "answering session survives link close after reply"
+    );
 }

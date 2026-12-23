@@ -4,22 +4,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+use smg_worker::load::state::LoadSnapshot;
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
 use super::{over_kinds, Gateways, Refused, SessionPlace, Vetoed, KINDS_MAX, VETOES_MAX};
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, Recovery, RulePlaced},
     engine::{
+        decision::Decision,
         sticky_sessions::{SessionRule, SessionVerdict},
-        view::{Session, WorkerId},
+        view::{Role, Session, WireModes, WorkerId},
     },
     service::{
-        controller::lifecycle::tests::worker,
+        controller::{
+            decision_slots::{tests as slot_tests, Part},
+            frame_decision::{self, filing, FrameBuffers},
+            lifecycle::tests::worker,
+            replication::election::taken,
+            wire::Checked,
+        },
         elector::{ElectionSettings, Elector, TickOutcome},
     },
     store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Lease, LeaseId},
-    worker_host::{KvTables, SentTrees},
+    worker_host::{KvTables, Members, Objects, SentTrees},
 };
 
 mod block_sizes;
@@ -52,13 +60,10 @@ impl Gateways {
             .map_or(0, |row| row.replaced.len())
     }
 
-    /// Counts rows scheduled for release or veto pruning.
     fn deadlines(&self) -> usize {
         self.table.lock().deadlines.len()
     }
 
-    /// The ends the table keeps for `gateway`, once the row's count and earliest end are checked
-    /// against the note.
     fn kept(&self, gateway: GatewayId) -> usize {
         let table = self.table.lock();
         table.rows.get(&gateway).map_or(0, |row| {
@@ -82,7 +87,6 @@ const D: GatewayId = GatewayId(14);
 const MS: Duration = Duration::from_millis(1);
 const TERM: u64 = 1;
 
-/// Keeps the fence open for 30 minutes on the test clock so expiry checks isolate gateway timing.
 pub(crate) const PATIENT: ElectionSettings = ElectionSettings {
     duration: Duration::from_secs(3600),
     renew_period: Duration::from_secs(1),
@@ -150,7 +154,6 @@ fn a_gateway_is_present_from_its_welcome_until_its_grace_period_ends() {
     assert!(gateways.presence(A, t0 + 100 * GRACE).is_some());
     assert!(gateways.presence(B, t0).is_none(), "another gateway");
 
-    // Check expiry at the grace deadline without an intervening sweep.
     let ended = t0 + Duration::from_secs(60);
     seat.end(ended);
     assert!(gateways.presence(A, ended + GRACE - MS).is_some());
@@ -190,7 +193,6 @@ fn a_due_deadline_is_handed_earliest_first_and_a_later_one_stays() {
     assert_eq!(Gateways::pop_due(&mut BTreeSet::new(), at(3)), None);
 }
 
-/// An active row without a veto deadline adds no sweep work.
 #[test]
 fn the_sweep_takes_the_due_deadlines_and_a_standing_row_has_none() {
     const ROWS: u64 = 4_096;
@@ -252,7 +254,6 @@ async fn past_the_grace_period_the_sweep_lets_the_gateway_go_and_no_other() {
     assert_eq!(store.live(B), 1, "another gateway's stand");
     assert_eq!(gateways.sweep(t0 + GRACE), 0, "let go once");
 
-    // Decide streams hold these presence handles.
     timeout(Duration::from_secs(20), of_a.ended())
         .await
         .expect("the ended presence resolves its handle");
@@ -264,7 +265,6 @@ async fn past_the_grace_period_the_sweep_lets_the_gateway_go_and_no_other() {
     );
 }
 
-/// A replaced session may still write a frame that passed its seat check.
 #[test]
 fn a_gateway_is_not_let_go_while_a_session_it_replaced_still_runs() {
     let (_elector, _store, gateways, t0) = leading(GRACE);
@@ -280,7 +280,6 @@ fn a_gateway_is_not_let_go_while_a_session_it_replaced_still_runs() {
     drop(first);
     assert_eq!(gateways.sweep(t0 + GRACE), 1);
 
-    // Also check the reverse drop order: the later replaced session holds the row by itself.
     let earlier = welcomed(&gateways, B, "gateway-b", TERM, t0);
     let later = welcomed(&gateways, B, "gateway-b", TERM, t0);
     welcomed(&gateways, B, "gateway-b", TERM, t0).end(t0);
@@ -294,7 +293,6 @@ fn a_gateway_is_not_let_go_while_a_session_it_replaced_still_runs() {
     assert_eq!(gateways.sweep(t0 + GRACE), 1);
 }
 
-/// The session end removes its note and updates the deadline under the same lock.
 #[test]
 fn a_replaced_sessions_end_and_due_sweep_cleanup_atomically() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -337,10 +335,8 @@ fn a_row_keeps_no_note_of_a_replaced_session_that_ended() {
     drop(stands);
 }
 
-/// A `Hello` and release at the same instant are ordered so release cannot remove the new presence.
 #[tokio::test]
 async fn a_hello_at_the_periods_end_meets_the_letting_go_in_one_order() {
-    // With `Hello` first, `welcome` releases the expired row before seating the session.
     let (_elector, store, gateways, t0) = leading(GRACE);
     store.issue(lease(A, 1, t0)).expect("a lease");
     welcomed(&gateways, A, "gateway-a", TERM, t0).end(t0);
@@ -378,7 +374,6 @@ fn a_closed_fence_lets_nothing_go_and_a_take_starts_every_period_again() {
     assert_eq!(gateways.sweep(t0 + 3 * GRACE), 0);
     assert_eq!(store.live(A), 1, "a fenced replica releases nothing");
 
-    // No `Hello` could be welcomed here while the fence was closed.
     let retaken = t0 + 3 * GRACE;
     assert_eq!(
         elector.tick(retaken).expect("the take"),
@@ -392,14 +387,12 @@ fn a_closed_fence_lets_nothing_go_and_a_take_starts_every_period_again() {
     assert_eq!(store.live(A), 0);
 }
 
-/// A same-term renewal after a closed-fence read restarts grace at the first reopened read.
 #[test]
 fn a_late_renewal_under_the_same_term_starts_every_gone_gateways_period_again() {
     let (mut elector, store, gateways, t0) = leading(GRACE);
     store.issue(lease(A, 1, t0)).expect("a lease");
     welcomed(&gateways, A, "gateway-a", TERM, t0).end(t0);
 
-    // The renew deadline closes the fence while the candidate still holds its lease.
     let closed = t0 + PATIENT.renew_deadline + MS;
     assert_eq!(gateways.sweep(closed), 0);
     assert_eq!(store.live(A), 1, "a fenced replica releases nothing");
@@ -417,7 +410,6 @@ fn a_late_renewal_under_the_same_term_starts_every_gone_gateways_period_again() 
     assert_eq!(store.live(A), 0);
 }
 
-/// A `Hello` can be the first table read to restart grace after a take.
 #[test]
 fn a_hello_right_after_a_take_keeps_what_the_gateway_held() {
     let (mut elector, store, gateways, t0) = leading(GRACE);
@@ -482,7 +474,6 @@ fn a_seat_tells_the_grace_period_of_its_own_table() {
     }
 }
 
-/// Session numbers stay unique for the life of the table, beyond a single gateway presence.
 #[test]
 fn a_replaced_sessions_late_end_is_no_end_of_a_later_presences_session() {
     let (_elector, _store, gateways, t0) = leading(GRACE);
@@ -522,7 +513,6 @@ fn the_session_counter_never_wraps_or_reuses_zero() {
     assert!(row.gone.is_none(), "the row's session still stands");
 }
 
-/// The table rechecks the fence while holding its lock.
 #[test]
 fn a_hello_whose_fence_closed_since_the_sessions_read_takes_no_seat_and_lets_nothing_go() {
     let (mut elector, store, gateways, t0) = leading(GRACE);
@@ -581,7 +571,6 @@ fn a_hello_past_the_ceiling_is_refused_and_a_present_gateways_is_taken() {
     assert!(gateways.presence(D, t0).is_none());
     let again = welcomed(&gateways, A, "gateway-a", TERM, t0);
 
-    // Inside its grace period a gateway's row still counts.
     third.end(t0);
     assert_eq!(
         gateways
@@ -594,7 +583,6 @@ fn a_hello_past_the_ceiling_is_refused_and_a_present_gateways_is_taken() {
     drop((first, second, again, fourth));
 }
 
-/// The table takes key and subject separately, so this test can give two subjects one key.
 #[tokio::test]
 async fn a_hello_of_another_subject_under_a_present_gateways_key_is_refused() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -612,7 +600,6 @@ async fn a_hello_of_another_subject_under_a_present_gateways_key_is_refused() {
     );
     assert_eq!(store.live(A), 1);
 
-    // Inside the grace period the key is still the first subject's.
     stands.end(t0);
     assert_eq!(
         gateways
@@ -659,7 +646,6 @@ async fn the_sweeps_task_lets_a_gone_gateway_go_and_ends_at_its_stop() {
         .expect("it ended by itself");
 }
 
-/// The sweep task expires due leases with the gateway session standing and no decider running.
 #[tokio::test]
 async fn the_sweeps_task_ends_a_lease_past_its_dispatch_deadline() {
     let (_elector, store, gateways, t0) = leading(Duration::from_millis(60));
@@ -694,11 +680,9 @@ async fn the_sweeps_task_ends_a_lease_past_its_dispatch_deadline() {
         .expect("it ended by itself");
 }
 
-/// The sweep task's store tick evicts pins after a worker's absence exceeds the timeout.
 #[tokio::test]
 async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
     let (_elector, store, gateways, _t0) = leading(Duration::from_millis(60));
-    // The absence timeout is the longest TTL across the spec's session rules.
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
     let rule = document.rule_mut(0);
@@ -727,7 +711,6 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
     };
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
-    // Reading the key after removal leaves no engine absence entry. The rule also has no idle TTL.
     table.lookup(key, store.micros(left), &never);
     table.dispatched(key, SessionVerdict::Pinned, w, 0);
     assert_eq!(held(), Some(w), "inside its time");
@@ -754,7 +737,6 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
         .expect("it ended by itself");
 }
 
-/// The sweep task sends departed-worker cleanup in the sent-prefix trees to a blocking thread.
 #[tokio::test]
 async fn the_sweeps_task_runs_the_pass_of_the_replicas_trees() {
     let (elector, store, _gateways, _t0) = leading(Duration::from_millis(60));
@@ -847,7 +829,6 @@ fn a_kind_this_build_has_no_name_for_stands_and_clears_like_the_others() {
     assert!(!store.vetoed(A, w, t0));
 }
 
-/// Returns `(held, vetoed)` as the published world exposes them to the gateway.
 fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant) -> (bool, bool) {
     let world = store.snapshot();
     let vetoes = world.gateway_vetoes(gateway);
@@ -855,7 +836,6 @@ fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant)
     veto.map_or((false, false), |veto| (veto.held, true))
 }
 
-/// The store gets the latest veto end and the latest hold end. Every kind but liveness doubt holds.
 #[test]
 fn the_store_is_shown_the_hold_among_a_workers_kinds() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -875,7 +855,6 @@ fn the_store_is_shown_the_hold_among_a_workers_kinds() {
     assert_eq!(seat.veto(w, LIVENESS, Some(t0 + 9 * S), t0), Vetoed::Shown);
     assert_eq!(seat.veto(w, BREAKER, None, t0), Vetoed::Shown);
     assert_eq!(bits(&store, A, w, t0), doubted);
-    // Unnamed kinds hold too. A hold is read as an open breaker while the veto masks the worker.
     assert_eq!(seat.veto(w, 7, Some(t0 + 3 * S), t0), Vetoed::Shown);
     assert_eq!(bits(&store, A, w, t0), held);
     assert_eq!(bits(&store, A, w, t0 + 3 * S), doubted);
@@ -919,7 +898,6 @@ fn a_veto_on_a_worker_with_no_row_is_dropped_and_nothing_of_it_is_kept() {
     assert_eq!(gateways.kept(A), 0);
 }
 
-/// A worker veto belongs to its row even if re-registration reuses the worker ID.
 #[test]
 fn a_worker_registered_again_starts_clean_and_an_end_past_its_instant_is_not_kept() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -970,7 +948,6 @@ fn the_letting_go_lifts_every_veto_of_the_gateway_and_no_other_gateways() {
     drop(stands);
 }
 
-/// With no expired gateway, the sweep skips the store write for gateway release.
 #[test]
 fn a_pass_lets_its_gateways_go_in_one_publication_of_the_store() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1016,7 +993,6 @@ fn a_replaced_sessions_veto_writes_nothing() {
     drop((first, second));
 }
 
-/// For duplicate worker-kind entries, the latest end wins in either order.
 #[test]
 fn a_hellos_list_is_the_gateways_vetoes_whole_and_the_later_end_of_a_pair_stands() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1105,7 +1081,6 @@ fn a_workers_ceiling_of_kinds_leaves_with_its_row() {
     drop(seat);
 }
 
-/// At the gateway ceiling, a frame can use space freed by expiry without a sweep.
 #[test]
 fn a_gateway_holds_its_ceiling_of_vetoes_and_one_more_writes_nothing() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1169,7 +1144,6 @@ fn a_gateways_ceiling_counts_no_end_of_a_row_that_left() {
     let (_elector, store, gateways, t0) = leading(GRACE);
     let seat = welcomed(&gateways, A, "gateway-a", TERM, t0);
     let workers = filled(&store, &seat, t0);
-    // Removing the worker rows drops their store vetoes while the gateway note still holds them.
     for &w in &workers[1..] {
         let revision = store.row(w).expect("the row").revision;
         store.remove(w, revision).expect("removed");
@@ -1186,7 +1160,6 @@ fn a_gateways_ceiling_counts_no_end_of_a_row_that_left() {
     drop(seat);
 }
 
-/// If still at capacity after pruning, a note checks the store once per membership epoch.
 #[test]
 fn a_refusal_at_a_true_ceiling_asks_the_store_once_a_membership_epoch() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1205,8 +1178,6 @@ fn a_refusal_at_a_true_ceiling_asks_the_store_once_a_membership_epoch() {
         Vetoed::Over,
         "the store was asked twice under one membership epoch"
     );
-    // Registering a worker moves the membership epoch, so the next frame at the
-    // ceiling asks the store.
     let _late = worker(&store, "http://late:8000");
     assert_eq!(
         seat.veto(one_more, BREAKER, Some(t0 + 60 * S), t0 + S),
@@ -1217,7 +1188,6 @@ fn a_refusal_at_a_true_ceiling_asks_the_store_once_a_membership_epoch() {
     drop(seat);
 }
 
-/// Removing a worker advances the membership epoch so the next frame at capacity checks the store.
 #[test]
 fn a_noted_worker_removed_under_a_kept_epoch_has_the_store_asked_again() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1234,7 +1204,6 @@ fn a_noted_worker_removed_under_a_kept_epoch_has_the_store_asked_again() {
     drop(seat);
 }
 
-/// Replacing the note clears its cached store check even within the same membership epoch.
 #[test]
 fn a_list_that_replaces_the_note_drops_the_epoch_its_walk_kept() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1244,14 +1213,12 @@ fn a_list_that_replaces_the_note_drops_the_epoch_its_walk_kept() {
     let frame = || seat.veto(one_more, BREAKER, Some(t0 + 60 * S), t0 + S);
     assert_eq!(frame(), Vetoed::Over);
     assert_eq!(seat.restore(&full_list(&workers, t0), t0), VETOES_MAX);
-    // Remove a store veto directly while the restored note is still full.
     MemoryStore::gateway_veto(&store, A, workers[1], None);
     assert_eq!(frame(), Vetoed::Shown);
     assert_eq!(gateways.kept(A), VETOES_MAX - KINDS_MAX + 1);
     drop(seat);
 }
 
-/// A frame can set the earliest expiry, and pruning records the next one without a sweep.
 #[test]
 fn an_end_a_frame_sets_nearest_frees_its_place_at_the_ceiling_once_past() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1303,7 +1270,6 @@ fn a_third_kinds_frame_leaves_the_latest_of_the_other_ends_shown() {
     drop(seat);
 }
 
-/// A frame can reuse an expired kind's slot at its deadline without a sweep.
 #[test]
 fn an_end_past_its_instant_frees_its_place_at_a_frame() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1336,8 +1302,6 @@ fn a_list_holds_a_workers_ceiling_of_kinds_and_no_more() {
     assert!(!over_kinds(list(kinds).chain(other)));
 }
 
-/// A snapshot that first reads the table after a take restarts grace for absent
-/// gateways at that read.
 #[test]
 fn a_snapshot_right_after_a_take_tells_a_gone_gateway_from_the_take() {
     let (mut elector, _store, gateways, t0) = leading(GRACE);
@@ -1371,7 +1335,6 @@ fn a_snapshot_right_after_a_take_tells_a_gone_gateway_from_the_take() {
     assert!(gateways.seen(retaken + GRACE).is_empty());
 }
 
-/// Measures the table lock hold for snapshots with warm and cold caches.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn the_hold_of_the_tables_lock_by_a_snapshot_measured() {
@@ -1422,8 +1385,6 @@ fn the_hold_of_the_tables_lock_by_a_snapshot_measured() {
             }
         }
     }
-    // With all rows gone at capacity, the first snapshot after a take restarts
-    // grace under the lock.
     for (label, name, zone) in [("usual", 32, 16), ("longest", 253, 256)] {
         let (mut elector, _store, gateways, t0) = ceiled(GRACE, 4_096);
         let zone = "z".repeat(zone);
@@ -1483,8 +1444,6 @@ fn hosts_shown(store: &MemoryStore) -> u64 {
     shown.map_or(0, |count| count.parse().expect("a count"))
 }
 
-/// The table states no count for one grace period behind a take, so gateways keep the previous
-/// leader's count meanwhile.
 #[test]
 fn the_table_states_its_count_from_one_grace_period_behind_a_take() {
     let (_elector, _store, gateways, t0) = leading(GRACE);
@@ -1544,7 +1503,6 @@ fn a_closed_fence_states_no_count_and_a_take_states_none_for_one_period() {
     assert_eq!(gateways.stated(), 2, "the sessions that stand");
 }
 
-/// A presence check can be the first read after a take: from that read, frames state no count.
 #[test]
 fn a_take_that_a_presence_reads_first_states_no_count_from_that_read() {
     let (mut elector, _store, gateways, t0) = leading(GRACE);
@@ -1563,7 +1521,6 @@ fn a_take_that_a_presence_reads_first_states_no_count_from_that_read() {
     assert_eq!(gateways.stated(), 0, "the first read behind the take");
 }
 
-/// The engine keeps its last published count while the table advertises none.
 #[test]
 fn a_pass_states_the_count_it_tells_to_the_engine_of_the_replicas_store() {
     let (mut elector, store, gateways, t0) = leading(GRACE);
@@ -1582,4 +1539,338 @@ fn a_pass_states_the_count_it_tells_to_the_engine_of_the_replicas_store() {
     assert!(elector.release().expect("the release"));
     assert_eq!(gateways.sweep(t0 + GRACE + 2 * MS), 0);
     assert_eq!((gateways.stated(), hosts_shown(&store)), (0, 3));
+}
+
+fn held_tickets(store: &MemoryStore) -> u64 {
+    let mut page = String::new();
+    store.with_snapshot(|world| world.applied().render_series(&mut page));
+    let prefix = r#"smg_policy_admission_held{admission="batch"} "#;
+    page.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .map_or(0, |count| count.parse().expect("a count"))
+}
+
+fn decide_held(
+    store: &Arc<MemoryStore>,
+    objects: &Objects<Members>,
+    gateway: GatewayId,
+    term: u64,
+    id: u8,
+    ticket: Option<u64>,
+    now: Instant,
+) -> Decision {
+    let mut frame = slot_tests::frame_for("m", id, u64::from(id));
+    frame.facts.as_mut().expect("facts").priority = -1;
+    frame.holds_requests = true;
+    frame.ticket = ticket;
+    let request = Checked::new(frame).expect("valid frame");
+    let call = slot_tests::taken_under(&request, gateway, term, now);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    store.deciding(|world| {
+        let (decision, booked) =
+            frame_decision::decide(store, world, objects, &call, &mut frames, &loads, &own)
+                .expect("the engine decides");
+        let _ = filing::issue(store, world, objects, &call, term, &decision, booked)
+            .expect("the store files the lease");
+        decision
+    })
+}
+
+fn saturated_gateways(
+    grace: Duration,
+) -> (
+    Elector,
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<Gateways>,
+    Instant,
+) {
+    let (elector, store, gateways, t0) = leading(grace);
+    let objects = slot_tests::holder(&store);
+    slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    store
+        .apply(slot_tests::holding_requests(1))
+        .expect("apply holding spec");
+    assert!(taken(&store, TERM, true));
+    (elector, store, objects, gateways, t0)
+}
+
+#[test]
+fn a_closed_fence_drops_held_tickets_without_releasing_leases_or_breaking_grace() {
+    let (mut elector, store, objects, gateways, t0) = saturated_gateways(GRACE);
+    welcomed(&gateways, A, "gateway-a", TERM, t0).end(t0);
+    assert!(matches!(
+        decide_held(&store, &objects, A, TERM, 1, None, t0),
+        Decision::Pick(_)
+    ));
+    for id in [2, 3] {
+        assert!(matches!(
+            decide_held(&store, &objects, A, TERM, id, None, t0),
+            Decision::Queue(_)
+        ));
+    }
+    assert_eq!(held_tickets(&store), 2);
+    assert_eq!(store.live(A), 1);
+
+    assert!(elector.release().expect("the release"));
+    assert_eq!(gateways.sweep(t0 + MS), 0);
+    assert_eq!(
+        held_tickets(&store),
+        0,
+        "demotion drops held admission tickets"
+    );
+    assert_eq!(
+        store.live(A),
+        1,
+        "a fenced table keeps gateway leases for grace"
+    );
+    let late = decide_held(&store, &objects, A, TERM, 4, None, t0 + MS);
+    assert!(
+        !matches!(late, Decision::Queue(_)) && held_tickets(&store) == 0,
+        "a late decision of the ended term files no ticket: {late:?}"
+    );
+
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("the take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert!(taken(&store, 2, true));
+    assert_eq!(gateways.sweep(retaken), 0);
+    assert!(gateways.presence(A, retaken + GRACE - MS).is_some());
+    assert!(matches!(
+        decide_held(&store, &objects, A, 2, 5, None, retaken),
+        Decision::Queue(_)
+    ));
+    assert_eq!(held_tickets(&store), 1);
+}
+
+#[test]
+fn a_clock_expired_fence_keeps_tickets_for_late_renewal_then_drops_on_release() {
+    let (mut elector, store, objects, gateways, t0) = saturated_gateways(GRACE);
+    let _seat = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    assert!(matches!(
+        decide_held(&store, &objects, A, TERM, 1, None, t0),
+        Decision::Pick(_)
+    ));
+    assert!(matches!(
+        decide_held(&store, &objects, A, TERM, 2, None, t0),
+        Decision::Queue(_)
+    ));
+    assert_eq!(held_tickets(&store), 1);
+
+    let closed = t0 + PATIENT.renew_deadline + MS;
+    assert_eq!(gateways.sweep(closed), 0);
+    assert_eq!(
+        held_tickets(&store),
+        1,
+        "clock expiry alone keeps tickets while same-term renewal can still land"
+    );
+
+    let landed = closed + GRACE;
+    assert_eq!(
+        elector.tick(landed).expect("late renewal"),
+        TickOutcome::Renewed { term: TERM }
+    );
+    assert_eq!(gateways.sweep(landed), 0);
+    assert!(matches!(
+        decide_held(&store, &objects, A, TERM, 3, None, landed),
+        Decision::Queue(_)
+    ));
+    assert_eq!(held_tickets(&store), 2);
+
+    let expired_again = landed + PATIENT.renew_deadline + MS;
+    assert_eq!(gateways.sweep(expired_again), 0);
+    assert!(elector.release().expect("the release"));
+    assert_eq!(gateways.sweep(expired_again + MS), 0);
+    assert_eq!(
+        held_tickets(&store),
+        0,
+        "explicit release after clock expiry still drops held tickets"
+    );
+}
+
+#[test]
+fn a_delayed_demotion_from_an_older_term_does_not_drain_a_newer_terms_tickets() {
+    let (mut elector, store, objects, gateways, t0) = saturated_gateways(GRACE);
+    assert!(elector.release().expect("term 1 release"));
+
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("term 2 take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert!(taken(&store, 2, true));
+
+    let _seat = welcomed(&gateways, A, "gateway-a", 2, retaken);
+    let session_turns = store.with_snapshot(|world| world.front().turned_of(A));
+    assert!(matches!(
+        decide_held(&store, &objects, A, 2, 1, None, retaken),
+        Decision::Pick(_)
+    ));
+    assert!(matches!(
+        decide_held(&store, &objects, A, 2, 2, None, retaken),
+        Decision::Queue(_)
+    ));
+    assert_eq!(held_tickets(&store), 1);
+
+    store.with_snapshot(|world| world.front().lead_left(TERM));
+    assert_eq!(
+        held_tickets(&store),
+        1,
+        "delayed demotion of an older term must not drain a newer term's held tickets"
+    );
+    let current_turns = store.with_snapshot(|world| world.front().turned_of(A));
+    assert!(
+        Arc::ptr_eq(&session_turns, &current_turns),
+        "delayed demotion of an older term must not clear a newer term's Turned list"
+    );
+
+    assert!(elector.release().expect("term 2 release"));
+    assert_eq!(gateways.sweep(retaken + MS), 0);
+    assert_eq!(
+        held_tickets(&store),
+        0,
+        "current term demotion still drops its own held tickets"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_before_the_sweep() {
+    use crate::{
+        document::spec::Admission,
+        service::controller::{frame_loads::tests::silent, lifecycle},
+        stages::registry::StageRegistry,
+        store::Hand,
+        tracking::lease::{ReleaseReason, Said, Side},
+    };
+
+    let (_elector, store, gateways, _) = leading(GRACE);
+    let objects = slot_tests::holder(&store);
+    assert!(lifecycle::tells(&store, &objects, silent()));
+    slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    slot_tests::ready(&store, &objects, "w1", "m", Role::Single, WireModes::HTTP);
+
+    let mut document = PolicySpec::preset("round_robin").expect("preset");
+    document.generation = 1;
+    let admission: Admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [{ "name": "sent.tokens" }],
+                "reopen_at_percent": 100,
+            }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 8,
+            "queues": [
+                {
+                    "priority": -10,
+                    "size": 8,
+                    "timeout_ms": 100,
+                    "starvation_threshold_ms": 60,
+                    "order": "first-fit",
+                },
+                { "priority": -100, "size": 8, "timeout_ms": 1000 },
+            ],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    store.apply(spec).expect("apply spec");
+    assert!(taken(&store, TERM, true));
+
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    let decide = |gateway: GatewayId, priority: i32, tokens: u32, id: u8| {
+        let mut frame = slot_tests::frame_for("m", id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.priority = priority;
+        facts.prompt_tokens = tokens;
+        frame.holds_requests = true;
+        let request = Checked::new(frame).expect("valid frame");
+        let now = tokio::time::Instant::now().into_std();
+        let call = slot_tests::taken_under(&request, gateway, TERM, now);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        store.deciding(|world| {
+            let (decision, booked) =
+                frame_decision::decide(&store, world, &objects, &call, &mut frames, &loads, &own)
+                    .expect("engine decides");
+            let lease = filing::issue(&store, world, &objects, &call, TERM, &decision, booked)
+                .expect("store files lease");
+            (decision, lease)
+        })
+    };
+
+    let turns_a = store.with_snapshot(|world| world.front().turned_of(A));
+    let turns_b = store.with_snapshot(|world| world.front().turned_of(B));
+
+    let (_, l0a) = decide(C, -10, 5, 1);
+    let (_, l1a) = decide(C, -10, 5, 2);
+    let (_, l0b) = decide(C, -10, 5, 3);
+    let (_, l1b) = decide(C, -10, 5, 4);
+    assert!(l0a.is_some() && l1a.is_some());
+    let l0b = l0b.expect("w0 10/10");
+    let l1b = l1b.expect("w1 10/10");
+
+    let Decision::Queue(head_8) = decide(A, -10, 8, 5).0 else {
+        panic!("8-token head must queue");
+    };
+
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let Decision::Queue(follower_2) = decide(B, -10, 2, 6).0 else {
+        panic!("2-token follower must queue");
+    };
+
+    tokio::time::advance(Duration::from_millis(15)).await;
+    let hand = Hand::new(C);
+    store.hand(
+        &hand,
+        l0b.id,
+        Said::Released(Some(Side::Single), ReleaseReason::Abandoned),
+    );
+    store.hand(
+        &hand,
+        l1b.id,
+        Said::Released(Some(Side::Single), ReleaseReason::Abandoned),
+    );
+    store.hand_back(hand);
+    assert!(turns_a.take().is_empty(), "8 tokens does not fit");
+    assert!(
+        turns_b.take().is_empty(),
+        "passing stopped at half timeout (50 ms)"
+    );
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    assert!(matches!(decide(D, -100, 2, 7).0, Decision::Queue(_)));
+    assert_eq!(turns_a.take(), [head_8.ticket], "head promoted at 60 ms");
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        turns_b.take(),
+        [follower_2.ticket],
+        "controller task must wake runnable 2-token follower off-request before the 1 s sweep"
+    );
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
 }

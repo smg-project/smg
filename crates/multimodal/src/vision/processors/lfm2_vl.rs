@@ -1,19 +1,3 @@
-//! The image processor of the `lfm2_vl` family.
-//!
-//! An image whose size, rounded to the patch grid, holds more pixels than its
-//! token bound times the config's tolerance is split into square tiles on the
-//! grid of the closest aspect ratio, and a thumbnail of the whole image follows
-//! its tiles; any other image is one tile of its own. The thumbnail and an
-//! unsplit image take a smart resize to multiples of the patch times the
-//! downsample factor within the config's token bounds. Every tile is resized
-//! bilinear with antialias on its bytes, normalized, cut into patches laid
-//! channel-last, and padded with zeros to one patch count; `spatial_shapes`
-//! holds each tile's patch grid and `num_patches` each image's tile count.
-//! A destination whose wire dtype is known before preprocessing takes the
-//! tiles written once in that dtype from the resized bytes, through the
-//! crate's writer of the same normalization, with no float tensor between,
-//! where the three channels share one mean and std.
-
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array3;
 
@@ -39,31 +23,21 @@ pub(crate) const NUM_PATCHES: &str = "num_patches";
 const DEFAULT_MEAN: [f64; 3] = [0.5; 3];
 const DEFAULT_STD: [f64; 3] = [0.5; 3];
 
-/// How one image is laid out: the tile grid of a split image and the size the
-/// smart resize gives its thumbnail, or the whole image's size when unsplit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageLayout {
     /// Tile columns and rows of a split image; `None` for an unsplit image.
     pub(crate) grid: Option<(usize, usize)>,
     /// Height and width of the thumbnail, or of the unsplit image.
     pub(crate) resized: (usize, usize),
-    /// Whether a thumbnail follows the tiles.
     pub(crate) thumbnail: bool,
 }
 
-/// What both forms of the encoder input take from a batch ahead of the
-/// reservation: every image's layout, the batch's tiles and their elements.
 struct Plan {
     layouts: Vec<ImageLayout>,
-    /// The batch's tiles, thumbnails included.
     tiles: usize,
-    /// The elements of those tiles, each padded to `max_patches` patches.
     elements: usize,
 }
 
-/// The sizes of a config: everything the token geometry and the tile layout
-/// read, and so everything prompt expansion needs, apart from the
-/// normalization the pixels take ([`Lfm2VlProcessor`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Params {
     patch: usize,
@@ -80,12 +54,7 @@ pub(crate) struct Params {
 
 pub(crate) struct Lfm2VlProcessor {
     params: Params,
-    /// The normalization of the config's mean and std, which the wire's
-    /// writer converts.
     norm: PixelNorm,
-    /// Each byte's normalized value per channel, built once from the same
-    /// mean and std: the float path's values, and the table of `norm` bit
-    /// for bit (a scale of one leaves each byte's `f32` as it is).
     table: [[f32; 256]; 3],
     /// The kernel every resize takes.
     filter: PilResizeFilter,
@@ -97,8 +66,6 @@ fn round_by_factor(number: usize, factor: usize) -> usize {
 }
 
 impl Params {
-    /// The sizes of `config`, each at the family's default where the config
-    /// leaves it out; a size the processor cannot serve is the error.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
         // A size that is no whole number is refused, not read as the default:
         // a silent default would change the token geometry with no trace.
@@ -165,12 +132,10 @@ impl Params {
         self.patch * self.downsample
     }
 
-    /// Pixels of one token: a patch squared, times the downsample squared.
     fn token_pixels(&self) -> usize {
         self.factor() * self.factor()
     }
 
-    /// Height and width within the token bounds, multiples of the factor.
     fn smart_resize(&self, height: usize, width: usize) -> (usize, usize) {
         let factor = self.factor();
         let min_pixels = self.min_image_tokens * self.token_pixels();
@@ -198,8 +163,7 @@ impl Params {
             > (self.max_image_tokens * self.token_pixels()) as f64 * self.tolerance
     }
 
-    /// The tile grids `(columns, rows)` the config allows, fewest tiles
-    /// first; grids of one tile count keep the order they are met in.
+    /// Grids of one tile count keep the order they are met in.
     fn grids(&self) -> Vec<(usize, usize)> {
         let mut grids = Vec::new();
         for n in self.min_tiles..=self.max_tiles {
@@ -239,9 +203,6 @@ impl Params {
         best
     }
 
-    /// The layout of a `width` x `height` image; a zero side has no pixels to
-    /// resize and is refused ahead of the arithmetic, as the sibling
-    /// processors refuse it (the gateway asks the count of a header's size).
     fn checked_layout(&self, width: u32, height: u32) -> Result<ImageLayout, TransformError> {
         if width == 0 || height == 0 {
             return Err(TransformError::ShapeError(format!(
@@ -270,20 +231,17 @@ impl Params {
         }
     }
 
-    /// Tokens of one tile of the grid.
     pub(crate) fn tile_tokens(&self) -> usize {
         (self.tile_size / self.patch)
             .div_ceil(self.downsample)
             .pow(2)
     }
 
-    /// Tokens of a tile of `height` by `width` pixels.
     pub(crate) fn tokens_of(&self, height: usize, width: usize) -> usize {
         (height / self.patch).div_ceil(self.downsample)
             * (width / self.patch).div_ceil(self.downsample)
     }
 
-    /// Tokens of the thumbnail, or of the image itself when it is one tile.
     pub(crate) fn last_tile_tokens(&self, layout: &ImageLayout) -> usize {
         match layout.grid {
             Some(_) if !layout.thumbnail => self.tile_tokens(),
@@ -312,7 +270,6 @@ impl Params {
         }
     }
 
-    /// The padded patch count of every tile.
     fn max_patches(&self) -> usize {
         let thumbnail = self.max_image_tokens * self.downsample * self.downsample;
         let tile = if self.splitting {
@@ -323,14 +280,8 @@ impl Params {
         thumbnail.max(tile)
     }
 
-    /// The bytes of one padded tile in `float32`, the widest element, as
-    /// checked products, with the token geometry's pixel bounds and the tiles
-    /// of one image (`max_tiles` and a thumbnail): `None` where one passes
-    /// `usize`. Held when the processor is made, it bounds every size a
-    /// request reaches short of the batch's sum: [`Self::max_patches`], the
-    /// patch features, one image's tiles and their elements, the resized grid
-    /// (its tiles' pixels, three bytes each, are under a quarter of these
-    /// bytes a tile) and a whole image within [`Self::tile_patches`].
+    /// `None` where a product passes `usize`; held when the processor is made, it bounds every size
+    /// a request reaches short of the batch's sum.
     fn checked_tile_bytes(&self) -> Option<usize> {
         let factor = self.patch.checked_mul(self.downsample)?;
         let token_pixels = factor.checked_mul(factor)?;
@@ -354,14 +305,10 @@ impl Params {
         Some(bytes)
     }
 
-    /// The elements of one padded tile, bounded when the processor is made,
-    /// with those of an image's tiles ([`Self::checked_tile_bytes`]).
     fn tile_elements(&self) -> usize {
         self.max_patches() * self.patch * self.patch * 3
     }
 
-    /// The patch rows and columns of a tile of `tile_h` by `tile_w` pixels,
-    /// refused where they pass [`Self::max_patches`].
     fn tile_patches(
         &self,
         (tile_h, tile_w): (usize, usize),
@@ -378,15 +325,8 @@ impl Params {
 }
 
 impl Lfm2VlProcessor {
-    /// The sizes and the normalization of `config`: the sizes as
-    /// [`Params::from_config`] reads and refuses them, then the mean and std,
-    /// each at the family's default where the config leaves it out; a mean or
-    /// std that gives no usable normalization is the error.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
         let params = Params::from_config(config)?;
-        // A mean or std of other than three channels is refused, not read as
-        // the default, and so is one whose table holds a value that is not
-        // finite: a std of zero or too near it, or a mean past `f32`.
         let channels = |key: &str, values: Option<&[f64]>, default: [f64; 3]| match values {
             None => Ok(default),
             Some(&[a, b, c]) => Ok([a, b, c]),
@@ -421,10 +361,8 @@ impl Lfm2VlProcessor {
         })
     }
 
-    /// The normalization of [`transforms::to_tensor_and_normalize_table`] as
-    /// a [`PixelNorm`], whose table is that table bit for bit (a scale of one
-    /// leaves each byte's `f32` as it is); a patch row interleaves the three
-    /// channels, one element each.
+    /// Its table is that of [`transforms::to_tensor_and_normalize_table`] bit for bit (a scale of
+    /// one leaves each byte's `f32` as it is).
     fn norm(mean: [f64; 3], std: [f64; 3]) -> PixelNorm {
         PixelNorm {
             scale: 1.0,
@@ -434,12 +372,6 @@ impl Lfm2VlProcessor {
         }
     }
 
-    /// Every image's layout and the batch's tiles and elements, each whole
-    /// image or thumbnail checked against the patches of a tile: what both
-    /// forms of the encoder input refuse ahead of the reservation and every
-    /// resize. An image's tiles are at most `max_tiles` and a thumbnail, so
-    /// its elements are bounded when the processor is made; the batch's sum
-    /// is checked, and the tile count is that sum over one tile's elements.
     fn plan(&self, images: &[&DynamicImage]) -> Result<Plan, TransformError> {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
@@ -475,10 +407,6 @@ impl Lfm2VlProcessor {
         })
     }
 
-    /// Resizes every image to its tiles and hands each tile to `tile` in the
-    /// order the encoder input lays them, as `(rgb, stride, at, patches)`:
-    /// the resized bytes, `stride` bytes a row, the tile's top left pixel and
-    /// its patch rows and columns. Each tile's patch grid goes into `shapes`.
     fn for_each_tile<F>(
         &self,
         images: &[&DynamicImage],
@@ -528,10 +456,6 @@ impl Lfm2VlProcessor {
         Ok(())
     }
 
-    /// Hands `row` each patch row of the `rows` by `columns` patches at
-    /// `(top, left)` of `rgb` (`stride` bytes a row) in the order the encoder
-    /// input lays them: patch by patch, row-major, each patch as its `patch`
-    /// rows of `patch` interleaved pixels.
     fn for_each_patch_row(
         &self,
         rgb: &[u8],
@@ -552,8 +476,6 @@ impl Lfm2VlProcessor {
         }
     }
 
-    /// Appends the `rows` by `columns` patches at `at` of `rgb` (`stride`
-    /// bytes a row), padded to `max_patches`.
     fn push_tile(
         &self,
         rgb: &[u8],
@@ -575,11 +497,8 @@ impl Lfm2VlProcessor {
         values.extend(std::iter::repeat_n(0.0, padding));
     }
 
-    /// [`Self::push_tile`] written once through `writer` as `band`, the
-    /// tile's slot of the wire: each patch row's interleaved bytes as one run
-    /// of channel 0's words (the caller holds the channels to one table),
-    /// then the padding patches as zero bytes, the word of `0.0` in every
-    /// float dtype.
+    /// The caller holds the channels to one table; padding is zero bytes, the word of `0.0` in
+    /// every float dtype.
     fn write_tile(
         &self,
         rgb: &[u8],
@@ -598,9 +517,6 @@ impl Lfm2VlProcessor {
         band[written..].fill(0);
     }
 
-    /// The batch's outputs around its encoder input, the same for both of
-    /// its forms: the tile grids, the tile counts, the token counts and the
-    /// sizes.
     fn with_layouts(
         &self,
         images: &[&DynamicImage],
@@ -635,13 +551,6 @@ impl Lfm2VlProcessor {
             )
     }
 
-    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
-    /// `writer`, the writer of `self.norm` in that dtype, into a pooled wire,
-    /// one band of `max_patches` patches a tile. It holds only where one
-    /// table serves the three channels ([`one_table`]): [`Self::write_tile`]
-    /// converts each interleaved patch row as one run of channel 0. The
-    /// writer stays a parameter because the dtype decides whether there is
-    /// one, and so whether this runs at all.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -664,7 +573,6 @@ impl Lfm2VlProcessor {
                 "cannot reserve {tiles} lfm2_vl tiles: {reason}"
             ))
         };
-        // One tile's bytes are bounded when the processor is made.
         let band_bytes = self.params.tile_elements() * writer.element_size();
         let len = elements
             .checked_mul(writer.element_size())
@@ -681,9 +589,8 @@ impl Lfm2VlProcessor {
             self.write_tile(rgb, stride, at, patches, writer, band);
             Ok(())
         })?;
-        // The walk visits the tiles `tile_count` plans, so no band is left
-        // over; one left unwritten would hand on a previous request's bytes,
-        // so the count is held exact both ways.
+        // A band left unwritten would hand on a previous request's bytes, so the tile count is held
+        // exact both ways.
         if bands.next().is_some() {
             return Err(TransformError::ShapeError(format!(
                 "fewer lfm2_vl tiles than the {tiles} planned"
@@ -696,8 +603,6 @@ impl Lfm2VlProcessor {
     }
 }
 
-/// Whether the three channels of `norm` map a byte to one value, so a patch
-/// row's interleaved bytes convert as one run of one channel.
 fn one_table(norm: &PixelNorm) -> bool {
     let same = |values: &[f32; 3]| {
         values[1..]
@@ -740,12 +645,8 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         Ok(self.with_layouts(images, &layouts, shapes, pixel_values.into()))
     }
 
-    /// The batch written once in `dtype` through the crate's writer of the
-    /// processor's normalization: every word is the float path's value
-    /// narrowed, or its four bytes in `float32`, and no float tensor is
-    /// made. `None` for `uint8` (the processor emits floats) and where the
-    /// channels' means or stds differ (a patch row's interleaved bytes then
-    /// convert as no one run; the float path serves).
+    /// `None` for `uint8` (the processor emits floats) and where the channels' means or stds
+    /// differ; the float path serves then.
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -820,7 +721,6 @@ mod tests {
             .unwrap();
         let pixels = out.encoder_input.as_f32();
         assert_eq!(pixels.shape(), &[1, 1024, 768]);
-        // The first patch row: pixel 0 then pixel 1, three channels each.
         let first: Vec<f32> = pixels.iter().take(6).copied().collect();
         assert_eq!(first, [1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
         assert_eq!(out.feature_token_counts, [256]);
@@ -844,8 +744,6 @@ mod tests {
     #[test]
     fn a_split_image_lays_its_tiles_row_major_then_the_thumbnail() {
         let processor = processor();
-        // Each tile of the 3 x 2 grid takes a red shade of its own, so the tiles read in the
-        // order they are laid.
         let shade = |column: u32, row: u32| (40 * (row * 3 + column)) as u8;
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1600, 1000, |x, y| {
             Rgb([shade(x * 3 / 1600, y * 2 / 1000), 0, 0])
@@ -857,7 +755,6 @@ mod tests {
         assert_eq!(shapes[..2], [32, 32]);
         assert_eq!(shapes[12..], [24, 40]);
         assert_eq!(out.feature_token_counts, [6 * 256 + 240]);
-        // The red value of the middle patch of each tile, far from the edges the resize blends.
         let table = &processor.table;
         let pixels = out.encoder_input.as_f32();
         let laid: Vec<f32> = pixels
@@ -957,8 +854,6 @@ mod tests {
 
     #[test]
     fn a_square_image_takes_three_by_three_once_it_covers_half_of_the_nine_tiles() {
-        // Two by two and three by three match a square alike: the later is taken
-        // where the image covers more than half of its area.
         let processor = processor();
         assert_eq!(processor.params.layout(1000, 1000).grid, Some((2, 2)));
         assert_eq!(processor.params.layout(1100, 1100).grid, Some((3, 3)));
@@ -1031,7 +926,6 @@ mod tests {
                 .encoder_input
                 .as_f32()
                 .len();
-            // The storage a sent request gives back to the pool.
             let given = scratch::take_f32_cap(len);
             let storage = given.as_ptr();
             scratch::give_f32(given);
@@ -1042,9 +936,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Writes `batch` once through `preprocess_wire` and twice through
-    /// `preprocess` and the write, in every float dtype, and holds the two to
-    /// the same bytes and the same outputs around them.
     fn assert_the_one_pass_wire_is_the_written_tensor(
         processor: &Lfm2VlProcessor,
         batch: &[&DynamicImage],
@@ -1100,12 +991,6 @@ mod tests {
         }
     }
 
-    /// The one-pass wire against the float path written out, byte for byte,
-    /// in `bfloat16`, `float16` and `float32`: unsplit images of odd sizes, a
-    /// thin and a tall image, a split image with and without a thumbnail, a
-    /// grid of nine tiles, a gray and a translucent image, a batch of a split
-    /// and an unsplit image, splitting off, a grid of one tile, a patch of
-    /// 14, and a mean and std of the config's own.
     #[test]
     fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
         let gray =
@@ -1161,7 +1046,6 @@ mod tests {
     fn the_one_pass_wire_refuses_what_the_float_path_refuses_and_leaves_the_rest_alone() {
         let processor = processor();
         let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
-        // A thumbnail past the patches of a tile, as the allocation pin's.
         let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
         for image in [&empty, &narrow] {
             assert!(processor.preprocess(&[image]).is_err());
@@ -1178,7 +1062,6 @@ mod tests {
         assert!(processor
             .preprocess_wire(&[&image], EncoderDtype::Uint8)
             .is_none());
-        // Channels of their own mean and std leave the float path to serve.
         let per_channel = configured(serde_json::json!({
             "image_mean": [0.0, 0.5, 1.0],
             "image_std": [1.0, 0.5, 0.25]
@@ -1199,9 +1082,7 @@ mod tests {
     #[test]
     fn a_config_whose_sizes_pass_usize_is_refused_when_the_processor_is_made() {
         for config in [
-            // The patch features and the token pixels.
             serde_json::json!({"encoder_patch_size": 1u64 << 33, "tile_size": 1u64 << 33}),
-            // The token pixels of the bound, and the thumbnail's patches.
             serde_json::json!({"max_image_tokens": u64::MAX / 2}),
             serde_json::json!({"downsample_factor": 1u64 << 40}),
             // One tile fits; the tiles of one image do not.
@@ -1210,13 +1091,9 @@ mod tests {
             let read: PreProcessorConfig = serde_json::from_value(config.clone()).unwrap();
             assert!(Lfm2VlProcessor::from_config(&read).is_err(), "{config}");
         }
-        // The largest of these that one image's tiles still fit is made.
         configured(serde_json::json!({"max_image_tokens": 450_000_000_000_000u64, "max_tiles": 2}));
     }
 
-    /// The batch's elements, and the wire's bytes of them, are checked sums
-    /// and products: the refusal names the overflow, where a wrapped size
-    /// would be refused by the allocator, or served, instead.
     #[test]
     fn a_batch_whose_tiles_pass_usize_is_refused_by_both_paths() {
         // One tile of 1.8e15 padded patches of 768 elements: a processor

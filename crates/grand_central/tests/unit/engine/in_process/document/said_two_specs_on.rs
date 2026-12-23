@@ -1,5 +1,3 @@
-//! A dispatch said two documents after its decision.
-
 use std::time::Instant;
 
 use super::{sends_to, stock_anew, stock_delayed, DecisionGuard, GatewayId, InProcess};
@@ -9,8 +7,6 @@ use crate::engine::in_process::{
     task::tests::stock,
 };
 
-/// A send said behind two later documents, for a decision the first made,
-/// is counted once by the count in force, whichever document built it.
 #[test]
 fn a_send_said_two_documents_on_is_counted_once_by_the_count_in_force() {
     let pairs = [

@@ -1,5 +1,3 @@
-//! WebSocket transport helpers for `/v1/realtime`.
-
 use std::sync::Arc;
 
 use axum::{
@@ -25,11 +23,6 @@ pub struct RealtimeQueryParams {
     pub model: Option<String>,
 }
 
-/// Handle a realtime WebSocket upgrade request.
-///
-/// The caller is responsible for extracting the model from the query string
-/// and selecting a worker. This function handles WS upgrade, auth resolution,
-/// and proxy spawning.
 pub async fn handle_realtime_ws(
     labels: RealtimeLabels,
     mut parts: Parts,
@@ -54,7 +47,6 @@ pub async fn handle_realtime_ws(
     let worker_url = worker.url().to_string();
     let upstream_ws_url = build_upstream_ws_url(&worker_url, &model);
 
-    // Use user auth if available, fall back to worker's API key
     let effective_auth = auth_header.or_else(|| extract_auth_header(None, worker.api_key()));
     let Some(auth_value) = effective_auth else {
         Metrics::record_router_error(
@@ -137,10 +129,7 @@ pub async fn handle_realtime_ws(
     })
 }
 
-/// Build the upstream WebSocket URL for the realtime endpoint.
-///
-/// Worker URLs use `http(s)://` but tungstenite requires `ws(s)://`,
-/// e.g. `https://api.openai.com` → `wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview`
+/// Worker URLs use `http(s)://` but tungstenite requires `ws(s)://`.
 pub fn build_upstream_ws_url(worker_url: &str, model: &str) -> String {
     let base = worker_url.trim_end_matches('/');
     let ws_base = if let Some(rest) = base.strip_prefix("https://") {

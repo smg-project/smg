@@ -1,16 +1,5 @@
-//! The cases of a registration of several ranks: the row it writes a rank,
-//! the modes over an engine, a registration of one rank over ranks that
-//! stand, a lead lost inside the call, the same add called again, the bound
-//! of 64 ranks, and the entries of its answer.
-
 use super::*;
 
-/// A row that names no engine dials its key, and its engine's ranks
-/// are asked under that key. Here such a row stands beside a rank that
-/// names the key as its engine, both written through the holder's own
-/// calls with facts no call of the door states: a
-/// plain registration of the URL is refused as over any engine that
-/// stands as ranks.
 #[test]
 fn a_row_that_names_no_engine_is_asked_for_its_ranks_under_its_key() {
     let (store, door) = door();
@@ -42,10 +31,6 @@ fn a_row_that_names_no_engine_is_asked_for_its_ranks_under_its_key() {
     );
 }
 
-/// A registration that states several ranks writes one row a rank under
-/// the rank's URL and answers each as its write left it, at the one
-/// place of the call's last write. Stated again it writes nothing and
-/// answers each rank unmoved.
 #[test]
 fn a_registration_of_several_ranks_writes_a_row_a_rank_and_answers_each() {
     use proto::rank_row::Made;
@@ -92,10 +77,6 @@ fn a_registration_of_several_ranks_writes_a_row_a_rank_and_answers_each() {
     }
 }
 
-/// The modes hold for the engine. An add is refused where its ranks
-/// stand or the engine stands in another form. A replacement wants every
-/// stated rank and makes each its next life. An upsert lays each rank,
-/// and the engine's rows it does not state leave with it.
 #[test]
 fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
     use proto::rank_row::Made;
@@ -111,7 +92,6 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
     assert_eq!(other_form.code(), Code::AlreadyExists);
     assert_eq!(store.epoch(), 1);
 
-    // A worker that comes back ranked loses its plain row.
     let plain = door.objects.read_row_under(URL).expect("the plain row");
     let told = register(wide(URL, 2), Mode::Upsert).expect("ranked");
     let made = made_of(&told);
@@ -132,7 +112,6 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
     assert_eq!(short.code(), Code::NotFound);
     assert_eq!(store.epoch(), 4);
 
-    // A replacement is the next life of each rank.
     let old = [0, 1].map(|at| rank(at).expect("a rank"));
     let told = register(wide(URL, 2), Mode::Replace).expect("replaced");
     for (old, made) in old.iter().zip(made_of(&told)) {
@@ -144,7 +123,6 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
         assert!(!replaced.state_carried);
     }
 
-    // Wider, then narrower: the rank it no longer states leaves.
     let told = register(wide(URL, 3), Mode::Upsert).expect("wider");
     let made = made_of(&told);
     assert!(
@@ -173,16 +151,12 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
     assert_eq!(rank(0).map(|row| row.facts.dp_size), Some(2));
 }
 
-/// A registration of one rank for an engine that stands as ranks is
-/// refused by name in every mode and writes nothing: a plain row beside
-/// its ranks would be the engine twice. The way off is a rank at a time.
 #[test]
 fn a_registration_of_one_rank_over_an_engine_that_stands_as_ranks_is_refused() {
     let (store, door) = door();
     door.register(&operator(), under(TERM), &ask(wide(URL, 2), Mode::Add))
         .expect("ranks");
-    // Under the engine's URL and under a rank's own: one rank laid
-    // alone would offer what the engine's other rank does not.
+    // One rank laid alone would offer what the engine's other rank does not.
     let rank = format!("{URL}@0");
     for mode in [Mode::Add, Mode::Replace, Mode::Upsert] {
         for url in [URL, rank.as_str()] {
@@ -216,9 +190,6 @@ fn a_registration_of_one_rank_over_an_engine_that_stands_as_ranks_is_refused() {
     assert!(door.objects.read_row_under(URL).is_some());
 }
 
-/// A one-rank replacement or upsert over ranks another maker laid is
-/// told who made them, ahead of the engine's form, as the wide call
-/// tells it. An add asks no maker.
 #[test]
 fn a_registration_of_one_rank_over_another_makers_ranks_is_told_the_maker_first() {
     let (store, door) = door();
@@ -252,9 +223,6 @@ fn a_registration_of_one_rank_over_another_makers_ranks_is_told_the_maker_first(
     assert_eq!(store.epoch(), 2);
 }
 
-/// A wide call that loses its lead between two ranks is refused. The
-/// rank written before the refusal stands, and its write leaves its
-/// audit line ahead of the refusal's.
 #[test]
 fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
     let lines = Logged::default();
@@ -298,8 +266,6 @@ fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
     assert!(!logged.contains(URL), "{logged}");
 }
 
-/// A door whose journal loses the lead when told, with `width` ranks of
-/// [`URL`] registered under a lead that holds.
 fn losing(width: u32) -> (Arc<MemoryStore>, MembershipCalls, Arc<LosesTheLead>) {
     let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
@@ -315,9 +281,6 @@ fn losing(width: u32) -> (Arc<MemoryStore>, MembershipCalls, Arc<LosesTheLead>) 
     (store, door, journal)
 }
 
-/// A lead lost behind a rank's write in place refuses the next rank's.
-/// The term is asked ahead of every write, whatever it makes of its
-/// row.
 #[test]
 fn a_term_lost_behind_a_write_in_place_stops_the_next_ranks_write() {
     let (_, door, journal) = losing(2);
@@ -343,8 +306,6 @@ fn a_term_lost_behind_a_write_in_place_stops_the_next_ranks_write() {
     assert_eq!((labels(0), labels(1)), (1, 0));
 }
 
-/// A lead lost behind the last rank that stays refuses the removal of
-/// the rank a narrower registration no longer states.
 #[test]
 fn a_term_lost_ahead_of_a_removal_leaves_the_rank_that_would_leave() {
     let (_, door, journal) = losing(3);
@@ -364,9 +325,6 @@ fn a_term_lost_ahead_of_a_removal_leaves_the_rank_that_would_leave() {
     assert_eq!((width(0), width(1), width(2)), (Some(2), Some(2), Some(3)));
 }
 
-/// A door whose lead was lost behind the first of an add's three ranks
-/// and came back under a later term: the next leader's door, over the
-/// row the first attempt left.
 pub(super) fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCalls) {
     let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
@@ -391,11 +349,6 @@ pub(super) fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCall
     (store, door)
 }
 
-/// An add that lost its lead behind its first rank is the same add at
-/// the next leader's door. The rank it wrote answers unmoved, the
-/// others are registered, and each rank has its one row. Called once
-/// more, the engine stands whole: the add is refused by the first
-/// rank's row.
 #[test]
 fn an_add_called_again_behind_a_lost_lead_lays_the_ranks_it_left() {
     use proto::rank_row::Made;
@@ -437,9 +390,6 @@ fn an_add_called_again_behind_a_lost_lead_lays_the_ranks_it_left() {
     assert_eq!(store.epoch(), 3);
 }
 
-/// The same add with another label than the standing rank's is refused
-/// by that rank's row and writes nothing: an add lays the rest by what
-/// stands alone.
 #[test]
 fn an_add_called_again_with_another_label_is_refused_and_writes_nothing() {
     let (store, door) = led_again_behind_a_lost_add();
@@ -457,9 +407,6 @@ fn an_add_called_again_with_another_label_is_refused_and_writes_nothing() {
     );
 }
 
-/// A registration states at most 64 ranks. At the bound, with every rank
-/// replaced by rows near their size bound, the answer stays inside a
-/// 4 MiB frame: a replacement tells two rows.
 #[test]
 fn a_registration_states_at_most_64_ranks_and_its_widest_answer_fits_a_frame() {
     use prost::Message as _;
@@ -495,11 +442,6 @@ fn a_registration_states_at_most_64_ranks_and_its_widest_answer_fits_a_frame() {
     assert!(bytes < 4 << 20, "{bytes}");
 }
 
-/// Each entry of the answer is the event a watcher is told of that row:
-/// the log's entries of one call, as a watch tells them, read beside
-/// the answer. A rank whose checks are off is answered as its write left
-/// it, and its connect signal is the watcher's next event. The answer's
-/// place is the call's last write.
 #[test]
 fn each_entry_of_an_answer_of_several_ranks_is_the_event_a_watcher_is_told() {
     use proto::rank_row::Made;
@@ -533,7 +475,6 @@ fn each_entry_of_an_answer_of_several_ranks_is_the_event_a_watcher_is_told() {
             (told.seq, told.membership_epoch, told.term),
             (last.seq, last.membership_epoch, last.term)
         );
-        // The connect signals are the watcher's own events.
         let rows: Vec<_> = events
             .iter()
             .filter_map(|event| event.event.clone())
@@ -550,8 +491,6 @@ fn each_entry_of_an_answer_of_several_ranks_is_the_event_a_watcher_is_told() {
         answered
     };
 
-    // A worker that comes back ranked: two rows registered, the plain
-    // row removed.
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("the plain row");
     let made = ranked(Mode::Upsert);
@@ -568,7 +507,6 @@ fn each_entry_of_an_answer_of_several_ranks_is_the_event_a_watcher_is_told() {
         ),
         "{made:?}"
     );
-    // A replacement of ranks that are ready hands their status on.
     let made = ranked(Mode::Replace);
     assert_eq!(made.len(), 2);
     for entry in &made {

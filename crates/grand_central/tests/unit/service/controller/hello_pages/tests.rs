@@ -1,11 +1,11 @@
-//! Hello page validation and pin restoration. See `lifecycle::tests::restored` for lease
-//! restoration and `session::tests` for stream ordering.
-
 use std::time::{Duration, Instant};
 
 use tonic::{Code, Status};
 
-use super::{asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, LEASES_MAX, STEP};
+use super::{
+    asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, RestoreCounts, LEASES_MAX,
+    STEP,
+};
 use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{
@@ -27,7 +27,6 @@ fn hello(leases: u32, pins: u32) -> proto::Hello {
     }
 }
 
-/// By default the single lease is undispatched at rank zero.
 pub(crate) fn single(id: u64) -> proto::LeaseAssertion {
     proto::LeaseAssertion {
         lease: Some(proto::Lease {
@@ -44,7 +43,6 @@ pub(crate) fn single(id: u64) -> proto::LeaseAssertion {
     }
 }
 
-/// The pages of a `Hello` of protocol 3 that counts `leases` and `pins`.
 pub(crate) fn counted(leases: u32, pins: u32) -> Pages {
     let pages = Pages::counted(&hello(leases, pins), 3).expect("a count inside the bound");
     pages.expect("a Hello that counts takes pages")
@@ -74,14 +72,12 @@ fn a_hello_takes_pages_where_it_counts_a_lease_or_a_pin_on_protocol_3() {
     assert!(takes(&hello(LEASES_MAX, 0), 3), "the bound itself is taken");
     assert!(!takes(&hello(0, 0), 3), "a Hello that counts nothing");
     assert!(!takes(&hello(4, 4), 2), "a session of the protocol before");
-    // An older session is asked nothing of its counts, past the bound too.
     assert!(!takes(&hello(LEASES_MAX + 1, 0), 2));
 }
 
 #[test]
 fn a_hello_that_counts_past_the_bound_is_refused_before_a_page() {
     assert_eq!(LEASES_MAX, 65_536);
-    // What a session keeps until the last page, at the bound: 6.5 MiB.
     assert_eq!(size_of::<Asserted>() * 65_536, 13 << 19);
     let past = Pages::counted(&hello(LEASES_MAX + 1, 0), 3);
     assert_eq!(
@@ -91,7 +87,6 @@ fn a_hello_that_counts_past_the_bound_is_refused_before_a_page() {
             "Hello counts 65537 leases and 0 pins: a Hello counts 65536 of each at most".to_owned()
         )
     );
-    // At the pin limit a session retains 2 MiB until the last page. A page may list only pins.
     assert_eq!(size_of::<Pinned>() * 65_536, 2 << 20);
     let pins = Pages::counted(&hello(1, LEASES_MAX + 1), 3);
     assert_eq!(refused(pins).0, Code::ResourceExhausted);
@@ -146,7 +141,6 @@ fn a_page_lists_no_more_than_its_hello_counts_and_only_the_last_lists_nothing() 
     assert_eq!(pages.pin_steps().count(), 0);
 }
 
-/// A malformed assertion's field path includes the assertion's index on its page.
 #[test]
 fn an_assertion_that_reads_wrong_is_refused_by_its_fields_path() {
     type Turn = fn(&mut proto::LeaseAssertion);
@@ -207,15 +201,12 @@ pub(crate) fn sided(id: u64, side: proto::Side) -> proto::LeaseAssertion {
     said
 }
 
-/// Skipped leases still count and must pass the checks before term validation. Only an
-/// undispatched decode keeps `chosen`. On prefill it could falsely suggest the side ended.
 #[test]
 fn a_lease_this_build_does_not_restore_is_read_and_left_out() {
     let chosen = |said: proto::LeaseAssertion| proto::LeaseAssertion {
         chosen: true,
         ..said
     };
-    // A gateway's own id carries no term a controller minted it under.
     let own = single(1 << 63 | 13);
     let left_out = [sided(11, proto::Side::Encode), chosen(single(12)), own];
     for said in &left_out {
@@ -250,8 +241,6 @@ fn a_lease_this_build_does_not_restore_is_read_and_left_out() {
     );
 }
 
-/// On the last page, conflicting sides or kinds for one ID end the session. Extend a 512-side
-/// step by one only to keep a pair together, prefill first.
 #[test]
 fn the_sides_listed_under_one_id_are_a_leases_and_stand_in_one_step() {
     let mut pages = counted(2, 0);
@@ -312,7 +301,6 @@ fn the_listed_singles_stand_once_each_in_steps() {
     assert_eq!(read.lease.id, LeaseId(5 << LeaseId::MINTED_UNDER | 9));
     assert_eq!(read.lease.booked, WorkerId(7));
     assert_eq!((read.lease.session.get(), read.lease.tokens), (41, 100));
-    // The sole target loses its original pick index.
     assert_eq!(read.lease.target_index, 0);
     assert_eq!((read.term, read.rank, read.dispatched), (5, 3, true));
 
@@ -332,8 +320,6 @@ fn the_listed_singles_stand_once_each_in_steps() {
     assert_eq!(steps[1], [513, 514]);
 }
 
-/// A restart can renumber workers. Remap a side or pin only if its ID is unlisted and
-/// the registration key fingerprint identifies exactly one member.
 #[test]
 fn a_worker_the_store_does_not_list_is_read_by_the_key_its_page_states() {
     let store = MemoryStore::new();
@@ -382,7 +368,6 @@ fn a_worker_the_store_does_not_list_is_read_by_the_key_its_page_states() {
     let workers: Vec<u64> = pins.map(|pin| pin.worker.0).collect();
     assert_eq!(workers, [other.0, was_b]);
 
-    // Read each row once, sides before pins, reusing the first step's key map.
     let many = u64::try_from(STEP).expect("a step fits") + 2;
     let sides = (1..=many).map(|id| side(id, was_a, key(a))).collect();
     let said = proto::HelloPage {
@@ -407,10 +392,8 @@ fn a_worker_the_store_does_not_list_is_read_by_the_key_its_page_states() {
     );
 }
 
-/// A second on the decision clock.
 const SECOND: u64 = 1_000_000;
 
-/// No worker: an empty slot of a key's pins.
 const NONE: WorkerId = WorkerId(0);
 
 /// Pass idle time in seconds for a rank-zero pin. The page uses milliseconds.
@@ -438,7 +421,6 @@ fn pinned(pins: Vec<proto::Pin>) -> Pages {
     pages
 }
 
-/// Idle expiry takes effect at the first sweep at or after the timeout.
 pub(crate) fn keyed_document(ttl_s: u32, sweep_s: u32) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
@@ -455,7 +437,6 @@ fn running(document: &PolicySpec) -> MemoryStore {
     store
 }
 
-/// Treat every worker and rank as listed.
 fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
     let steps = pages.pin_steps();
     steps
@@ -482,8 +463,6 @@ fn late() -> Instant {
     Instant::now() + Duration::from_secs(7_200)
 }
 
-/// No pin field ends the session. Ignore the model. Count but skip pins with a zero key,
-/// zero worker ID or rank above `u16::MAX`.
 #[test]
 fn the_listed_pins_stand_once_a_key_in_steps_and_one_that_names_none_is_left_out() {
     let odd = [
@@ -524,7 +503,6 @@ fn the_listed_pins_stand_once_a_key_in_steps_and_one_that_names_none_is_left_out
     );
 }
 
-/// A decision that finds the restored pin renews it under its own rule.
 #[test]
 fn a_listed_pin_returns_to_its_key_with_the_idle_time_it_has_left() {
     let store = running(&keyed_document(600, 60));
@@ -551,7 +529,6 @@ fn a_listed_pin_returns_to_its_key_with_the_idle_time_it_has_left() {
     assert_eq!(held(&store, 41), Some((pins, SessionExpiry::At(renewed))));
 }
 
-/// Check membership at the stated rank. Skipping one pin must leave other keys eligible.
 #[test]
 fn a_pin_restores_nothing_on_an_unlisted_worker_past_its_end_or_under_no_rule() {
     let now = late();
@@ -574,8 +551,6 @@ fn a_pin_restores_nothing_on_an_unlisted_worker_past_its_end_or_under_no_rule() 
     assert_eq!(held(&unruled, 41), None);
 }
 
-/// The key's rule is unknown until a decision reads it. If the spec has session rules but
-/// none limits idle time, a restored pin has no expiry.
 #[test]
 fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
     let mut document = keyed_document(3_600, 120);
@@ -604,7 +579,6 @@ fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
     assert_eq!(held(&forever, 41), Some((pins, SessionExpiry::Never)));
 }
 
-/// The maximum is a lower bound on age, even if the rule permits a longer idle time.
 #[test]
 fn a_pin_stated_at_the_fields_most_returns_only_where_no_rule_states_an_idle_time() {
     let stated = |key, idle_ms| proto::Pin {
@@ -625,8 +599,6 @@ fn a_pin_stated_at_the_fields_most_returns_only_where_no_rule_states_an_idle_tim
     assert_eq!(held(&forever, 41), Some((pins, SessionExpiry::Never)));
 }
 
-/// For an eligible pin, restore reports whether the key holds its worker afterward.
-/// A live claim or unexpired life begun by a decision protects the entry. Dispatch alone does not.
 #[test]
 fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     let read = rule(&running(&keyed_document(600, 60)));
@@ -660,7 +632,6 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert!(!table.restored(key(2), seven, 0, now + SECOND, ends));
     assert!(table.restored(key(2), nine, 0, now + SECOND, ends), "held");
     assert_eq!(pins(2), Some([nine, NONE]));
-    // An expired life can be replaced even before a sweep removes it.
     let past = now + 2_000 * SECOND;
     assert!(table.restored(key(2), seven, 0, past, ends));
     assert_eq!(pins(2), Some([seven, NONE]));
@@ -686,15 +657,12 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
         assert_eq!(pins(number), Some([pin, NONE]), "key {number}");
     }
     assert_eq!(forgets(3), Some(expiry));
-    // A confirmed pin keeps the claim's date, so only a later request can replace it while live.
     table.dispatched(key(3), SessionVerdict::Claimed(nine), nine, now);
     assert!(!table.restored(key(3), seven, 2 * SECOND, now + SECOND, ends));
     assert_eq!(pins(3), Some([nine, NONE]));
     assert!(table.restored(key(3), seven, 0, now + SECOND, ends));
     assert_eq!(pins(3), Some([seven, NONE]));
 
-    // A read of a restored pin counts as a request at that instant. A later request can replace
-    // both pins, but for a worker already held in the live entry it updates only the dates.
     assert!(table.restored(key(5), seven, 30 * SECOND, now, ends));
     assert_eq!(table.lookup(key(5), now + 5 * SECOND, &read), [seven, NONE]);
     table.dispatched(key(5), SessionVerdict::Respill, nine, now + 5 * SECOND);
@@ -704,7 +672,6 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert!(table.restored(key(5), seven, 0, later, ends));
     assert_eq!(pins(5), Some([nine, seven]));
     assert_eq!(forgets(5), Some(SessionExpiry::At(later + 600 * SECOND)));
-    // Updating a held worker must not move either date backward.
     assert!(!table.restored(key(5), eight, 60 * SECOND, later, ends));
     let short = (Some(60 * SECOND), 60 * SECOND);
     assert!(table.restored(key(5), seven, 0, later + SECOND, short));
@@ -717,8 +684,6 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert_eq!(table.len(), 5);
 }
 
-/// Without an idle timeout, the restored entry has no oldest reader date. Keep it after claim
-/// withdrawal so an earlier request's late dispatch can still write its pin.
 #[test]
 fn a_stated_pins_entry_gives_no_room_back_behind_a_withdrawn_claim() {
     let read = rule(&running(&keyed_document(u32::MAX, u32::MAX)));
@@ -739,7 +704,6 @@ fn a_stated_pins_entry_gives_no_room_back_behind_a_withdrawn_claim() {
     assert_eq!(table.lookup(key, now + 3 * SECOND, &read), [nine, NONE]);
 }
 
-/// Count remaining time from restore even if the pin predates the clock.
 #[test]
 fn a_stated_pin_stands_until_the_sweep_its_idle_time_ends_at() {
     let table = SessionTable::new(60 * SECOND);
@@ -747,7 +711,6 @@ fn a_stated_pin_stands_until_the_sweep_its_idle_time_ends_at() {
     let key = Session::from_raw;
     let seven = WorkerId(7);
     let forgets = |at: u64| table.held(key(at)).map(|held| held.1);
-    // Halfway between sweeps, the two idle deadlines straddle the last sweep.
     let now = 7_230 * SECOND;
     assert!(table.restored(key(1), seven, 601 * SECOND, now, ends));
     assert_eq!(forgets(1), Some(SessionExpiry::At(7_260 * SECOND)));
@@ -758,7 +721,6 @@ fn a_stated_pin_stands_until_the_sweep_its_idle_time_ends_at() {
     assert!(table.restored(key(3), seven, 200 * SECOND, young, ends));
     assert_eq!(forgets(3), Some(SessionExpiry::At(480 * SECOND)));
     assert!(!table.restored(key(4), seven, 700 * SECOND, young, ends));
-    // Both request times clamp to clock start, so the later expiry breaks the tie.
     let eight = WorkerId(8);
     assert!(table.restored(key(3), eight, 100 * SECOND, young, ends));
     assert!(!table.restored(key(3), seven, 300 * SECOND, young, ends));
@@ -768,8 +730,6 @@ fn a_stated_pin_stands_until_the_sweep_its_idle_time_ends_at() {
     assert_eq!(forgets(5), Some(SessionExpiry::Never));
 }
 
-/// A worker may register again between the caller's ID check and the key lock.
-/// Resolve its current ID under the lock before comparing or writing pins.
 #[test]
 fn a_stated_pin_follows_a_worker_that_was_registered_again() {
     let read = rule(&running(&keyed_document(600, 60)));
@@ -803,4 +763,14 @@ fn a_stated_pin_follows_a_worker_that_was_registered_again() {
     );
     assert!(!table.restored(key(3), nine, 0, later + SECOND, ends));
     assert_eq!(table.pins(key(3)), Some([eight, NONE]));
+}
+
+#[test]
+fn the_counts_of_welcomed_hellos_add_up_for_each_clone() {
+    let counts = RestoreCounts::default();
+    let scraped = counts.clone();
+    assert_eq!(scraped.read(), [[0; 2]; 2]);
+    counts.welcomed([3, 2], [1, 2]);
+    counts.welcomed([1, 4], [0, 2]);
+    assert_eq!(scraped.read(), [[1, 3], [4, 2]]);
 }

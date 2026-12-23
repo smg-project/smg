@@ -1,0 +1,26 @@
+# Warm-up slice at full share beside prefix-affinity and least-load.
+# `x-pin` labels hold setup prompts to `a` and `b` so their KV indexes
+# grow past `blocks` while `thin` stays empty.
+apiVersion: smg.policy/v1
+view:
+  block_size: 16
+  headers: [x-pin]
+  labels: [max_context_length=65536, max_context_length=49152]
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8, share: 1.0, blocks: 4, secs: 0 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: default
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=49152]
+    profile: default
+  - match: { model: "*" }
+    profile: default

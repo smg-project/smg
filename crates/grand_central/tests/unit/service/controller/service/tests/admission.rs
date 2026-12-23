@@ -3,7 +3,6 @@
 use super::*;
 
 impl Call {
-    /// Every call, in the contract's order.
     const ALL: [Call; 14] = [
         Call::Session,
         Call::Decide,
@@ -44,7 +43,6 @@ fn every_call_keeps_the_scopes_copied_here_from_the_contracts_header() {
     assert_eq!(Call::ALL.map(|call| (call.name(), call.scopes())), expected);
 }
 
-/// Admission checks the listener's scopes before looking for the principal set by the layer.
 #[test]
 fn a_listener_admits_the_calls_of_its_scopes_from_a_caller_with_a_principal() {
     let listeners: [&[Scope]; 4] = [
@@ -111,7 +109,6 @@ async fn an_unserved_call_is_denied_off_its_scope_and_unimplemented_to_a_princip
     assert_eq!(unplaced.code(), Code::Unauthenticated);
     assert_eq!(unplaced.message(), NO_PRINCIPAL);
 
-    // Standbys restore over `Replicate`. `GetSnapshot` requires the control scope.
     let snapshot = || from("standby-a", proto::SnapshotRequest::default());
     for (listener, code) in [
         (&gateway, Code::PermissionDenied),
@@ -178,7 +175,6 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
             .await
             .expect("a loopback port");
         let addr = listener.local_addr().expect("the bound address");
-        // Aborted at its drop, at the end of this listener's round.
         let mut serving = JoinSet::new();
         serving.spawn(
             Server::builder()
@@ -195,7 +191,6 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
             let path = PathAndQuery::try_from(format!("/smg.policy.v1.GrandCentral/{method}"))
                 .expect("a path");
             client.ready().await.expect("the channel is ready");
-            // An empty message is every request's default.
             let request = if stated {
                 stating("gateway-a")
             } else {
@@ -235,12 +230,15 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                     "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
                         .to_owned(),
                 )
+            } else if layer == Layer::AsTold && stated && *method == "RollbackPolicySpec" {
+                (
+                    Code::Unimplemented,
+                    "RollbackPolicySpec is not supported; edit --spec-file to change the policy spec"
+                        .to_owned(),
+                )
             } else if layer == Layer::AsTold
                 && stated
-                && matches!(
-                    *method,
-                    "ApplyPolicySpec" | "GetPolicySpec" | "RollbackPolicySpec"
-                )
+                && matches!(*method, "ApplyPolicySpec" | "GetPolicySpec")
             {
                 (
                     Code::Unimplemented,

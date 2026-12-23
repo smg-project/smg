@@ -1,0 +1,20 @@
+# As spec.yaml, but the canary decides a quarter of the routing keys.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  stable:
+    score:
+      - least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero }
+    pick: best
+  next:
+    score:
+      - least-cost: { terms: { load.queued: -1 }, unreported: missing-as-zero }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 25

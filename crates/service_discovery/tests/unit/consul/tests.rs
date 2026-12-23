@@ -17,8 +17,6 @@ fn discovery(service: &str, address: Option<&str>) -> ConsulDiscoveryConfig {
     }
 }
 
-/// The configuration of `address` (the flag), with `env` as the whole
-/// environment.
 fn resolve(
     address: Option<&str>,
     env: &[(&str, &str)],
@@ -94,12 +92,6 @@ fn ids(outcome: &Outcome) -> Vec<&str> {
     ids
 }
 
-// ---- What the recordings say. ----
-
-/// Both releases answer alike and read alike: every passing instance is a
-/// worker of its type at its service's address, or its node's (IPv6
-/// bracketed), and two nodes' `worker-a` stay apart. In PD routing the
-/// instance with no worker type is left out.
 #[test]
 fn recorded_answers_read_into_workers() {
     for recorded in [PASSING_2_0_4, PASSING_1_22_7] {
@@ -163,8 +155,6 @@ fn recorded_answers_read_into_workers() {
     }
 }
 
-/// In regular routing the untyped instance is a regular worker, and the
-/// typed ones are left out, each saying why.
 #[test]
 fn regular_routing_takes_the_untyped_instance_alone() {
     let outcome = read(answer(PASSING_2_0_4), &config_in(Some(Roles::Regular))).unwrap();
@@ -177,8 +167,6 @@ fn regular_routing_takes_the_untyped_instance_alone() {
         .all(|skip| skip.message.ends_with("is not used in regular routing")));
 }
 
-// ---- One instance at a time. ----
-
 #[test]
 fn metadata_configures_the_worker_or_says_why_not() {
     let read = |pairs: &[(&str, &str)]| {
@@ -188,8 +176,6 @@ fn metadata_configures_the_worker_or_says_why_not() {
             .collect();
         Metadata::read(Some(&meta))
     };
-    // An empty value is unset, other tools' keys are ignored, and the
-    // type is read in any case.
     let meta = read(&[
         ("smg_worker_type", "Prefill"),
         ("smg_model_id", ""),
@@ -266,9 +252,8 @@ fn an_instance_that_cannot_be_a_worker_says_why() {
     );
 }
 
-/// One server listens at an address, so the instance registered first
-/// keeps it, and a later one is left out there; within one index, the
-/// lower id keeps it.
+/// One server listens at an address, so the instance registered first keeps it, and a later one is
+/// left out there; within one index, the lower id keeps it.
 #[test]
 fn an_address_two_instances_claim_stays_with_the_first_registered() {
     let config = config_in(Some(Roles::PrefillDecode));
@@ -309,9 +294,7 @@ fn an_address_two_instances_claim_stays_with_the_first_registered() {
     assert_eq!(ids(&outcome), ["dc1/n1/a"]);
 }
 
-/// Consul empties an answer of what the token cannot read. An answer it
-/// says it filtered is rejected, whatever the token; any other answer is
-/// applied, an empty one as an empty fleet.
+/// Consul empties an answer of what the token cannot read.
 #[test]
 fn an_answer_consul_says_it_filtered_is_rejected() {
     let config = config_in(Some(Roles::PrefillDecode));
@@ -342,10 +325,6 @@ fn an_answer_consul_says_it_filtered_is_rejected() {
     assert_eq!(read(granted, &config).unwrap().workers.len(), 4);
 }
 
-/// With no token, a default-deny Consul may read through the agent's
-/// default token, so an empty answer after instances is the last one
-/// leaving: it empties the fleet rather than keeping the instance that
-/// left, and the warning about a missing token stands while it lasts.
 #[tokio::test]
 async fn the_last_instance_leaves_a_default_deny_consul_read_with_no_token() {
     let config = config_in(Some(Roles::PrefillDecode));
@@ -370,14 +349,11 @@ fn the_next_query_waits_past_the_answered_index() {
     assert_eq!(next_index(0, 27), 27);
     assert_eq!(next_index(27, 27), 27);
     assert_eq!(next_index(27, 31), 31);
-    // Backwards: read afresh.
     assert_eq!(next_index(27, 5), 0);
     // 0 would not block, so it counts as 1, also after a 1.
     assert_eq!(next_index(0, 0), 1);
     assert_eq!(next_index(1, 0), 1);
 }
-
-// ---- Configuration. ----
 
 #[test]
 fn the_address_is_read_as_consul_clients_read_it() {
@@ -407,7 +383,6 @@ fn the_address_is_read_as_consul_clients_read_it() {
             ][..],
             "https://consul.internal:8501",
         ),
-        // Asked for, TLS stands for an address that names http too.
         (
             Some("http://flag:8500"),
             &[("CONSUL_HTTP_ADDR", "env:8500"), ("CONSUL_HTTP_SSL", "1")][..],
@@ -443,7 +418,6 @@ fn the_address_is_read_as_consul_clients_read_it() {
     );
 }
 
-/// What the provider cannot honor refuses to start, naming the setting.
 #[test]
 fn settings_it_cannot_honor_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -537,21 +511,17 @@ fn settings_it_cannot_honor_are_refused() {
         }
     }
 
-    // A CA file that holds no certificate refuses to start too.
     match resolve(https, &[("CONSUL_CACERT", cert)]) {
         Err(DiscoveryConfigError::ValidationFailed { reason }) => {
             assert!(reason.contains("CONSUL_CACERT"), "{reason}");
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
-    // Verification on is the default, and the TLS settings are read
-    // over HTTPS only.
     assert!(resolve(None, &[("CONSUL_HTTP_SSL_VERIFY", "true")]).is_ok());
     let plain = resolve(None, &[("CONSUL_CACERT", "/no/such/ca.pem")]).unwrap();
     assert!(plain.tls.ca_bundle.is_none());
 }
 
-/// A self-signed certificate and its key, in PEM.
 fn self_signed() -> (Vec<u8>, Vec<u8>) {
     use openssl::{
         asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa,
@@ -579,8 +549,6 @@ fn self_signed() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// Over HTTPS, the CA bundle and the client certificate with its key are
-/// read, the certificate first; the client builds with them.
 #[test]
 fn https_reads_the_ca_and_the_client_certificate() {
     let dir = tempfile::tempdir().unwrap();
@@ -610,8 +578,6 @@ fn https_reads_the_ca_and_the_client_certificate() {
     assert!(config.client().is_ok());
 }
 
-/// The token is read from its file before the variable, trimmed, and
-/// never shown.
 #[test]
 fn the_token_comes_from_its_file_first_and_never_shows() {
     let dir = tempfile::tempdir().unwrap();
@@ -636,9 +602,6 @@ fn the_token_comes_from_its_file_first_and_never_shows() {
     assert!(!format!("{config:?}").contains("env-token"));
 }
 
-/// A query asks for passing instances in the datacenter, with the token;
-/// past an index it blocks for the wait, and may take that long and
-/// Consul's spread on top.
 #[test]
 fn a_query_asks_for_passing_instances_past_its_index() {
     let mut config = resolve(
@@ -668,15 +631,11 @@ fn a_query_asks_for_passing_instances_past_its_index() {
     );
 }
 
-// ---- Against a scripted Consul. ----
-
-/// One scripted answer.
 #[derive(Clone)]
 struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: String,
-    /// How long the answer is held, as a blocking query is.
     hold: Duration,
 }
 
@@ -710,8 +669,6 @@ impl Reply {
     }
 }
 
-/// A local server answering health queries from a script, and keeping
-/// each request's query. Past the script, it holds a request for good.
 struct FakeConsul {
     address: String,
     seen: Arc<Mutex<Vec<HashMap<String, String>>>>,
@@ -760,7 +717,6 @@ impl FakeConsul {
         .unwrap()
     }
 
-    /// The `index` each request asked past, in order.
     fn indexes(&self) -> Vec<Option<String>> {
         self.seen
             .lock()
@@ -790,8 +746,6 @@ async fn an_answer_is_read_with_its_index_and_acl_headers() {
     assert!(answer.filtered && answer.default_deny);
 }
 
-/// Each way a query can fail says what Consul answered, and how the
-/// failure is counted.
 #[tokio::test]
 async fn a_query_that_fails_says_why() {
     let consul = FakeConsul::start(vec![
@@ -838,7 +792,6 @@ async fn a_query_that_fails_says_why() {
         errors[3].1
     );
 
-    // Nothing listening at all.
     let closed = RefusedAddress::reserve();
     let config = ConsulProviderConfig::with_env(
         &discovery("smg-worker", Some(&closed.http_url())),
@@ -862,9 +815,6 @@ fn listed(discovery: &ConsulDiscovery) -> Option<Vec<String>> {
     })
 }
 
-/// Each answer moves the index the next query waits past. One that went
-/// backwards, or a failure, reads afresh from 0, and one of 0 waits past
-/// 1. A failure keeps the last good list.
 #[tokio::test]
 async fn the_index_follows_the_answers() {
     let one = r#"[{"Node":{"Node":"n1","Address":"10.0.0.1","Datacenter":"dc1"},
@@ -920,8 +870,6 @@ async fn the_index_follows_the_answers() {
     );
 }
 
-/// Failures in a row wait longer each time, up to the most; an answer
-/// resets the wait.
 #[tokio::test]
 async fn failures_back_off_and_an_answer_resets_the_backoff() {
     let config = config_in(Some(Roles::PrefillDecode));
@@ -941,8 +889,6 @@ async fn failures_back_off_and_an_answer_resets_the_backoff() {
     assert_eq!(discovery.take(failure()), RETRY_MIN);
 }
 
-/// The tick reconciles between answers without touching the query in
-/// flight: a query Consul holds is still the one waiting when it answers.
 #[tokio::test]
 async fn ticks_never_restart_the_query_in_flight() {
     let consul = FakeConsul::start(vec![
@@ -960,12 +906,10 @@ async fn ticks_never_restart_the_query_in_flight() {
     let handle =
         task::spawn(ConsulDiscovery::new(config, TestHost::without_a_queue(), client).run());
 
-    // The first answer at once; the second query a gap later, held.
     time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(consul.requests(), 2);
     time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(consul.requests(), 2, "a tick restarted the held query");
-    // Answered, the next query follows.
     time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(consul.requests(), 3);
     assert_eq!(
@@ -975,17 +919,10 @@ async fn ticks_never_restart_the_query_in_flight() {
     handle.abort();
 }
 
-// ---- A change that lands while the instance still registers. ----
-
-/// An instance Consul drops while its host is still registering it is not
-/// removed by the answer that drops it: that answer's pass finds no worker
-/// of the instance yet, and the registration lands afterwards. The next
-/// periodic pass removes it, and nothing before that does; the e2e keeps
-/// its pass on for this reason.
+/// An instance Consul drops while its host is still registering it is not removed by the answer
+/// that drops it; the next periodic pass removes it, so the e2e keeps its pass on.
 #[tokio::test]
 async fn an_instance_dropped_while_it_registers_is_removed_by_the_next_pass() {
-    // The host's queue registers what it is handed and dials no worker, so
-    // nothing listens on either port.
     let (a, b) = (18101, 18102);
     let instance = |node: &str, id: &str, port: u16, created: u64| {
         serde_json::json!({
@@ -1001,7 +938,6 @@ async fn an_instance_dropped_while_it_registers_is_removed_by_the_next_pass() {
     let only_a = serde_json::json!([instance("node-a", "worker-a", a, 15)]).to_string();
     let consul = FakeConsul::start(vec![
         Reply::ok(19, &both),
-        // Woken by worker-b's check going critical, a gap after the first.
         Reply::ok(20, &only_a).held(Duration::from_millis(250)),
     ])
     .await;
@@ -1009,8 +945,6 @@ async fn an_instance_dropped_while_it_registers_is_removed_by_the_next_pass() {
     let mut config = consul.config(Some(Roles::Regular));
     config.check_interval = pass;
     let client = config.client().unwrap();
-    // worker-b's registration waits in the host's queue, its address held,
-    // until the test releases it: after Consul has dropped the instance.
     let (host, jobs) = TestHost::applying();
     let address_b = endpoint_at("127.0.0.1", b).unwrap().render();
     jobs.register_at_release(&address_b);
@@ -1028,8 +962,6 @@ async fn an_instance_dropped_while_it_registers_is_removed_by_the_next_pass() {
     )]
     let handle = task::spawn(ConsulDiscovery::new(config, host, client).run());
 
-    // Consul drops worker-b while its registration waits. The query after
-    // the dropping answer starts once that answer's pass is done.
     let guard = Duration::from_secs(30);
     while consul.requests() < 3 {
         assert!(
@@ -1041,7 +973,6 @@ async fn an_instance_dropped_while_it_registers_is_removed_by_the_next_pass() {
     assert!(registered(a));
     assert!(!registered(b), "registered before its registration landed");
 
-    // worker-b's registration lands, after Consul dropped it.
     jobs.release(&address_b);
     assert!(registered(b), "worker-b never registered");
     assert_eq!(
@@ -1050,8 +981,6 @@ async fn an_instance_dropped_while_it_registers_is_removed_by_the_next_pass() {
         "the answer that dropped worker-b was taken before it registered"
     );
 
-    // Nothing but a pass removes it, and the first pass comes one interval
-    // after the start: a removal before that is not the pass's.
     while registered(b) {
         assert!(
             started.elapsed() < guard,

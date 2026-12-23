@@ -1,16 +1,7 @@
-//! Records round-robin turns for `select_single` on a ready, idle pool of regular workers.
-//! `accepted_by` applies the request's filter before the policy runs. Narrowing the list
-//! drops its name, so each distinct narrowed set rotates independently. A filter that
-//! refuses nobody shares the whole list's counter with unfiltered requests.
-//!
-//! New sets start at a shared counter, so the first worker depends on the recording.
-//! Choose enough rounds for every share to be whole regardless of the starting worker.
-//! All 20 recordings from fresh pools and policies must agree.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_ruled_turn_rows -- --ignored --nocapture
-//! ```
+//! Each distinct narrowed set rotates independently; new sets start at a shared counter, so choose
+//! enough rounds for every share to be whole regardless of the starting worker. Run:
+//! `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_ruled_turn_rows -- --ignored --nocapture`.
 
 use std::sync::Arc;
 
@@ -40,7 +31,6 @@ const ROUNDS: usize = 600;
 const SHOWN: usize = 12;
 const TIMES: usize = 20;
 
-/// `None` means no filter. A filter rejects exactly the listed pool indices.
 #[derive(Clone, Serialize)]
 struct Asked {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,8 +47,6 @@ fn ruled(refused: &[usize]) -> Asked {
     }
 }
 
-/// `first[round][request]` is a pool index. `shares[request][worker]` counts rounds
-/// in which that worker took that request.
 #[derive(Serialize)]
 struct Row {
     name: &'static str,

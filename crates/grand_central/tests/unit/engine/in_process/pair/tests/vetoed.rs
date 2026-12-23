@@ -1,7 +1,3 @@
-//! Each side's vetoes index only its own list, including for decisions without a lease.
-//! When a side is fully masked, the pair default or the later decode's all-vetoed rule can
-//! lift liveness as a last resort. Holds still apply. A fully held side sheds at `healthy`.
-
 use std::sync::atomic::AtomicU64;
 
 use super::*;
@@ -12,7 +8,6 @@ type Vetoes<'a> = [[&'a [u32]; 2]; 2];
 
 const NONE: Vetoes<'static> = [[&[], &[]], [&[], &[]]];
 
-/// Check alternates as well as the first target for veto violations.
 fn note<const P: usize, const D: usize>(seen: &mut ([bool; P], [bool; D]), decision: &Decision) {
     let targets = named(decision);
     assert!(!targets.is_empty(), "no pick: {decision:?}");
@@ -48,7 +43,6 @@ fn each_sides_vetoes_mask_that_sides_list_alone() {
     assert_eq!(seen, ([true, false, true], [true, true, false]));
 }
 
-/// Mask places each preset actually picked, including picks made by the sessions assignment.
 #[test]
 fn a_masked_place_is_in_no_pick_under_any_pair_preset() {
     use crate::document::spec::PRESETS;
@@ -98,7 +92,6 @@ fn a_sides_mask_is_read_among_that_sides_places() {
     assert_eq!(seen, ([true, false, false], [false, true, false]));
 }
 
-/// Only the places and mask override request constraints. Exclusions survive both calls.
 #[test]
 fn a_sides_mask_keeps_what_the_request_states() {
     let host = Host::under(presets("round_robin"), 1, 3);
@@ -117,7 +110,6 @@ fn a_sides_mask_keeps_what_the_request_states() {
     }
 }
 
-/// When the prefill run sheds here, the pair default retries the refused pool.
 #[test]
 fn a_side_masked_whole_is_paired_past_its_mask_and_never_onto_a_hold() {
     let host = Host::of(2, 2);
@@ -149,7 +141,6 @@ fn a_side_masked_whole_is_paired_past_its_mask_and_never_onto_a_hold() {
     }
 }
 
-/// A hold added between calls does not prevent lookup of the sent prefill.
 #[test]
 fn the_decode_asked_again_reads_the_decode_sides_mask_alone() {
     let host = Host::of(2, 3);
@@ -169,7 +160,6 @@ fn the_decode_asked_again_reads_the_decode_sides_mask_alone() {
     assert_eq!(seen, (sent_alone, [false, true, false]));
 }
 
-/// With alternatives available, a new veto prevents round robin from keeping the first decode.
 #[test]
 fn a_decode_held_back_between_the_two_calls_is_not_kept() {
     let host = Host::under(presets("round_robin"), 1, 3);
@@ -209,7 +199,6 @@ fn a_hold_keeps_its_place_out_where_the_rule_lifts_the_decodes_mask() {
     assert_eq!(shed_for(&again), (ShedReason::NoEndpoints, "healthy"));
 }
 
-/// A request mask describes one list, but a pair needs two. A zero subset hint fails first.
 #[test]
 fn a_pairs_request_that_states_a_mask_of_its_own_is_declined_under_the_places_name() {
     let host = Host::of(2, 2);
@@ -238,11 +227,8 @@ fn a_pairs_request_that_states_a_mask_of_its_own_is_declined_under_the_places_na
     assert!(first.pick().is_some(), "{first:?}");
 }
 
-/// Stalled positions and their breaker bits at the last scope opening.
 type Seen = Arc<Mutex<Vec<(u32, bool)>>>;
 
-/// Plugins read the rows' own fields. For profiles exposing rows, the engine declines a mask
-/// beside them. Each masked row must show `stalled`, plus `breaker_open` if held.
 #[derive(Debug)]
 struct Shown(Seen, Arc<AtomicU64>);
 
@@ -304,7 +290,6 @@ fn a_decode_side_that_shows_its_rows_is_handed_its_mask_in_them() {
         assert_eq!(shown(), [(0, false), (2, true)], "seed {seed}");
     }
     assert_eq!(named_by, ([true; 2], [false, true, false]));
-    // The prefill mask stays separate because that profile does not expose its rows.
     let prefills: Vetoes<'_> = [[&[0], &[]], [&[], &[]]];
     let mut named_by = ([false; 2], [false; 3]);
     for seed in 0..8 {
@@ -321,7 +306,6 @@ fn a_decode_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     assert_eq!(shown(), [(0, false), (2, true)]);
 }
 
-/// The later decode skips the prefill scope because the prefill already ran.
 #[test]
 fn a_prefill_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     let (host, seen) = showing("prefill");
@@ -352,7 +336,6 @@ fn a_prefill_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     assert_eq!(shown(), []);
 }
 
-/// Only the canary profile on `side` exposes its rows.
 fn showing_under_a_canary(side: &str) -> (Host, Seen, Arc<AtomicU64>) {
     let (seen, opened) = (Seen::default(), Arc::<AtomicU64>::default());
     let (kept, counted) = (Arc::clone(&seen), Arc::clone(&opened));
@@ -381,8 +364,6 @@ fn showing_under_a_canary(side: &str) -> (Host, Seen, Arc<AtomicU64>) {
     (Host::under((spec, Arc::default()), 2, 3), seen, opened)
 }
 
-/// The binding must account for the canary's need to see rows. Only the deciding profile opens
-/// its scope. The later decode follows the first target's canary choice.
 fn handed_its_mask_under_a_canary(side: &str, bits: &[(u32, bool)]) {
     let carried = [Header {
         name: 0,

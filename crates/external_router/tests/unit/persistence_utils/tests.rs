@@ -39,8 +39,6 @@ fn item_to_json_restores_top_level_fields_for_whole_item_store() {
 
 #[test]
 fn item_to_json_falls_back_to_legacy_content_wrap_for_array_content() {
-    // Pre-fix rows for non-listed types may have stored `[]`. Preserve
-    // the legacy wrapping so old data still round-trips.
     let stored = stored_item("image_generation_call", json!([]));
     let serialized = item_to_json(stored);
     assert_eq!(serialized["content"], json!([]));
@@ -88,11 +86,6 @@ fn replayed_message_input_item_still_extracts_content() {
     );
 }
 
-/// The object `item_to_json` answers for each stored content shape, byte
-/// for byte: the listed fields of a tool item in the list's order, a
-/// message's content with its phase hoisted, a legacy message array, the
-/// fields of an item stored whole (its own id, type and status left to the
-/// record's), the legacy `content` wrap of a row that is not an object.
 #[test]
 fn item_to_json_writes_the_same_bytes_for_every_content_shape() {
     let item = |id: &str, item_type: &str, role: Option<&str>, content: Value| ConversationItem {
@@ -158,10 +151,6 @@ fn item_to_json_writes_the_same_bytes_for_every_content_shape() {
     }
 }
 
-/// The content each of a turn's items is stored under, byte for byte,
-/// through the persist and back from the store (a tool item whole, a
-/// message with a phase as its content beside the phase, a plain message
-/// as its content array), and the objects the API answers for them.
 #[tokio::test]
 async fn persisted_items_store_the_same_bytes_for_every_shape() {
     use smg_data_connector::{
@@ -254,9 +243,6 @@ async fn persisted_items_store_the_same_bytes_for_every_shape() {
     );
 }
 
-/// A turn that echoes an item id held by another tenant links nothing: the
-/// item under the id is that tenant's, and the link would read it through
-/// this conversation. The item's own tenant links it, as the contract says.
 #[tokio::test]
 async fn an_echoed_id_held_by_another_tenant_is_refused_before_the_link() {
     use smg_data_connector::{ListParams, MemoryConversationItemStorage, SortOrder};
@@ -296,13 +282,6 @@ async fn an_echoed_id_held_by_another_tenant_is_refused_before_the_link() {
         .unwrap();
 }
 
-/// A background record closed with the object this persist writes (the
-/// status and the output items) holds an earlier attempt's write that
-/// landed while its answer was lost: the persist goes on to link the
-/// items, for a result and for the run's own `failed` object alike. A
-/// record closed with anything else (a cancel from elsewhere, another
-/// status, other items, a `failed` without items that could be a failure
-/// written elsewhere) refuses the persist and links nothing.
 #[tokio::test]
 async fn a_record_that_holds_this_runs_result_is_linked_and_a_close_from_elsewhere_is_not() {
     use smg_data_connector::{
@@ -346,7 +325,6 @@ async fn a_record_that_holds_this_runs_result_is_linked_and_a_close_from_elsewhe
             "output": output
         })
     };
-    // What the store holds under each id when the persist runs.
     for (id, status, items) in [
         ("resp_own", "completed", &["msg_own"][..]),
         ("resp_bare", "completed", &[]),

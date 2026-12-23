@@ -1,20 +1,9 @@
-//! A decode call that states another prompt than the first decision did:
-//! its side states the call's own size and its text lengths at every word.
-
 use super::*;
 
-/// The sizes the stages heard on this thread since the last read.
 fn sizes() -> Vec<(&'static str, Side, u32)> {
     SIZES.with_borrow_mut(std::mem::take)
 }
 
-/// The prompt size each word of a pair states to a stage, through a
-/// guard of `door`: the prefill side's words, then the decode side's.
-/// The first decision is `first`'s. Behind the prefill's dispatch the
-/// decode is decided again by `again`, or with none goes out as the
-/// first decision left it. The decode side is then sent and ends, or is
-/// `released` with no dispatch. The guard is dropped with its prefill
-/// sent, so that side ends as cancelled.
 fn sizes_by_side<D: Decides<M>, M: RequestMaker>(
     door: &D,
     gateway: GatewayId,
@@ -22,7 +11,6 @@ fn sizes_by_side<D: Decides<M>, M: RequestMaker>(
     again: Option<&M>,
     released: bool,
 ) -> [Vec<(&'static str, u32)>; 2] {
-    // Words an earlier guard said on this thread are not this one's.
     SIZES.with_borrow_mut(Vec::clear);
     let now = Instant::now();
     let mut guard = DecisionGuard::decide_under(door, gateway, first, now).expect("a decision");
@@ -47,13 +35,6 @@ fn sizes_by_side<D: Decides<M>, M: RequestMaker>(
     [of(Side::Prefill), of(Side::Decode)]
 }
 
-/// A decode call may state another prompt size than the first decision
-/// did. The side is issued under the call's size, and its dispatch, its
-/// end and its release state that size too: a stage that books a size
-/// at the issue reads the same size at every later word of the side.
-/// The prefill side states the first decision's size behind the call
-/// as before it. A decode that goes out with no call states the first
-/// decision's size, issued at its own dispatch or with its prefill.
 #[test]
 fn a_decode_calls_side_states_the_calls_size_at_every_word() {
     let host = Host::of(1, 2);
@@ -87,15 +68,6 @@ fn a_decode_calls_side_states_the_calls_size_at_every_word() {
     assert_eq!(decode, own);
 }
 
-/// A decode call may state another text than the first decision did.
-/// The side is issued under the call's three sizes, and its dispatch,
-/// its end and its release state them too: a stage that books a
-/// request of text by its characters reads one length at every word of
-/// the side, and a plugin is shown the size the call's own request
-/// showed. Neither request here states a token count: the first is a
-/// text of 400 characters in 800 bytes, the call's one of 900 in 1,800.
-/// The prefill side states the first decision's lengths behind the
-/// call as before it, and so does a decode that goes out with no call.
 #[test]
 fn a_decode_calls_side_states_the_calls_text_lengths_at_every_word() {
     let host = Host::of(1, 2);
@@ -108,7 +80,6 @@ fn a_decode_calls_side_states_the_calls_text_lengths_at_every_word() {
     };
     let (first, again) = (of_text(400, 800), of_text(900, 1_800));
     let (door, local) = (&host.engine, GatewayId::LOCAL);
-    // What each word of a side stated: the prefill's, then the decode's.
     let heard = |again, released| {
         LENGTHS.with_borrow_mut(Vec::clear);
         let _ = sizes_by_side(door, local, &first, again, released);

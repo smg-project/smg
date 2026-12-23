@@ -82,7 +82,7 @@
       }
     },
     "tenants": {
-      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 65,536\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
+      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. Under an SMG\ngateway, an id has one of four forms: `auth:<id>`, `header:<value>`,\n`ip:<address>` or `anonymous`. At most 65,536 ids. The key `\"*\"`\nstands beside them, for every request that no id names: one of no\ntenant too.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/TenantSpec"
@@ -120,7 +120,7 @@
       "type": "object",
       "properties": {
         "headers": {
-          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nsessions rule or a binding's `canary` or `match.header` names must be\nlisted here. At most 256: a view names a header by its position in one\nbyte.",
+          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nbinding's `canary` or `match.header` names must be listed here. At most\n256: a view names a header by its position in one byte.",
           "type": "array",
           "items": {
             "type": "string",
@@ -159,17 +159,7 @@
           "format": "uint32",
           "minimum": 1,
           "maximum": 8190,
-          "default": 256
-        },
-        "max_report_age_ms": {
-          "description": "With this limit in milliseconds set, `least-load`, `resident-work`,\n`least-cost` and the KV-pressure gates of `prefix-affinity` and\n`warmup-slice` treat older reports as missing. A report exactly at\nthe limit still counts. Registered stages can use their build context's\n`load_report_reader()` for the same bound or read rows at any age.\nLoad limits reject older `load.` readings. A standalone controller's\nworker thresholds can still use them. Plugins interpret report age\nthemselves. Omit this field to use reports of any age.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 1,
-          "maximum": 3599999
+          "default": 4096
         },
         "labels": {
           "description": "The worker labels a stage may read, each a selector of one label\nkey: `key` (the worker carries the label, whatever its value) or\n`key=value` (it carries the label with that value), split at the\nfirst `=`. A worker's row holds one bit for each selector it meets,\nin this order. At most 64; empty for none.",
@@ -202,7 +192,7 @@
           "uniqueItems": true
         },
         "routing_key": {
-          "description": "Where a request's routing key is read from: one definition for the\nspec, and every binding's requests read their key by it. Absent, a\nsessions rule's own headers are the sources of its binding's\nrequests, and a request under a binding with no rule carries no key.",
+          "description": "Where a request's routing key is read from: one definition for the\nspec, and every binding's requests read their key by it. Absent, no\nrequest carries a key and no binding may name a sessions rule.",
           "anyOf": [
             {
               "$ref": "#/$defs/RoutingKeySpec"
@@ -389,7 +379,7 @@
           "pattern": "^[!-~]*$"
         },
         "max_age_ms": {
-          "description": "A value older than this reads as no value: 1 to 3,599,999, the\nbound of the view's `max_report_age_ms`. A store's clock keeps one\nhour, and a sample older than that stands at the clock's origin:\nunder a longer limit it would read as fresh. Absent: a value does\nnot end by its age.",
+          "description": "A value older than this reads as no value: 1 to 3,599,999.\nA store's clock keeps one hour, and a sample older than that stands\nat the clock's origin: under a longer limit it would read as fresh.\nAbsent: a value does not end by its age.",
           "type": [
             "integer",
             "null"
@@ -652,8 +642,37 @@
       "type": "object",
       "properties": {
         "refuse_when_all_overloaded": {
-          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
+          "description": "Refuse with `refusal.status` (default 503) when role load limits close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
           "type": "boolean"
+        },
+        "refusal": {
+          "description": "Status (503 by default) and headers added to an overload refusal.",
+          "$ref": "#/$defs/RefusalSpec"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RefusalSpec": {
+      "description": "The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit and\nfor a scheduler, 503 for `has-capacity`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "headers": {
+          "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII, with no space at its start\nor its end. At most 64 headers, whose names and texts together hold\nat most 8192 bytes. A name written twice is refused where the\ndocument is read, in whatever form it came.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 64
         }
       },
       "additionalProperties": false
@@ -1508,23 +1527,9 @@
       ]
     },
     "SessionsSpec": {
-      "description": "A sticky rule, written under a name in the document's `sessions` block:\na keyed request of a binding that names the rule stays on the worker its\nkey was first placed on.",
+      "description": "A sticky rule, written under a name in the document's `sessions` block:\na keyed request of a binding that names the rule stays on the worker its\nkey was first placed on. The key comes from `view.routing_key`.",
       "type": "object",
       "properties": {
-        "sticky_header": {
-          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where the spec names the key's sources under\n`view.routing_key`: a spec names them once.",
-          "type": "string",
-          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
-        },
-        "headers": {
-          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `view.routing_key` too.",
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
-          },
-          "uniqueItems": true
-        },
         "ttl_s": {
           "description": "How long an idle key stays pinned, in seconds, before the rule's\nnext sweep forgets it; above zero (default 14400), `4294967295` for\never.",
           "type": "integer",
@@ -1635,7 +1640,7 @@
       ]
     },
     "Admission": {
-      "description": "A binding can name an admission with load limits, rate limits or both.\nOnly load limits with a `sent.` metric require a scheduler. Each model has\nits own order and worker counts. The queues share one cap per admission.",
+      "description": "A binding can name an admission with load limits, rate limits or both.\nLoad limits may stand without a scheduler. Each model has its own order\nand worker counts. The queues share one cap per admission.",
       "type": "object",
       "properties": {
         "share": {
@@ -1665,7 +1670,7 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nAn expired record, or one lacking a required value, closes the limit.\nA worker with no record, joining or withdrawn, is vetoed only by\nlimits that read no report. Only limits counting sends can hold requests.",
+          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nA record lacking a required value closes the limit.\nA worker with no record, joining or withdrawn, is vetoed only by\nlimits that read no report. Only limits counting sends can hold requests.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -1685,7 +1690,7 @@
           }
         },
         "scheduler": {
-          "description": "Required exactly when a load limit names a `sent.` metric.",
+          "description": "Optional queues for an admission with load limits; when written, each\nnon-`encode` role under `load_limits` needs a `sent.` metric, or\n`candidate.in_flight` on `single` or `prefill`.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdmissionScheduler"
@@ -1766,6 +1771,20 @@
           "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"
         },
+        "tenants": {
+          "description": "Named tenants' own amounts, by tenant id: an entry's amount where it\nstates one, and the limit's own where it states none. An entry states\nonly amounts that the limit states. Each id is listed under the\ndocument's `tenants`. None under `shared: true`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TenantRateLimit"
+          },
+          "maxProperties": 65536,
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "const": "*"
+            }
+          }
+        },
         "refusal": {
           "description": "How a request over a budget of the limit is answered: the status,\n429 where none is written, and the headers added to the answer.\nThe limits in `enforce` of one admission that state one amount\nanswer alike: a refusal is answered by the amount it names.",
           "$ref": "#/$defs/RefusalSpec"
@@ -1822,37 +1841,38 @@
         }
       ]
     },
-    "RefusalSpec": {
-      "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
+    "TenantRateLimit": {
+      "description": "One entry of a rate limit's `tenants`: a named tenant's own amounts for\na minute, each as the limit's amount of that name, from 1 to 4294967295.\nAn entry states only amounts that the limit states; the limit's amount\nstands where the entry states none.",
       "type": "object",
       "properties": {
-        "status": {
-          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit and\nfor a scheduler.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "minimum": 400,
-          "maximum": 599
+        "requests_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
         },
-        "headers": {
-          "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII, with no space at its start\nor its end. At most 64 headers, whose names and texts together hold\nat most 8192 bytes. A name written twice is refused where the\ndocument is read, in whatever form it came.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "maxProperties": 64
+        "tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "uncached_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "cached_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "output_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "input_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "minProperties": 1
     },
     "AdmissionLoadLimit": {
       "description": "A load limit applies separately to each worker of a role. Its load is the sum of its\nmetrics times their multipliers. It is overloaded when the load reaches its ceiling,\nthe limit less headroom. It has capacity again below that ceiling and at or below\n`reopen_at_percent` of it.",
       "type": "object",
       "properties": {
         "limit": {
-          "description": "Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared\n`signal.<name>` (positive values are clamped to that range), or `load.max_running`.\nThe running window comes from the latest fresh report or the registration label.\nA worker with neither has capacity under this limit. The engine warns once and\ncounts it in `smg_policy_admission_load_limit_workers_without_window`. Required.",
+          "description": "Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared\n`signal.<name>` (positive values are clamped to that range), or `load.max_running`.\nThe running window comes from the latest report or the registration label.\nA worker with neither has capacity under this limit. The engine warns once and\ncounts it in `smg_policy_admission_load_limit_workers_without_window`. Required.",
           "anyOf": [
             {
               "$ref": "#/$defs/Capacity",
@@ -1865,7 +1885,7 @@
           ]
         },
         "metrics": {
-          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. No value\nof a request or of a candidate is read, and no value is named twice.",
+          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. Only\n`candidate.in_flight` of a candidate and `request.prompt_tokens` or\n`request.max_output_tokens` of a request are read, and no value is\nnamed twice.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/LoadLimitMetric"
@@ -1878,7 +1898,8 @@
           "format": "double",
           "minimum": 1,
           "maximum": 100,
-          "multipleOf": 1
+          "multipleOf": 1,
+          "default": 90
         },
         "headroom_percent": {
           "description": "The percentage kept free on each worker, a whole number from 0 to 99.",
@@ -1924,7 +1945,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single` role takes two names more:\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that) and `sent.in_flight` (every\nworker load guard the host holds on that worker, under a host that\nsays `counting_worker_load`). A load limit of the `prefill` or\n`decode` role takes `sent.uncached_tokens` too in a host's own\nprocess, where `pd-pair` and `epd` bindings alone name its admission:\nthe standalone service refuses it there. A decode worker prefills\nnothing, so `sent.uncached_tokens` reads whole tokens in that role.",
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
           "type": "string"
         },
         "multiplier": {
@@ -1950,14 +1971,7 @@
         },
         "retry_after_s": {
           "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. A\nscheduler that leaves it out is refused.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Bounds_for_uint16"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Bounds_for_uint16"
         },
         "size": {
           "description": "The most tickets the admission holds in one host, over all its\nqueues: from 1 to 65535. Left out, it is the sum of the queues'\nsizes, which is then 65535 at the most. Written, it bounds each\nqueue's `size`, and the sizes may sum over it.",
@@ -1983,7 +1997,11 @@
           "$ref": "#/$defs/RefusalSpec"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "retry_after_s",
+        "queues"
+      ]
     },
     "Bounds_for_uint16": {
       "description": "A closed range with one or both bounds.",
@@ -2011,11 +2029,11 @@
       "additionalProperties": false
     },
     "AdmissionQueue": {
-      "description": "One queue of an admission's scheduler: the tickets of one priority and\nof every number under it, down to the next queue, and the share of the\nload limits that the bands under them leave free. A request's priority\npicks its queue and plays no part behind that: the queue's `order` says\nwhich of its waiting tickets goes next. A queue that states its `size`\nand its `timeout_ms` alone reserves nothing, does not age and is `fifo`.",
+      "description": "One queue of an admission's scheduler: the tickets of one priority and every\nnumber under it down to the next queue, and the `limit_percent` of each load\nlimit they may fill. Priority picks the queue and plays no part inside it:\n`order` picks the next ticket. Stating `size` and `timeout_ms` alone reads\nevery load limit whole, does not age, and is `fifo`.",
       "type": "object",
       "properties": {
         "priority": {
-          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority.",
+          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority. With\n`view.priority.header` and `view.priority.values` unwritten, the\nrequest header `x-smg-priority` maps `bulk` to -100, `default` to 0,\n`interactive` to 100 and `system` to 200.",
           "type": [
             "integer",
             "null"
@@ -2024,33 +2042,27 @@
         },
         "size": {
           "description": "The most tickets of the queue's bands in one host: from 1 to 65535,\nand at most the scheduler's `size` where that is written. A queue\nthat leaves it out is refused.",
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint16",
           "minimum": 1,
           "maximum": 65535
         },
         "timeout_ms": {
           "description": "The longest a ticket of the queue's bands waits, from its issue, in\nmilliseconds: from 1 to 3599999. A queue that leaves it out is\nrefused.",
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint32",
           "minimum": 1,
           "maximum": 3599999
         },
-        "reserved_share": {
-          "description": "The share of each worker's ceiling that lower bands leave free unless starved.\nFrom 0 to under 1 (default 0). The shares must total less than 1. Only a queue\nwith a band below it can reserve a share.",
-          "type": "number",
-          "format": "double",
-          "minimum": 0,
-          "exclusiveMaximum": 1
+        "limit_percent": {
+          "description": "The queue's own ceiling: the percent of each worker's ceiling under\nwhich requests of this queue pass, except for a starved ticket. Whole\nnumber from 1 to 100 (default 100), at most the queue above it.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling. From 1\nto under the queue's `timeout_ms`. Omit this field to disable ageing.",
+          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
           "type": [
             "integer",
             "null"
@@ -2060,7 +2072,7 @@
           "maximum": 3599998
         },
         "order": {
-          "description": "The order of the queue's waiting tickets:\n`fifo`, or `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`, each of which needs the queue's\n`starvation_threshold_ms`. Left out, it is `fifo`.",
+          "description": "The order of the queue's waiting tickets: `fifo`, `first-fit`, `best-fit`,\n`smallest-first` or `tenant-fair`. Left out, it is `fifo`.",
           "anyOf": [
             {
               "$ref": "#/$defs/QueueOrder"
@@ -2077,12 +2089,20 @@
         "preemptible": {
           "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte` and never requeue. On eviction the gateway\nreturns HTTP 503 before sending headers. If headers have already\ngone out, the body ends without a data frame.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
           "$ref": "#/$defs/QueuePreemptible"
+        },
+        "reserved_share": {
+          "description": "Removed: a queue states its own ceiling as `limit_percent`.",
+          "type": "null"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "size",
+        "timeout_ms"
+      ]
     },
     "QueueOrder": {
-      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
+      "description": "Higher queues go first unless a ticket has starved. Under every order but `fifo`, a ticket\nstops being passed once it waited half of `timeout_ms`, rounded up to a whole millisecond.\nWithin a queue, `first-fit` and `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -2090,22 +2110,22 @@
           "const": "fifo"
         },
         {
-          "description": "The earliest of the queue's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "description": "The earliest of the queue's first 32 tickets whose part fits goes.",
           "type": "string",
           "const": "first-fit"
         },
         {
-          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest. No ticket passes a starved one.",
+          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the\nearliest. No ticket passes a starved one.",
+          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the earliest.",
           "type": "string",
           "const": "smallest-first"
         },
         {
-          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring. No ticket passes a starved one.",
+          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring.",
           "type": "string",
           "const": "tenant-fair"
         }
@@ -2231,14 +2251,7 @@
         },
         "profile": {
           "description": "The profile that decides the binding's requests: one profile's name\nunder the `single` plan, and a map by side under a plan of several\nsides, which names every side of the plan (`prefill` and `decode`;\n`encode` too under `epd`).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProfileNames"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/ProfileNames"
         },
         "plan": {
           "description": "`single` (the default), `pd-pair` or `epd`: the sides that one\ndecision fills. A request passes over a binding whose plan has no\nprofile for its phase.",
@@ -2311,7 +2324,10 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "profile"
+      ]
     },
     "Match": {
       "description": "What a binding matches on. Bindings are ordered; the first match wins.",
@@ -2324,7 +2340,7 @@
           "pattern": "^(\\*[^*]*|[^*]+\\*?)$"
         },
         "tenant": {
-          "description": "The tenant the request resolved to: an id the document lists under\n`tenants`.",
+          "description": "The tenant the request resolved to: an id the document lists under\n`tenants`. Under an SMG gateway, an id has one of four forms:\n`auth:<id>`, `header:<value>`, `ip:<address>` or `anonymous`.",
           "type": [
             "string",
             "null"
@@ -2332,7 +2348,7 @@
           "minLength": 1
         },
         "priority": {
-          "description": "The priority band the request carries, as a closed range.",
+          "description": "The priority band the request carries, as a closed range, after its\ntenant cap. With `view.priority.header` and `view.priority.values`\nunwritten, the request header `x-smg-priority` maps `bulk` to -100,\n`default` to 0, `interactive` to 100 and `system` to 200.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_int32"

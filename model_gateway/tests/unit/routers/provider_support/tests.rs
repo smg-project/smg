@@ -41,8 +41,6 @@ fn a_provider_target_is_matched_to_the_router_it_would_reach() {
         Some("provider-anthropic")
     );
 
-    // xAI, an explicit external runtime with an unknown host, and any
-    // custom provider all ride the OpenAI-compatible router.
     for value in [
         json!({"url": "https://api.x.ai"}),
         json!({"url": "https://llm.internal:8443", "runtime_type": "external"}),
@@ -65,8 +63,6 @@ fn a_provider_target_is_matched_to_the_router_it_would_reach() {
 
 #[test]
 fn a_model_that_names_its_own_provider_is_judged_by_it() {
-    // A proxy on a private host: the worker says nothing about its
-    // provider, the model card does. Dispatch keys on the card.
     let proxied = spec(json!({
         "url": "https://llm.internal:8443",
         "runtime_type": "external",
@@ -79,7 +75,6 @@ fn a_model_that_names_its_own_provider_is_judged_by_it() {
         Some("provider-anthropic")
     );
 
-    // A worker serving models of two providers needs both routers.
     let mixed = spec(json!({
         "url": "https://llm.internal:8443",
         "runtime_type": "external",
@@ -97,9 +92,6 @@ fn a_model_that_names_its_own_provider_is_judged_by_it() {
 
 #[test]
 fn discovered_cards_are_kept_only_when_their_router_is_compiled_in() {
-    // A proxy that lists models of two providers on a build carrying
-    // only the OpenAI-compatible router keeps the routable models and
-    // names the feature for the rest.
     let worker = spec(json!({"url": "https://llm.internal:8443", "runtime_type": "external"}));
     let cards = vec![
         ModelCard::new("gpt-4o"),

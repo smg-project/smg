@@ -22,7 +22,6 @@ fn load_limit(pool: &str) -> Value {
 }
 
 fn limited(mut document: PolicySpec, limits: Value) -> PolicySpec {
-    document.view.max_report_age_ms = Some(15_000);
     let admission = json!({
         "load_limits": limits,
         "scheduler": {
@@ -58,7 +57,9 @@ fn join(own: Loaded<'_, '_>, list: &PublishedList, loads: Option<&Arc<LoadSnapsh
         ..RequestFacts::default()
     };
     let now = Instant::now().into_std();
-    assert!(own.holding_limits(&facts, &[members], loads, now).is_some());
+    assert!(own
+        .holding_limits(&facts, (&[members], None), loads, now)
+        .is_some());
 }
 
 fn capacity(engine: &InProcess) -> Vec<(u32, f64)> {
@@ -112,7 +113,6 @@ async fn a_second_list_cannot_reopen_a_busy_pool_with_an_older_report() {
         );
         engine.reported(&idle, now);
         assert_eq!(used(), [10.0], "the old publication arrived again");
-        // A turn books on its worker only where it is placed.
         engine.reported(&snapshot(0, now), now);
         assert_eq!(used(), [0.0], "a newer publication is read");
     }

@@ -23,7 +23,8 @@ use tokio::{
 
 use super::{
     decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
-    FiledBeside, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS,
+    TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -103,7 +104,6 @@ impl DecideStats {
         for (count, value) in all.zip(1..) {
             count.store(value, Ordering::Relaxed);
         }
-        // Scrapes sum these two counters across decider parts.
         let (first, fourth) = (self.part(0), self.part(3));
         first.undialed.store(14, Ordering::Relaxed);
         fourth.undialed.store(17, Ordering::Relaxed);
@@ -120,16 +120,19 @@ impl DecisionSlots {
 
 pub(crate) mod admitted;
 mod answer_times;
+mod block_sizes;
 #[path = "deciders/busy.rs"]
 mod busy;
 mod canary_holders;
 mod each_worker;
 pub(crate) mod encode;
+mod ended;
 #[path = "deciders/faults.rs"]
 mod faults;
 mod fence;
 mod gateway;
 mod leases;
+mod match_ratio;
 #[path = "deciders/measured.rs"]
 mod measured;
 mod named;
@@ -137,6 +140,7 @@ mod pair;
 mod records;
 mod reports;
 mod ring;
+mod selection_metrics;
 mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]
@@ -148,11 +152,8 @@ pub(crate) const MODEL: &str = "model-a";
 pub(crate) const GATEWAY: GatewayId = GatewayId(11);
 const OTHER: GatewayId = GatewayId(12);
 pub(crate) const BUDGET: Duration = Duration::from_secs(5);
-/// Past the renew deadline of the bed's election.
 const FENCED: Duration = Duration::from_secs(1_801);
 
-/// A hand may apply a frame itself or leave it to a decider. An answer can precede a watch
-/// change or the end of work. Allow up to `PATIENCE` for the expected effect to appear.
 pub(crate) async fn settled(mut shows: impl FnMut() -> bool) {
     let since = Instant::now();
     while !shows() {
@@ -165,7 +166,6 @@ pub(crate) async fn settled(mut shows: impl FnMut() -> bool) {
 }
 
 pub(crate) enum Step {
-    /// Shows the taken instant plus this much, from this read on.
     At(Duration),
     /// The test must send `go` after receiving `reached`.
     Hold {
@@ -173,7 +173,6 @@ pub(crate) enum Step {
         go: std_mpsc::Receiver<()>,
     },
     Panic,
-    /// Panics with a payload whose own drop panics.
     Bomb,
 }
 
@@ -185,9 +184,7 @@ impl Drop for Bomb {
     }
 }
 
-/// Each read consumes one step while any remain. Afterward the clock holds its last offset.
 pub(crate) struct Script {
-    /// When the bed's candidate took its lease.
     pub(crate) taken: Instant,
     pub(crate) steps: Mutex<VecDeque<Step>>,
     pub(crate) shown: Mutex<Duration>,
@@ -218,7 +215,6 @@ pub(crate) fn holder(store: &Arc<MemoryStore>) -> Arc<Objects<Members>> {
     WorkerObjects::new(Arc::clone(store)).holder()
 }
 
-/// The load channel stays silent.
 pub(crate) fn followed(
     (store, log, feed): (Arc<MemoryStore>, Arc<Log>, Feed),
 ) -> (
@@ -239,7 +235,6 @@ pub(crate) type RunSide = (
     Arc<Lag>,
 );
 
-/// Drops the lag writer. Use `written` to update lag or build a standby.
 pub(crate) fn unserved(standing: watch::Receiver<ElectionObservation>) -> RunSide {
     written(standing).0
 }
@@ -262,9 +257,7 @@ struct Bed {
     reads: Reads,
     counts: Arc<DecideStats>,
     deciders: DecisionSlots,
-    /// The members serving [`MODEL`] in the single role, ready.
     workers: Vec<WorkerId>,
-    /// Tests publish snapshots here in place of the load monitor.
     loads: watch::Sender<Arc<LoadSnapshot>>,
     sender: mpsc::Sender<wire::Decided>,
     answers: mpsc::Receiver<wire::Decided>,
@@ -284,7 +277,6 @@ pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
     holding_under("round_robin", generation)
 }
 
-/// `holding_with` with a limit of one sent request per single worker.
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
@@ -293,7 +285,6 @@ pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 
-/// [`holding_at`] the whole share of each load limit's room.
 pub(crate) fn holding_with(
     document: PolicySpec,
     load_limits: serde_json::Value,
@@ -302,8 +293,6 @@ pub(crate) fn holding_with(
     holding_at(1.0, document, load_limits, catalog)
 }
 
-/// The first binding's admission queues negative priorities for up to one second, eight tickets
-/// at most. `share` sets the fraction of each load limit's room available to the admission.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
@@ -327,9 +316,9 @@ pub(crate) fn holding_at(
     applied.expect("the document validates for a host that holds requests")
 }
 
-/// With supplied rows, a hash index with boundaries at every block up to the view's limit
-/// lets decisions read and write the sent-prefix record. The preset's tree index bypasses
-/// that record for supplied rows. A controller lends the store its replica's tree (see `trees`).
+/// With supplied rows, a hash index with boundaries at every block up to the view's limit lets
+/// decisions read and write the sent-prefix record. The preset's tree index bypasses that record
+/// for supplied rows.
 pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
     document.generation = generation;
@@ -345,7 +334,6 @@ pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
     applied(&document)
 }
 
-/// Generation 1 of `random` with the supplied picker.
 fn picking(
     name: &'static str,
     picker: impl Fn() -> Box<dyn Picker> + Send + Sync + 'static,
@@ -379,7 +367,6 @@ pub(crate) fn written_ready(
     id
 }
 
-/// See `written_ready` for the status of an existing member.
 pub(crate) fn ready(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -391,7 +378,6 @@ pub(crate) fn ready(
     serving(store, objects, name, &[model], role, wires)
 }
 
-/// [`ready`] for a member that serves each of `models`.
 fn serving(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -415,7 +401,6 @@ fn serving(
     written_ready(store, objects, facts)
 }
 
-/// On a fresh store all six workers start ready and declare no wires.
 pub(crate) fn fleet(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -430,8 +415,6 @@ pub(crate) fn fleet(
     (singles.to_vec(), sides)
 }
 
-/// The store borrows the worker cache indexes as in a controller. The ready HTTP worker
-/// has stored `chain` from the root. The store issues leases under term 1.
 pub(crate) fn hearing_events(
     spec: AppliedSpec,
     model: &str,
@@ -468,20 +451,16 @@ pub(crate) fn hearing_events(
     (store, objects, tables, worker)
 }
 
-/// `None` leaves the store unbound. A leader takes term 1 at the script's origin.
-/// `slots` gives the decider count and queue depth.
 fn bed(
     spec: Option<AppliedSpec>,
     leads: bool,
     slots: (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
-    // Leadership reads the same log the store journals to.
     let journaled = journaled_at(&LeasePlace::Process, 0, slots.0);
     bed_over(journaled, spec, leads, slots, steps)
 }
 
-/// Size the journaled store for one lease file per decider. The fleet follows any prior writes.
 fn bed_over(
     (store, log, _): (Arc<MemoryStore>, Arc<Log>, Feed),
     spec: Option<AppliedSpec>,
@@ -546,12 +525,12 @@ fn bed_over(
     }
 }
 
-/// The test's local decider starts without a place at the lease files.
 fn deciding(bed: &Bed) -> Deciding {
     Deciding {
         reads: bed.reads.clone(),
         frames: Default::default(),
         loads: FrameLoads::of(bed.reads.loads.clone()),
+        block_sizes: FrameBlockSizes::of(bed.reads.objects.kv_tables()),
         sample_count: Default::default(),
         faulted: false,
         caught: false,
@@ -572,7 +551,6 @@ async fn the_deciders_do_not_start_over_a_store_made_for_another_count() {
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 }
 
-/// A generation 1 `random` leader with two deciders and queue depth eight.
 fn leading(steps: impl IntoIterator<Item = Step>) -> Bed {
     bed(Some(preset("random", 1)), true, (2, 8), steps)
 }
@@ -596,7 +574,6 @@ pub(crate) fn frame(id: u8, seed: u64) -> proto::DecideRequest {
     frame_for(MODEL, id, seed)
 }
 
-/// The eight-block prompt is independent of request ID and seed.
 pub(crate) fn hashed(id: u8, seed: u64) -> proto::DecideRequest {
     let mut frame = frame(id, seed);
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -624,7 +601,6 @@ fn checked(frame: proto::DecideRequest) -> Box<Checked> {
     Checked::new(frame).expect("a frame the record holds")
 }
 
-/// The term is 1. The request must have budget left at `now`.
 pub(crate) fn taken_at<'a>(
     request: &'a Checked,
     gateway: GatewayId,
@@ -635,7 +611,6 @@ pub(crate) fn taken_at<'a>(
     taken.expect("budget is left").placed(place)
 }
 
-/// [`taken_at`] under the controller's term `term`, received at `now`, with no place at the files.
 pub(crate) fn taken_under(
     request: &Checked,
     gateway: GatewayId,
@@ -646,7 +621,6 @@ pub(crate) fn taken_under(
     taken.expect("budget is left").placed(None)
 }
 
-/// First in-process target from the holder's list at call time, or `None` without a target.
 pub(crate) fn lent_pick(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -673,7 +647,6 @@ pub(crate) fn lent_pick(
 }
 
 impl Bed {
-    /// `received` is an offset from the election take. `None` means the queue accepted the job.
     fn submit_at(
         &self,
         frame: proto::DecideRequest,
@@ -706,7 +679,6 @@ impl Bed {
         self.answer().await
     }
 
-    /// In-process comparison using the holder's list and the election take as decision time.
     fn engines(&self, frame: &proto::DecideRequest, term: u64) -> proto::DecideAnswer {
         let request = checked(frame.clone());
         let wire = frame.facts.as_ref().expect("the case's frame has facts");
@@ -755,7 +727,6 @@ pub(crate) fn picked(answer: &proto::DecideAnswer) -> WorkerId {
     }
 }
 
-/// The one lease a pick's answer carries.
 pub(crate) fn lease_of(answer: &proto::DecideAnswer) -> &proto::Lease {
     match &answer.answer {
         Some(Answer::Decision(decision)) => match decision.leases.as_slice() {
@@ -802,7 +773,6 @@ async fn a_decision_names_a_registered_worker_under_the_leaders_term() {
     }
 }
 
-/// No built-in stage declares that it retains values from load reports.
 #[derive(Debug)]
 pub(crate) struct KeepsReports;
 
@@ -823,7 +793,6 @@ impl Scorer for KeepsReports {
     }
 }
 
-/// The worker object's status takes precedence over its record.
 #[tokio::test]
 async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() {
     let mut bed = leading([]);
@@ -856,7 +825,6 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     assert_eq!(named, BTreeSet::from([unready, kept]));
 }
 
-/// Compare ordered targets or shed reason and stage across separate engines and worker objects.
 #[tokio::test]
 async fn the_in_process_front_and_the_served_path_decide_alike() {
     const WIRED: GatewayId = GatewayId(21);
@@ -951,19 +919,16 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
     }
 }
 
-/// With a hash index, a repeat can find the worker through sent prefixes even without cache events.
 #[tokio::test]
 async fn a_served_request_lands_where_its_prefix_was_sent() {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
-    // Load alone would favor a worker without the first lease.
     for (id, seed) in (2..=4).zip(101..) {
         let returned = picked(&bed.ask(hashed(id, seed)).await);
         assert_eq!(returned, sent, "request {id}");
     }
 }
 
-/// This bed lacks both the borrowed tree described in `keyed_cache_aware` and cache events.
 #[tokio::test]
 async fn a_served_request_named_its_rows_goes_by_load() {
     let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
@@ -974,11 +939,9 @@ async fn a_served_request_named_its_rows_goes_by_load() {
     assert_eq!(sent_prefixes(&bed).unwrap_or_default(), Vec::new());
 }
 
-/// Giving up the lease on budget expiry leaves the prediction made at decision time intact.
 #[tokio::test]
 async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() {
     let fresh = |steps: Vec<Step>| bed(Some(keyed_cache_aware(1)), true, (1, 8), steps);
-    // Choose a seed that would pick elsewhere without the prediction.
     let late = picked(&fresh(Vec::new()).ask(hashed(1, 100)).await);
     let mut elsewhere = None;
     for seed in 101..=132 {
@@ -988,7 +951,6 @@ async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() 
         }
     }
     let seed = elsewhere.expect("a seed that lands on another worker");
-    // Expire the first budget at the final read, then reset time for the second request.
     let steps = [Duration::ZERO, BUDGET, Duration::ZERO].map(Step::At);
     let mut bed = fresh(steps.into());
     let answer = bed.ask(hashed(1, 100)).await;
@@ -1005,7 +967,6 @@ fn sent_prefixes(bed: &Bed) -> Option<Vec<WorkerId>> {
     held.into_iter().find(of_model).map(|(_, workers)| workers)
 }
 
-/// Returns the sole recorded worker and its registration facts alongside the hash-index bed.
 async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
@@ -1014,7 +975,6 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     (bed, sent, row.facts)
 }
 
-/// The store keeps one engine across generations. Its sent-prefix record survives this apply.
 #[tokio::test]
 async fn a_request_lands_where_its_prefix_was_sent_under_the_generation_before() {
     let (mut bed, sent, _) = sent_one_prefix().await;
@@ -1027,7 +987,6 @@ async fn a_request_lands_where_its_prefix_was_sent_under_the_generation_before()
     }
 }
 
-/// The same engine receives membership changes even after an apply.
 #[tokio::test]
 async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_before() {
     let (bed, sent, facts) = sent_one_prefix().await;
@@ -1045,7 +1004,6 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     assert_eq!(sent_prefixes(&bed), Some(Vec::new()));
 }
 
-/// Use the registration path through the holder.
 fn rewritten(bed: &Bed, facts: WorkerFacts) -> WorkerId {
     let (store, objects) = (&bed.store, &bed.reads.objects);
     let written = objects.upsert(store, facts, Registrant::Control);
@@ -1064,7 +1022,6 @@ async fn the_sent_prefixes_of_a_replaced_incarnation_are_forgotten() {
     assert_eq!(sent_prefixes(&bed), Some(Vec::new()));
 }
 
-/// A worker that keeps its ID and models retains its prefix entries across limit or width changes.
 #[tokio::test]
 async fn the_sent_prefixes_of_a_worker_that_left_its_model_are_forgotten() {
     let (bed, sent, facts) = sent_one_prefix().await;
@@ -1088,7 +1045,6 @@ async fn the_sent_prefixes_of_a_worker_that_left_its_model_are_forgotten() {
     assert_eq!(sent_prefixes(&bed), Some(Vec::new()));
 }
 
-/// Submit all 16 requests on one stream before reading any lease IDs or `Busy` reasons.
 pub(crate) async fn burst(
     deciders: &DecisionSlots,
     sender: &mpsc::Sender<wire::Decided>,
@@ -1097,7 +1053,6 @@ pub(crate) async fn burst(
     burst_of(deciders, sender, answers, frame).await
 }
 
-/// [`burst`] of the frames `framed` makes of each request's id and seed.
 pub(crate) async fn burst_of(
     deciders: &DecisionSlots,
     sender: &mpsc::Sender<wire::Decided>,
@@ -1131,7 +1086,6 @@ pub(crate) async fn burst_of(
     read
 }
 
-/// Each term mark blocks until the test replies on the second channel.
 fn heard(bed: &Bed) -> (std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>) {
     let (reached, words) = std_mpsc::sync_channel(8);
     let (go, held) = std_mpsc::sync_channel::<()>(8);
@@ -1181,7 +1135,6 @@ impl Picker for Told {
     }
 }
 
-/// Each generation gets a fresh registry so its `Told` picker records its own lease events.
 pub(crate) fn hearing(told: &Arc<Mutex<Calls>>, generation: u64) -> AppliedSpec {
     let kept = Arc::clone(told);
     let mut catalog = StageRegistry::builtin();
@@ -1197,19 +1150,16 @@ pub(crate) fn hearing(told: &Arc<Mutex<Calls>>, generation: u64) -> AppliedSpec 
         .expect("the catalog holds the stage")
 }
 
-/// Model a gateway resending a request for which it holds no answer.
 fn again(mut frame: proto::DecideRequest) -> proto::DecideRequest {
     frame.again = true;
     frame
 }
 
-/// Retry counts for a missing prior lease and an ended prior lease, in that order.
 fn asked_again(bed: &Bed) -> [u64; 2] {
     let again = bed.counts.again.each_ref();
     again.map(|count| count.load(Ordering::Relaxed))
 }
 
-/// `Seen` with a declaration that the stage may refuse based on lease reports.
 #[derive(Debug)]
 struct Counted(Seen);
 
@@ -1237,7 +1187,6 @@ impl Picker for Counted {
     }
 }
 
-/// Build the test stage around `Seen` to capture each decision's reads.
 fn seeing<P: Picker + 'static>(
     rows: &Arc<Mutex<Vec<SeenRows>>>,
     stage: impl Fn(Seen) -> P + Send + Sync + 'static,
@@ -1249,9 +1198,8 @@ fn seeing<P: Picker + 'static>(
     })
 }
 
-/// The test owns the second file's watch, so no background look drains the first release.
-/// The second lease keeps the watch active. On the next look, `Fed` means the release was
-/// still queued and `Quiet` means it was already applied.
+/// The test owns the second file's watch, so no background look drains the first release. On the
+/// next look, `Fed` means the release was still queued and `Quiet` means it was already applied.
 pub(crate) fn a_frame_under_the_second_files_watch(
     store: &Arc<MemoryStore>,
     member: WorkerId,
@@ -1294,7 +1242,6 @@ pub(crate) fn a_frame_under_the_second_files_watch(
     place
 }
 
-/// One model per decider in slot order. `count` must match the number of deciders.
 fn a_model_each(deciders: &DecisionSlots, count: usize) -> Vec<String> {
     let mut models: Vec<Option<String>> = vec![None; count];
     for name in (0_u32..).map(|at| format!("model-{at}")) {
@@ -1309,7 +1256,6 @@ fn a_model_each(deciders: &DecisionSlots, count: usize) -> Vec<String> {
     models.into_iter().flatten().collect()
 }
 
-/// In-flight counts per candidate, first from request facts and then from the row.
 type SeenRows = Vec<(u32, u32)>;
 
 #[derive(Debug)]
@@ -1345,7 +1291,6 @@ impl Picker for Seen {
     }
 }
 
-/// A queue without a reader models a decider whose thread has exited.
 pub(crate) fn gone(reads: &Reads) -> DecisionSlots {
     let (queue, jobs) = std_mpsc::sync_channel(1);
     drop(jobs);
@@ -1373,7 +1318,6 @@ fn a_request_for_a_decider_whose_thread_ended_comes_back_as_gone() {
     assert_eq!(back, Some((Refused::Gone, vec![1])));
 }
 
-/// A heap-backed frame keeps the job within one cache line and avoids copying the frame.
 #[test]
 fn a_job_holds_its_frame_by_one_pointer() {
     let (job, frame) = (size_of::<Job>(), size_of::<Checked>());
@@ -1428,7 +1372,6 @@ fn side_of(bed: &Bed, role: Role) -> WorkerId {
     row.expect("the fleet holds one worker a side").id
 }
 
-/// Side and booked worker, with the same issue and release convention as `Calls`.
 type SideCalls = Vec<(Side, WorkerId, Option<ReleaseReason>)>;
 
 fn pair_frame(id: u8, later: bool) -> proto::DecideRequest {
@@ -1451,7 +1394,6 @@ fn sent(side: Side) -> Dispatch {
     }
 }
 
-/// Target and optional decode IDs, then each lease's ID, side and target index.
 type PairAnswer = (Vec<(u64, Option<u64>)>, Vec<(u64, proto::Side, u32)>);
 
 fn pair_of(answer: &proto::DecideAnswer) -> PairAnswer {
@@ -1489,7 +1431,6 @@ fn decode_on_file(bed: &Bed, lease: u64) -> (LeaseState, WorkerId) {
     (decode.state, decode.target)
 }
 
-/// Given no list, `single::over_none` returns `NoEndpoints` because no stage emptied the pool.
 #[tokio::test]
 async fn the_engine_answers_where_no_member_serves_the_model() {
     let none = declined(proto::ShedReason::NoEndpoints, "none");
@@ -1501,7 +1442,6 @@ async fn the_engine_answers_where_no_member_serves_the_model() {
     assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
-/// Without a spec, `Busy` carries no trace. The gateway decides even for an unserved model.
 #[tokio::test]
 async fn a_request_under_no_document_is_no_decision() {
     // No source, an empty spec store or a startup spec awaiting first leadership
@@ -1544,7 +1484,6 @@ fn constrained(
     frame
 }
 
-/// Separate parts share no cache line. Further deciders share the existing parts in turn.
 #[tokio::test]
 async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     let mut bed = leading([]);
@@ -1591,7 +1530,7 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (3, 2));
     let (buckets, nanos) = bed.counts.answer_times(0);
     assert_eq!((buckets[0], nanos), (3, 0), "all three sheds");
-    assert_eq!((size_of::<Part>(), align_of::<Part>()), (640, 128));
+    assert_eq!((size_of::<Part>(), align_of::<Part>()), (896, 128));
     let counts = DecideStats::default();
     for index in 0..PARTS + 2 {
         let part = counts.part(index);
@@ -1627,7 +1566,6 @@ fn set_status(bed: &Bed, worker: WorkerId, status: WorkerStatus) {
     stand(&bed.reads.objects, &bed.store, worker, status);
 }
 
-/// Six round-robin picks would visit each of three ready workers twice without a status change.
 #[tokio::test]
 async fn a_worker_told_out_of_rotation_is_passed_over_with_no_publication() {
     for out in [WorkerStatus::NotReady, WorkerStatus::Draining] {

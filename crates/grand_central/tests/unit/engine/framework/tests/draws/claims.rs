@@ -1,9 +1,5 @@
-//! Under `Engine::new`'s contract, `drawn_for` offers a claiming draw only for stock round robin.
-//! Once the turn passes the filters, the rotation or the full pass names a worker.
-
 use super::*;
 
-/// Capped alternates drop out. A capped claim winner leaves reassignment to the full decision.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing() {
@@ -67,7 +63,6 @@ fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing(
     }
 }
 
-/// As in a whole decision, refusal must match the claim's timestamp to withdraw it.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_that_claims_dates_its_claim_by_its_decisions_instant() {
@@ -111,7 +106,6 @@ fn a_draw_that_claims_dates_its_claim_by_its_decisions_instant() {
     assert_eq!(pins(), None, "its own lease");
 }
 
-/// As on a full pass with no worker, a TTL retains the row until expiry. Without one it is freed.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_that_claims_and_sheds_gives_its_keys_room_back_under_no_ttl() {

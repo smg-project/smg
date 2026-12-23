@@ -1,18 +1,5 @@
-//! What a required call's constraint costs: the grammar over the request's tools and its text for
-//! the engine's compiler, which a gateway builds once per request whose `tool_choice` requires a
-//! call (`required`; a named choice sets `one_call`), from where the subject's prompt leaves the
-//! model. One subject per call syntax, the prompts of `throughput.rs`, the tools a request
-//! declares.
-//!
-//! A bench target of its own, beside `throughput`: that binary's prose and parse rows are gated
-//! (`.github/bench-gates/symphony.toml`), and with thin LTO in one codegen unit the inlining of
-//! the crate's hot path inside it follows the binary's set of callers, so linking `grammar_for`
-//! and its `Format` callers into the throughput binary read its prose rows 47 % slower with the
-//! crate's parser untouched (2026-11-08). The grammar rows live here, where they change nothing
-//! they do not measure.
-//!
-//! `cargo bench -p smg-symphony --bench grammar`; one core, release: the row per subject is the
-//! grammar's construction and its text, in microseconds.
+//! A bench target of its own: the gated `throughput` rows depend on that binary's set of callers
+//! for how the hot path is inlined. Run: `cargo bench -p smg-symphony --bench grammar`.
 #![allow(clippy::expect_used)]
 
 use std::hint::black_box;
@@ -25,8 +12,6 @@ use symphony::{
     grammar::{GrammarStart, Options},
 };
 
-/// One table under measurement and the prompt tail that places the output, as `throughput.rs`
-/// spells them.
 const SUBJECTS: &[(Table, &str)] = &[
     (Table::Qwen3, "<|im_start|>assistant\n"),
     (Table::Qwen3Tagged, "<|im_start|>assistant\n"),
@@ -42,7 +27,6 @@ const SUBJECTS: &[(Table, &str)] = &[
     (Table::Json, ""),
 ];
 
-/// The request's tools, the two `throughput.rs` declares.
 fn tools() -> Vec<Tool> {
     let tool = |name: &str, parameters: serde_json::Value| Tool {
         tool_type: "function".to_string(),
@@ -72,9 +56,6 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
-/// The required call's grammar and its text per subject: `grammar_for` over the tools with the
-/// options a gateway passes for `tool_choice: required`, from where the prompt leaves the model,
-/// then `payload_text`.
 fn grammar(c: &mut Criterion) {
     let tools = tools();
     let mut group = c.benchmark_group("grammar");

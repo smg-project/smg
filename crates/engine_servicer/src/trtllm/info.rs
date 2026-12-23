@@ -1,19 +1,13 @@
-//! Read-only RPCs: `HealthCheck`, `GetModelInfo`, `GetServerInfo`. Metadata
-//! comes from the launcher's facts (what the engine's Python servicer reads
-//! off the LLM API's arguments and tokenizer) and from the handshake.
-
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::trtllm_proto as trt;
 use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     load_tracker::LoadEstimate,
 };
 
-/// `HealthCheck`: `OK` only with the engine link up and no drain announced,
-/// else the shared message (the Python servicer's status is its message too).
 pub(super) fn health_check(state: &State) -> trt::HealthCheckResponse {
     trt::HealthCheckResponse {
         status: state.shared.health_message(HEALTHY).to_string(),
@@ -24,7 +18,6 @@ fn dim<T: TryInto<i32>>(value: T) -> i32 {
     value.try_into().unwrap_or(i32::MAX)
 }
 
-/// A launcher fact, else the handshake's figure, else `fallback`.
 fn fact_or(fact: i32, handshake: Option<i32>, fallback: i32) -> i32 {
     if fact > 0 {
         fact
@@ -33,8 +26,6 @@ fn fact_or(fact: i32, handshake: Option<i32>, fallback: i32) -> i32 {
     }
 }
 
-/// `GetModelInfo`: the launcher's facts, with the handshake's window as the
-/// fallback for the bounds a launcher reported as 0.
 pub(super) fn model_info(state: &State) -> trt::GetModelInfoResponse {
     let model = &state.model;
     let window = state
@@ -61,11 +52,6 @@ pub(super) fn model_info(state: &State) -> trt::GetModelInfoResponse {
     }
 }
 
-/// `GetServerInfo`: the engine's version and backend as the launcher reports
-/// them (the handshake's version is the fallback), the parallel sizes, the
-/// handshake's figures filling what the launcher left at 0, the vocabulary of
-/// structural-tag nodes the launcher read off its xgrammar, and where the
-/// engine starts a grammar.
 pub(super) fn server_info(state: &State) -> trt::GetServerInfoResponse {
     let model = &state.model;
     let ready = state.shared.ready();
@@ -127,25 +113,25 @@ fn world_of(tensor: i32, pipeline: i32, context: i32) -> i32 {
     tensor.saturating_mul(pipeline).saturating_mul(context)
 }
 
-/// `GetLoads`: the per-rank load from the shims' load tails (the figures the
-/// pushed record carries) in the gRPC response shape, with the servicer's
-/// own bookkeeping ([`crate::load_tracker`]) for the queued token-work, the
-/// prefill and generation throughput and the hit rate the tail does not
-/// carry, each rank's own: every connected rank, zero-filled before its
-/// first tail, with the window and the KV capacity the servicer knows; the
-/// rank the request names alone when it names one.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let client = state.shared.loads_engine()?;
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
-        capacity.max_total_num_tokens,
-        ranks,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |dp_rank, max_total_num_tokens| {
+            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+        },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     Ok(trt::GetLoadsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),
         version: state
@@ -157,31 +143,32 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
     })
 }
 
-/// One rank's entry of [`loads`], built as that answer builds it and read
-/// alone: no timestamp, no version, no vector of the other ranks and this
-/// rank's estimate only, for the record the relay attaches to every batch
-/// and tick. `None` names the answer's first entry, rank 0 (a connected
-/// shim makes it a rank); a rank past the connected ones has no entry.
+/// A `dp_rank` of `None` names the lowest managed rank; no entry before the engine connects or for
+/// an unmanaged rank.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, bool)> {
-    let client = state.shared.engine().ok()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+) -> Option<(trt::SchedulerLoad, Sample)> {
+    let client = state.shared.live_engine().ok()?;
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
-        capacity.max_total_num_tokens,
-        state.shared.rank_count(state.model.data_parallel_size),
+        |index| crate::load_report::client_sample(client, index),
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |rank| unreported_entry(state, rank, &capacity),
+        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
+        |rank, max_total_num_tokens| {
+            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
+        },
     )
 }
 
-/// One rank's entry from its figures and the servicer's own estimate for it.
 fn entry(
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_running_requests: i32,
     estimate: LoadEstimate,
     is_placeholder: bool,
 ) -> trt::SchedulerLoad {
@@ -192,10 +179,10 @@ fn entry(
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_total_num_tokens: figures.max_total_num_tokens,
         token_usage: figures.usage,
         utilization: figures.usage,
-        max_running_requests: capacity.max_running_requests,
+        max_running_requests,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
@@ -203,19 +190,15 @@ fn entry(
     }
 }
 
-/// A reported rank's entry: the tail's figures with, from this servicer's
-/// own bookkeeping ([`crate::load_tracker`]), the queued token-work,
-/// prefill/generation throughput and hit rate the tail does not carry, the
-/// rank's own.
 fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_running_requests: i32,
 ) -> trt::SchedulerLoad {
     entry(
         figures,
-        capacity,
+        max_running_requests,
         state
             .shared
             .loads
@@ -224,20 +207,24 @@ fn reported_entry(
     )
 }
 
-/// A connected rank no load tail has reported yet: a zero-filled entry with
-/// the servicer's own figures for the rank (see [`rank_entries`]).
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> trt::SchedulerLoad {
+fn unreported_entry(
+    state: &State,
+    dp_rank: i32,
+    max_running_requests: i32,
+    max_total_num_tokens: i32,
+) -> trt::SchedulerLoad {
     let zero = RankFigures {
         dp_rank,
         running: 0,
         waiting: 0,
         total: 0,
         used_tokens: 0,
+        max_total_num_tokens,
         usage: 0.0,
     };
     entry(
         &zero,
-        capacity,
+        max_running_requests,
         state.shared.loads.estimate(dp_rank, i32::MAX),
         true,
     )

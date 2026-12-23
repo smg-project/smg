@@ -174,7 +174,7 @@ MANIFEST_PUSH_TIME_HOOKS = {
 }
 
 
-def test_the_branch_name_hook_is_the_only_one_that_runs_at_push_time():
+def test_only_the_branch_name_and_comment_limit_hooks_run_at_push_time():
     """With the pre-push hook type installed by default, a hook that reaches push time
     runs on every push. pre-commit takes a hook's stages from this config, else from the
     hook's own manifest, else from default_stages; pre-commit-hooks' manifest puts several
@@ -186,7 +186,7 @@ def test_the_branch_name_hook_is_the_only_one_that_runs_at_push_time():
         for hook in repo["hooks"]
         if "pre-push" in hook.get("stages", config["default_stages"])
     }
-    assert at_push == {"branch-name-check"}
+    assert at_push == {"branch-name-check", "comment-limit"}
     repo = next(repo for repo in config["repos"] if repo["repo"].endswith("/pre-commit-hooks"))
     assert repo["rev"] == "v5.0.0", (
         "re-read the manifest's stages and update MANIFEST_PUSH_TIME_HOOKS"

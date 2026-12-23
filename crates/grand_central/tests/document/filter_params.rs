@@ -1,5 +1,3 @@
-//! A document supplies the parameters of a filter registered by its host.
-
 use smg_grand_central::{
     document::{FilterSpec, PolicySpec, API_VERSION},
     engine::{
@@ -8,7 +6,6 @@ use smg_grand_central::{
     stages::{StageBuild, StageError, StageRegistry},
 };
 
-/// Keeps the workers with `slots` of their eight request slots free.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinFree {
@@ -37,7 +34,6 @@ fn a_yaml_parameter_moves_the_rows_kept() {
             Ok(Box::new(rule))
         })
         .expect("a free name");
-    // One healthy row with six of its eight slots taken.
     let mut row = Candidate::default();
     row.id = WorkerId(89);
     row.in_flight = 6;
@@ -66,7 +62,6 @@ profiles:
             &mut Scratch::new(),
         )
     };
-    // The document asks two free slots: the row has them and is the pick.
     let kept = decide(2);
     let target = kept
         .pick()
@@ -75,14 +70,12 @@ profiles:
         .first()
         .expect("a target");
     assert_eq!(target.id, WorkerId(89));
-    // It asks three: the filter leaves nobody, and the shed names it.
     let Decision::Shed(shed) = decide(3) else {
         panic!("the row lacks three free slots");
     };
     assert_eq!(shed.emptied_by, "min-free");
 }
 
-/// A document whose one binding decides by a profile with `filter` written in.
 fn capacity_document(filter: &str, overload: &str) -> Result<PolicySpec, serde_yaml::Error> {
     serde_yaml::from_str(&format!(
         "apiVersion: {API_VERSION}
@@ -152,4 +145,63 @@ fn a_refusal_that_differs_from_the_bindings_shed_word_is_refused() {
         .expect("parses")
         .validate()
         .expect("one word");
+}
+
+#[test]
+fn capacity_accepts_a_refusal_block_and_validates_its_fields() {
+    let block = "{has-capacity: {refuse_when_all_overloaded: true, refusal: {status: 529, headers: {x-busy: workers}}}}";
+    let document = capacity_document(block, "").expect("has-capacity.refusal parses");
+    let written = serde_yaml::to_string(&document.profiles["default"].filter).expect("writes");
+    assert!(written.contains("status: 529"), "{written}");
+    assert!(written.contains("x-busy: workers"), "{written}");
+    let refused = document
+        .validate()
+        .expect_err("a host without answering_refusal_blocks refuses the block");
+    assert_eq!(
+        refused.field_path(),
+        "profiles.default.filter[1].has-capacity.refusal"
+    );
+    #[cfg(feature = "in-process")]
+    {
+        let answers = StageRegistry::builtin().answering_refusal_blocks();
+        document
+            .validate_in(&answers, &[])
+            .expect("a host answering refusal blocks accepts it");
+    }
+    let bad_status = capacity_document("{has-capacity: {refusal: {status: 200}}}", "")
+        .expect("bad status parses");
+    assert_eq!(
+        bad_status
+            .validate()
+            .expect_err("200 is outside 400..=599")
+            .field_path(),
+        "profiles.default.filter[1].has-capacity.refusal.status"
+    );
+    let kept_header = capacity_document(
+        "{has-capacity: {refusal: {headers: {retry-after: \"5\"}}}}",
+        "",
+    )
+    .expect("reserved header parses");
+    assert_eq!(
+        kept_header
+            .validate()
+            .expect_err("retry-after is host-owned")
+            .field_path(),
+        "profiles.default.filter[1].has-capacity.refusal.headers"
+    );
+    let empty = capacity_document(
+        "{has-capacity: {refuse_when_all_overloaded: true, refusal: {}}}",
+        "",
+    )
+    .expect("empty refusal parses");
+    let plain = capacity_document("{has-capacity: {refuse_when_all_overloaded: true}}", "")
+        .expect("plain parses");
+    assert_eq!(
+        serde_json::to_string(&empty).expect("json"),
+        serde_json::to_string(&plain).expect("json")
+    );
+    assert_eq!(
+        empty.digest().expect("digest"),
+        plain.digest().expect("digest")
+    );
 }

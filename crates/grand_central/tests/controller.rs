@@ -1,17 +1,4 @@
-//! The controller's listeners end to end: ephemeral ports, the health
-//! service on every gRPC listener, the admin endpoints, readiness through a
-//! shutdown, mutual TLS, and the refusals a bind names. Every test binds
-//! `127.0.0.1:0`, so they run beside each other and beside another process.
-//! The helpers return `Result`s and the tests expect them: a helper is not a
-//! test to the lints.
-//!
-//! One module a subject holds the cases, each a file under
-//! `controller_cases/`: `listeners.rs`, `sessions.rs`, `decisions.rs`,
-//! `outcomes.rs`, `readiness.rs`, `loads.rs`, `measurement.rs` and
-//! `own_client.rs`. This file holds what two of them read: a listener and
-//! a start's configuration, the health calls, a call that states a name,
-//! and a worker made ready. The last one's client and its worker are the
-//! `own_client` example's own modules, taken in as they stand.
+//! The controller's listeners end to end on ephemeral loopback ports.
 
 #[path = "../examples/own_client/client.rs"]
 mod client;
@@ -23,6 +10,13 @@ mod client;
 mod engines;
 #[path = "common/net.rs"]
 mod net;
+#[expect(
+    dead_code,
+    clippy::expect_used,
+    reason = "this binary uses lease_dir alone; the replica helpers are the failover cases'"
+)]
+#[path = "common/replicas.rs"]
+mod replicas;
 #[path = "../examples/own_client/worker.rs"]
 mod worker;
 
@@ -61,8 +55,6 @@ fn listener(name: &str, scopes: &[Scope]) -> Listener {
     Listener::of(name.to_owned(), loopback(), scopes.to_vec(), None)
 }
 
-/// The binary's default shape on ephemeral loopback ports, with short
-/// shutdown bounds.
 fn config() -> Config {
     let mut config = Config::of(
         "test-controller".to_owned(),
@@ -79,7 +71,6 @@ fn config() -> Config {
     config
 }
 
-/// A plaintext health check of `service` on the listener at `addr`.
 async fn health(addr: SocketAddr, service: &str) -> Result<ServingStatus, String> {
     let channel = Channel::from_shared(format!("http://{addr}"))
         .map_err(|error| error.to_string())?
@@ -89,7 +80,6 @@ async fn health(addr: SocketAddr, service: &str) -> Result<ServingStatus, String
     check(&mut HealthClient::new(channel), service).await
 }
 
-/// The status of `service`, or the gRPC code's name.
 async fn check(client: &mut HealthClient<Channel>, service: &str) -> Result<ServingStatus, String> {
     client
         .check(HealthCheckRequest {
@@ -100,7 +90,6 @@ async fn check(client: &mut HealthClient<Channel>, service: &str) -> Result<Serv
         .map_err(|status| format!("{:?}", status.code()))
 }
 
-/// `message` as a call that states `name`, or states none.
 fn stating<T>(name: Option<&'static str>, message: T) -> Request<T> {
     use smg_grand_central::service::controller::PRINCIPAL_ENTRY;
 
@@ -113,12 +102,7 @@ fn stating<T>(name: Option<&'static str>, message: T) -> Request<T> {
     request
 }
 
-/// A ready worker of `stated`, written as a registration call writes one:
-/// through the served controller's holder ([`Controller::workers`]), with
-/// its connect signal behind the write. `None` where `store` took no
-/// write.
-///
-/// [`Controller::workers`]: smg_grand_central::service::controller::Controller::workers
+/// `None` where `store` took no write.
 fn ready(holder: &Objects<Members>, store: &MemoryStore, stated: WorkerFacts) -> Option<WorkerId> {
     let id = holder.upsert(store, stated, Registrant::Control)?.id();
     let revision = holder.read_row(id)?.revision;

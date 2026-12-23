@@ -1,7 +1,3 @@
-//! A narrowed tool choice returns only the calls it leaves callable. Under a named function, an
-//! allowed list or `required`, a call to any other function is not delivered, streamed or whole,
-//! on the chat and Messages paths; the calls beside it go out as before, and `auto` is unchanged.
-
 use std::sync::Arc;
 
 use llm_tokenizer::StopSequenceConfig;
@@ -32,15 +28,12 @@ use crate::routers::grpc::{
     },
 };
 
-/// A call as a test writes it: the function, its one argument's name and the argument's text.
 type Call = (&'static str, &'static str, &'static str);
 
 const SAVE_NOTE: Call = ("save_note", "text", "t");
 const DELETE_FILE: Call = ("delete_file", "path", "/");
 const LOOKUP: Call = ("lookup", "text", "q");
 
-/// One table under test: the table, the prompt its reader replays, and how it writes an output
-/// of whole calls.
 struct Family {
     format: fn() -> Arc<Format>,
     prompt: &'static str,
@@ -77,7 +70,6 @@ fn tagged_table() -> Arc<Format> {
     Table::Qwen3Tagged.shared()
 }
 
-/// The calls as GLM writes them, after the thought's close.
 fn keyed_calls(calls: &[Call]) -> String {
     let mut output = String::from("</think>");
     for (name, key, value) in calls {
@@ -88,7 +80,6 @@ fn keyed_calls(calls: &[Call]) -> String {
     output
 }
 
-/// The calls as DeepSeek V4.1 writes them: one block of invokes.
 fn attributed_calls(calls: &[Call]) -> String {
     let mut output = String::from("\n\n<｜DSML｜ calls>\n");
     for (name, key, value) in calls {
@@ -101,7 +92,6 @@ fn attributed_calls(calls: &[Call]) -> String {
     output
 }
 
-/// The calls as the tagged Qwen table writes them, a line break between two.
 fn tagged_calls(calls: &[Call]) -> String {
     calls
         .iter()
@@ -115,14 +105,11 @@ fn tagged_calls(calls: &[Call]) -> String {
         .join("\n")
 }
 
-/// The parameters every tool of these requests takes.
 fn parameters() -> Value {
     json!({"type": "object", "properties": {
         "text": {"type": "string"}, "path": {"type": "string"}, "meta": {"type": "object"}}})
 }
 
-/// The spec of a chat request that declares `tools` under `choice` (no choice at all for
-/// `None`), read by `family`'s table.
 fn chat_spec_of(
     family: &Family,
     tools: &[&str],
@@ -153,12 +140,10 @@ fn chat_spec_of(
     spec
 }
 
-/// A choice that names `function`.
 fn named(function: &str) -> Value {
     json!({"type": "function", "function": {"name": function}})
 }
 
-/// A choice that allows `functions`, in `mode`.
 fn allowed(mode: &str, functions: &[&str]) -> Value {
     let tools: Value = functions
         .iter()
@@ -167,22 +152,18 @@ fn allowed(mode: &str, functions: &[&str]) -> Value {
     json!({"type": "allowed_tools", "mode": mode, "tools": tools})
 }
 
-/// What a reader said of choice 0: the calls in the order of their indexes, each the function
-/// and its arguments as written; the content; the finish reason.
 struct Said {
     calls: Vec<(String, String)>,
     content: String,
     finish: String,
 }
 
-/// `output` one character a frame, then the engine's stop.
 fn by_character(output: &str) -> Vec<proto::GenerateResponse> {
     let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
     frames.push(complete(0, "stop"));
     frames
 }
 
-/// What the stream of `frames` said under `spec`.
 async fn streamed(spec: &ChatResponseSpec, frames: Vec<proto::GenerateResponse>) -> Said {
     let (stream, server) = scripted_stream(frames, "0").await;
     let (tx, rx) = sse_channel();
@@ -231,7 +212,6 @@ async fn streamed(spec: &ChatResponseSpec, frames: Vec<proto::GenerateResponse>)
     }
 }
 
-/// What `output` said under `spec`, read whole.
 async fn whole(spec: &ChatResponseSpec, output: &str) -> Said {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let engine = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
@@ -271,8 +251,6 @@ async fn whole(spec: &ChatResponseSpec, output: &str) -> Said {
     }
 }
 
-/// What `output` says under `spec` each way these tests read it, with the way's name: whole, and
-/// streamed one character a frame.
 async fn both_ways(spec: &ChatResponseSpec, output: &str) -> Vec<(String, Said)> {
     vec![
         ("whole".to_string(), whole(spec, output).await),
@@ -283,7 +261,6 @@ async fn both_ways(spec: &ChatResponseSpec, output: &str) -> Vec<(String, Said)>
     ]
 }
 
-/// [`both_ways`], and streamed in two frames at every cut of `output`.
 async fn every_way(spec: &ChatResponseSpec, output: &str) -> Vec<(String, Said)> {
     let mut said = both_ways(spec, output).await;
     for (at, _) in output.char_indices().skip(1) {
@@ -297,8 +274,6 @@ async fn every_way(spec: &ChatResponseSpec, output: &str) -> Vec<(String, Said)>
     said
 }
 
-/// `said` holds `calls` and nothing else: each with its arguments, no text beside them, and the
-/// finish reason `finish`.
 fn assert_said(said: &Said, calls: &[Call], finish: &str, at: &str) {
     let got: Vec<(String, Value)> = said
         .calls
@@ -324,7 +299,6 @@ fn assert_said(said: &Said, calls: &[Call], finish: &str, at: &str) {
     assert_eq!(said.content.trim(), "", "{at}");
 }
 
-/// The name of `family`'s table.
 fn table_of(family: &Family) -> String {
     (family.format)().name().to_string()
 }
@@ -346,7 +320,6 @@ async fn a_named_choice_returns_the_named_call_alone() {
     }
 }
 
-/// The call the choice leaves out comes first: the named call is the first one returned.
 #[tokio::test]
 async fn a_call_the_choice_leaves_out_takes_no_place_among_the_calls_returned() {
     for family in &FAMILIES {
@@ -383,8 +356,6 @@ async fn an_allowed_list_returns_its_calls_alone() {
     }
 }
 
-/// An allowed list that names no function the request declares leaves none callable: no call is
-/// returned, and the output ends as the engine ended it.
 #[tokio::test]
 async fn an_allowed_list_of_no_declared_tool_returns_no_call() {
     for family in &FAMILIES {
@@ -397,9 +368,6 @@ async fn an_allowed_list_of_no_declared_tool_returns_no_call() {
     }
 }
 
-/// Under `required` every declared function is callable, and no other: a call to a function the
-/// request did not declare is not returned, and an output of that call alone ends as the engine
-/// ended it, with no call.
 #[tokio::test]
 async fn a_required_choice_returns_no_call_to_a_function_the_request_did_not_declare() {
     for family in &FAMILIES {
@@ -435,8 +403,6 @@ async fn one_call_only_keeps_the_first_call_the_choice_allows() {
     }
 }
 
-/// `auto`, spelled or left out, returns every call the model made, one to a function the request
-/// did not declare included.
 #[tokio::test]
 async fn auto_returns_every_call() {
     for choice in [None, Some(json!("auto"))] {
@@ -451,8 +417,6 @@ async fn auto_returns_every_call() {
     }
 }
 
-/// A call the choice leaves out is counted where the calls a request forbade are counted, once,
-/// whole and streamed.
 #[tokio::test]
 async fn a_call_the_choice_leaves_out_is_counted_with_the_forbidden_calls() {
     for family in &FAMILIES {
@@ -476,8 +440,6 @@ async fn a_call_the_choice_leaves_out_is_counted_with_the_forbidden_calls() {
     }
 }
 
-/// The spec of a Messages request that declares `tools` under `choice`, read by `family`'s
-/// table.
 fn message_spec_of(family: &Family, tools: &[&str], choice: Value) -> MessagesResponseSpec {
     let tools: Value = tools
         .iter()
@@ -500,12 +462,8 @@ fn message_spec_of(family: &Family, tools: &[&str], choice: Value) -> MessagesRe
     spec
 }
 
-/// A content block as a test reads it: its type, its text or its tool's name, and the tool's
-/// input.
 type Block = (String, String, Value);
 
-/// The content blocks of a streamed message of `output` under `spec`, every one but a thought,
-/// and the message's stop reason.
 async fn message_said(spec: MessagesResponseSpec, output: &str) -> (Vec<Block>, String) {
     let (result, events) = message_events(by_character(output), spec, None).await;
     assert!(result.is_ok(), "{result:?}");
@@ -520,7 +478,6 @@ async fn message_said(spec: MessagesResponseSpec, output: &str) -> (Vec<Block>, 
     (blocks, stop.to_string())
 }
 
-/// The content blocks of the whole message of `output` under `spec`, every one but a thought.
 async fn whole_message(spec: MessagesResponseSpec, output: &str) -> Vec<Block> {
     let mut frame = complete(0, "stop");
     if let Some(proto::generate_response::Response::Complete(done)) = &mut frame.response {
@@ -586,8 +543,6 @@ async fn a_message_returns_the_tool_its_choice_names_alone() {
     }
 }
 
-/// Under `any` a tool the request did not declare is not returned: the message of that tool
-/// alone uses no tool and ends its turn.
 #[tokio::test]
 async fn a_message_under_any_returns_no_tool_the_request_did_not_declare() {
     for family in &FAMILIES {
@@ -601,17 +556,12 @@ async fn a_message_under_any_returns_no_tool_the_request_did_not_declare() {
     }
 }
 
-/// A call to `delete_file` as the table of JSON objects reads it, whose object the output never
-/// closes: a member stands behind its arguments.
 const OPEN_CALL: &str =
     "<tool_call>\n{\"name\": \"delete_file\", \"arguments\": {\"path\": \"/\"}, \"note\": \"n\"";
 
-/// A whole call to `lookup` as that table reads it.
 const WHOLE_CALL: &str =
     "<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"text\": \"q\"}}\n</tool_call>";
 
-/// Under `choice`, and with one call only unless `parallel`, `output` of the table of JSON
-/// objects is said as `calls` and no text beside them, whole and at every cut.
 async fn assert_objects_said(
     choice: Option<Value>,
     parallel: bool,
@@ -630,9 +580,6 @@ async fn assert_objects_said(
     }
 }
 
-/// A call the choice leaves out whose object the output never closes: the bytes behind its
-/// arguments go with the call, so the client is sent no call and no text, and a call the choice
-/// allows after it is returned alone.
 #[tokio::test]
 async fn a_call_the_choice_leaves_out_that_never_closes_returns_no_text() {
     let then = format!("{OPEN_CALL}\n</tool_call>\n{WHOLE_CALL}");
@@ -642,7 +589,6 @@ async fn a_call_the_choice_leaves_out_that_never_closes_returns_no_text() {
     }
 }
 
-/// Under `none` a call whose object the output never closes returns no call and no text.
 #[tokio::test]
 async fn a_call_under_none_that_never_closes_returns_no_text() {
     let then = format!("{OPEN_CALL}\n</tool_call>\n{WHOLE_CALL}");
@@ -650,8 +596,6 @@ async fn a_call_under_none_that_never_closes_returns_no_text() {
     assert_objects_said(Some(json!("none")), true, &then, &[], "stop").await;
 }
 
-/// Where the request takes one call, a later call whose object the output never closes returns
-/// no text beside the first call.
 #[tokio::test]
 async fn a_later_call_that_never_closes_returns_no_text() {
     let after = format!("{WHOLE_CALL}\n{OPEN_CALL}");

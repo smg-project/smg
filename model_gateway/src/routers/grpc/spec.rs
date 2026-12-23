@@ -1,10 +1,5 @@
-//! Per-endpoint response specs: the pipeline contract between request
-//! building and response processing.
-//!
-//! Request building is the last reader of the parsed request; the spec it
-//! hands on (the Messages spec is begun by preparation, which renders its
-//! tools, and completed by request building) is the only request-derived
-//! input available to response processing and streaming tasks.
+//! Request building is the last reader of the parsed request; the spec it hands on is the only
+//! request-derived input to response processing and streaming tasks.
 
 use std::sync::Arc;
 
@@ -26,26 +21,20 @@ use crate::routers::grpc::{
     wire::Wire,
 };
 
-/// Response-phase contract for one request, handed on by request building.
 #[derive(Clone)]
 pub(crate) enum ResponseSpec {
     Chat(Box<ChatResponseSpec>),
     Generate(GenerateResponseSpec),
     Completion(CompletionResponseSpec),
     Messages(Box<MessagesResponseSpec>),
-    /// Embedding response processing: the encoding the request asked for;
-    /// the rest is dispatch metadata.
     Embedding(EmbeddingResponseSpec),
-    /// Classify response processing needs only dispatch metadata.
     Classify,
     Decisions(DecisionsResponseSpec),
     Transcription(TranscriptionResponseSpec),
 }
 
-/// Response-phase contract for an embeddings request: whether the answer's
-/// vectors leave as the base64 of their little-endian f32 bytes
-/// (`encoding_format: "base64"`) or as float arrays, as read by request
-/// building where the request is at hand.
+/// Whether vectors leave as base64 of their little-endian f32 bytes (`encoding_format: "base64"`)
+/// or as float arrays.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmbeddingResponseSpec {
     pub base64: bool,
@@ -58,89 +47,55 @@ pub(crate) struct DecisionsResponseSpec {
     pub max_input_tokens: usize,
 }
 
-/// The candidate tokens and exact prompt size expected for one scoring RPC.
 #[derive(Clone)]
 pub(crate) struct DecisionQuestionSpec {
     pub label_ids: Vec<u32>,
     pub input_tokens: usize,
 }
 
-/// Wire format of a `/v1/audio/transcriptions` response body.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TranscriptionResponseFormat {
     Json,
     Text,
 }
 
-/// Response-phase contract for a transcription request: the decoded text is
-/// post-processed by the resolved family and rendered in the chosen format.
 #[derive(Clone)]
 pub(crate) struct TranscriptionResponseSpec {
     pub format: TranscriptionResponseFormat,
-    /// The resolved family, for output post-processing. `'static` — families
-    /// are registry constants.
     pub family: &'static dyn TranscriptionFamily,
 }
 
 #[derive(Clone)]
 pub(crate) struct ChatResponseSpec {
-    /// The wire the answer leaves in, selected by the profile of the model
-    /// the client asked for ([`Wire::of`]): the stream's shape follows it.
+    /// The selected profile and requested model determine the stream shape and timing.
     pub wire: Wire,
     pub tool_choice: Option<ToolChoice>,
-    /// The tools the response is read against, shared with the readers that
-    /// type its calls (one per choice) rather than copied into each.
     pub tools: Option<Arc<[Tool]>>,
     pub stream_options: Option<StreamOptions>,
-    /// `parallel_tool_calls: false`: only the first tool call is returned.
     pub first_tool_call_only: bool,
-    /// `n`, normalized.
     pub expected_choices: u32,
     pub logprobs: bool,
-    /// Alternatives per token the client asked for; none when absent.
     pub top_logprobs: Option<u32>,
     pub stop: Option<StringOrArray>,
     pub stop_token_ids: Option<Vec<u32>>,
     pub min_tokens: u32,
     pub no_stop_trim: bool,
     pub ignore_eos: bool,
-    /// Fallback when preparation derived no override.
     pub skip_special_tokens: bool,
-    /// The rendered prompt a stream's first opening chunk carries, for a
-    /// request that asked for it (`return_prompt_text`): moved in by response
-    /// processing from `ResponseState::prompt_text` for the attempt that
-    /// answers, so no attempt's clone of the spec copies the text.
+    /// Moved in by response processing from `ResponseState::prompt_text` for the answering attempt,
+    /// so no attempt's clone of the spec copies the text.
     pub prompt_text: Option<String>,
-    /// Rendered prompt tokens the provider does not bill; set by request building.
     pub unbilled_prompt_tokens: u32,
-    /// The image tokens the gateway's multimodal expansion wrote into the
-    /// prompt, summed over the request's images, reported as
-    /// `prompt_tokens_details.image_tokens`; set by request building from the
-    /// multimodal intermediate. `None` for a request without an image the
-    /// gateway processed (no media, or media a worker processes itself).
     pub image_tokens: Option<u32>,
-    /// Set by request building for the response (`regular::symphony`):
-    /// the table, and the part of the rendered prompt the engine replays.
     pub symphony: Assignment,
-    /// Thought boundaries shared by all choices, each with its own stop decoder.
     pub stop_rest: Option<Arc<StopRest>>,
     /// Stop token IDs the table sends the engine beyond the request's own
     /// (`helpers::table_stop_ids`); the decoder does not stop on them.
     pub engine_stop_ids: Vec<u32>,
+    pub marked_by_the_model: bool,
 }
 
-/// Whether the response to a chat `request` is scanned for tool calls: the
-/// request declares tools (an empty list included), a message declares one,
-/// the model's provider reads tool calls without any
-/// ([`ProviderProfile::parses_tool_calls_without_tools`]), or the table that
-/// reads the response does (`table_reads`). A `tool_choice`
-/// of `none` is the drivers' to check. [`ChatResponseSpec::tools`] is `Some`
-/// exactly then, and Symphony keeps a table's calls exactly then
-/// (`regular::symphony::assign_for`), so a call the conversation established
-/// without a tool inventory comes back as a call when Symphony reads the output. `provider`
-/// is the model's profile as the request's preparation derived it once;
-/// `table_reads` is the word of the table that reads the response
-/// (`Format::reads_calls_without_tools` of the Symphony crate).
+/// A `tool_choice` of `none` is the drivers' to check.
 pub(crate) fn scans_for_tool_calls_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -162,9 +117,6 @@ impl From<&ChatCompletionRequest> for ChatResponseSpec {
 }
 
 impl ChatResponseSpec {
-    /// A `json_object` or `json_schema`
-    /// response format holds the answer to JSON; a structural tag is free text
-    /// around its tags.
     pub(crate) fn json_mode_of(request: &ChatCompletionRequest) -> bool {
         matches!(
             request.response_format,
@@ -172,24 +124,27 @@ impl ChatResponseSpec {
         )
     }
 
-    /// Build the response contract from the request and its resolved output format.
     pub(crate) fn for_request(
         request: &ChatCompletionRequest,
         provider: ProviderProfile,
         assignment: Assignment,
     ) -> Self {
+        Self::for_dispatch(request, provider, assignment, None)
+    }
+
+    /// Preserve the alias's batching rule within the selected provider.
+    pub(crate) fn for_dispatch(
+        request: &ChatCompletionRequest,
+        provider: ProviderProfile,
+        assignment: Assignment,
+        alias_wire: Option<Wire>,
+    ) -> Self {
         let table_reads = assignment.format.reads_calls_without_tools();
         Self {
-            wire: Wire::of(provider),
+            wire: alias_wire
+                .filter(|_| provider == ProviderProfile::Minimax)
+                .unwrap_or_else(|| Wire::of(provider, &request.model)),
             tool_choice: request.tool_choice.clone(),
-            // Every tool the model may call, dynamic tools declared on messages
-            // included: the request's own list shared, not copied (a new list
-            // only when a message declares a tool). `None` when the response is
-            // not scanned for tool calls: the request declares no tools anywhere
-            // (`ChatCompletionRequest::declares_tools`, the one answer every
-            // gate reads) and neither the provider nor the table that reads
-            // the response parses tool calls without them
-            // (`scans_for_tool_calls_for`).
             tools: scans_for_tool_calls_for(request, provider, table_reads)
                 .then(|| request.shared_tool_list_for(provider)),
             stream_options: request.stream_options.clone(),
@@ -209,6 +164,7 @@ impl ChatResponseSpec {
             symphony: assignment,
             stop_rest: None,
             engine_stop_ids: Vec::new(),
+            marked_by_the_model: false,
         }
     }
 }
@@ -216,6 +172,8 @@ impl ChatResponseSpec {
 #[derive(Clone)]
 pub(crate) struct GenerateResponseSpec {
     pub return_logprob: bool,
+    /// Resolved prompt shared across attempts and choices when requested.
+    pub input_ids: Option<Arc<[u32]>>,
     /// `sampling_params.n`, normalized.
     pub expected_choices: u32,
 }
@@ -224,15 +182,12 @@ impl From<&GenerateRequest> for GenerateResponseSpec {
     fn from(request: &GenerateRequest) -> Self {
         Self {
             return_logprob: request.return_logprob.unwrap_or(false),
+            input_ids: None,
             expected_choices: request.choices(),
         }
     }
 }
 
-/// The response-phase contract of a Messages request. Preparation builds it
-/// (`PreparationOutput::Messages`), since the template renders its chat
-/// tools; request building fills in what the rendered prompt and the worker
-/// decide.
 #[derive(Clone)]
 pub(crate) struct MessagesResponseSpec {
     /// The `thinking` block asks for thinking (`enabled` or `adaptive`).
@@ -240,41 +195,20 @@ pub(crate) struct MessagesResponseSpec {
     /// The thinking blocks carry their text: a `thinking.display` other than
     /// `omitted`, or none (see `ThinkingDisplay::returns_text`).
     pub thinking_text_returned: bool,
-    /// The rendered prompt's whole token count, set by request building:
-    /// what the stream's `message_start` reports as `input_tokens` before
-    /// the engine has said anything. The final `message_delta` carries the
-    /// engine's count, split on a prefix-cache hit into `input_tokens`
-    /// outside the cache and `cache_read_input_tokens`, which this count
-    /// includes.
+    /// The rendered prompt's token count, reported in `message_start` before the engine speaks; it
+    /// includes the `cache_read_input_tokens` of the final `message_delta`.
     pub prompt_tokens: u32,
-    /// The request's `max_tokens`: the budget an engine `length` finish is
-    /// read against (see [`Self::length_stop_reason`]).
     pub max_tokens: u32,
-    /// The context window the selected worker advertises for the model, set
-    /// by request building and again when a retry selects another worker;
-    /// `None` when the worker advertises none.
+    /// `None` when the worker advertises none; reset when a retry selects another worker.
     pub context_window: Option<u32>,
     pub has_tools: bool,
-    /// The custom tools as chat tools, converted once: the template renders
-    /// them (narrowed by `tool_choice`), the constraints and the parsers
-    /// read them; shared with the reader that types the calls.
     pub chat_tools: Arc<[Tool]>,
-    /// The stop sequences as the decoders match them.
     pub stop_sequences: Option<StringOrArray>,
-    /// Symphony's assignment for this message (see `regular::symphony`).
     pub symphony: Assignment,
-    /// Thought boundaries for the message's stop decoder.
     pub stop_rest: Option<Arc<StopRest>>,
-    /// `disable_parallel_tool_use: true`: only the first tool call is
-    /// returned.
     pub first_tool_call_only: bool,
 }
 
-/// A Messages request's tools as the pipeline carries them: whether the
-/// request declared a `tools` field, and its custom tools as chat tools,
-/// converted once. The route takes them out of the request it still owns
-/// before the request is shared, so the schemas move instead of being copied
-/// per request; a reader with only a borrowed request converts by reference.
 #[derive(Clone)]
 pub(crate) struct MessagesTools {
     pub declared: bool,
@@ -282,8 +216,7 @@ pub(crate) struct MessagesTools {
 }
 
 impl MessagesTools {
-    /// The tools taken out of `request`: its `tools` field reads `None` from
-    /// here on, and `declared` remembers that it was set.
+    /// `request.tools` reads `None` from here on; `declared` remembers that it was set.
     pub(crate) fn take_from(request: &mut CreateMessageRequest) -> Self {
         let tools = request.tools.take();
         Self {
@@ -297,7 +230,6 @@ impl MessagesTools {
 }
 
 impl From<&CreateMessageRequest> for MessagesTools {
-    /// The tools of a request its caller keeps, converted by reference.
     fn from(request: &CreateMessageRequest) -> Self {
         Self {
             declared: request.tools.is_some(),
@@ -313,9 +245,6 @@ impl From<&CreateMessageRequest> for MessagesResponseSpec {
 }
 
 impl MessagesResponseSpec {
-    /// The spec of `request`, its tools handed in by the route that owned the
-    /// request (`tools`) or, when `None`, converted from the request by
-    /// reference.
     pub(crate) fn with_tools(request: &CreateMessageRequest, tools: Option<MessagesTools>) -> Self {
         let tools = tools.unwrap_or_else(|| MessagesTools::from(request));
         Self {
@@ -337,16 +266,9 @@ impl MessagesResponseSpec {
 }
 
 impl MessagesResponseSpec {
-    /// The stop reason of an engine `length` finish, which the engines report
-    /// alike for the request's budget and for the model's window:
-    /// `max_tokens` when the generation used the whole budget, else
-    /// `model_context_window_exceeded`. A generation that stopped short of
-    /// the budget ran out of window (an engine that clamps the budget to the
-    /// window finishes this way); so did one whose prompt and output together
-    /// reached the worker's advertised window. `prompt_tokens` is the
-    /// engine's count of the prompt it held, as the finish reports it: media
-    /// expanded on the worker makes it larger than the rendered count this
-    /// spec carries.
+    /// An engine `length` finish means `max_tokens` only when the whole budget was used and the
+    /// window was not filled, else `model_context_window_exceeded`. `prompt_tokens` is the engine's
+    /// count, which media expanded on the worker makes larger than `self.prompt_tokens`.
     pub fn length_stop_reason(
         &self,
         prompt_tokens: u32,
@@ -366,15 +288,11 @@ impl MessagesResponseSpec {
 
 #[derive(Clone)]
 pub(crate) struct CompletionResponseSpec {
-    /// `n`, normalized.
     pub choices_per_prompt: u32,
     pub echo: bool,
     pub suffix: Option<String>,
-    /// `logprobs`: how many alternatives per generated token the request
-    /// asked for; `None` when it asked for no logprobs.
     pub logprobs: Option<u32>,
     pub include_usage: bool,
-    /// Populated only when `echo` (choices prepend their prompt text).
     pub prompt_texts: Vec<String>,
     pub stop: Option<StringOrArray>,
     pub stop_token_ids: Option<Vec<u32>>,
@@ -384,9 +302,6 @@ pub(crate) struct CompletionResponseSpec {
 }
 
 impl CompletionResponseSpec {
-    /// `prompt_texts` are the prepared prompts' texts, one per prompt (a text
-    /// prompt as sent, a token prompt decoded); only an `echo` reads them, so
-    /// a builder passes none when the request asks for no echo.
     pub(crate) fn new(request: &CompletionRequest, prompt_texts: Vec<String>) -> Self {
         Self {
             choices_per_prompt: request.choices(),

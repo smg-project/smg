@@ -1,8 +1,12 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    de,
+    ser::{SerializeSeq, SerializeStruct},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{Map, Value};
-use validator::Validate;
+use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
 use super::{
     common::{
@@ -13,15 +17,10 @@ use super::{
 };
 use crate::validated::Normalizable;
 
-// ============================================================================
-// The native Generate API (one engine's own format)
-// ============================================================================
-
 /// A request to the native generate route: the input as text, token ids or
 /// embeddings with its media, the model, the sampling parameters, and the
 /// log-probability, hidden-state, session and adapter options.
-#[derive(Clone, Debug, Serialize, Deserialize, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_generate_request"))]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct GenerateRequest {
     /// Text input - the native format
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,7 +65,6 @@ pub struct GenerateRequest {
 
     /// Sampling parameters (the native API's style)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(nested)]
     pub sampling_params: Option<SamplingParams>,
 
     /// Whether to return logprobs
@@ -88,6 +86,16 @@ pub struct GenerateRequest {
     /// Whether to detokenize tokens in text in the returned logprobs.
     #[serde(default)]
     pub return_text_in_logprobs: bool,
+
+    /// Return the full prompt token ids with each non-streaming response.
+    /// The gateway's gRPC path returns them and refuses the flag on a
+    /// stream; an HTTP router forwards the flag to the worker.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_false",
+        skip_serializing_if = "is_false"
+    )]
+    pub return_prompt_token_ids: bool,
 
     /// Whether to stream the response
     #[serde(default, deserialize_with = "deserialize_null_as_false")]
@@ -186,6 +194,1152 @@ pub struct GenerateRequest {
     pub other: Map<String, Value>,
 }
 
+#[inline(always)]
+fn write_fresh_field<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+struct NullAsFalseSeed;
+
+impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_null_as_false(deserializer)
+    }
+}
+
+// Distinct `const SLOT` values give each `deserialize_option`/`visit_some` call site
+// its own single-caller monomorphization so LLVM inlines it; keep each slot unique.
+struct OptSeed<const SLOT: u8, T>(PhantomData<T>);
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> de::DeserializeSeed<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> de::Visitor<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("option")
+    }
+
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
+}
+
+macro_rules! sampling_field_value {
+    (opt_f32($slot:literal), $map:expr) => {
+        $map.next_value_seed(OptSeed::<$slot, f32>(PhantomData))
+    };
+    (opt_u32($slot:literal), $map:expr) => {
+        $map.next_value_seed(OptSeed::<$slot, u32>(PhantomData))
+    };
+    (opt_bool($slot:literal), $map:expr) => {
+        $map.next_value_seed(OptSeed::<$slot, bool>(PhantomData))
+    };
+    (plain, $map:expr) => {
+        $map.next_value()
+    };
+}
+
+macro_rules! sampling_params_other_fields {
+    ($( $var:ident => $field:ident : $kind:ident $(($slot:literal))? ),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum SamplingField {
+            Temperature = 0,
+            MaxNewTokens = 1,
+            $( $var, )*
+        }
+
+        impl SamplingField {
+            const FIELDS: &'static [&'static str] = &[
+                "temperature",
+                "max_new_tokens",
+                $( stringify!($field), )*
+            ];
+
+            const ALL: &'static [Self] = &[
+                Self::Temperature,
+                Self::MaxNewTokens,
+                $( Self::$var, )*
+            ];
+
+            #[inline(always)]
+            const fn bit(self) -> u32 {
+                1u32 << (self as u8)
+            }
+
+            #[cold]
+            fn from_index(index: u64) -> Option<Self> {
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|idx| Self::ALL.get(idx).copied())
+            }
+
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    Self::Temperature => "temperature",
+                    Self::MaxNewTokens => "max_new_tokens",
+                    $( Self::$var => stringify!($field), )*
+                }
+            }
+
+            #[inline(always)]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    "temperature" => Some(Self::Temperature),
+                    "max_new_tokens" => Some(Self::MaxNewTokens),
+                    $( stringify!($field) => Some(Self::$var), )*
+                    _ => None,
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn finish_sampling_params_full<'de, A: de::MapAccess<'de>>(
+            mut field: SamplingField,
+            mut map: A,
+            sp: &mut SamplingParams,
+            mut seen: u32,
+        ) -> Result<(), A::Error> {
+            loop {
+                match field {
+                    SamplingField::Temperature => {
+                        sp.temperature = map.next_value_seed(OptSeed::<8, f32>(PhantomData))?;
+                    }
+                    SamplingField::MaxNewTokens => {
+                        sp.max_new_tokens = map.next_value_seed(OptSeed::<9, u32>(PhantomData))?;
+                    }
+                    $(
+                        SamplingField::$var => {
+                            write_fresh_field(&mut sp.$field, sampling_field_value!($kind $(($slot))?, map)?);
+                        }
+                    )*
+                }
+                loop {
+                    let Some(next) = map.next_key_seed(SamplingKeySeed::<false>)? else {
+                        return Ok(());
+                    };
+                    match next {
+                        Some(known) => {
+                            let bit = known.bit();
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(known.name()));
+                            }
+                            seen |= bit;
+                            field = known;
+                            break;
+                        }
+                        None => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+            }
+        }
+
+        const _: fn(&SamplingParams) = |sp| {
+            let SamplingParams { temperature: _, max_new_tokens: _, $( $field: _, )* } = sp;
+        };
+
+        const _: () = assert!(SamplingField::FIELDS.len() <= u32::BITS as usize);
+    };
+}
+
+sampling_params_other_fields! {
+    TopP => top_p : opt_f32(3),
+    TopK => top_k : plain,
+    FrequencyPenalty => frequency_penalty : opt_f32(4),
+    PresencePenalty => presence_penalty : opt_f32(5),
+    RepetitionPenalty => repetition_penalty : opt_f32(6),
+    Stop => stop : plain,
+    IgnoreEos => ignore_eos : opt_bool(10),
+    SkipSpecialTokens => skip_special_tokens : opt_bool(11),
+    JsonSchema => json_schema : plain,
+    Regex => regex : plain,
+    Ebnf => ebnf : plain,
+    MinP => min_p : opt_f32(7),
+    MinNewTokens => min_new_tokens : opt_u32(12),
+    StopTokenIds => stop_token_ids : plain,
+    NoStopTrim => no_stop_trim : opt_bool(13),
+    N => n : opt_u32(14),
+    SamplingSeed => sampling_seed : plain,
+    CustomParams => custom_params : plain,
+}
+
+struct SamplingKeySeed<const FAST: bool>;
+
+impl<'de, const FAST: bool> de::DeserializeSeed<'de> for SamplingKeySeed<FAST> {
+    type Value = Option<SamplingField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, const FAST: bool> de::Visitor<'de> for SamplingKeySeed<FAST> {
+    type Value = Option<SamplingField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if FAST {
+            match value {
+                "temperature" => Ok(Some(SamplingField::Temperature)),
+                "max_new_tokens" => Ok(Some(SamplingField::MaxNewTokens)),
+                other => Ok(SamplingField::from_str(other)),
+            }
+        } else {
+            Ok(SamplingField::from_str(value))
+        }
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    #[cold]
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(SamplingField::from_index(value))
+    }
+
+    #[cold]
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        Ok(std::str::from_utf8(value)
+            .ok()
+            .and_then(SamplingField::from_str))
+    }
+}
+
+struct SamplingOptSeed<'a>(&'a mut Option<SamplingParams>);
+
+impl<'de> de::DeserializeSeed<'de> for SamplingOptSeed<'_> {
+    type Value = ();
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for SamplingOptSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("option")
+    }
+
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_struct(
+            "SamplingParams",
+            SamplingField::FIELDS,
+            SamplingParamsHotVisitor(self.0),
+        )
+    }
+}
+
+struct SamplingParamsHotVisitor<'a>(&'a mut Option<SamplingParams>);
+
+impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct SamplingParams")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        *self.0 = Some(SamplingParams::deserialize(
+            de::value::SeqAccessDeserializer::new(seq),
+        )?);
+        Ok(())
+    }
+
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen: u32 = 0;
+        let mut temperature: Option<f32> = None;
+        let mut max_new_tokens: Option<u32> = None;
+
+        while let Some(field) = map.next_key_seed(SamplingKeySeed::<true>)? {
+            match field {
+                Some(SamplingField::Temperature) => {
+                    if seen & SamplingField::Temperature.bit() != 0 {
+                        return Err(de::Error::duplicate_field("temperature"));
+                    }
+                    seen |= SamplingField::Temperature.bit();
+                    temperature = map.next_value_seed(OptSeed::<1, f32>(PhantomData))?;
+                }
+                Some(SamplingField::MaxNewTokens) => {
+                    if seen & SamplingField::MaxNewTokens.bit() != 0 {
+                        return Err(de::Error::duplicate_field("max_new_tokens"));
+                    }
+                    seen |= SamplingField::MaxNewTokens.bit();
+                    max_new_tokens = map.next_value_seed(OptSeed::<2, u32>(PhantomData))?;
+                }
+                Some(other) => {
+                    seen |= other.bit();
+                    let sp = self.0.insert(SamplingParams {
+                        temperature,
+                        max_new_tokens,
+                        ..SamplingParams::default()
+                    });
+                    return finish_sampling_params_full(other, map, sp, seen);
+                }
+                None => {
+                    let _: de::IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        *self.0 = Some(SamplingParams {
+            temperature,
+            max_new_tokens,
+            ..SamplingParams::default()
+        });
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn empty_generate_request() -> GenerateRequest {
+    GenerateRequest {
+        text: None,
+        model: String::new(),
+        input_ids: None,
+        input_embeds: None,
+        image_data: None,
+        video_data: None,
+        audio_data: None,
+        sampling_params: None,
+        return_logprob: None,
+        logprob_start_len: None,
+        top_logprobs_num: None,
+        token_ids_logprob: None,
+        return_text_in_logprobs: false,
+        return_prompt_token_ids: false,
+        stream: false,
+        log_metrics: default_true(),
+        return_hidden_states: false,
+        modalities: None,
+        session_params: None,
+        lora_path: None,
+        lora_id: None,
+        custom_logit_processor: None,
+        bootstrap_host: None,
+        bootstrap_port: None,
+        bootstrap_room: None,
+        bootstrap_pair_key: None,
+        data_parallel_rank: None,
+        background: false,
+        conversation_id: None,
+        priority: None,
+        extra_key: None,
+        no_logs: false,
+        custom_labels: None,
+        return_bytes: false,
+        return_entropy: false,
+        rid: None,
+        other: Map::new(),
+    }
+}
+
+macro_rules! generate_field_value {
+    (plain, $map:expr) => {
+        $map.next_value()
+    };
+    (null_false, $map:expr) => {
+        $map.next_value_seed(NullAsFalseSeed)
+    };
+}
+
+macro_rules! generate_request_fields {
+    ($( $variant:ident => $field:ident : $kind:ident ),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum GenerateRequestField {
+            Text = 0,
+            Model = 1,
+            SamplingParams = 2,
+            $( $variant, )*
+        }
+
+        impl GenerateRequestField {
+            const COUNT: usize = 3 + [$( stringify!($field) ),*].len();
+
+            #[inline(always)]
+            const fn bit(self) -> u64 {
+                1u64 << (self as u8)
+            }
+
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    Self::Text => "text",
+                    Self::Model => "model",
+                    Self::SamplingParams => "sampling_params",
+                    $( Self::$variant => stringify!($field), )*
+                }
+            }
+
+            #[inline]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    "text" => Some(Self::Text),
+                    "model" => Some(Self::Model),
+                    "sampling_params" => Some(Self::SamplingParams),
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+
+        const _: () = assert!(GenerateRequestField::COUNT <= u64::BITS as usize);
+
+        #[inline(never)]
+        fn finish_generate_request_with_optional_fields<'de, A: de::MapAccess<'de>>(
+            mut field: GenerateRequestField,
+            map: &mut A,
+            req: &mut GenerateRequest,
+            mut seen: u64,
+        ) -> Result<u64, A::Error> {
+            let mut unknown_key: Option<String> = None;
+            loop {
+                match field {
+                    GenerateRequestField::Text => {
+                        write_fresh_field(&mut req.text, map.next_value()?);
+                    }
+                    GenerateRequestField::Model => {
+                        write_fresh_field(&mut req.model, map.next_value()?);
+                    }
+                    GenerateRequestField::SamplingParams => {
+                        map.next_value_seed(SamplingOptSeed(&mut req.sampling_params))?;
+                    }
+                    $(
+                        GenerateRequestField::$variant => {
+                            write_fresh_field(
+                                &mut req.$field,
+                                generate_field_value!($kind, map)?,
+                            );
+                        }
+                    )*
+                }
+                loop {
+                    let Some(next) = map.next_key_seed(GenerateRequestKeySeed::<false>(&mut unknown_key))?
+                    else {
+                        return Ok(seen);
+                    };
+                    match next {
+                        Some(known) => {
+                            let bit = known.bit();
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(known.name()));
+                            }
+                            seen |= bit;
+                            field = known;
+                            break;
+                        }
+                        None => {
+                            insert_unknown_generate_field(&mut req.other, &mut unknown_key, map)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        const _: fn(&GenerateRequest) = |req| {
+            let GenerateRequest {
+                text: _,
+                model: _,
+                sampling_params: _,
+                $( $field: _, )*
+                other: _,
+            } = req;
+        };
+    };
+}
+
+generate_request_fields! {
+    InputIds => input_ids : plain,
+    InputEmbeds => input_embeds : plain,
+    ImageData => image_data : plain,
+    VideoData => video_data : plain,
+    AudioData => audio_data : plain,
+    ReturnLogprob => return_logprob : plain,
+    LogprobStartLen => logprob_start_len : plain,
+    TopLogprobsNum => top_logprobs_num : plain,
+    TokenIdsLogprob => token_ids_logprob : plain,
+    ReturnTextInLogprobs => return_text_in_logprobs : plain,
+    ReturnPromptTokenIds => return_prompt_token_ids : null_false,
+    Stream => stream : null_false,
+    LogMetrics => log_metrics : plain,
+    ReturnHiddenStates => return_hidden_states : plain,
+    Modalities => modalities : plain,
+    SessionParams => session_params : plain,
+    LoraPath => lora_path : plain,
+    LoraId => lora_id : plain,
+    CustomLogitProcessor => custom_logit_processor : plain,
+    BootstrapHost => bootstrap_host : plain,
+    BootstrapPort => bootstrap_port : plain,
+    BootstrapRoom => bootstrap_room : plain,
+    BootstrapPairKey => bootstrap_pair_key : plain,
+    DataParallelRank => data_parallel_rank : plain,
+    Background => background : plain,
+    ConversationId => conversation_id : plain,
+    Priority => priority : plain,
+    ExtraKey => extra_key : plain,
+    NoLogs => no_logs : plain,
+    CustomLabels => custom_labels : plain,
+    ReturnBytes => return_bytes : plain,
+    ReturnEntropy => return_entropy : plain,
+    Rid => rid : plain,
+}
+
+#[cold]
+#[inline(never)]
+fn store_unknown_generate_key(slot: &mut Option<String>, key: &str) {
+    *slot = Some(key.to_owned());
+}
+
+#[inline(never)]
+fn lookup_other_generate_key(slot: &mut Option<String>, key: &str) -> Option<GenerateRequestField> {
+    if let Some(field) = GenerateRequestField::from_str(key) {
+        return Some(field);
+    }
+    *slot = Some(key.to_owned());
+    None
+}
+
+struct GenerateRequestKeySeed<'a, const FAST: bool>(&'a mut Option<String>);
+
+impl<'de, const FAST: bool> de::DeserializeSeed<'de> for GenerateRequestKeySeed<'_, FAST> {
+    type Value = Option<GenerateRequestField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, const FAST: bool> de::Visitor<'de> for GenerateRequestKeySeed<'_, FAST> {
+    type Value = Option<GenerateRequestField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if FAST {
+            match value {
+                "text" => Ok(Some(GenerateRequestField::Text)),
+                "model" => Ok(Some(GenerateRequestField::Model)),
+                "sampling_params" => Ok(Some(GenerateRequestField::SamplingParams)),
+                other => Ok(lookup_other_generate_key(self.0, other)),
+            }
+        } else if let Some(field) = GenerateRequestField::from_str(value) {
+            Ok(Some(field))
+        } else {
+            store_unknown_generate_key(self.0, value);
+            Ok(None)
+        }
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = GenerateRequestField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_unknown_generate_field<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    let key = unknown_key.take().unwrap_or_default();
+    let value = map.next_value()?;
+    other.insert(key, value);
+    Ok(())
+}
+
+struct GenerateRequestVisitor<'a>(&'a mut GenerateRequest);
+
+impl<'de> de::Visitor<'de> for GenerateRequestVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct GenerateRequest")
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let req = self.0;
+        let mut seen: u64 = 0;
+        let mut unknown_key: Option<String> = None;
+        while let Some(field) =
+            map.next_key_seed(GenerateRequestKeySeed::<true>(&mut unknown_key))?
+        {
+            match field {
+                Some(known) => {
+                    let bit = known.bit();
+                    if seen & bit != 0 {
+                        return Err(de::Error::duplicate_field(known.name()));
+                    }
+                    seen |= bit;
+                    match known {
+                        GenerateRequestField::Text => {
+                            write_fresh_field(&mut req.text, map.next_value()?);
+                        }
+                        GenerateRequestField::Model => {
+                            write_fresh_field(&mut req.model, map.next_value()?);
+                        }
+                        GenerateRequestField::SamplingParams => {
+                            map.next_value_seed(SamplingOptSeed(&mut req.sampling_params))?;
+                        }
+                        optional => {
+                            seen = finish_generate_request_with_optional_fields(
+                                optional, &mut map, req, seen,
+                            )?;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    insert_unknown_generate_field(&mut req.other, &mut unknown_key, &mut map)?;
+                }
+            }
+        }
+        if seen & GenerateRequestField::Model.bit() == 0 {
+            req.model = super::common::default_unknown_model();
+        }
+        Ok(())
+    }
+}
+
+impl GenerateRequest {
+    #[cfg(feature = "axum")]
+    #[inline(always)]
+    pub(crate) fn wire_default() -> Self {
+        empty_generate_request()
+    }
+
+    #[inline(always)]
+    pub(crate) fn deserialize_into<'de, D: Deserializer<'de>>(
+        &mut self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        deserializer.deserialize_map(GenerateRequestVisitor(self))
+    }
+}
+
+impl<'de> Deserialize<'de> for GenerateRequest {
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out: Result<Self, D::Error> = Ok(empty_generate_request());
+        if let Ok(req) = &mut out {
+            if let Err(err) = req.deserialize_into(deserializer) {
+                out = Err(err);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[inline(never)]
+    fn write_hot_sp(slot: &mut Option<SamplingParams>, vals: (Option<f32>, Option<u32>)) {
+        let mut sp = SamplingParams::default();
+        (sp.temperature, sp.max_new_tokens) = vals;
+        write_fresh_field(slot, Some(sp));
+    }
+
+    struct Cursor<'a>(&'a str);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.skip_ws_slow();
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn skip_ws_slow(&mut self) {
+            while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.0.as_bytes().first() {
+                self.0 = &self.0[1..];
+            }
+        }
+
+        #[inline(always)]
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
+                self.skip_ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        fn read_str(&mut self, rest: &'a str) -> Result<&'a str, bool> {
+            let (bytes, mut off) = (rest.as_bytes(), 0usize);
+            #[cfg(target_endian = "little")]
+            for &c in bytes.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let m = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if m != 0 {
+                    off += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in &bytes[off..] {
+                if b == b'"' {
+                    self.0 = &rest[off + 1..];
+                    return Ok(&rest[..off]);
+                } else if b == b'\\' || b < 0x20 {
+                    return Err(b == b'\\');
+                }
+                off += 1;
+            }
+            Err(false)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_escaped_str(&mut self) -> Option<String> {
+            let (mut s, mut out) = (self.0.strip_prefix('"')?, String::with_capacity(16));
+            loop {
+                let i = s.find(|c| c == '"' || c == '\\' || c < ' ')?;
+                out.push_str(&s[..i]);
+                if s.as_bytes()[i] == b'"' {
+                    self.0 = &s[i + 1..];
+                    return Some(out);
+                }
+                let &esc = (s.as_bytes()[i] == b'\\').then(|| s.as_bytes().get(i + 1))??;
+                s = s.get(i + 2..)?;
+                out.push(match b"\"\\/bfnrt".iter().position(|&c| c == esc) {
+                    Some(p) => b"\"\\/\x08\x0c\n\r\t"[p] as char,
+                    None if esc == b'u' => {
+                        let (mut cp, rest) = (hex4(s)?, &s[4..]);
+                        s = rest;
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            let lo = hex4(s.strip_prefix("\\u")?)?;
+                            s = (0xDC00..=0xDFFF).contains(&lo).then(|| &s[6..])?;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                        char::from_u32(cp)?
+                    }
+                    None => return None,
+                });
+            }
+        }
+
+        #[inline(always)]
+        fn read_cow_str(&mut self) -> Option<Cow<'a, str>> {
+            match self.read_str(self.0.strip_prefix('"')?) {
+                Ok(s) => Some(Cow::Borrowed(s)),
+                Err(true) => Some(Cow::Owned(self.read_escaped_str()?)),
+                Err(false) => None,
+            }
+        }
+
+        #[inline(always)]
+        fn strip_key(&mut self, prefix: &str, name: &'a str) -> Option<Cow<'a, str>> {
+            self.0 = self.0.strip_prefix(prefix)?;
+            self.skip_ws();
+            Some(Cow::Borrowed(name))
+        }
+
+        #[inline(always)]
+        fn read_key(&mut self) -> Option<Cow<'a, str>> {
+            let k = self.read_cow_str()?;
+            self.sep(b':')?;
+            Some(k)
+        }
+
+        #[inline(never)]
+        fn res<R: Deserialize<'a>>(&mut self) -> Option<R> {
+            let _g = crate::kind_read::enter_direct::<GenerateRequest>();
+            let mut stream = serde_json::Deserializer::from_str(self.0).into_iter::<R>();
+            let val = stream.next()?.ok()?;
+            self.0 = self.0.get(stream.byte_offset()..)?;
+            Some(val)
+        }
+
+        #[inline(always)]
+        fn read_opt_num(&mut self, allow_frac: bool) -> Option<Option<(u64, usize)>> {
+            let (b, &b0) = (self.0.as_bytes(), self.0.as_bytes().first()?);
+            if !b0.is_ascii_digit() {
+                self.0 = self.0.strip_prefix("null")?;
+                return Some(None);
+            }
+            let (mut val, mut i, mut frac) = (u64::from(b0 - b'0'), 1usize, 0usize);
+            while b0 != b'0' && b.get(i).is_some_and(u8::is_ascii_digit) {
+                (!allow_frac || i < 9).then_some(())?;
+                val = val.checked_mul(10)?.checked_add(u64::from(b[i] - b'0'))?;
+                (allow_frac || val <= u64::from(u32::MAX)).then_some(())?;
+                i += 1;
+            }
+            if allow_frac && b.get(i) == Some(&b'.') {
+                i += 1;
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    (frac < 4 && i <= 10).then(|| frac += 1)?;
+                    val = val * 10 + u64::from(b[i] - b'0');
+                    i += 1;
+                }
+                (frac > 0).then_some(())?;
+            }
+            (!matches!(b.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E'))).then_some(())?;
+            self.0 = &self.0[i..];
+            Some(Some((val, frac)))
+        }
+
+        #[inline(always)]
+        fn read_opt_f32(&mut self) -> Option<Option<f32>> {
+            self.read_opt_num(true)
+                .map(|n| n.map(|(v, f)| ((v as f64) / [1.0, 1e1, 1e2, 1e3, 1e4][f]) as f32))
+                .or_else(|| self.res())
+        }
+
+        #[inline(always)]
+        fn read_opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = &self.0[n..];
+            Some(val)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_opt_stop(&mut self) -> Option<Option<crate::common::StringOrArray>> {
+            use crate::common::StringOrArray as S;
+            self.skip_ws();
+            if self.0.strip_prefix("null").map(|r| self.0 = r).is_some() {
+                return Some(None);
+            }
+            if self.0.starts_with('"') {
+                return Some(Some(S::String(self.read_cow_str()?.into_owned())));
+            }
+            self.sep(b'[')?;
+            let mut out = Vec::new();
+            if self.0.strip_prefix(']').map(|r| self.0 = r).is_none() {
+                loop {
+                    out.push(self.read_cow_str()?.into_owned());
+                    if !self.next_or_end(b']')? {
+                        break;
+                    }
+                }
+            }
+            Some(Some(S::Array(out)))
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn sp_seq(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
+            macro_rules! seq {
+                ($($a:ident),*; $($b:ident),*) => {{ self.sep(b'[')?; let mut p = SamplingParams::default(); $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$a, self.res()?); } self.sep(b',')?;)* write_fresh_field(&mut p.stop, self.read_opt_stop()?); self.sep(b',')?; $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$b, self.res()?); } self.sep(b',')?;)* if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { matches!(self.0.as_bytes().first(), Some(b'{')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Object(m) => Some(m), _ => return None }); } self.sep(b']')?; write_fresh_field(slot, Some(p)); Some(()) }};
+            }
+            seq! { temperature, max_new_tokens, top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty; ignore_eos, skip_special_tokens, json_schema, regex, ebnf, min_p, min_new_tokens, stop_token_ids, no_stop_trim, n, sampling_seed }
+        }
+
+        #[inline(always)]
+        fn try_hot_sampling_params(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
+            if self.0.strip_prefix("null").map(|r| self.0 = r).is_some() {
+                return Some(());
+            }
+            if self.0.starts_with('[') {
+                return self.sp_seq(slot);
+            }
+            self.sep(b'{')?;
+            let (mut seen, mut temp, mut max_tok) = (0u32, None, None);
+            if self.0.strip_prefix('}').map(|r| self.0 = r).is_none() {
+                use SamplingField as S;
+                loop {
+                    let key = self
+                        .strip_key(r#""max_new_tokens":"#, "max_new_tokens")
+                        .or_else(|| self.strip_key(r#""temperature":"#, "temperature"))
+                        .or_else(|| self.read_key())?;
+                    match &*key {
+                        "max_new_tokens" if seen & S::MaxNewTokens.bit() == 0 => {
+                            seen |= S::MaxNewTokens.bit();
+                            max_tok = self.read_opt_num(false)?.map(|(v, _)| v as u32);
+                        }
+                        "temperature" if seen & S::Temperature.bit() == 0 => {
+                            seen |= S::Temperature.bit();
+                            temp = self.read_opt_f32()?;
+                        }
+                        "max_new_tokens" | "temperature" => return None,
+                        _ => {
+                            write_hot_sp(slot, (temp, max_tok));
+                            return self.sp(key, slot.as_mut()?, seen);
+                        }
+                    }
+                    if !self.next_or_end(b'}')? {
+                        break;
+                    }
+                }
+            }
+            write_hot_sp(slot, (temp, max_tok));
+            Some(())
+        }
+
+        #[inline(never)]
+        fn sp(&mut self, mut k: Cow<'a, str>, p: &mut SamplingParams, mut m: u32) -> Option<()> {
+            macro_rules! sp_fields {
+                (f: [$($f:ident => $ff:ident),*], u: [$($u:ident => $fu:ident),*], b: [$($b:ident => $fb:ident),*], s: [$($s:ident => $fs:ident),*]) => { loop {
+                    if let Some(field) = SamplingField::from_str(&k) { (m & field.bit() == 0).then(|| m |= field.bit())?; match field {
+                        $(SamplingField::$f => p.$ff = self.read_opt_f32()?,)* $(SamplingField::$u => p.$fu = self.read_opt_num(false)?.map(|(v, _)| v as u32),)*
+                        $(SamplingField::$b => p.$fb = self.read_opt_bool()?,)* $(SamplingField::$s => write_fresh_field(&mut p.$fs, self.res()?),)*
+                        SamplingField::Stop => write_fresh_field(&mut p.stop, self.read_opt_stop()?),
+                        SamplingField::CustomParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Null => None, Value::Object(m) => Some(m), _ => return None }); }
+                    } } else { let _: de::IgnoredAny = self.res()?; }
+                    if !self.next_or_end(b'}')? { return Some(()); } k = self.read_key()?;
+                } };
+            }
+            sp_fields! {
+                f: [Temperature => temperature, TopP => top_p, FrequencyPenalty => frequency_penalty, PresencePenalty => presence_penalty, RepetitionPenalty => repetition_penalty, MinP => min_p],
+                u: [MaxNewTokens => max_new_tokens, MinNewTokens => min_new_tokens, N => n],
+                b: [IgnoreEos => ignore_eos, SkipSpecialTokens => skip_special_tokens, NoStopTrim => no_stop_trim],
+                s: [TopK => top_k, JsonSchema => json_schema, Regex => regex, Ebnf => ebnf, StopTokenIds => stop_token_ids, SamplingSeed => sampling_seed]
+            }
+        }
+
+        #[inline(never)]
+        fn opt(&mut self, k: Cow<'a, str>, r: &mut GenerateRequest, m: &mut u64) -> Option<()> {
+            use GenerateRequestField as F;
+            let Some(field) = F::from_str(&k) else {
+                r.other.insert(k.into_owned(), self.res::<Val<127>>()?.0);
+                return Some(());
+            };
+            (*m & field.bit() == 0).then(|| *m |= field.bit())?;
+            macro_rules! opt_fields {
+                (nf: [$($nf:ident => $fnf:ident),*], b: [$($b:ident => $fb:ident),*], ob: [$($ob:ident => $fob:ident),*], v: [$($v:ident => $fv:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
+                    $(F::$nf => r.$fnf = self.read_opt_bool()?.unwrap_or(false),)* $(F::$b => r.$fb = self.read_opt_bool()??,)* $(F::$ob => r.$fob = self.read_opt_bool()?,)*
+                    $(F::$v => write_fresh_field(&mut r.$fv, match self.res::<Val<127>>()?.0 { Value::Null => None, v => Some(v) }),)*
+                    F::SessionParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }); }
+                    $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)* F::Model | F::Text | F::SamplingParams => return None,
+                } };
+            }
+            opt_fields! {
+                nf: [ReturnPromptTokenIds => return_prompt_token_ids, Stream => stream],
+                b: [ReturnTextInLogprobs => return_text_in_logprobs, LogMetrics => log_metrics, ReturnHiddenStates => return_hidden_states, Background => background, NoLogs => no_logs, ReturnBytes => return_bytes, ReturnEntropy => return_entropy],
+                ob: [ReturnLogprob => return_logprob],
+                v: [InputEmbeds => input_embeds, ImageData => image_data, VideoData => video_data, AudioData => audio_data],
+                s: [InputIds => input_ids, LogprobStartLen => logprob_start_len, TopLogprobsNum => top_logprobs_num, TokenIdsLogprob => token_ids_logprob, Modalities => modalities, LoraPath => lora_path, LoraId => lora_id, CustomLogitProcessor => custom_logit_processor, BootstrapHost => bootstrap_host, BootstrapPort => bootstrap_port, BootstrapRoom => bootstrap_room, BootstrapPairKey => bootstrap_pair_key, DataParallelRank => data_parallel_rank, ConversationId => conversation_id, Priority => priority, ExtraKey => extra_key, CustomLabels => custom_labels, Rid => rid]
+            }
+            Some(())
+        }
+    }
+
+    fn hex4(s: &str) -> Option<u32> {
+        let h = s.get(..4).filter(|x| !x.starts_with('+'))?;
+        u32::from_str_radix(h, 16).ok()
+    }
+
+    macro_rules! seed_vis {
+        ($t:ty => $v:ty, $m:ident { $($f:ident($($a:ident: $at:ty)?) => $e:expr;)* } $($extra:tt)*) => {
+            impl<'de> de::DeserializeSeed<'de> for $t { type Value = $v; #[inline(always)] fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<$v, D::Error> { d.$m(self) } }
+            impl<'de> de::Visitor<'de> for $t { type Value = $v; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("json") } $(#[inline(always)] fn $f<E: de::Error>(self, $($a: $at)?) -> Result<$v, E> { Ok($e) })* $($extra)* }
+        };
+    }
+
+    struct Val<const MAX: u8>(Value);
+    impl<'de, const MAX: u8> Deserialize<'de> for Val<MAX> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            de::DeserializeSeed::deserialize(Depth(MAX), d).map(Self)
+        }
+    }
+
+    struct Key;
+    seed_vis! { Key => String, deserialize_string { visit_str(v: &str) => v.to_owned(); visit_string(v: String) => v; } }
+
+    struct Depth(u8);
+    seed_vis! {
+        Depth => Value, deserialize_any {
+            visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v);
+            visit_i64(v: i64) => Value::Number(v.into()); visit_u64(v: u64) => Value::Number(v.into());
+            visit_f64(v: f64) => serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
+            visit_str(v: &str) => Value::String(v.into()); visit_string(v: String) => Value::String(v);
+        }
+        #[inline(always)] fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Vec::new());
+            while let Some(v) = seq.next_element_seed(Self(d))? { out.push(v); } Ok(Value::Array(out))
+        }
+        #[inline(always)] fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Map::new());
+            while let Some(k) = map.next_key_seed(Key)? { if k.starts_with("$serde_json::private::") { return Err(de::Error::custom("s")); } out.insert(k, map.next_value_seed(Self(d))?); }
+            Ok(Value::Object(out))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_object_bounds(s: &str) -> bool {
+        let b = s.as_bytes();
+        let ok = |x: &&u8| !matches!(x, b' ' | b'\t' | b'\n' | b'\r');
+        b.iter().find(ok) == Some(&b'{') && b.iter().rev().find(ok) == Some(&b'}')
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize(s: &str, r: &mut GenerateRequest) -> Option<()> {
+        use GenerateRequestField as F;
+        let (mut cur, mut seen, mut m, mut t) = (Cursor(s), 0u64, None, None);
+        cur.sep(b'{')?;
+        if cur.0.strip_prefix('}').map(|x| cur.0 = x).is_none() {
+            loop {
+                let key = cur
+                    .strip_key(r#""model":"#, "model")
+                    .or_else(|| cur.strip_key(r#""text":"#, "text"))
+                    .or_else(|| cur.strip_key(r#""sampling_params":"#, "sampling_params"))
+                    .or_else(|| cur.read_key())?;
+                match &*key {
+                    "model" if seen & F::Model.bit() == 0 => {
+                        seen |= F::Model.bit();
+                        m = Some(cur.read_cow_str()?);
+                    }
+                    "text" if seen & F::Text.bit() == 0 => {
+                        seen |= F::Text.bit();
+                        if cur.0.strip_prefix("null").map(|x| cur.0 = x).is_none() {
+                            t = Some(cur.read_cow_str()?);
+                        }
+                    }
+                    "sampling_params" if seen & F::SamplingParams.bit() == 0 => {
+                        seen |= F::SamplingParams.bit();
+                        cur.try_hot_sampling_params(&mut r.sampling_params)?;
+                    }
+                    "model" | "text" | "sampling_params" => return None,
+                    _ => cur.opt(key, r, &mut seen)?,
+                }
+                if !cur.next_or_end(b'}')? {
+                    break;
+                }
+            }
+        }
+        cur.skip_ws();
+        cur.0.is_empty().then_some(())?;
+        r.model = m.map_or_else(crate::common::default_unknown_model, Cow::into_owned);
+        let _ = t.map(|v| write_fresh_field(&mut r.text, Some(v.into_owned())));
+        Some(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn nested_sampling_params_error(nested: ValidationErrors) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    errors.merge_self("sampling_params", Err(nested));
+    errors
+}
+
+#[cold]
+#[inline(never)]
+fn generate_schema_error(err: ValidationError) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    errors.add("__all__", err);
+    errors
+}
+
+impl Validate for GenerateRequest {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        if let Some(ref params) = self.sampling_params {
+            if let Err(nested) = params.validate() {
+                return Err(nested_sampling_params_error(nested));
+            }
+        }
+        if let Err(err) = validate_generate_request(self) {
+            return Err(generate_schema_error(err));
+        }
+        Ok(())
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for GenerateRequest {
+    type Args = ();
+
+    fn validate_with_args(&self, (): ()) -> Result<(), ValidationErrors> {
+        self.validate()
+    }
+}
+
 impl GenerateRequest {
     /// The media fields of the request that carry something: `image_data`,
     /// `video_data` and `audio_data` when present and naming an item (a null,
@@ -234,20 +1388,16 @@ impl Normalizable for GenerateRequest {
 /// batch of more id lists or embeds prompts than the completions route takes
 /// prompts is refused as that route refuses it, and a negative id in
 /// `input_ids` is refused.
-fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::ValidationError> {
-    // A body with no prompt at all is refused. `input_embeds` is a prompt on
-    // the paths that forward the body as-is.
+fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationError> {
+    // `input_embeds` is a prompt on the paths that forward the body as-is.
     if req.text.is_none() && req.input_ids.is_none() && req.input_embeds.is_none() {
         return Err(invalid(
             "missing_required_parameter",
             "One of 'text', 'input_ids' or 'input_embeds' is required.",
         ));
     }
-    // An empty text with no ids and no media is no prompt, as the completions
-    // route reads an empty prompt: the same refusal. Beside ids the engine
-    // serves the ids without reading the text; beside a media item it is the
-    // media-only prompt, sent with an empty text as the engine reads it. The
-    // embeds rescue nothing: with a text present the engine drops them.
+    // Beside ids the engine serves the ids without reading the text; the embeds rescue nothing, as
+    // with a text present the engine drops them.
     if req.text.as_deref() == Some("") && req.input_ids.is_none() && !req.carries_media() {
         return Err(invalid_at(
             "text",
@@ -256,8 +1406,6 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::Val
         ));
     }
 
-    // An empty list of ids is no prompt, as an empty `messages` is no
-    // conversation on the chat route: the same refusal.
     let no_ids = match &req.input_ids {
         Some(InputIds::Single(ids)) => ids.is_empty(),
         Some(InputIds::Batch(sequences)) => {
@@ -273,15 +1421,11 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::Val
         ));
     }
 
-    // A batch of id lists is a batch of prompts: the bound of the completions
-    // and embeddings routes.
     if let Some(InputIds::Batch(sequences)) = &req.input_ids {
         validate_batch_len("input_ids", sequences.len()).map_err(|e| on_field(e, "input_ids"))?;
     }
-    // So is a batch of embeds. The list is one prompt only where the first
-    // value of its first vector is a float, however many vectors it holds;
-    // any other list of lists, an empty first one too, is a batch of its
-    // length.
+    // The list is one prompt only where the first value of its first vector is a float; any other
+    // list of lists, an empty first one too, is a batch of its length.
     if let Some(Value::Array(prompts)) = &req.input_embeds {
         let batch = prompts
             .first()
@@ -293,10 +1437,8 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::Val
         }
     }
 
-    // A negative id is no token. Refused here, both wires answer it the same
-    // way at the boundary: the HTTP routers key the routing tokens with a
-    // cast that would wrap it, and an engine refuses it in its own words one
-    // hop later; the gRPC stage's own check becomes a second line.
+    // Refused here because the HTTP routers key the routing tokens with a cast that would wrap a
+    // negative id.
     let negative = match &req.input_ids {
         Some(InputIds::Single(ids)) => ids.iter().copied().find(|&id| id < 0),
         Some(InputIds::Batch(sequences)) => sequences.iter().flatten().copied().find(|&id| id < 0),
@@ -341,11 +1483,9 @@ impl GenerationRequest for GenerateRequest {
 
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition {
-            // Another engine's `cache_salt` is a passthrough extension on this
-            // protocol; `extra_key` is the native API's typed classification key.
+            // Another engine's `cache_salt` is a passthrough extension on this protocol.
             cache_salt: self.other.get("cache_salt").and_then(Value::as_str),
             extra_key: self.extra_key.as_deref(),
-            // Either name identifies the adapter the engine namespaces by.
             lora_path: self.lora_path.as_deref().or(self.lora_id.as_deref()),
         }
     }
@@ -355,7 +1495,6 @@ impl GenerationRequest for GenerateRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        // Check fields in priority order: text, input_ids
         if let Some(ref text) = self.text {
             return text.clone();
         }
@@ -367,13 +1506,11 @@ impl GenerationRequest for GenerateRequest {
             };
         }
 
-        // No text input found
         String::new()
     }
 
     fn routing_tokens(&self) -> Option<&[i32]> {
-        // Token ids win over text: they key routing on what the backend KV
-        // cache keys on. Empty ids fall back to text.
+        // Token ids win over text: they key routing on what the backend KV cache keys on.
         match &self.input_ids {
             Some(InputIds::Single(ids)) if !ids.is_empty() => Some(ids),
             // A batch is dispatched to a single worker; the first sequence is
@@ -386,10 +1523,6 @@ impl GenerationRequest for GenerateRequest {
         }
     }
 }
-
-// ============================================================================
-// Native Generate Response Types
-// ============================================================================
 
 /// Native generate response (single completion or array for n>1)
 ///
@@ -409,16 +1542,25 @@ impl GenerationRequest for GenerateRequest {
 ///   {"text": "...", "output_ids": [...], "meta_info": {...}}
 /// ]
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct GenerateResponse {
     pub text: String,
     pub output_ids: Vec<u32>,
+    /// The prompt token ids sent to the engine, when requested. The
+    /// gateway's gRPC path fills them; through an HTTP router the answer
+    /// carries them only if the worker returns them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_optional_arc_slice"
+    )]
+    pub prompt_token_ids: Option<Arc<[u32]>>,
     pub meta_info: GenerateMetaInfo,
 }
 
 /// Metadata for a single generate completion
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct GenerateMetaInfo {
     pub id: String,
     pub finish_reason: GenerateFinishReason,
@@ -434,7 +1576,7 @@ pub struct GenerateMetaInfo {
 }
 
 /// Finish reason for generate endpoint
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum GenerateFinishReason {
     Length {
@@ -458,6 +1600,145 @@ pub enum GenerateFinishType {
     Stop,
 }
 
+// Distinct const slots give each hot `SerializeStruct::serialize_field` and
+// `SerializeSeq::serialize_element` call a single monomorphized site so LLVM
+// inlines field framing without altering wire JSON or Serde data-model events.
+#[repr(transparent)]
+struct SerSlot<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct SerSome<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSome<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
+    }
+}
+
+#[repr(transparent)]
+struct InlineU32Slice<'a, const SLOT: u8>(&'a [u32]);
+
+impl<const SLOT: u8> Serialize for InlineU32Slice<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for &id in self.0 {
+            seq.serialize_element(&SerSlot::<SLOT, _>(id))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for GenerateResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            output_ids,
+            prompt_token_ids,
+            meta_info,
+        } = self;
+        let len = 3 + usize::from(prompt_token_ids.is_some());
+        let mut s = serializer.serialize_struct("GenerateResponse", len)?;
+        s.serialize_field("text", &SerSlot::<0, _>(text.as_str()))?;
+        s.serialize_field("output_ids", &InlineU32Slice::<1>(output_ids.as_slice()))?;
+        if let Some(ids) = prompt_token_ids {
+            s.serialize_field(
+                "prompt_token_ids",
+                &SerSome::<2, _>(InlineU32Slice::<3>(ids.as_ref())),
+            )?;
+        } else {
+            s.skip_field("prompt_token_ids")?;
+        }
+        s.serialize_field("meta_info", &SerSlot::<4, _>(meta_info))?;
+        s.end()
+    }
+}
+
+impl Serialize for GenerateMetaInfo {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            finish_reason,
+            prompt_tokens,
+            weight_version,
+            input_token_logprobs,
+            output_token_logprobs,
+            completion_tokens,
+            cached_tokens,
+            reasoning_tokens,
+            e2e_latency,
+            matched_stop,
+        } = self;
+        let len = 7
+            + usize::from(input_token_logprobs.is_some())
+            + usize::from(output_token_logprobs.is_some())
+            + usize::from(reasoning_tokens.is_some())
+            + usize::from(matched_stop.is_some());
+        let mut s = serializer.serialize_struct("GenerateMetaInfo", len)?;
+        s.serialize_field("id", &SerSlot::<5, _>(id.as_str()))?;
+        s.serialize_field("finish_reason", &SerSlot::<6, _>(finish_reason))?;
+        s.serialize_field("prompt_tokens", &SerSlot::<7, _>(*prompt_tokens))?;
+        s.serialize_field("weight_version", &SerSlot::<8, _>(weight_version.as_str()))?;
+        if let Some(lp) = input_token_logprobs {
+            s.serialize_field("input_token_logprobs", &SerSome::<9, _>(lp))?;
+        } else {
+            s.skip_field("input_token_logprobs")?;
+        }
+        if let Some(lp) = output_token_logprobs {
+            s.serialize_field("output_token_logprobs", &SerSome::<10, _>(lp))?;
+        } else {
+            s.skip_field("output_token_logprobs")?;
+        }
+        s.serialize_field("completion_tokens", &SerSlot::<11, _>(*completion_tokens))?;
+        s.serialize_field("cached_tokens", &SerSlot::<12, _>(*cached_tokens))?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &SerSome::<13, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        s.serialize_field("e2e_latency", &SerSlot::<14, _>(*e2e_latency))?;
+        if let Some(stop) = matched_stop {
+            s.serialize_field("matched_stop", &SerSome::<15, _>(stop))?;
+        } else {
+            s.skip_field("matched_stop")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for GenerateFinishReason {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Length {
+                finish_type,
+                length,
+            } => {
+                let mut s = serializer.serialize_struct("GenerateFinishReason", 2)?;
+                s.serialize_field("type", &SerSlot::<16, _>(finish_type))?;
+                s.serialize_field("length", &SerSlot::<17, _>(*length))?;
+                s.end()
+            }
+            Self::Stop { finish_type } => {
+                let mut s = serializer.serialize_struct("GenerateFinishReason", 1)?;
+                s.serialize_field("type", &SerSlot::<18, _>(finish_type))?;
+                s.end()
+            }
+            Self::Other(value) => value.serialize(serializer),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,24 +1748,44 @@ mod tests {
     }
 
     #[test]
-    fn return_hidden_states_false_is_omitted_and_absent_reads_false() {
+    fn false_return_flags_are_omitted_and_absent_flags_read_false() {
         let r = req();
         let v = serde_json::to_value(&r).expect("serialize");
         assert!(v.get("return_hidden_states").is_none());
+        assert!(v.get("return_prompt_token_ids").is_none());
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(!back.return_hidden_states);
+        assert!(!back.return_prompt_token_ids);
+    }
+
+    /// A client that writes the unset flag as `null` gets the request an
+    /// absent key gives; a wrong type is still refused.
+    #[test]
+    fn return_prompt_token_ids_null_reads_as_an_absent_flag_does() {
+        let body = |flag: Value| serde_json::json!({"model": "m", "return_prompt_token_ids": flag});
+        let nulled: GenerateRequest = serde_json::from_value(body(Value::Null)).expect("null");
+        assert!(!nulled.return_prompt_token_ids);
+        assert!(!nulled.other.contains_key("return_prompt_token_ids"));
+        assert_eq!(
+            serde_json::to_value(&nulled).expect("serialize"),
+            serde_json::to_value(req()).expect("serialize")
+        );
+        assert!(serde_json::from_value::<GenerateRequest>(body("yes".into())).is_err());
     }
 
     #[test]
-    fn return_hidden_states_true_round_trips() {
+    fn true_return_flags_round_trip() {
         let mut r = req();
         r.return_hidden_states = true;
+        r.return_prompt_token_ids = true;
         let v = serde_json::to_value(&r).expect("serialize");
         assert_eq!(v["return_hidden_states"], true);
+        assert_eq!(v["return_prompt_token_ids"], true);
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(back.return_hidden_states);
+        assert!(back.return_prompt_token_ids);
     }
 
     #[test]
@@ -556,15 +1857,13 @@ mod tests {
             Some("\"input_embeds\"")
         );
 
-        // The embeds of one prompt (two levels) are no batch, however many
-        // vectors they hold.
+        // The embeds of one prompt (two levels) are no batch, however many vectors they hold.
         r.input_embeds = Some(Value::Array(vec![
             serde_json::json!([0.5]);
             crate::common::MAX_BATCH_PROMPTS + 1
         ]));
         assert!(validate_generate_request(&r).is_ok());
 
-        // A list whose first value is no float is a batch of its length.
         let mut prompts = vec![serde_json::json!([1])];
         prompts.extend(vec![
             serde_json::json!([[0.5]]);

@@ -1,11 +1,3 @@
-//! The two HTTP mock engines, the harness's (`common::mock_worker`) and the mock
-//! worker crate's (`mock_worker::http`), answer nine routes in common. This test
-//! drives every one of them on both engines with the same request and pins the
-//! shape of the two answers equal: the status, the content type, and the keys
-//! and value kinds four levels into the body (a chat choice's message included). Where the shapes differ today the
-//! difference is listed in [`DIFFERENCES`]; a route that moves from one engine to
-//! the other closes its row or keeps it knowingly, and a new difference fails here
-//! with the table to paste.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -18,7 +10,6 @@ use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::common;
 
-/// The nine routes both engines serve: method, path, body.
 fn shared_routes() -> Vec<(Method, &'static str, Option<Value>)> {
     vec![
         (Method::GET, "/health", None),
@@ -49,12 +40,6 @@ fn shared_routes() -> Vec<(Method, &'static str, Option<Value>)> {
     ]
 }
 
-/// The differences the two engines have today, route by route: the harness's
-/// shape, then the crate's; the three completion routes (chat, text and
-/// generate) are the ones of the nine they answer alike. The crate answers
-/// `/health` as text where the harness answers JSON; the loads, models, server
-/// info and flush_cache bodies carry different key sets. A route that moves
-/// engines closes its row here.
 const DIFFERENCES: &[(&str, &str, &str)] = &[
     ("GET /get_server_info", "200 application/json {chat_template:null,context_length:num,device:str,disable_radix_cache:bool,dp_size:num,dtype:str,enable_flashinfer:bool,enable_p2p_check:bool,enable_torch_compile:bool,host:str,internal_states:[{running_queue_size:num,waiting_queue_size:num}],max_batch_tokens:num,max_num_batched_tokens:num,max_prefill_tokens:num,max_req_num:num,max_running_requests:num,mem_fraction_static:num,min_running_requests:num,model_path:str,port:num,req_to_token_ratio:num,running_queue_size:num,schedule_conservativeness:num,schedule_policy:str,served_model_name:str,show_time_cost:bool,stream_interval:num,tokenizer_path:str,tp_size:num,trust_remote_code:bool,version:str,waiting_queue_size:num}", "200 application/json {model_path:str}"),
     ("GET /health", "200 application/json {status:str,timestamp:num,worker_type:str}", "200 text/plain text"),
@@ -64,8 +49,6 @@ const DIFFERENCES: &[(&str, &str, &str)] = &[
     ("POST /flush_cache", "200 application/json {message:str}", "200 application/json {message:str,status:str}"),
 ];
 
-/// The shape of a JSON value: keys sorted, value kinds, `depth` levels deep, the
-/// first element standing for an array.
 fn signature(value: &Value, depth: usize) -> String {
     match value {
         Value::Object(map) => {
@@ -91,7 +74,6 @@ fn signature(value: &Value, depth: usize) -> String {
     }
 }
 
-/// One engine's answer to one route, reduced to its shape.
 #[expect(clippy::print_stderr, reason = "the bodies themselves, when asked for")]
 async fn observe(
     client: &Client,
@@ -114,8 +96,6 @@ async fn observe(
         .unwrap_or_default();
     let text = response.text().await.unwrap();
     if std::env::var_os("CONTRACT_DUMP").is_some() {
-        // The bodies themselves, for the mapping a route's move needs:
-        // `CONTRACT_DUMP=1 cargo test -p smg-gateway-tests --test http_tests -- mock_engines_contract --nocapture`.
         eprintln!("{method} {path} on {base}: {status} {text}");
     }
     let shape = match serde_json::from_str::<Value>(&text) {
@@ -126,7 +106,6 @@ async fn observe(
     format!("{status} {content_type} {shape}")
 }
 
-/// The crate's HTTP engine on an ephemeral port, stopped when the sender drops.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test server that ends with the test"

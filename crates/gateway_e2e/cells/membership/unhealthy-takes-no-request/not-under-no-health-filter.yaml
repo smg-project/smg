@@ -1,0 +1,9 @@
+# As spec.yaml, without the healthy filter: the engine picks an unhealthy
+# worker and the gateway refuses it after the decision, recording no shed.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default

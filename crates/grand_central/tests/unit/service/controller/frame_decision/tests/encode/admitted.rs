@@ -1,8 +1,3 @@
-//! The deciding thread checks `epd` admission once per request before placement.
-//! `count-only` records the result and proceeds. Under `enforce`, a request that would wait
-//! is shed if the frame declares no hold support or the session cannot accept tickets.
-//! A queued request books neither side and gets no encoder.
-
 use super::{
     super::held::{booked_on, ticket_of},
     *,
@@ -56,13 +51,11 @@ fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
     assert_eq!(judged(&store), [2, 0], "each request is asked once");
 }
 
-/// The queue covers priorities at or below zero. Each pair side allows `capacity` sends per worker.
 fn holding_document(capacity: u32) -> PolicySpec {
     let document = format!(
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
                 "load_limits": {{
@@ -92,12 +85,10 @@ fn holding_document(capacity: u32) -> PolicySpec {
 
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// One worker per pool makes the per-worker limit the pool limit.
 fn holding(capacity: u32) -> (Bed, [WorkerId; 3]) {
     holding_under(&holding_document(capacity))
 }
 
-/// Use an `epd` binding with `enforce`. IDs are in prefill, decode, encode order.
 fn holding_under(document: &PolicySpec) -> (Bed, [WorkerId; 3]) {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let applied = AppliedSpec::validate_in(document, &served, &[]);
@@ -112,7 +103,6 @@ fn holding_under(document: &PolicySpec) -> (Bed, [WorkerId; 3]) {
     ((store, objects), [p, d, e])
 }
 
-/// The frame defaults to priority 0.
 fn held_frame(n: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = encode_frame(n, 1);
     frame.holds_requests = true;
@@ -139,7 +129,6 @@ fn answered_older((store, objects): &Bed, frame: proto::DecideRequest) -> Decisi
     decided.expect("the engine decides").0
 }
 
-/// Requires a pick under term 1. Returns its prefill lease.
 fn filed((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
@@ -149,7 +138,7 @@ fn filed((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide_encode(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(store, world, &taken, 1, &decision, booked)
+        issue_pair(store, world, objects, &taken, 1, &decision, booked)
     });
     let filed = filed.expect("the store files the leases");
     filed.expect("a pick").0
@@ -166,8 +155,6 @@ fn the_services_door_takes_enforce_on_an_epd_binding() {
     assert!(taken.is_ok(), "a host's own process holds such a request");
 }
 
-/// Both sides book under the seed until filing. A decode issued with its prefill counts as
-/// a send from then on. Here the prefill booking stays under the lease until release.
 #[test]
 fn an_encode_request_that_fits_books_its_pairs_parts_under_its_lease() {
     let (bed, _) = holding(4);
@@ -256,7 +243,6 @@ fn a_held_encode_request_with_no_item_takes_a_ticket_too() {
     assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
 }
 
-/// At the cap, a retry that presents its existing ticket keeps it.
 #[test]
 fn an_encode_request_that_would_wait_at_the_admissions_cap_is_shed() {
     let (bed, _) = holding(1);
@@ -273,8 +259,6 @@ fn an_encode_request_that_would_wait_at_the_admissions_cap_is_shed() {
 
 const RING: &str = "consistent_hashing";
 
-/// A plain hash ring sets the view's target source. Two rings target the pair. With just
-/// a decode ring the number indexes the decodes. Both paths honor the gateway's hold settings.
 fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
     let document = PolicySpec::epd_presets("random", prefill, decode);
     let mut document = document.expect("presets of this build");
@@ -287,8 +271,6 @@ fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
     holding_under(&document)
 }
 
-/// These named frames with keys use three lists. Without keys they use the pair entry.
-/// Neither side reads the number in the case without a ring.
 #[test]
 fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
     let roads = [
@@ -321,8 +303,6 @@ fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
     }
 }
 
-/// Once the only prefill exceeds its thresholds, both ring configurations below leave
-/// the number unread and handle admission as for an unnamed frame.
 fn left_unread_takes_a_ticket(prefill: &str, keys: u64) {
     let (bed, [p, d, _]) = holding_under_pair(prefill, RING);
     let named = |n: u8| {
@@ -344,21 +324,17 @@ fn left_unread_takes_a_ticket(prefill: &str, keys: u64) {
     assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
 }
 
-/// With two rings the overloaded prefill drops out of the count.
 #[test]
 fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
     left_unread_takes_a_ticket(RING, 0);
 }
 
-/// With a decode ring alone, no prefill opens the pair here.
 #[test]
 fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
     left_unread_takes_a_ticket("round_robin", 0);
     left_unread_takes_a_ticket("round_robin", 1);
 }
 
-/// Both queues share two waiting places for priorities below zero.
-/// Priorities -10 through -1 may preempt a placed request below -10 before its first byte.
 fn granting_document() -> PolicySpec {
     let mut document = holding_document(1);
     let written = serde_json::json!({
@@ -386,8 +362,6 @@ fn granting_document() -> PolicySpec {
     document
 }
 
-/// The prefill send puts this pair on the preemption list. The earlier encode send does not.
-/// When prefills are full, an eligible arrival names the lease once to the gateway holding it.
 #[test]
 fn an_encode_request_is_named_by_its_pairs_one_lease() {
     let (bed, _) = holding_under(&granting_document());

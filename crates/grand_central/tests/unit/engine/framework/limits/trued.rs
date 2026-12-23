@@ -1,26 +1,21 @@
-//! Only marked token limits settle a successful end. `Charged::first` marks those that charged
-//! the request. `Charged::again` marks all applicable token limits without charging again.
-
 use std::{cell::Cell, mem::size_of};
 
+#[cfg(feature = "controller")]
+use super::super::spending as limit_spending;
 use super::*;
 
 impl<const N: usize> Counters<N> {
-    /// Uncounted passes past the bound in this tenant's shard. Zero for admission limits.
     fn uncounted_beside(&self, tenant: u64) -> u64 {
         match self {
             Self::Admission(_) => 0,
-            Self::Tenants(tenants) => tenants.shard(tenant).0.lock().past_bound,
+            Self::Tenants(tenants) => tenants.uncounted_beside(tenant),
         }
     }
 
     fn spent(&self, tenant: u64) -> Option<[f64; N]> {
         match self {
             Self::Admission(counter) => Some(counter.lock().0.spent),
-            Self::Tenants(tenants) => {
-                let shard = tenants.shard(tenant).0.lock();
-                shard.counters.get(&tenant).map(|counter| counter.spent)
-            }
+            Self::Tenants(tenants) => tenants.spent(tenant),
         }
     }
 }
@@ -33,13 +28,10 @@ impl Limit {
         }
     }
 
-    /// Total tokens spent, with the same counter selection as `Self::spent_of`.
     pub(crate) fn spent(&self, tenant: u64) -> Option<f64> {
         self.spent_of(tenant, LimitAmount::Tokens)
     }
 
-    /// Read without refilling. An admission limit has one counter. Return `None` for an absent
-    /// tenant counter or an amount the counter does not keep.
     pub(crate) fn spent_of(&self, tenant: u64, amount: LimitAmount) -> Option<f64> {
         let at = amount as usize;
         match &self.state().counters {
@@ -50,12 +42,10 @@ impl Limit {
 }
 
 impl Charged {
-    /// One bit per limit, in admission list order.
     fn limits(&self) -> u8 {
         self.marks & LIMITS
     }
 
-    /// `Again::No` has no bit of its own.
     fn made(&self) -> Again {
         let again = [Again::Sized, Again::Taking, Again::Unsized];
         let made = again.into_iter().find(|again| self.is(*again));
@@ -95,7 +85,6 @@ fn charged(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Charged {
     Charged::first(limits, 0, passed, tenant, tokens)
 }
 
-/// Settlement adjusts spend without counting the request a second time.
 #[test]
 fn a_good_end_takes_the_output_and_the_prompts_true_count_less_the_charge() {
     let limits = a_minute(1_000);
@@ -136,7 +125,6 @@ fn a_give_back_stops_at_a_full_budget() {
     );
 }
 
-/// The next request waits for the debt plus its own tokens.
 #[test]
 fn a_long_answer_leaves_a_debt_that_the_refill_pays() {
     let limits = a_minute(100);
@@ -176,7 +164,6 @@ fn a_good_end_under_the_charge_shortens_the_wait_behind_a_shares_debt() {
     );
 }
 
-/// On a first attempt, a reported prompt replaces the size estimate, even if no size was given.
 #[test]
 fn an_end_settles_by_the_counts_it_states() {
     let limits = a_minute(1_000);
@@ -200,7 +187,6 @@ fn an_end_settles_by_the_counts_it_states() {
     );
 }
 
-/// An unsized retry leaves any original prompt charge intact, even if the end reports a prompt.
 #[test]
 fn a_retry_that_states_no_size_settles_its_output_alone() {
     let limits = a_minute(1_000);
@@ -229,8 +215,6 @@ fn a_retry_that_states_no_size_settles_its_output_alone() {
     assert_eq!(limits[0].spent(NOBODY), Some(150.0));
 }
 
-/// A retry or a ticket under a new spec may see limits that never charged the request.
-/// `Again::Taking` therefore takes only the excess and cannot refund another request's tokens.
 #[test]
 fn a_word_that_takes_alone_gives_nothing_back() {
     let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
@@ -249,7 +233,6 @@ fn a_word_that_takes_alone_gives_nothing_back() {
     }
 }
 
-/// Without a tenant, neither the original nor the rebuilt charge marks a tenant limit.
 #[test]
 fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     let limits = [
@@ -281,11 +264,17 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 
     let passed = judge_marking(&limits, NOBODY, 100, MINUTE, |_| ())
         .expect("no limit that enforces refuses");
-    assert_eq!(passed, 0b0101);
+    assert_eq!(passed, 0b1101);
     let word = Charged::first(&limits, 0, passed, NOBODY, 100);
-    assert_eq!(word.limits(), 0b0100);
+    assert_eq!(word.limits(), 0b1100);
+    true_up(&limits, word, 120, 30, || MINUTE);
+    assert_eq!(limits[3].spent(NOBODY), Some(150.0));
     let again = Charged::again(&limits, 0, NOBODY, 100, false);
-    assert_eq!(again.limits(), 0b0100, "no limit by tenant reads it");
+    assert_eq!(
+        again.limits(),
+        0b1110,
+        "no-tenant settles tenant limits too"
+    );
 
     let counted = [Limit::new(RateLimitBy::Admission, Some(10), None, 1.0)];
     let passed = judge_marking(&counted, a, 100, MINUTE, |_| ()).expect("counted alone");
@@ -295,9 +284,8 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     assert_eq!(Charged::again(&counted, 0, a, 100, false), Charged::NONE);
 }
 
-/// With no token limit marked, no limit reads the end.
 #[test]
-fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
+fn a_tenant_past_the_bound_marks_and_trues_up_the_shared_overflow_bucket() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
@@ -307,12 +295,18 @@ fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
         );
     }
     let new = tenant(tenants);
-    let passed = judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("it passes uncounted");
-    assert_eq!(passed, 0, "the limit took nothing of it");
-    assert!(!Charged::first(&limits, 0, passed, new, 100).any());
+    let passed =
+        judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("charged to overflow fallback");
+    assert_eq!(passed, 0b0001_0001, "charged and marked as overflow");
+    let word = Charged::first(&limits, 0, passed, new, 100);
+    assert!(word.any());
+    true_up(&limits, word, 120, 30, || MINUTE);
+    let Slot::Plain(Counters::Tenants(table)) = &limits[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 150.0);
 }
 
-/// The returned tenant passed uncounted before the sweep freed all counters.
 fn overflowed() -> ([Limit; 1], u64) {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(60), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
@@ -323,15 +317,13 @@ fn overflowed() -> ([Limit; 1], u64) {
         );
     }
     let late = tenant(tenants);
-    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("it passes uncounted");
-    assert!(!Charged::first(&limits, 0, passed, late, 40).any());
+    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("charged to overflow");
+    assert!(Charged::first(&limits, 0, passed, late, 40).any());
     limits[0].sweep(3 * MINUTE);
     assert_eq!(limits[0].held(), 0, "every counter has filled again");
     (limits, late)
 }
 
-/// Even under the issuing spec, a rebuilt ticket charge cannot refund in a shard that passed
-/// a tenant uncounted. The counter may belong to a later request. Excess usage still counts.
 #[test]
 fn a_word_made_again_gives_back_nothing_of_another_requests_charge() {
     let (limits, late) = overflowed();
@@ -369,7 +361,6 @@ fn a_shard_that_counted_every_tenant_gives_back_to_a_word_made_again() {
     assert_eq!(limits[0].spent(elsewhere), Some(15.0));
 }
 
-/// `Again::Sized` allows refunds for admission limits and in shards with no uncounted passes.
 #[test]
 fn a_word_made_again_settles_both_ways_where_nobody_passed_uncounted() {
     let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
@@ -383,8 +374,6 @@ fn a_word_made_again_settles_both_ways_where_nobody_passed_uncounted() {
     }
 }
 
-/// For plain limits, skip the clock on zero change or a suppressed `Again::Taking` refund.
-/// Otherwise, read it once for all marked limits.
 #[test]
 fn an_end_that_moves_no_counter_reads_no_clock() {
     let limits = a_minute(1_000);
@@ -405,7 +394,6 @@ fn an_end_that_moves_no_counter_reads_no_clock() {
     );
 }
 
-/// A dropped counter means a full budget. Only a positive adjustment needs a new slot.
 #[test]
 fn a_late_end_gives_nothing_to_a_dropped_counter_and_a_debt_takes_one() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0)];
@@ -456,5 +444,147 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
             let settled = (available - delta).min(tokens);
             assert_eq!(left(&counter), settled, "spent {spent}, delta {delta}");
         }
+    }
+}
+
+#[test]
+fn a_reconstructed_overflow_charge_debits_positive_deltas_to_the_overflow_bucket_without_refunding()
+{
+    let tenants = u64::try_from(TENANTS).expect("a count that fits");
+    let vip = tenant(tenants);
+    let limits = [Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0)
+        .naming([(vip, [None, Some(1_000), None, None, None, None])], 1.0)
+        .enforcing(true)];
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&limits, tenant(number), 1, MINUTE, |_| ()),
+            Ok(1)
+        );
+    }
+    let passed = judge_marking(&limits, vip, 40, MINUTE, |_| ()).expect("overflow fits default");
+    assert_eq!(passed, 0b0001_0001);
+    let Slot::Plain(Counters::Tenants(table)) = &limits[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 40.0);
+
+    let retry = Charged::again(&limits, 0, vip, 40, true);
+    true_up(&limits, retry, 10, 5, || MINUTE);
+    assert_eq!(
+        table.past_bound_spent()[1],
+        40.0,
+        "reconstructed overflow end must not refund"
+    );
+    true_up(&limits, retry, 40, 30, || MINUTE);
+    assert_eq!(
+        table.past_bound_spent()[1],
+        70.0,
+        "reconstructed overflow end must debit positive delta to overflow bucket"
+    );
+    assert_eq!(limits[0].held(), TENANTS);
+
+    let by_kind = [Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([Some(100), Some(100), Some(100), None], 1.0)
+        .enforcing(true)];
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&by_kind, tenant(number), 1, MINUTE, |_| ()),
+            Ok(1)
+        );
+    }
+    let passed = judge_estimated(&by_kind, vip, Held::of(40, 20), MINUTE, |_| ()).expect("room");
+    assert_eq!(passed, 0b0001_0001);
+    let retry = Charged::again(&by_kind, 0, vip, 40, true).holding(20);
+    let counts = EndCounts {
+        tokens_in: 30,
+        tokens_out: 30,
+        tokens_cached: 10,
+    };
+    super::super::true_up(&by_kind, true, retry, counts, || MINUTE);
+    let Slot::ByKind(Counters::Tenants(kind_table)) = &by_kind[0].state().counters else {
+        panic!("a by-kind tenant table");
+    };
+    let spent = kind_table.past_bound_spent();
+    assert_eq!(
+        (spent[2], spent[3], spent[4]),
+        (30.0, 20.0, 20.0),
+        "positive output debited to overflow without refunding cached or uncached"
+    );
+    assert_eq!(by_kind[0].read().told, Some([20, 10, 30]));
+}
+
+#[test]
+fn a_refused_overflow_request_does_not_disable_refunds_or_set_refund_mask_for_its_shard() {
+    let tenants = u64::try_from(TENANTS).expect("a count that fits");
+    let whole = u32::try_from(TENANTS).expect("a count that fits");
+    let limits = [
+        Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, Some(whole), None, 1.0).enforcing(true),
+    ];
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&limits, tenant(number), 1, MINUTE, |_| ()),
+            Ok(0b11)
+        );
+    }
+    let overflow = tenant(tenants);
+    assert!(
+        judge_marking(&limits, overflow, 10, MINUTE, |_| ()).is_err(),
+        "second limit rejects overflow request"
+    );
+    assert_eq!(
+        limits[0].uncounted_beside(overflow),
+        0,
+        "a refused overflow request must not mark its shard past_bound"
+    );
+    #[cfg(feature = "controller")]
+    {
+        let (_, _, refund_mask, _) = limit_spending::sample(&limits[0], MINUTE).expect("sampled");
+        assert_eq!(refund_mask, 0, "no shard refund mask bit set on refusal");
+    }
+    let shard = (overflow >> 32) & (SHARDS as u64 - 1);
+    let peer = (0..tenants)
+        .map(tenant)
+        .find(|&id| ((id >> 32) & (SHARDS as u64 - 1)) == shard)
+        .expect("a tracked tenant in the same shard");
+    let alone = &limits[..1];
+    assert_eq!(judge_marking(alone, peer, 40, MINUTE, |_| ()), Ok(1));
+    assert_eq!(alone[0].spent(peer), Some(41.0));
+    let turn = Charged::again(alone, 0, peer, 40, true);
+    true_up(alone, turn, 10, 5, || MINUTE);
+    assert_eq!(
+        alone[0].spent(peer),
+        Some(16.0),
+        "tracked peer in the same shard must still receive refunds"
+    );
+
+    // Rejection by this limit's own fallback bucket also leaves past_bound unset.
+    assert!(judge_marking(alone, overflow, 101, MINUTE, |_| ()).is_err());
+    assert_eq!(alone[0].uncounted_beside(overflow), 0);
+
+    // Count-only overflow that would-refuse also leaves past_bound unset.
+    let counted = Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0);
+    for number in 0..tenants {
+        assert_eq!(
+            counted.charge(tenant(number), 1, MINUTE, |_| ()),
+            Answer::Passed
+        );
+    }
+    assert_eq!(
+        counted.charge(overflow, 101, MINUTE, |_| ()),
+        Answer::WouldRefuse
+    );
+    assert_eq!(counted.uncounted_beside(overflow), 0);
+
+    // Passing overflow request sets past_bound and suppresses refunds in that shard.
+    assert_eq!(
+        judge_marking(alone, overflow, 10, MINUTE, |_| ()),
+        Ok(0b0001_0001)
+    );
+    assert_eq!(alone[0].uncounted_beside(overflow), 1);
+    #[cfg(feature = "controller")]
+    {
+        let (_, _, refund_mask, _) = limit_spending::sample(&alone[0], MINUTE).expect("sampled");
+        assert_eq!(refund_mask, 1 << shard);
     }
 }

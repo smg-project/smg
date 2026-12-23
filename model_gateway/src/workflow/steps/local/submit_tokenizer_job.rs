@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use openai_protocol::UNKNOWN_MODEL_ID;
+use smg_worker::{
+    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -14,8 +17,8 @@ use crate::{
     },
 };
 
-/// Use `tokenizer_registration` for validation and caching. `TokenizerRegistry::load` handles
-/// duplicate names by returning `AlreadyExists`.
+/// Queues a tokenizer load for each model of each new local gRPC or ZMQ worker, unless tokenizer
+/// autoload is off.
 pub struct SubmitTokenizerJobStep;
 
 #[async_trait]
@@ -54,23 +57,24 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             }
         };
 
-        let chat_template = context
-            .data
-            .config
-            .models
-            .primary()
-            .and_then(|m| m.chat_template.clone())
-            .or_else(|| app_context.router_config.chat_template.clone());
-
+        let default_tpl = app_context.router_config.chat_template.as_deref();
+        let cfg_models = &context.data.config.models;
         for worker in workers {
-            submit_tokenizer_job(
-                app_context,
-                job_queue,
-                worker.model_id(),
-                labels,
-                chat_template.clone(),
-            )
-            .await;
+            let cards = worker.models();
+            for model_id in worker_model_ids(worker) {
+                let tpl = cfg_models
+                    .find(&model_id)
+                    .and_then(|m| m.chat_template.as_deref())
+                    .or_else(|| {
+                        cards
+                            .iter()
+                            .find(|m| m.id == model_id)
+                            .and_then(|m| m.chat_template.as_deref())
+                    })
+                    .or(default_tpl)
+                    .map(str::to_owned);
+                submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None).await;
+            }
         }
 
         Ok(StepResult::Success)
@@ -81,18 +85,19 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
     }
 }
 
-/// Local registration and mesh imports wait only for submission.
 pub(crate) async fn submit_tokenizer_job(
     app_context: &AppContext,
     job_queue: &JobQueue,
     model_id: &str,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
+    fallback_model_id: Option<&str>,
 ) {
     let tokenizer_path: String = if let Some(source) = tokenizer_source(
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
+        fallback_model_id,
     ) {
         source.to_string()
     } else {
@@ -146,14 +151,15 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// Some workers report only `model_id`. Use it after the worker's path labels and the router's
-/// `--tokenizer-path` and `--model-path`, ignoring empty values. If loading that ID fails,
-/// the gateway may fetch a gRPC worker's bundle. For ZMQ, the gateway must be able to load
-/// the fallback ID itself as a path or Hub ID.
-fn tokenizer_source<'a>(
+/// Some workers report only `model_id`, and imported workers may declare their models only in
+/// `WorkerSpec.models`. After the path labels and router flags, use `labels["model_id"]`, then
+/// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
+/// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
+pub(crate) fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
+    fallback_model_id: Option<&'a str>,
 ) -> Option<&'a str> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
@@ -162,6 +168,7 @@ fn tokenizer_source<'a>(
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
+        .or_else(|| fallback_model_id.filter(|id| !id.trim().is_empty() && *id != UNKNOWN_MODEL_ID))
 }
 
 #[cfg(test)]

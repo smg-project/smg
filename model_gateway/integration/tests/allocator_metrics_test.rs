@@ -1,9 +1,3 @@
-//! Verifies the final-artifact contract for jemalloc metrics.
-//!
-//! This integration test is a separate executable. It takes the stock
-//! allocator by the library's macro, as a host's own binary does, and tells
-//! the library nothing more: the gateway finds out which allocator serves it.
-
 #![cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -18,8 +12,7 @@ smg::stock_allocator!();
 fn a_binary_on_the_stock_allocator_publishes_its_gauges_untold() {
     use tikv_jemalloc_ctl::thread;
 
-    // A cumulative, thread-local counter proves an ordinary Rust allocation
-    // went through the declared global jemalloc without races from other tests.
+    // The thread-local counter avoids races with allocations from other tests.
     let allocated = thread::allocatedp::read().expect("thread allocation counter");
     let before = allocated.get();
     let allocation = std::hint::black_box(vec![0_u8; 1024 * 1024]);
@@ -27,8 +20,7 @@ fn a_binary_on_the_stock_allocator_publishes_its_gauges_untold() {
     assert!(after > before, "Rust allocation bypassed jemalloc");
     std::hint::black_box(&allocation);
 
-    // The macro exports the stock options too. The allocator reads them at
-    // its start, and sixteen arenas is one of them.
+    // The macro also exports the stock options; the allocator reads them at start.
     let arenas = tikv_jemalloc_ctl::opt::narenas::read().expect("the arenas option");
     assert_eq!(arenas, 16, "the stock options were not exported");
 

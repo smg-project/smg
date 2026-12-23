@@ -76,16 +76,22 @@ fn a_sample_distinguishes_refill_rounding_from_spending() {
             assert_eq!(limit.charge(7, 0, now, |_| ()), Answer::WouldRefuse);
         }
         let (_, later, ..) = sample(&limit, SECOND).expect("the same tenant");
-        assert!(limit.refilled_to(&first, SECOND, &later), "{steps} refills");
-        assert!(!limit.refilled_to(&first, SECOND, &[0.0]));
-        assert!(!limit.refilled_to(&first, SECOND, &[later[0] + 1.0]));
+        assert!(
+            limit.refilled_to(&[7], &first, SECOND, &later),
+            "{steps} refills"
+        );
+        assert!(!limit.refilled_to(&[7], &first, SECOND, &[0.0]));
+        assert!(!limit.refilled_to(&[7], &first, SECOND, &[later[0] + 1.0]));
     }
 
     let limit = Limit::new(RateLimitBy::Admission, None, Some(60), 1.0);
     let debt = 4_000_000_000.0;
     for change in [-1.0, 0.0, 1.0] {
         let later = debt - 60.0 + change;
-        assert_eq!(limit.refilled_to(&[debt], MINUTE, &[later]), change == 0.0);
+        assert_eq!(
+            limit.refilled_to(&[], &[debt], MINUTE, &[later]),
+            change == 0.0
+        );
     }
 }
 
@@ -98,12 +104,12 @@ fn refilling_in_two_steps_does_not_look_like_a_new_charge_or_a_refund() {
         let at = second * SECOND;
         let (_, next, ..) = sample(&limit, at).expect("one tenant");
         assert!(
-            limit.refilled_to(&first, at - SECOND, &next),
+            limit.refilled_to(&[7], &first, at - SECOND, &next),
             "second {second}"
         );
     }
     for changed in [[1.0], [0.5], [0.0]] {
-        assert!(!limit.refilled_to(&first, SECOND, &changed));
+        assert!(!limit.refilled_to(&[7], &first, SECOND, &changed));
     }
 }
 
@@ -197,25 +203,19 @@ fn a_sweep_overlapping_an_install_cannot_return_places_from_the_new_table() {
     let ready = Replacement::prepare(&limit, &keys, &[1.0, 1.0], 0, 0, MINUTE)
         .expect("two tenants in different shards");
     thread::scope(|scope| {
-        let first = &tenants.shards[0].0;
-        let second = tenants.shards[1].0.lock();
+        let second = tenants.hold_shard(1);
         let sweep = scope.spawn(|| limit.sweep(MINUTE));
-        spin_until(&sweep, || first.lock().counters.is_empty());
-        assert_eq!(
-            tenants.held.load(Relaxed),
-            0,
-            "the first shard gave its place back"
-        );
+        spin_until(&sweep, || tenants.shard_is_empty(0));
+        assert_eq!(tenants.places(), 0, "the first shard gave its place back");
         let install = scope.spawn(|| assert!(ready.install(&limit, MINUTE)));
-        spin_until(&install, || first.is_locked());
+        spin_until(&install, || tenants.shard_is_locked(0));
         drop(second);
     });
     let (sampled, ..) = sample(&limit, MINUTE).expect("the installed table");
     assert_eq!(sampled, keys);
-    assert_eq!(tenants.held.load(Relaxed), sampled.len());
+    assert_eq!(tenants.places(), sampled.len());
 }
 
-/// Fails, rather than spins, where `worker` ends before `done` holds.
 fn spin_until(worker: &thread::ScopedJoinHandle<'_, ()>, done: impl Fn() -> bool) {
     loop {
         let ended = worker.is_finished();
@@ -261,4 +261,186 @@ fn a_bad_replacement_leaves_the_last_spending_in_place() {
         assert!(Replacement::prepare(&limit, &keys, &spent, refunds, 0, 0).is_none());
     }
     assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::WouldRefuse);
+}
+
+#[test]
+fn named_tenant_overrides_bind_the_fixed_budget_digest() {
+    let amounts = |rpm| [Some(rpm), None, None, None, None, None];
+    let make = |rpm, share, seconds, named: &[(u64, [Option<u32>; EVERY])]| {
+        Limit::new(RateLimitBy::Tenant, Some(rpm), None, share)
+            .bursting(seconds)
+            .naming(named.iter().copied(), share)
+    };
+    let plain = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0).fixed_budget_digest();
+    let named = make(60, 1.0, 60, &[(7, amounts(300))]).fixed_budget_digest();
+    assert_ne!(named, plain);
+    assert_eq!(
+        make(60, 1.0, 60, &[(7, amounts(60))]).fixed_budget_digest(),
+        plain
+    );
+    assert_ne!(
+        make(60, 1.0, 60, &[(7, amounts(600))]).fixed_budget_digest(),
+        named
+    );
+    assert_ne!(
+        make(60, 1.0, 60, &[(8, amounts(300))]).fixed_budget_digest(),
+        named
+    );
+    assert_ne!(
+        make(60, 0.5, 60, &[(7, amounts(300))]).fixed_budget_digest(),
+        named
+    );
+    assert_ne!(
+        make(60, 1.0, 30, &[(7, amounts(300))]).fixed_budget_digest(),
+        named
+    );
+    let forward = make(60, 1.0, 60, &[(7, amounts(300)), (11, amounts(120))]).fixed_budget_digest();
+    let reverse = make(60, 1.0, 60, &[(11, amounts(120)), (7, amounts(300))]).fixed_budget_digest();
+    assert_eq!(forward, reverse);
+
+    let by_kind = |output| {
+        Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+            .with_kinds([Some(60), None, None, None], 1.0)
+            .naming([(7, [Some(60), None, Some(output), None, None, None])], 1.0)
+            .fixed_budget_digest()
+    };
+    assert_ne!(by_kind(120), by_kind(240));
+
+    let moving = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+        .following()
+        .naming([(7, amounts(300))], 1.0);
+    moving.turn(1, SECOND);
+    assert!(moving.fixed_budget_digest().is_none());
+}
+
+#[test]
+fn sampling_and_unpacking_a_named_tenant_use_its_own_refill_rate() {
+    let fast = || {
+        Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+            .naming([(7, [Some(600), None, None, None, None, None])], 1.0)
+    };
+    let leader = fast();
+    for _ in 0..10 {
+        assert_eq!(leader.charge(7, 0, 0, |_| ()), Answer::Passed);
+        assert_eq!(leader.charge(8, 0, 0, |_| ()), Answer::Passed);
+    }
+    let (keys, spent, ..) = sample(&leader, SECOND / 2).expect("two tenants");
+    assert_eq!(keys, [7, 8]);
+    assert_eq!(spent, [5.0, 9.5]);
+    let (keys, spent, ..) = sample(&leader, SECOND).expect("the unnamed tenant alone");
+    assert_eq!(keys, [8]);
+    assert_eq!(spent, [9.0]);
+
+    let standby = fast();
+    assert!(
+        Replacement::prepare(&standby, &[7, 8], &[10.0, 10.0], 0, SECOND / 2, SECOND)
+            .expect("half a second old")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(
+        sample(&standby, SECOND),
+        Some((vec![7, 8], vec![5.0, 9.5], 0, SECOND))
+    );
+    assert!(
+        Replacement::prepare(&standby, &[7, 8], &[10.0, 10.0], 0, SECOND, SECOND)
+            .expect("one second old")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(standby.held(), 1);
+    assert_eq!(
+        sample(&standby, SECOND),
+        Some((vec![8], vec![9.0], 0, SECOND))
+    );
+
+    let slow = || {
+        Limit::new(RateLimitBy::Tenant, Some(600), None, 1.0)
+            .naming([(7, [Some(60), None, None, None, None, None])], 1.0)
+    };
+    let leader = slow();
+    for _ in 0..10 {
+        assert_eq!(leader.charge(7, 0, 0, |_| ()), Answer::Passed);
+    }
+    assert_eq!(
+        sample(&leader, SECOND),
+        Some((vec![7], vec![9.0], 0, SECOND))
+    );
+    let standby = slow();
+    assert!(
+        Replacement::prepare(&standby, &[7], &[10.0], 0, SECOND, SECOND)
+            .expect("slow tenant")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(standby.held(), 1);
+    assert_eq!(
+        sample(&standby, SECOND),
+        Some((vec![7], vec![9.0], 0, SECOND))
+    );
+
+    let mixed = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+        .with_kinds([Some(60), None, None, None], 1.0)
+        .naming([(7, [Some(60), None, Some(600), None, None, None])], 1.0);
+    assert!(
+        Replacement::prepare(&mixed, &[7], &[10.0, 10.0], 0, SECOND / 2, SECOND)
+            .expect("mixed amounts")
+            .install(&mixed, SECOND)
+    );
+    assert_eq!(
+        sample(&mixed, SECOND),
+        Some((vec![7], vec![9.5, 5.0], 0, SECOND))
+    );
+}
+
+#[test]
+fn refilled_to_checks_each_tenant_against_its_own_budget() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+        .naming([(7, [Some(600), None, None, None, None, None])], 1.0);
+    for _ in 0..20 {
+        assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::Passed);
+    }
+    for _ in 0..10 {
+        assert_eq!(limit.charge(8, 0, 0, |_| ()), Answer::Passed);
+    }
+    let (keys, first, ..) = sample(&limit, 0).expect("two tenants");
+    let (_, half, ..) = sample(&limit, SECOND / 2).expect("half a second later");
+    assert!(limit.refilled_to(&keys, &first, SECOND / 2, &half));
+    assert!(!limit.refilled_to(&keys, &first, SECOND / 2, &[19.5, 9.5]));
+    assert!(!limit.refilled_to(&[7], &[20.0], SECOND, &[19.0]));
+    assert!(limit.refilled_to(&[7], &[20.0], SECOND, &[10.0]));
+    assert!(!limit.refilled_to(&[], &[20.0], SECOND, &[10.0]));
+    assert!(limit.refilled_to(&[], &[], SECOND, &[]));
+}
+
+#[test]
+fn fallback_buckets_sample_refill_and_install_under_the_parent_default_budget() {
+    let make = || {
+        Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+            .naming([(7, [Some(600), None, None, None, None, None])], 1.0)
+            .enforcing(true)
+    };
+    let leader = make();
+    for _ in 0..10 {
+        assert_eq!(leader.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
+    }
+    let (keys, spent, blocked, _) = sample(&leader, SECOND).expect("fallback alone");
+    assert!(keys.is_empty());
+    assert_eq!(blocked, 0);
+    assert_eq!(spent, [9.0, 0.0]);
+    assert!(leader.refilled_to(&[], &[10.0, 0.0], SECOND, &[9.0, 0.0]));
+    assert!(!leader.refilled_to(&[], &[10.0, 0.0], SECOND, &[0.0, 0.0]));
+    assert!(sample(&leader, 10 * SECOND)
+        .expect("refilled fallback drops tail")
+        .1
+        .is_empty());
+
+    let standby = make();
+    assert!(Replacement::prepare(&standby, &[], &[60.0, 60.0], 0, 0, 0)
+        .expect("both fallbacks full")
+        .install(&standby, 0));
+    assert_eq!(standby.charge(NOBODY, 0, 0, |_| ()), Answer::WouldRefuse);
+    assert_eq!(standby.charge(8, 0, 0, |_| ()), Answer::Passed);
+    assert!(Replacement::prepare(&standby, &[], &[1.0], 0, 0, 0).is_none());
+    assert!(Replacement::prepare(&standby, &[], &[], 0, 0, 0)
+        .expect("empty copy clears fallbacks")
+        .install(&standby, 0));
+    assert_eq!(standby.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
 }

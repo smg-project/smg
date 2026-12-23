@@ -2,52 +2,100 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait};
+use crate::{
+    byte_fallback::ByteFallbackStream,
+    cache::CachedTokenizer,
+    huggingface::HuggingFaceTokenizer,
+    traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
+};
+
+/// Wraps `Option<Box<ByteFallbackStream>>`; `Drop` hands `Some` to a cold out-of-line helper so
+/// `drop_in_place::<DecoderSlot>` stays small enough to inline into `Sequence` for other families.
+struct ColdByteFallback(Option<Box<ByteFallbackStream>>);
+
+#[cold]
+#[inline(never)]
+fn drop_byte_fallback(stream: Box<ByteFallbackStream>) {
+    drop(stream);
+}
+
+impl Drop for ColdByteFallback {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            drop_byte_fallback(s);
+        }
+    }
+}
+
+/// The generic window (`None`) and [`ByteFallbackStream`] (`Some`) share the second variant, so
+/// rustc niche-packs the discriminant into the vtable word.
+enum DecoderSlot {
+    Incremental(Box<dyn IncrementalDecoder>),
+    Other(ColdByteFallback),
+}
+
+const _: () = assert!(size_of::<DecoderSlot>() == size_of::<Option<Box<dyn IncrementalDecoder>>>());
+
+#[cfg(test)]
+impl DecoderSlot {
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::Other(ColdByteFallback(None)))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn byte_fallback_stream(
+    tokenizer: &Arc<dyn TokenizerTrait>,
+    seed: &[TokenIdType],
+    skip: bool,
+    eager: bool,
+) -> Option<Box<ByteFallbackStream>> {
+    let mut current: &dyn TokenizerTrait = tokenizer.as_ref();
+    let table = loop {
+        let any = current.as_any();
+        if let Some(hf) = any.downcast_ref::<HuggingFaceTokenizer>() {
+            break hf.byte_fallback_pieces()?;
+        }
+        current = any.downcast_ref::<CachedTokenizer>()?.inner().as_ref();
+    };
+    if !table.supports_direct_stream() {
+        return None;
+    }
+    let tail = match seed {
+        [] => None,
+        _ => Some(table.seeded_plain_tail(seed, skip)?),
+    };
+    let s = ByteFallbackStream::new(table.clone(), tokenizer.clone(), skip, eager, tail);
+    Some(Box::new(s))
+}
 
 /// Maintains state for an ongoing sequence of tokens and their decoded text.
-///
-/// Mirrors the design of the native `DecodeStream` in the HuggingFace `tokenizers`
-/// crate but works through the `dyn Tokenizer` trait so it supports all backends
-/// (HuggingFace, Tiktoken, Mock).
-///
-/// Key design decisions (matching native `DecodeStream`):
-/// - **Token draining**: consumed tokens are drained from the buffer after each
-///   successful step, keeping memory bounded regardless of generation length.
-/// - **Prefix caching**: the decoded prefix string is cached between calls,
-///   avoiding a redundant `decode()` on the next step.
 pub struct Sequence {
-    /// The tokenizer used for encoding/decoding
     tokenizer: Arc<dyn TokenizerTrait>,
 
-    /// Sliding window of token ids needed for correct incremental decoding.
-    /// Consumed tokens are drained after each successful step.
     token_ids: Vec<TokenIdType>,
 
-    /// Total number of tokens ever appended (does NOT reset on drain).
-    /// Used by callers that need the logical sequence length.
+    /// Tokens ever appended; not reset on drain (the logical length).
     total_tokens: usize,
 
-    /// Index within `token_ids` that marks the start of the "prefix" window.
-    /// Everything before this has already been decoded and can be drained.
     prefix_index: usize,
 
-    /// Cached decoded prefix string from the previous successful step.
-    /// On the next call we skip one `decode()` by reusing this.
     cached_prefix: String,
 
-    /// Whether to skip special tokens when decoding
     skip_special_tokens: bool,
-    /// The backend's own per-stream decoder, when it has one. Then
-    /// `token_ids`, `prefix_index` and `cached_prefix` stay unused.
-    incremental: Option<Box<dyn IncrementalDecoder>>,
+    /// The per-stream decoder, if any. With a stream decoder (`Incremental` or `Other(Some)`),
+    /// `token_ids` (apart from any seed), `prefix_index` and `cached_prefix` stay unused.
+    incremental: DecoderSlot,
     eager_stop_matching: bool,
-    /// Whether the sequence began from seed tokens: its window then holds
-    /// only what followed the seed's set-up, and it ends through
-    /// `Decoder::finish_decode`; else through `finish_unseeded_decode`.
+    /// Began from seed tokens: the window then holds only what followed the seed's set-up, and
+    /// it ends through `Decoder::finish_decode` (else `finish_unseeded_decode`).
     seeded: bool,
-    /// Steps and finishes whose decode no longer started with the emitted text
-    /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
     prefix_mismatches: u32,
+    saved_ids: Vec<TokenIdType>,
+    saved_prefix: String,
+    saved_prefix_index: usize,
 }
 
 impl std::fmt::Debug for Sequence {
@@ -75,16 +123,38 @@ impl std::fmt::Debug for Sequence {
 }
 
 impl Sequence {
-    /// Create a new empty sequence
     pub fn new(tokenizer: Arc<dyn TokenizerTrait>) -> Self {
         Self::new_with_options(tokenizer, false)
     }
 
-    /// Create a new empty sequence with skip_special_tokens option
+    /// Create a new empty sequence with skip_special_tokens option.
+    #[inline]
     pub fn new_with_options(tokenizer: Arc<dyn TokenizerTrait>, skip_special_tokens: bool) -> Self {
+        Self::new_inner(tokenizer, skip_special_tokens, false)
+    }
+
+    #[inline]
+    pub(crate) fn for_stop_matching(
+        tokenizer: Arc<dyn TokenizerTrait>,
+        skip_special_tokens: bool,
+    ) -> Self {
+        Self::new_inner(tokenizer, skip_special_tokens, true)
+    }
+
+    #[inline]
+    fn new_inner(tokenizer: Arc<dyn TokenizerTrait>, skip: bool, eager: bool) -> Self {
+        let incremental = match tokenizer.sequence_decoder(skip) {
+            Some(decoder) => DecoderSlot::Incremental(decoder),
+            None => DecoderSlot::Other(ColdByteFallback(byte_fallback_stream(
+                &tokenizer,
+                &[],
+                skip,
+                eager,
+            ))),
+        };
         Self {
-            incremental: tokenizer.sequence_decoder(skip_special_tokens),
-            eager_stop_matching: false,
+            incremental,
+            eager_stop_matching: eager,
             seeded: false,
             prefix_mismatches: 0,
             tokenizer,
@@ -92,42 +162,41 @@ impl Sequence {
             total_tokens: 0,
             prefix_index: 0,
             cached_prefix: String::new(),
-            skip_special_tokens,
+            skip_special_tokens: skip,
+            saved_ids: Vec::new(),
+            saved_prefix: String::new(),
+            saved_prefix_index: 0,
         }
     }
 
-    pub(crate) fn for_stop_matching(
-        tokenizer: Arc<dyn TokenizerTrait>,
-        skip_special_tokens: bool,
-    ) -> Self {
-        let mut sequence = Self::new_with_options(tokenizer, skip_special_tokens);
-        sequence.eager_stop_matching = true;
-        sequence
-    }
-
-    /// Create a sequence with initial tokens
+    /// Create a sequence with initial tokens.
     pub fn with_tokens(tokenizer: Arc<dyn TokenizerTrait>, token_ids: Vec<TokenIdType>) -> Self {
         Self::with_tokens_and_options(tokenizer, token_ids, false)
     }
 
-    /// Create a sequence with initial tokens and skip_special_tokens option
+    /// Create a sequence with initial tokens and skip_special_tokens option.
     pub fn with_tokens_and_options(
         tokenizer: Arc<dyn TokenizerTrait>,
         token_ids: Vec<TokenIdType>,
         skip_special_tokens: bool,
     ) -> Self {
         let len = token_ids.len();
-        let mut incremental = tokenizer.sequence_decoder(skip_special_tokens);
-        // Position the decoder after non-empty seed tokens; their text is not
-        // emitted. Testing `len != 0` first keeps an empty seed off the seeded
-        // road without duplicating construction and losing caller inlining.
-        if len != 0
-            && incremental
-                .as_mut()
-                .is_some_and(|decoder| decoder.seed(&token_ids).is_err())
-        {
-            incremental = None;
-        }
+        // Non-empty seed tokens position the decoder; their text is not emitted.
+        let incremental = match tokenizer.sequence_decoder(skip_special_tokens) {
+            Some(mut decoder) => {
+                if len != 0 && decoder.seed(&token_ids).is_err() {
+                    DecoderSlot::Other(ColdByteFallback(None))
+                } else {
+                    DecoderSlot::Incremental(decoder)
+                }
+            }
+            None => DecoderSlot::Other(ColdByteFallback(byte_fallback_stream(
+                &tokenizer,
+                &token_ids,
+                skip_special_tokens,
+                false,
+            ))),
+        };
         Self {
             incremental,
             eager_stop_matching: false,
@@ -139,10 +208,12 @@ impl Sequence {
             prefix_index: len,
             cached_prefix: String::new(),
             skip_special_tokens,
+            saved_ids: Vec::new(),
+            saved_prefix: String::new(),
+            saved_prefix_index: 0,
         }
     }
 
-    /// Check if the sequence is empty
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.total_tokens == 0
@@ -154,7 +225,6 @@ impl Sequence {
         self.total_tokens
     }
 
-    /// Clear the sequence
     pub fn clear(&mut self) {
         self.token_ids.clear();
         self.total_tokens = 0;
@@ -162,20 +232,18 @@ impl Sequence {
         self.cached_prefix.clear();
         self.prefix_mismatches = 0;
         self.seeded = false;
-        if let Some(decoder) = self.incremental.as_mut() {
-            decoder.reset();
+        self.saved_ids.clear();
+        self.saved_prefix.clear();
+        self.saved_prefix_index = 0;
+        match &mut self.incremental {
+            DecoderSlot::Incremental(decoder) => decoder.reset(),
+            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.reset(),
+            DecoderSlot::Other(ColdByteFallback(None)) => {}
         }
     }
 
-    /// Append text to the sequence by encoding it.
-    ///
-    /// WARNING: Do not mix `append_text()` and `append_token()` on the same
-    /// instance. `append_text()` does not invalidate the incremental decode
-    /// cache (`cached_prefix`/`prefix_index`), so subsequent `append_token()`
-    /// calls would diff against stale state.
-    ///
-    /// Set `add_special_tokens` to `true` for embeddings, or `false` for chat completion
-    /// where the chat template already handles special tokens.
+    /// Do not mix `append_text()` and `append_token()` on one instance: `append_text()` does not
+    /// invalidate `cached_prefix`/`prefix_index`.
     pub fn append_text(&mut self, input: &str, add_special_tokens: bool) -> Result<()> {
         let encoding = self.tokenizer.encode(input, add_special_tokens)?;
         let ids = encoding.token_ids();
@@ -185,39 +253,42 @@ impl Sequence {
     }
 
     /// Append a single token to the sequence and return newly decoded text.
-    ///
-    /// When the tokenizer provides an [`IncrementalDecoder`] (HuggingFace
-    /// tokenizers with a plain `ByteLevel` decoder: Qwen, Llama 3, GPT-2 style
-    /// vocabularies; every tiktoken vocabulary), the token goes through it and
-    /// `token_ids()` / `text()` do not track a decode window. Otherwise this delegates to
-    /// `Decoder::decode_step`: HuggingFace's native `step_decode_stream` for
-    /// its other decoders, the default double-decode algorithm for the rest;
-    /// both drain the retained ids and cache the prefix internally.
     #[inline]
     pub fn append_token(&mut self, token_id: TokenIdType) -> Result<String> {
-        if let Some(decoder) = self.incremental.as_mut() {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
             let text = decoder.step(token_id)?;
+            self.total_tokens += 1;
+            return Ok(text);
+        }
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            let text = stream.step(token_id)?;
             self.total_tokens += 1;
             return Ok(text);
         }
         Ok(self.step_generic(token_id)?.into_text())
     }
 
-    /// [`append_token`](Self::append_token), with the newly decoded text
-    /// appended to `out`; says whether there was any. A stream that collects
-    /// its text in one buffer takes each token's text without a string per
-    /// token: the backend's own decoder appends it, and so does the generic
-    /// step where the backend writes it from its tables
-    /// (`Decoder::decode_step_into`).
+    /// Returns whether any text was appended to `out`.
     #[inline]
     pub fn append_token_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
-        if let Some(decoder) = self.incremental.as_mut() {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
             let appended = decoder.step_into(token_id, out)?;
             self.total_tokens += 1;
             return Ok(appended);
         }
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            let appended = stream.step_into(token_id, out)?;
+            self.total_tokens += 1;
+            return Ok(appended);
+        }
+        self.append_token_into_window(token_id, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_token_into_window(&mut self, id: TokenIdType, out: &mut String) -> Result<bool> {
         let step = self.tokenizer.decode_step_into(
-            token_id,
+            id,
             &mut self.token_ids,
             &mut self.cached_prefix,
             &mut self.prefix_index,
@@ -226,14 +297,10 @@ impl Sequence {
             out,
         )?;
         self.total_tokens += 1;
-        if step.prefix_mismatch {
-            self.prefix_mismatches += 1;
-        }
+        self.prefix_mismatches += u32::from(step.prefix_mismatch);
         Ok(step.appended)
     }
 
-    /// One token through the generic algorithm (`Decoder::decode_step`), with
-    /// the sequence's counters kept.
     fn step_generic(&mut self, token_id: TokenIdType) -> Result<DecodeStep> {
         let step = self.tokenizer.decode_step_reporting(
             token_id,
@@ -250,19 +317,11 @@ impl Sequence {
         Ok(step)
     }
 
-    /// Finish incremental decoding without inventing an extra token: the
-    /// text the decoder still holds (a replacement character waiting for
-    /// text after it or a complete character held with the bytes after it),
-    /// dropping the bytes of a character the end cut short. That holds
-    /// whatever ended the stream, a length limit or a stop token the stop
-    /// decoder matched (the stop token never goes through the decoder, and a
-    /// visible stop's own text follows the held text); a token the decoder
-    /// does see after those bytes closes the character at its step, as the
-    /// reference stream does.
-    /// A seeded sequence that generated nothing releases nothing: what the
-    /// decoder holds is the seed's, and the seed is prompt text.
+    /// Drops the bytes of a character the end cut short; a seeded sequence that generated nothing
+    /// releases nothing, since the decoder holds the seed's prompt text.
+    #[inline]
     pub fn finish(&mut self) -> Result<String> {
-        if let Some(decoder) = self.incremental.as_mut() {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
             let mut text = String::new();
             // In this mode `token_ids` holds the seed alone and
             // `total_tokens` grows with every token appended after it.
@@ -272,6 +331,15 @@ impl Sequence {
                 decoder.reset();
             }
             return Ok(text);
+        }
+        self.finish_other()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_other(&mut self) -> Result<String> {
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            return stream.finish();
         }
         let (ids, prefix, index) = (
             &mut self.token_ids,
@@ -291,14 +359,190 @@ impl Sequence {
         Ok(step.into_text())
     }
 
-    /// How many steps or finishes of this sequence streamed a best-effort
-    /// remainder because the decoder had rewritten text already emitted.
+    /// How many steps or finishes of this sequence streamed a best-effort remainder because the
+    /// decoder had rewritten text already emitted.
     #[inline]
     pub fn prefix_mismatches(&self) -> u32 {
-        self.prefix_mismatches
+        match &self.incremental {
+            DecoderSlot::Other(ColdByteFallback(Some(s))) => s.prefix_mismatches(),
+            _ => self.prefix_mismatches,
+        }
     }
 
-    /// Get a reference to the tokenizer
+    #[inline]
+    pub(crate) fn window_len(&self) -> usize {
+        match &self.incremental {
+            DecoderSlot::Other(ColdByteFallback(Some(s))) => s.window_len(),
+            _ => self.token_ids.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pending_mark_pos(&self) -> usize {
+        match &self.incremental {
+            DecoderSlot::Incremental(decoder) => decoder.pending_mark_pos(),
+            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_mark_pos(),
+            DecoderSlot::Other(ColdByteFallback(None)) => {
+                if self.saved_ids.is_empty() {
+                    self.token_ids.len().saturating_sub(self.prefix_index)
+                } else {
+                    self.saved_ids.len().saturating_sub(self.saved_prefix_index)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn append_token_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
+            let res = decoder.step_with_marks_into(token_id, marks, resolved, out)?;
+            self.total_tokens += 1;
+            return Ok(res);
+        }
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            let res = stream.step_with_marks_into(token_id, marks, resolved, out)?;
+            self.total_tokens += 1;
+            return Ok(res);
+        }
+        self.append_token_window_with_marks_into(token_id, marks, resolved, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_token_window_with_marks_into(
+        &mut self,
+        id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let had_saved = !self.saved_ids.is_empty();
+        let pending_before = if had_saved {
+            self.saved_ids.len().saturating_sub(self.saved_prefix_index)
+        } else {
+            self.token_ids.len().saturating_sub(self.prefix_index)
+        };
+        if pending_before == 0 && marks.is_empty() {
+            let appended = self.append_token_into_window(id, out)?;
+            if !appended && self.token_ids.len() > self.prefix_index {
+                self.saved_ids.clear();
+                self.saved_ids.extend_from_slice(&self.token_ids);
+                self.saved_prefix.clear();
+                self.saved_prefix.push_str(&self.cached_prefix);
+                self.saved_prefix_index = self.prefix_index;
+            }
+            return Ok((appended, 0));
+        }
+        if had_saved {
+            self.saved_ids.push(id);
+        } else {
+            self.saved_ids.clear();
+            self.saved_ids.extend_from_slice(&self.token_ids);
+            self.saved_ids.push(id);
+            self.saved_prefix.clear();
+            self.saved_prefix.push_str(&self.cached_prefix);
+            self.saved_prefix_index = self.prefix_index;
+        }
+        let before = out.len();
+        let step = self.tokenizer.decode_step_into(
+            id,
+            &mut self.token_ids,
+            &mut self.cached_prefix,
+            &mut self.prefix_index,
+            self.skip_special_tokens,
+            self.eager_stop_matching,
+            out,
+        )?;
+        self.total_tokens += 1;
+        self.prefix_mismatches += u32::from(step.prefix_mismatch);
+        let mut prior = 0;
+        if step.appended {
+            let flush = WindowFlush {
+                ids: &self.saved_ids,
+                prefix_index: self.saved_prefix_index,
+                old_prefix: &self.saved_prefix,
+                emitted: &out[before..],
+                skip_special_tokens: self.skip_special_tokens,
+            };
+            prior = resolve_window_marks(
+                self.tokenizer.as_ref(),
+                &flush,
+                None,
+                pending_before,
+                marks,
+                resolved,
+            );
+            self.saved_ids.clear();
+            self.saved_prefix.clear();
+            self.saved_prefix_index = 0;
+        } else if self.prefix_index == self.token_ids.len() {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            self.saved_ids.clear();
+            self.saved_prefix.clear();
+            self.saved_prefix_index = 0;
+        }
+        Ok((step.appended, prior))
+    }
+
+    pub(crate) fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
+            if self.total_tokens > self.token_ids.len() {
+                return decoder.finish_with_marks_into(marks, resolved, out);
+            }
+            decoder.reset();
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(false);
+        }
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            return stream.finish_with_marks_into(marks, resolved, out);
+        }
+        if !marks.is_empty() && self.saved_ids.is_empty() {
+            self.saved_ids.extend_from_slice(&self.token_ids);
+            self.saved_prefix.clear();
+            self.saved_prefix.push_str(&self.cached_prefix);
+            self.saved_prefix_index = self.prefix_index;
+        }
+        let text = self.finish_other()?;
+        if !marks.is_empty() {
+            let flush = WindowFlush {
+                ids: &self.saved_ids,
+                prefix_index: self.saved_prefix_index,
+                old_prefix: &self.saved_prefix,
+                emitted: &text,
+                skip_special_tokens: self.skip_special_tokens,
+            };
+            resolve_window_marks(
+                self.tokenizer.as_ref(),
+                &flush,
+                Some(!self.seeded),
+                0,
+                marks,
+                resolved,
+            );
+        }
+        self.saved_ids.clear();
+        self.saved_prefix.clear();
+        self.saved_prefix_index = 0;
+        let non_empty = !text.is_empty();
+        out.push_str(&text);
+        Ok(non_empty)
+    }
+
     #[inline]
     pub fn tokenizer(&self) -> &Arc<dyn TokenizerTrait> {
         &self.tokenizer
@@ -308,7 +552,6 @@ impl Sequence {
         self.tokenizer.token_to_id(text)
     }
 
-    /// Decode one token in isolation under this stream's special-token policy.
     pub(crate) fn decode_token(&self, id: TokenIdType) -> Result<String> {
         self.tokenizer.decode(&[id], self.skip_special_tokens)
     }
@@ -342,30 +585,148 @@ impl Sequence {
         Ok(true)
     }
 
-    /// Get the current token ids in the buffer (sliding window, not full history).
-    /// Empty, apart from any seed tokens, when the tokenizer provides its own
-    /// incremental decoder (see [`append_token`](Self::append_token)).
+    #[cfg(test)]
+    pub(crate) fn has_direct_stream(&self) -> bool {
+        self.incremental.is_some()
+    }
+
+    /// The token ids in the buffer (a sliding window, not the full history).
     #[inline]
     pub fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
     }
 
-    /// Decode the current buffer to text.
-    ///
-    /// WARNING: after `append_token()` calls, this only decodes the sliding
-    /// window (retained tokens), not the full sequence history, and nothing
-    /// at all when the tokenizer provides its own incremental decoder. Use the
-    /// incremental return values from `append_token()` to build the full text.
+    /// After `append_token()` calls this decodes only the retained window, not the full history;
+    /// build the full text from `append_token()`'s return values.
     pub fn text(&self) -> Result<String> {
         self.tokenizer
             .decode(&self.token_ids, self.skip_special_tokens)
     }
 
-    /// Get whether special tokens are skipped during decoding
     #[inline]
     pub fn skip_special_tokens(&self) -> bool {
         self.skip_special_tokens
     }
+}
+
+pub(crate) struct WindowFlush<'a> {
+    pub(crate) ids: &'a [TokenIdType],
+    pub(crate) prefix_index: usize,
+    pub(crate) old_prefix: &'a str,
+    pub(crate) emitted: &'a str,
+    pub(crate) skip_special_tokens: bool,
+}
+
+fn fallback_window_offset(
+    tokenizer: &dyn TokenizerTrait,
+    flush: &WindowFlush<'_>,
+    prefix_len: usize,
+    token_boundary: usize,
+) -> usize {
+    let pending_len = flush.ids.len().saturating_sub(flush.prefix_index);
+    if token_boundary == 0 || flush.emitted.is_empty() {
+        return 0;
+    }
+    let take = token_boundary.min(pending_len);
+    if take >= pending_len {
+        return flush.emitted.len();
+    }
+    let Ok(decoded) = tokenizer.decode(
+        &flush.ids[..flush.prefix_index + take],
+        flush.skip_special_tokens,
+    ) else {
+        return 0;
+    };
+    let mut split_at = prefix_len.min(decoded.len());
+    while !decoded.is_char_boundary(split_at) && split_at > 0 {
+        split_at -= 1;
+    }
+    let part = &decoded[split_at..];
+    if flush.emitted.starts_with(part) {
+        return part.len();
+    }
+    let mut common = 0;
+    for (a, b) in part.chars().zip(flush.emitted.chars()) {
+        if a != b {
+            break;
+        }
+        common += a.len_utf8();
+    }
+    common
+}
+
+pub(crate) fn resolve_window_marks(
+    tokenizer: &dyn TokenizerTrait,
+    flush: &WindowFlush<'_>,
+    finish: Option<bool>,
+    pending_before: usize,
+    marks: &mut Vec<(usize, usize)>,
+    resolved: &mut Vec<std::ops::Range<usize>>,
+) -> usize {
+    if flush.emitted.is_empty() {
+        for _ in marks.drain(..) {
+            resolved.push(0..0);
+        }
+        return 0;
+    }
+    let mut query_boundaries = Vec::with_capacity(1 + marks.len() * 2);
+    query_boundaries.push(pending_before);
+    for &(s, e) in marks.iter() {
+        query_boundaries.push(s);
+        query_boundaries.push(e);
+    }
+    query_boundaries.sort_unstable();
+    query_boundaries.dedup();
+    let query = crate::traits::WindowOwnersQuery {
+        ids: flush.ids,
+        prefix_index: flush.prefix_index,
+        prefix: flush.old_prefix,
+        emitted: flush.emitted,
+        skip_special_tokens: flush.skip_special_tokens,
+        finish,
+        query_boundaries: Some(&query_boundaries),
+    };
+    if let Some(owners) = tokenizer.decode_window_owners(&query) {
+        let map_boundary = |k: usize| -> usize {
+            owners
+                .pending_dense
+                .get(k)
+                .copied()
+                .or_else(|| owners.pending_dense.last().copied())
+                .unwrap_or(0) as usize
+        };
+        let prior_dense = map_boundary(pending_before);
+        let prior = owners
+            .byte_owners
+            .partition_point(|&(_, end)| (end as usize) <= prior_dense);
+        for (s, e) in marks.drain(..) {
+            let ds = map_boundary(s);
+            let de = map_boundary(e);
+            let start = owners
+                .byte_owners
+                .partition_point(|&(_, end)| (end as usize) <= ds);
+            let end = owners
+                .byte_owners
+                .partition_point(|&(start_tok, _)| (start_tok as usize) < de)
+                .max(start);
+            resolved.push(start..end);
+        }
+        return prior;
+    }
+    let prefix_len = if flush.old_prefix.is_empty() && flush.prefix_index > 0 {
+        tokenizer
+            .decode(&flush.ids[..flush.prefix_index], flush.skip_special_tokens)
+            .map_or(0, |s| s.len())
+    } else {
+        flush.old_prefix.len()
+    };
+    let prior = fallback_window_offset(tokenizer, flush, prefix_len, pending_before);
+    for (s, e) in marks.drain(..) {
+        let start = fallback_window_offset(tokenizer, flush, prefix_len, s);
+        let end = fallback_window_offset(tokenizer, flush, prefix_len, e).max(start);
+        resolved.push(start..end);
+    }
+    prior
 }
 
 #[cfg(test)]
@@ -397,14 +758,10 @@ mod tests {
         let tokenizer = Arc::new(MockTokenizer::new());
         let mut seq = Sequence::new(tokenizer.clone());
 
-        // Start with an empty sequence and append token 1 ("Hello")
         let text1 = seq.append_token(1).unwrap();
         assert_eq!(text1, "Hello");
 
-        // Now append token 2 ("world")
-        // The mock tokenizer will decode [1, 2] as "Hello world" (with a space)
         let text2 = seq.append_token(2).unwrap();
-        // The incremental text should be " world" (with the space that the mock tokenizer adds)
         assert_eq!(text2, " world");
     }
 
@@ -413,13 +770,10 @@ mod tests {
         let tokenizer = Arc::new(MockTokenizer::new());
         let mut seq = Sequence::new(tokenizer);
 
-        // A fresh string has nothing to keep: the step's text is taken as it is.
         let mut fresh = String::new();
         assert!(seq.append_token_into(1, &mut fresh).unwrap());
         assert_eq!(fresh, "Hello");
 
-        // A cleared buffer kept for reuse keeps its capacity across the
-        // tick's first token.
         let mut reused = String::with_capacity(256);
         reused.clear();
         assert!(seq.append_token_into(2, &mut reused).unwrap());
@@ -453,11 +807,9 @@ mod tests {
 
     #[test]
     fn test_sequence_token_drain() {
-        // Verify that the token buffer stays bounded after many appends
         let tokenizer = Arc::new(MockTokenizer::new());
         let mut seq = Sequence::new(tokenizer);
 
-        // Append many tokens and accumulate decoded output
         let mut output = String::new();
         let mut all_token_ids = Vec::new();
         for i in 0..100 {
@@ -467,17 +819,14 @@ mod tests {
             output.push_str(&text);
         }
 
-        // Logical length should reflect all tokens
         assert_eq!(seq.len(), 100);
 
-        // Buffer should be much smaller than 100 due to draining
         assert!(
             seq.token_ids().len() < 100,
             "Token buffer should be drained, but has {} entries",
             seq.token_ids().len()
         );
 
-        // Accumulated output must match a full decode of all tokens
         let expected = seq.tokenizer().decode(&all_token_ids, false).unwrap();
         assert_eq!(
             output, expected,
@@ -570,7 +919,6 @@ mod tests {
         ];
 
         for tok in tokenizers {
-            // `with_tokens` vs `new`
             let mut from_empty = Sequence::with_tokens(Arc::clone(&tok), Vec::new());
             let mut fresh = Sequence::new(Arc::clone(&tok));
             assert_eq!(from_empty.seeded, fresh.seeded);
@@ -590,7 +938,6 @@ mod tests {
             }
             assert_eq!(from_empty.finish().unwrap(), fresh.finish().unwrap());
 
-            // `with_tokens_and_options` vs `new_with_options` for both skip flags
             for skip in [false, true] {
                 let mut from_empty =
                     Sequence::with_tokens_and_options(Arc::clone(&tok), Vec::new(), skip);

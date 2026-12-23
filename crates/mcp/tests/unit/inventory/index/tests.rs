@@ -4,7 +4,6 @@ use crate::{
     inventory::AliasTarget,
 };
 
-// Helper to create a test tool
 fn create_test_tool(name: &str) -> Tool {
     use std::{borrow::Cow, sync::Arc};
 
@@ -26,7 +25,6 @@ fn create_test_tool(name: &str) -> Tool {
     )
 }
 
-/// A fresh inventory holding `tool1` of `server1`.
 fn inventory_with_tool1() -> ToolInventory {
     let inventory = ToolInventory::new();
     inventory.insert_tool(
@@ -37,12 +35,10 @@ fn inventory_with_tool1() -> ToolInventory {
     inventory
 }
 
-// Helper to create a test prompt
 fn create_test_prompt(name: &str) -> Prompt {
     Prompt::new(name, Some(format!("Test prompt: {name}")), None)
 }
 
-// Helper to create a test resource
 fn create_test_resource(uri: &str) -> Resource {
     Resource::new(uri, uri)
         .with_description(format!("Test resource: {uri}"))
@@ -164,7 +160,6 @@ async fn test_concurrent_access() {
 
     let inventory = Arc::new(ToolInventory::new());
 
-    // Spawn multiple tasks that insert tools concurrently
     let mut handles = vec![];
     for i in 0..10 {
         let inv = Arc::clone(&inventory);
@@ -175,12 +170,10 @@ async fn test_concurrent_access() {
         handles.push(handle);
     }
 
-    // Wait for all tasks to complete
     for handle in handles {
         handle.await.unwrap();
     }
 
-    // Should have 10 tools
     let (tools, _, _) = inventory.counts();
     assert_eq!(tools, 10);
 }
@@ -251,14 +244,11 @@ fn test_collision_same_tool_name_different_servers() {
     inventory.insert_tool("read_file".to_string(), "server-a".to_string(), tool_a);
     inventory.insert_tool("read_file".to_string(), "server-b".to_string(), tool_b);
 
-    // Both stored (counts total tools including collisions)
     assert_eq!(inventory.counts().0, 2);
 
-    // Simple lookup returns first registered
     let (server, _) = inventory.get_tool("read_file").unwrap();
     assert_eq!(server, "server-a");
 
-    // Qualified lookup can access both
     assert!(inventory
         .get_tool_qualified("server-a", "read_file")
         .is_some());
@@ -266,7 +256,6 @@ fn test_collision_same_tool_name_different_servers() {
         .get_tool_qualified("server-b", "read_file")
         .is_some());
 
-    // Get servers list
     let servers = inventory.get_tool_servers("read_file");
     assert_eq!(servers.len(), 2);
     assert!(servers.contains(&"server-a".to_string()));
@@ -277,7 +266,6 @@ fn test_collision_same_tool_name_different_servers() {
 fn test_clear_server_updates_all_indices() {
     let inventory = ToolInventory::new();
 
-    // Register same tool name from two servers
     inventory.insert_tool(
         "read_file".to_string(),
         "server-a".to_string(),
@@ -289,20 +277,16 @@ fn test_clear_server_updates_all_indices() {
         create_test_tool("read_file"),
     );
 
-    // Initial state: 2 tools, simple lookup returns server-a
     assert_eq!(inventory.counts().0, 2);
     let (server, _) = inventory.get_tool("read_file").unwrap();
     assert_eq!(server, "server-a");
 
-    // Clear server-a
     inventory.clear_server_tools("server-a");
 
-    // After clear: 1 tool, simple lookup should return server-b
     assert_eq!(inventory.counts().0, 1);
     let (server, _) = inventory.get_tool("read_file").unwrap();
     assert_eq!(server, "server-b");
 
-    // Qualified lookup confirms server-a is gone
     assert!(inventory
         .get_tool_qualified("server-a", "read_file")
         .is_none());
@@ -325,7 +309,6 @@ fn test_clear_server_removes_from_simple_name_when_last() {
 
     inventory.clear_server_tools("server-x");
 
-    // Tool should no longer exist via simple lookup
     assert!(!inventory.has_tool("unique_tool"));
     assert!(inventory.get_tool("unique_tool").is_none());
 }
@@ -353,7 +336,6 @@ fn test_list_tools_qualified() {
         "server2".to_string(),
         create_test_tool("tool2"),
     );
-    // Collision
     inventory.insert_tool(
         "tool1".to_string(),
         "server3".to_string(),
@@ -363,7 +345,6 @@ fn test_list_tools_qualified() {
     let qualified_tools = inventory.list_tools_qualified();
     assert_eq!(qualified_tools.len(), 3);
 
-    // Check we can find both tool1 entries
     let tool1_entries: Vec<_> = qualified_tools
         .iter()
         .filter(|(q, _)| q.tool_name() == "tool1")
@@ -385,9 +366,7 @@ fn test_unique_tool_name_count() {
         create_test_tool("tool2"),
     );
 
-    // counts().0 returns total tools (including collisions)
     assert_eq!(inventory.counts().0, 3);
-    // unique_tool_name_count returns unique names
     assert_eq!(inventory.unique_tool_name_count(), 2);
 }
 
@@ -395,7 +374,6 @@ fn test_unique_tool_name_count() {
 fn test_reinsert_same_server_no_duplicate() {
     let inventory = ToolInventory::new();
 
-    // Insert same tool from same server twice
     inventory.insert_tool(
         "my_tool".to_string(),
         "my_server".to_string(),
@@ -407,11 +385,9 @@ fn test_reinsert_same_server_no_duplicate() {
         create_test_tool("my_tool"),
     );
 
-    // Should only have 1 tool (updated, not duplicated)
     assert_eq!(inventory.counts().0, 1);
     assert_eq!(inventory.unique_tool_name_count(), 1);
 
-    // Simple name list shouldn't have duplicates
     let servers = inventory.get_tool_servers("my_tool");
     assert_eq!(servers.len(), 1);
 }
@@ -439,23 +415,19 @@ fn test_insert_entry_with_category() {
 fn test_alias_registration_and_resolution() {
     let inventory = ToolInventory::new();
 
-    // Register a tool
     inventory.insert_tool(
         "brave_web_search".to_string(),
         "brave".to_string(),
         create_test_tool("brave_web_search"),
     );
 
-    // Register an alias
     let target = QualifiedToolName::new("brave", "brave_web_search");
     inventory.register_alias("web_search".to_string(), target.clone());
 
-    // Resolve alias
     let resolved = inventory.resolve_alias("web_search");
     assert!(resolved.is_some());
     assert_eq!(resolved.unwrap(), target);
 
-    // Non-existent alias returns None
     assert!(inventory.resolve_alias("unknown").is_none());
 }
 
@@ -463,26 +435,21 @@ fn test_alias_registration_and_resolution() {
 fn test_get_tool_or_alias() {
     let inventory = ToolInventory::new();
 
-    // Register a tool
     inventory.insert_tool(
         "brave_web_search".to_string(),
         "brave".to_string(),
         create_test_tool("brave_web_search"),
     );
 
-    // Register an alias
     let target = QualifiedToolName::new("brave", "brave_web_search");
     inventory.register_alias("search".to_string(), target);
 
-    // Direct lookup works
     let (server, _) = inventory.get_tool_or_alias("brave_web_search").unwrap();
     assert_eq!(server, "brave");
 
-    // Alias lookup works
     let (server, _) = inventory.get_tool_or_alias("search").unwrap();
     assert_eq!(server, "brave");
 
-    // Unknown returns None
     assert!(inventory.get_tool_or_alias("unknown").is_none());
 }
 
@@ -524,7 +491,6 @@ fn test_clear_server_removes_from_category_index() {
 
     let inventory = ToolInventory::new();
 
-    // Insert a dynamic tool
     let tool = create_test_tool("dyn_tool");
     let entry =
         ToolEntry::from_server_tool("dyn_server", tool).with_category(ToolCategory::Dynamic);
@@ -532,7 +498,6 @@ fn test_clear_server_removes_from_category_index() {
 
     assert_eq!(inventory.list_by_category(ToolCategory::Dynamic).len(), 1);
 
-    // Clear server
     inventory.clear_server_tools("dyn_server");
 
     assert_eq!(inventory.list_by_category(ToolCategory::Dynamic).len(), 0);
@@ -551,7 +516,6 @@ fn test_clear_server_removes_aliases_to_server() {
 
     inventory.clear_server_tools("server1");
 
-    // Alias should be removed since it points to cleared server
     assert_eq!(inventory.list_aliases().len(), 0);
 }
 
@@ -608,7 +572,6 @@ fn clearing_a_server_drops_the_alias_entries_that_targeted_it() {
         .is_none());
     assert!(inventory.get_tool_or_alias("web_search").is_none());
     assert!(inventory.get_entry("other", "lookup").is_some());
-    // prompts and resources are not the tool clear's business
     assert_eq!(inventory.counts().1, 1);
     assert_eq!(inventory.counts().2, 1);
 }
@@ -645,7 +608,6 @@ fn retaining_a_listing_drops_the_servers_other_tools_and_their_aliases() {
     assert!(inventory
         .get_entry(ALIAS_SERVER_KEY, "gone_alias")
         .is_none());
-    // another server's tool of the same name is not this server's to drop
     assert_eq!(inventory.get_tool_servers("gone"), ["other"]);
 }
 
@@ -663,7 +625,6 @@ fn a_kept_alias_takes_its_targets_refreshed_definition() {
     );
     inventory.register_alias("web_search".to_string(), target.clone());
 
-    // A refresh: the listing's entry goes in, then the retain.
     let mut relisted = create_test_tool("search");
     relisted.description = Some("searches the newer index".into());
     inventory.insert_entry(ToolEntry::new(target.clone(), relisted));
@@ -677,7 +638,6 @@ fn a_kept_alias_takes_its_targets_refreshed_definition() {
         Some("searches the newer index"),
         "the definition under the alias"
     );
-    // still an alias of the same target, under its own name
     assert_eq!(alias.tool_name(), "web_search");
     assert_eq!(inventory.resolve_alias("web_search"), Some(target));
 }
@@ -727,10 +687,8 @@ fn a_dropped_alias_another_server_took_over_stays_the_takers() {
         .with_alias(AliasTarget::new(mine.clone())),
     );
     inventory.register_alias("find".to_string(), mine.clone());
-    // What a retain reads while the alias is still this server's.
     let read = vec![("find".to_string(), mine)];
-    // The other server registers the name before the removal: its
-    // entry, then the index.
+    // The other server registers the name before the removal: its entry, then the index.
     inventory.insert_entry(
         ToolEntry::new(
             QualifiedToolName::new(ALIAS_SERVER_KEY, "find"),
@@ -768,9 +726,6 @@ fn the_per_kind_clears_leave_the_other_kinds() {
     assert_eq!(inventory.counts(), (0, 0, 0));
 }
 
-/// The server index lists each named server's entries under the server's
-/// first place in the keys: a key named twice once, an unknown key none,
-/// the other servers' entries left out.
 #[test]
 fn the_entries_of_servers_come_through_the_server_index() {
     let inventory = ToolInventory::new();

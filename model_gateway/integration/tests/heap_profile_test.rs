@@ -1,10 +1,5 @@
-//! With the `jemalloc-profiling` feature, `heap_profile::dump` writes a
-//! jemalloc heap profile once the process runs with profiling on.
-//!
-//! jemalloc reads its options once, at its first allocation, so the test
-//! re-runs itself with `_RJEM_MALLOC_CONF=prof:true,...`: the parent process
-//! (profiling off unless the environment says otherwise) checks the
-//! `Inactive` answer, the child the dump and its file.
+//! jemalloc reads its options once, at its first allocation, so the test re-runs itself with
+//! `_RJEM_MALLOC_CONF=prof:true,...`.
 
 #![cfg(all(
     feature = "jemalloc-profiling",
@@ -31,8 +26,6 @@ fn a_dump_writes_a_heap_profile_once_profiling_is_on() {
             matches!(parent, HeapProfile::Inactive | HeapProfile::Dumped { .. }),
             "profiling off in the parent: {parent:?}"
         );
-        // The child's output is captured: its lines stay out of this run's
-        // own, and a failure shows them.
         let output = Command::new(std::env::current_exe().expect("the test binary"))
             .args([TEST, "--exact"])
             .env(CHILD, "1")
@@ -49,8 +42,6 @@ fn a_dump_writes_a_heap_profile_once_profiling_is_on() {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
-        // A name that matches no test also exits with success: the child
-        // must have run this one case.
         assert!(
             stdout.contains("test result: ok. 1 passed;"),
             "the profiling child ran no test:\n{stdout}"
