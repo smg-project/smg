@@ -14,6 +14,7 @@ use std::{
 };
 
 use arc_swap::Guard;
+use parking_lot::ReentrantMutexGuard;
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
@@ -584,6 +585,8 @@ struct RecheckStep {
     readiness_fault: Option<bool>,
     /// True when a finite rule read full, or when deferred to a restate that owes any wake itself.
     reads_full: bool,
+    /// The step wrote nothing: it needs readiness read beside the `over` word it met.
+    needs_ready: bool,
 }
 
 impl RecheckStep {
@@ -594,10 +597,15 @@ impl RecheckStep {
         deferred: false,
         readiness_fault: None,
         reads_full: false,
+        needs_ready: false,
     };
     const DEFERRED: Self = Self {
         deferred: true,
         reads_full: true,
+        ..Self::NONE
+    };
+    const NEEDS_READY: Self = Self {
+        needs_ready: true,
         ..Self::NONE
     };
 }
@@ -672,7 +680,7 @@ impl Since {
             self.mark_sizing_dirty();
             #[cfg(test)]
             super::tests::run_the_room_step();
-            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+            if self.load_limits.reads_request() && self.load_limits.takes_ends {
                 self.refreshed_room();
             }
         }
@@ -755,15 +763,18 @@ impl Since {
                 return self.stabilize_with(false, false, None);
             }
         }
-        if self.load.room_lock.is_some() {
+        if self.load_limits.reads_request() {
             return self.publish_request_room();
         }
         self.mark_sizing_dirty();
         false
     }
 
-    fn routable(&self) -> Option<bool> {
-        self.routable_with(None)
+    /// Readiness beside the `over` word it is good for. The caller holds no `judging`: the read
+    /// can take the worker's own locks and run its readiness observers.
+    fn readiness(&self, deferred: &mut DeferredPanics) -> (u64, Option<bool>) {
+        let seen = self.load.over.load(SeqCst);
+        (seen, self.routable_with(Some(deferred)))
     }
 
     #[cold]
@@ -831,11 +842,11 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn publish_request_room(&self) -> bool {
-        let Some(lock) = self.load.room_lock.as_deref() else {
+        if !self.load_limits.reads_request() {
             return false;
-        };
+        }
         let mut deferred = DeferredPanics::default();
-        let guard = lock.lock();
+        let guard = self.load.judging.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
             let turn = self.load.restating.load(SeqCst);
@@ -898,12 +909,18 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
-        self.crossed_with_pending(None)
+        #[cfg(test)]
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
+        let mut deferred = DeferredPanics::default();
+        let _judging = self.load.judging.lock();
+        self.crossed_in(None, &mut deferred)
     }
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_in(&self, pending: Option<&mut PendingFree<'_>>, defer: &mut DeferredPanics) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
@@ -917,7 +934,7 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held, stated);
+            let (held, added) = rule.live_with(&self.load, turn, held, stated, Some(defer));
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -1022,9 +1039,8 @@ impl Since {
     ) -> bool {
         let mut deferred = DeferredPanics::default();
         let _obs_defer = self
-            .load
-            .room_lock
-            .is_some()
+            .load_limits
+            .reads_request()
             .then(super::defer_in_flight_observers);
         let mut local = PendingFree::new(&self.load_limits, self.pool);
         let own = outer.is_none();
@@ -1033,8 +1049,25 @@ impl Since {
         let mut notify = notify_resized;
         let mut readiness_fault = None;
         let live = self.load.live_worker.is_some() || self.has_sends();
+        // Readiness is read before `judging` is taken, where a step can need it: for a readiness
+        // event, or to clear a mark of a member that stands ready. A restate under way judges it.
+        let seen = self.load.over.load(SeqCst);
+        let asks = check_readiness || (seen & OVER_MASK != 0 && seen & NOT_READY == 0);
+        let turn = self.load.restating.load(SeqCst);
+        let steady = seen & (RETIRED | UNRESTATED) == 0 && turn & 1 == 0;
+        let mut ready = (asks && steady).then(|| self.readiness(&mut deferred));
+        #[cfg(test)]
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
+        let mut judging = self.load.judging.lock();
         let reads_full = loop {
-            let step = self.rejudged_step(notify, check_readiness, pending, &mut deferred);
+            let step = self.rejudged_step(notify, check_readiness, ready, pending, &mut deferred);
+            if step.needs_ready {
+                let read = || self.readiness(&mut deferred);
+                ready = Some(ReentrantMutexGuard::unlocked(&mut judging, read));
+                continue;
+            }
             notify = false;
             check_readiness = false;
             if step.deferred {
@@ -1051,23 +1084,19 @@ impl Since {
             let mut recrossed = 0u64;
             let mut recheck_panicked = false;
             if step.cleared != 0
-                && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+                && (self.load.on.past(&self.load.near)
+                    || self.load.in_flight_past_near_deferred(&mut deferred))
             {
-                recrossed = self.crossed_with_pending(Some(pending));
+                recrossed = self.crossed_in(Some(pending), &mut deferred);
                 net_cleared &= !recrossed;
                 recheck_panicked = !step.reads_full && self.load.load_panicked.load(SeqCst);
             }
-            if step.cleared & NOT_READY != 0 {
-                let checked = self.routable();
+            if (step.cleared | step.added) & NOT_READY != 0 {
+                let read = || self.readiness(&mut deferred);
+                let (seen, checked) = ReentrantMutexGuard::unlocked(&mut judging, read);
                 readiness_fault = Some(checked.is_none());
-                if checked != Some(true) {
-                    check_readiness = true;
-                    continue;
-                }
-            } else if step.added & NOT_READY != 0 {
-                let checked = self.routable();
-                readiness_fault = Some(checked.is_none());
-                if checked == Some(true) {
+                ready = Some((seen, checked));
+                if (checked == Some(true)) != (step.cleared & NOT_READY != 0) {
                     check_readiness = true;
                     continue;
                 }
@@ -1098,6 +1127,7 @@ impl Since {
         &self,
         notify_resized: bool,
         check_readiness: bool,
+        ready: Option<(u64, Option<bool>)>,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
     ) -> RecheckStep {
@@ -1109,18 +1139,16 @@ impl Since {
             }
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    if room_guard.is_some() {
+                    if load_limits.reads_request() {
                         self.invalidate_rooms();
                     }
                     self.mark_sizing_dirty();
                     return RecheckStep::DEFERRED;
                 }
-                drop(room_guard);
                 continue;
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
@@ -1143,13 +1171,7 @@ impl Since {
                 }
                 let (held, cap) = stated.read();
                 let (held, added) = if rule.reads_sends() {
-                    rule.live_with(
-                        &self.load,
-                        turn,
-                        held,
-                        stated,
-                        room_guard.is_some().then_some(&mut *deferred),
-                    )
+                    rule.live_with(&self.load, turn, held, stated, Some(&mut *deferred))
                 } else {
                     (held, 0.0)
                 };
@@ -1181,36 +1203,31 @@ impl Since {
                 || (!panicked_before && self.load.load_panicked.load(SeqCst))
             {
                 // A restate began or load_panicked latched inside the reads: judge again.
-                drop(room_guard);
                 continue;
             }
             let mut readiness_fault = None;
-            let mut routable = |deferred: &mut DeferredPanics| {
-                let checked = self.routable_with(room_guard.is_some().then_some(deferred));
+            if check_readiness || (was & NOT_READY == 0 && was & !next & OVER_MASK != 0) {
+                // Readiness read beside another word may be older than that word's last writer.
+                let Some((_, checked)) = ready.filter(|(seen, _)| *seen == was) else {
+                    return RecheckStep::NEEDS_READY;
+                };
                 readiness_fault = Some(checked.is_none());
-                checked.unwrap_or(false)
-            };
-            if check_readiness {
-                if routable(deferred) {
-                    next &= !NOT_READY;
-                } else {
+                if checked != Some(true) {
                     next |= NOT_READY;
+                } else if check_readiness {
+                    next &= !NOT_READY;
                 }
-            } else if was & NOT_READY == 0 && (was & !next & OVER_MASK != 0) && !routable(deferred)
-            {
+            } else if was & NOT_READY == 0 && ready == Some((was, None)) {
+                readiness_fault = Some(true);
                 next |= NOT_READY;
             }
-            if self.load.restating.load(SeqCst) != turn {
-                // A restate began inside the readiness check: judge again.
-                drop(room_guard);
-                continue;
-            }
-            if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && next & (NOT_READY | RETIRED) == 0 {
-                    self.mark_sizing_dirty();
-                    if !reads_full {
-                        let _ = load_limits.resized(self.pool);
-                    }
+            if load_limits.reads_request()
+                && self.store_rooms(&rooms)
+                && next & (NOT_READY | RETIRED) == 0
+            {
+                self.mark_sizing_dirty();
+                if !reads_full {
+                    let _ = load_limits.resized(self.pool);
                 }
             }
             if next == was {
@@ -1231,6 +1248,7 @@ impl Since {
                     deferred: false,
                     readiness_fault,
                     reads_full,
+                    needs_ready: false,
                 };
             }
             #[cfg(test)]
@@ -1255,6 +1273,7 @@ impl Since {
                         deferred: false,
                         readiness_fault,
                         reads_full,
+                        needs_ready: false,
                     };
                 }
                 Err(_) => continue,
@@ -1271,6 +1290,7 @@ impl Since {
         is: u64,
         outer: Option<&mut PendingFree<'a>>,
     ) -> bool {
+        let mut deferred = DeferredPanics::default();
         let mut local = PendingFree::new(&self.load_limits, self.pool);
         let own = outer.is_none();
         let pending = outer.unwrap_or(&mut local);
@@ -1288,10 +1308,12 @@ impl Since {
                         }
                         if cleared
                             && (self.load.on.past(&self.load.near)
-                                || self.load.in_flight_past_near())
+                                || self.load.in_flight_past_near_deferred(&mut deferred))
                         {
                             // A send may have seen a mark that the restate just cleared.
-                            let newly_set = self.crossed_with_pending(Some(pending));
+                            let judging = self.load.judging.lock();
+                            let newly_set = self.crossed_in(Some(pending), &mut deferred);
+                            drop(judging);
                             if newly_set != 0
                                 && (self.load.live_worker.is_some() || self.has_sends())
                             {
@@ -1303,8 +1325,8 @@ impl Since {
                         // The judgment read the tally before a pick or a clear that ran since.
                         if self.load.restating.load(SeqCst) & 1 != 0 {
                             self.load.rejudge.store(true, SeqCst);
-                            if let Some(lock) = self.load.room_lock.as_deref() {
-                                let _guard = lock.lock();
+                            if self.load_limits.reads_request() {
+                                let _judging = self.load.judging.lock();
                                 self.invalidate_rooms();
                             }
                         } else {
@@ -1325,7 +1347,7 @@ impl Since {
     }
 
     pub(super) fn reactivate(&self) {
-        let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        let _judging = self.load.judging.lock();
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1385,8 +1407,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Holds [`unread`]'s panic payloads until the enclosing scope releases `room_lock`: a payload's
-/// destructor can re-enter the engine (for example via `swept()`) and reacquire `room_lock`.
+/// Holds [`unread`]'s panic payloads until `judging` is released so a destructor can re-enter.
 #[derive(Default)]
 pub(super) struct DeferredPanics(Vec<Box<dyn Any + Send>>);
 
@@ -1399,7 +1420,7 @@ impl Drop for DeferredPanics {
 }
 
 /// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
-/// failure episode), releases the payload (or queues it in `deferred` while `room_lock` is held),
+/// failure episode), releases the payload (or queues it in `deferred` while `judging` is held),
 /// and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]

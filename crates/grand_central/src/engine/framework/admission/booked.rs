@@ -774,7 +774,7 @@ impl Booking {
             member.unpicked(self.part, left, release_in_flight);
             return false;
         }
-        let _obs_defer = (member.load.room_lock.is_some()
+        let _obs_defer = (member.load_limits.reads_request()
             && (memberships > 1 || (release_in_flight && member.load.live_worker.is_some())))
         .then(super::defer_in_flight_observers);
         member.went((self.part, left), (part, member.left_of(part, held)));
@@ -1608,14 +1608,19 @@ impl Admitted {
             out.or_else(|| kept.asked.remove(&key))
         };
         match taken {
-            Some(charged) if outcome.class == TransportClass::Ok => {
+            Some(charged)
+                if outcome.class == TransportClass::Ok
+                    || outcome.tokens_in != 0
+                    || outcome.tokens_out != 0 =>
+            {
                 let (limits, by_kind) = self.trued_at(charged.admission());
                 let counts = limits::EndCounts {
                     tokens_in: outcome.tokens_in,
                     tokens_out: outcome.tokens_out,
                     tokens_cached: outcome.tokens_cached,
                 };
-                limits::true_up(limits, by_kind, charged, counts, now);
+                let unclean = outcome.class != TransportClass::Ok;
+                limits::true_up(limits, by_kind, charged, counts, unclean, now);
             }
             Some(charged) => self.untrued(charged, now),
             None => {}

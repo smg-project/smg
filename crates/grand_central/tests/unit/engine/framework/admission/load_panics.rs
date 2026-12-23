@@ -1591,6 +1591,71 @@ fn deferred_recheck_panic_on_unbound_running_window_wakes_new_and_reactivated_fi
 }
 
 #[test]
+fn a_post_restate_recheck_clear_beside_a_panic_forced_mark_owes_no_wake() {
+    for panics in [false, true] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        let (room, member, start) = single(
+            COUNT_ONLY,
+            vec![requests, live(1, 10.0), unbound_running_window(2)],
+            0,
+        );
+        let room: &'static Room = Box::leak(Box::new(room));
+        assert!(room.pick(1, 0, Part::default()));
+        assert_eq!(member.load.over.load(SeqCst), over_bit(0, 0));
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+
+        // The restate judges rule 0 over, then its first live read releases the pick and leaves
+        // the rejudge to the restate. The recheck's second live read, the unbound rule's, panics.
+        let released_in_turn = Arc::new(AtomicU8::new(0));
+        let after_turn = Arc::new(AtomicUsize::new(0));
+        let (released_cb, after_cb, member_cb) = (
+            Arc::clone(&released_in_turn),
+            Arc::clone(&after_turn),
+            Arc::clone(&member),
+        );
+        let _hook = on_worker_load(move |_| {
+            let in_turn = member_cb.load.restating.load(SeqCst) & 1 != 0;
+            if released_cb.load(SeqCst) == 0 {
+                released_cb.store(1 + u8::from(in_turn), SeqCst);
+                room.admitted.unbook(Key::Seed(1), FIRST);
+            } else if !in_turn && after_cb.fetch_add(1, SeqCst) == 1 && panics {
+                panic_any("the later unbound rule's read panics in the recheck");
+            }
+        });
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let (woke, _) =
+            room.admitted
+                .restated_of_added(&target, &room.clock, start + Duration::from_secs(1));
+        drop(_hook);
+        assert_eq!(
+            released_in_turn.load(SeqCst),
+            2,
+            "the release must run inside the restate's turn"
+        );
+        let free = room.load_limits.pools[0].free[0].load(SeqCst);
+        if panics {
+            assert!(member.load.load_panicked.load(SeqCst));
+            assert_eq!(member.load.over.load(SeqCst), over_bit(1, 0));
+            assert_eq!(free, 0);
+            assert!(
+                !woke,
+                "a recheck clear beside a panic-forced mark restores no room and owes no wake"
+            );
+        } else {
+            assert_eq!(member.load.over.load(SeqCst), 0);
+            assert_eq!(free, 1);
+            assert!(woke, "a recheck clear that restores room wakes waiters");
+        }
+        room.load_limits.waits(false);
+    }
+}
+
+#[test]
 fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() {
     use crate::engine::{records::WorkerVerdict, view::Role};
 
@@ -3002,7 +3067,7 @@ fn pair_unbook_releases_decode_when_prefill_deferred_wake_panics() {
     let other_member = other_admitted
         .member_of(&other_limits, 0, (prefill_ids[0], 0))
         .expect("other member");
-    assert!(prefill_member.load.room_lock.is_some());
+    assert!(prefill_member.load_limits.reads_request());
 
     // Mark only `other_admitted`'s membership NOT_READY so a Ready republish reopens it.
     {
@@ -3171,7 +3236,7 @@ fn sent_booked_releases_unsent_in_flight_when_deferred_wake_panics() {
     let member = admitted
         .member_of(&limits, 0, (ids[0], 0))
         .expect("dispatch member");
-    assert!(member.load.room_lock.is_some());
+    assert!(member.load_limits.reads_request());
     assert!(member.load.live_worker.is_some());
     assert_eq!(member.load.in_flight(), 0);
 
@@ -3409,7 +3474,7 @@ async fn follow_hosts_falling_share_defers_readiness_wake_past_kept_unlock() {
             .expect("queued member");
         (auto_member, queued_limits, queued_member)
     });
-    assert!(auto_member.load.room_lock.is_some());
+    assert!(auto_member.load_limits.reads_request());
     assert_ne!(
         auto_member.load.over.load(SeqCst) & over_bit(0, 0),
         0,

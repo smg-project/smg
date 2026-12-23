@@ -24,7 +24,7 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
         tokens_out,
         tokens_cached,
     };
-    true_up(limits, true, word, counts, || now);
+    true_up(limits, true, word, counts, false, || now);
 }
 
 #[test]

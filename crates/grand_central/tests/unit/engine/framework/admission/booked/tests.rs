@@ -70,7 +70,7 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
                 for member in &held.of {
                     let stands = member.since.stands_in(load_limits, rule.pool)
                         && member.since.load.over.load(SeqCst) & super::super::NOT_READY == 0;
-                    if let (true, Some(Some((used, _, _)))) = (stands, member.parts.get(at)) {
+                    if let (true, Some(Some((used, _, _, _)))) = (stands, member.parts.get(at)) {
                         let load = used + rule.added_on(&member.since.load);
                         counted.push((held.worker.url().to_owned(), load));
                     }

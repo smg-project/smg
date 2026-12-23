@@ -3489,7 +3489,7 @@ async fn post_restate_readiness_panic_recovers_capacity_on_unrelated_publication
         let member1 = admitted
             .member_of(&limits1, 0, (ids0[0], 0))
             .expect("second member");
-        assert!(member1.load.room_lock.is_some());
+        assert!(member1.load_limits.reads_request());
         assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
 
         // Inside member 1's restate turn (after worker_ready succeeded), a below-limit pick under
