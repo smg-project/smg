@@ -1566,8 +1566,38 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CreateWorkerHoldPoint {
+    AfterClaimBeforeReserve,
+}
+
+static CREATE_WORKER_HOLDS: std::sync::LazyLock<
+    dashmap::DashMap<(String, CreateWorkerHoldPoint), Arc<DeleteWorkerHold>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(crate) fn arm_create_worker_hold(
+    url: &str,
+    point: CreateWorkerHoldPoint,
+) -> Arc<DeleteWorkerHold> {
+    let hold = Arc::new(DeleteWorkerHold {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    CREATE_WORKER_HOLDS.insert((url.to_string(), point), Arc::clone(&hold));
+    hold
+}
+
+pub(super) async fn honour_create_worker_hold(url: &str, point: CreateWorkerHoldPoint) {
+    let Some((_, hold)) = CREATE_WORKER_HOLDS.remove(&(url.to_string(), point)) else {
+        return;
+    };
+    hold.reached.notify_one();
+    hold.release.notified().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeleteWorkerHoldPoint {
     AfterInitialCapture,
+    BeforeCancelledRemoval,
     AfterFindWorkers,
 }
 

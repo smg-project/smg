@@ -8893,3 +8893,24 @@ fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promo
         "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
     );
 }
+
+#[test]
+fn reserve_for_url_if_leaves_existing_reservation_untouched_when_predicate_is_false() {
+    let reg = WorkerRegistry::new();
+    let url = "http://conditional-reserve:8000";
+
+    assert_eq!(reg.reserve_for_url_if(url, || false), None);
+    assert_eq!(reg.get_reservation_by_url(url), None);
+
+    let winner = reg
+        .reserve_for_url_if(url, || true)
+        .expect("predicate true reserves URL");
+    assert_eq!(reg.get_reservation_by_url(url), Some(winner.clone()));
+
+    assert_eq!(reg.reserve_for_url_if(url, || false), None);
+    assert_eq!(
+        reg.get_reservation_by_url(url),
+        Some(winner),
+        "displaced caller returning false must not adopt or bump the winner's generation"
+    );
+}

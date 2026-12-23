@@ -266,10 +266,11 @@ impl AttemptState {
     fn claim(
         &self,
         url: &str,
+        existing_token: Option<ClaimToken>,
         registration_mode: Option<&WorkerRegistrationMode>,
         reservation: Option<&Reservation>,
     ) -> ClaimToken {
-        let token = self.next_token();
+        let token = existing_token.unwrap_or_else(|| self.next_token());
         if registration_mode.is_some() || reservation.is_some() {
             let mut record = self.claim_records.entry(token).or_default();
             if let Some(mode) = registration_mode {
@@ -280,10 +281,29 @@ impl AttemptState {
             }
         }
         if let Some(res) = reservation {
-            self.reservation_claims.insert(res.clone(), token);
+            self.reservation_claims.entry(res.clone()).or_insert(token);
         }
         self.claim_tokens.insert(url.to_string(), token.0);
         token
+    }
+
+    fn mint_deferred_claim(
+        &self,
+        registration_mode: Option<&WorkerRegistrationMode>,
+    ) -> ClaimToken {
+        let token = self.next_token();
+        if let Some(mode) = registration_mode {
+            self.claim_records
+                .entry(token)
+                .or_default()
+                .registration_mode = Some(mode.clone());
+        }
+        token
+    }
+
+    fn retire_abandoned_claim(&self, token: ClaimToken) {
+        Self::retire_mark(&self.claim_cancel_marks, &self.claim_mark_holders, &token);
+        self.finish_claim(token);
     }
 
     fn bind_registration_mode(
@@ -302,7 +322,9 @@ impl AttemptState {
 
     fn bind_reservation(&self, token: ClaimToken, reservation: &Reservation) {
         self.claim_records.entry(token).or_default().reservation = Some(reservation.clone());
-        self.reservation_claims.insert(reservation.clone(), token);
+        self.reservation_claims
+            .entry(reservation.clone())
+            .or_insert(token);
     }
 
     fn record_published_workers(&self, token: ClaimToken, ids: impl IntoIterator<Item = WorkerId>) {
@@ -638,6 +660,7 @@ mod slots {
     pub struct Kept<J> {
         pub removals: VecDeque<J>,
         pub other: Option<J>,
+        pub(super) other_claim: Option<ClaimToken>,
     }
 
     impl<J> Default for Kept<J> {
@@ -645,6 +668,7 @@ mod slots {
             Self {
                 removals: VecDeque::new(),
                 other: None,
+                other_claim: None,
             }
         }
     }
@@ -654,11 +678,24 @@ mod slots {
             self.removals.is_empty() && self.other.is_none()
         }
 
-        pub(super) fn take_next(&mut self) -> Option<J> {
-            self.removals.pop_front().or_else(|| self.other.take())
+        pub(super) fn take_next_with_claim(&mut self) -> Option<(J, Option<ClaimToken>)> {
+            self.removals
+                .pop_front()
+                .map(|job| (job, None))
+                .or_else(|| self.other.take().map(|job| (job, self.other_claim.take())))
         }
 
-        pub(super) fn place(&mut self, mut job: J, newer_wins: bool) {
+        #[cfg(any(test, feature = "test-util"))]
+        pub(super) fn place(&mut self, job: J, newer_wins: bool) {
+            let _ = self.place_with_claim(job, None, newer_wins);
+        }
+
+        pub(super) fn place_with_claim(
+            &mut self,
+            mut job: J,
+            claim: Option<ClaimToken>,
+            newer_wins: bool,
+        ) -> Option<ClaimToken> {
             if job.is_removal() {
                 for checked in 0..self.removals.len() {
                     let Some(held) = self.removals.pop_front() else {
@@ -668,7 +705,7 @@ mod slots {
                         Ok(merged) => {
                             self.removals.push_back(merged);
                             self.removals.rotate_right(checked + 1);
-                            return;
+                            return claim;
                         }
                         Err((held, newer)) => {
                             self.removals.push_back(held);
@@ -681,8 +718,12 @@ mod slots {
                 } else {
                     self.removals.push_front(job);
                 }
+                claim
             } else if newer_wins || self.other.is_none() {
                 self.other = Some(job);
+                std::mem::replace(&mut self.other_claim, claim)
+            } else {
+                claim
             }
         }
     }
@@ -724,13 +765,21 @@ struct Taken<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
     job: Option<H::Job>,
+    claim: Option<ClaimToken>,
 }
 
 impl<H: JobHost> Drop for Taken<'_, H> {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
             let url = self.url.to_string();
-            self.queue.kept.entry(url).or_default().place(job, false);
+            let evicted = self.queue.kept.entry(url).or_default().place_with_claim(
+                job,
+                self.claim.take(),
+                false,
+            );
+            if let Some(token) = evicted {
+                self.queue.attempts.retire_abandoned_claim(token);
+            }
         }
     }
 }
@@ -844,6 +893,35 @@ impl<H: JobHost> JobQueue<H> {
         )
     }
 
+    /// Returns `true` while `token` still owns an in-flight `pending` claim of `job_type` at `url`.
+    pub fn owns_active_claim(&self, url: &str, job_type: &str, token: ClaimToken) -> bool {
+        let Some(status) = self.status_map.get(url) else {
+            return false;
+        };
+        status.job_type == job_type
+            && status.status == "pending"
+            && self
+                .attempts
+                .claim_tokens
+                .get(url)
+                .is_some_and(|current| *current == token.0)
+    }
+
+    /// Retires an unsubmitted claim that lost ownership before acquiring a reservation.
+    pub fn abandon_unsubmitted_claim(&self, url: &str, job_type: &'static str, token: ClaimToken) {
+        Self::record_claimed_status(
+            &self.status_map,
+            &self.attempts.claim_tokens,
+            url,
+            job_type,
+            token,
+            None,
+            true,
+        );
+        self.attempts.retire_abandoned_claim(token);
+        self.start_kept_turn(job_type, url);
+    }
+
     /// Only the caller that holds the claim can prepare the job and pass it to
     /// [`Self::submit_claimed`].
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
@@ -944,6 +1022,7 @@ impl<H: JobHost> JobQueue<H> {
                 attempts,
                 url,
                 job_type,
+                None,
                 registration_mode,
                 None,
             )),
@@ -955,11 +1034,12 @@ impl<H: JobHost> JobQueue<H> {
         attempts: Option<&AttemptState>,
         url: &str,
         job_type: &'static str,
+        existing_token: Option<ClaimToken>,
         registration_mode: Option<&WorkerRegistrationMode>,
         reservation: Option<&Reservation>,
     ) -> ClaimToken {
         let token = attempts.map_or(ClaimToken(0), |a| {
-            a.claim(url, registration_mode, reservation)
+            a.claim(url, existing_token, registration_mode, reservation)
         });
         entry.insert(JobStatus::pending(job_type, url));
         token
@@ -973,6 +1053,7 @@ impl<H: JobHost> JobQueue<H> {
             Some(&self.attempts),
             &worker_url,
             job.job_type(),
+            None,
             job.registration_mode(),
             None,
         ) else {
@@ -1008,6 +1089,7 @@ impl<H: JobHost> JobQueue<H> {
                 Some(&self.attempts),
                 &worker_url,
                 job_type,
+                None,
                 job.registration_mode(),
                 None,
             ),
@@ -1034,6 +1116,7 @@ impl<H: JobHost> JobQueue<H> {
             Some(&self.attempts),
             &worker_url,
             job.job_type(),
+            None,
             job.registration_mode(),
             None,
         ) {
@@ -1051,13 +1134,20 @@ impl<H: JobHost> JobQueue<H> {
                 .await;
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
-        Self::keep(&self.kept, &worker_url, job);
-        let Some((next, token)) = Self::take_next_with(&self.kept, &worker_url, |next| {
+        let deferred_claim = (!job.is_removal()
+            && job.job_type() == H::Job::REGISTRATION_TYPE
+            && job
+                .registration_mode()
+                .is_none_or(|mode| matches!(mode, WorkerRegistrationMode::CreateOnly)))
+        .then(|| self.attempts.mint_deferred_claim(job.registration_mode()));
+        Self::keep_with_claim(&self.kept, &self.attempts, &worker_url, job, deferred_claim);
+        let Some((next, token)) = Self::take_next_with(&self.kept, &worker_url, |next, claim| {
             Self::claim_unless_in_flight_entry(
                 &self.status_map,
                 Some(&self.attempts),
                 &worker_url,
                 next.job_type(),
+                claim,
                 next.registration_mode(),
                 None,
             )
@@ -1083,13 +1173,16 @@ impl<H: JobHost> JobQueue<H> {
             }),
             None,
         ));
+        let taken_claim = (!next.is_removal()).then_some(token);
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
             job: Some(next),
+            claim: taken_claim,
         };
         let submitted = submission.await;
         taken.job = None;
+        taken.claim = None;
         submitted.map(|dispatched| dispatched && own)
     }
 
@@ -1119,8 +1212,25 @@ impl<H: JobHost> JobQueue<H> {
         });
     }
 
+    #[cfg(feature = "test-util")]
     fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
         kept.entry(url.to_string()).or_default().place(job, true);
+    }
+
+    fn keep_with_claim(
+        kept: &DashMap<String, Kept<H::Job>>,
+        attempts: &AttemptState,
+        url: &str,
+        job: H::Job,
+        claim: Option<ClaimToken>,
+    ) {
+        let evicted = kept
+            .entry(url.to_string())
+            .or_default()
+            .place_with_claim(job, claim, true);
+        if let Some(token) = evicted {
+            attempts.retire_abandoned_claim(token);
+        }
     }
 
     /// Takes the next kept job and claims the URL under the same lock, so two runners cannot take
@@ -1131,18 +1241,18 @@ impl<H: JobHost> JobQueue<H> {
         url: &str,
         claim: impl FnOnce(&H::Job) -> bool,
     ) -> Option<H::Job> {
-        Self::take_next_with(kept, url, |job| claim(job).then_some(())).map(|(job, ())| job)
+        Self::take_next_with(kept, url, |job, _| claim(job).then_some(())).map(|(job, ())| job)
     }
 
     fn take_next_with<T>(
         kept: &DashMap<String, Kept<H::Job>>,
         url: &str,
-        claim: impl FnOnce(&H::Job) -> Option<T>,
+        claim: impl FnOnce(&H::Job, Option<ClaimToken>) -> Option<T>,
     ) -> Option<(H::Job, T)> {
         let mut entry = kept.get_mut(url)?;
-        let job = entry.take_next()?;
-        let Some(token) = claim(&job) else {
-            entry.place(job, false);
+        let (job, kept_claim) = entry.take_next_with_claim()?;
+        let Some(token) = claim(&job, kept_claim) else {
+            let _ = entry.place_with_claim(job, kept_claim, false);
             return None;
         };
         let emptied = entry.is_empty();
@@ -1162,13 +1272,14 @@ impl<H: JobHost> JobQueue<H> {
         attempts: &Arc<AttemptState>,
     ) {
         while let Some((job, (claim_token, reservation))) =
-            Self::take_next_with(kept, worker_url, |next| {
+            Self::take_next_with(kept, worker_url, |next, kept_claim| {
                 let res = host.mark_reservation(next);
                 let token = Self::claim_unless_in_flight_entry(
                     status_map,
                     Some(attempts),
                     worker_url,
                     next.job_type(),
+                    kept_claim,
                     next.registration_mode(),
                     res.as_ref(),
                 )?;
@@ -1211,7 +1322,8 @@ impl<H: JobHost> JobQueue<H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        Self::claim_unless_in_flight_entry(status_map, None, url, job_type, None, None).is_some()
+        Self::claim_unless_in_flight_entry(status_map, None, url, job_type, None, None, None)
+            .is_some()
     }
 
     fn claim_unless_in_flight_entry(
@@ -1219,6 +1331,7 @@ impl<H: JobHost> JobQueue<H> {
         attempts: Option<&AttemptState>,
         url: &str,
         job_type: &'static str,
+        existing_token: Option<ClaimToken>,
         registration_mode: Option<&WorkerRegistrationMode>,
         reservation: Option<&Reservation>,
     ) -> Option<ClaimToken> {
@@ -1231,6 +1344,7 @@ impl<H: JobHost> JobQueue<H> {
                 attempts,
                 url,
                 job_type,
+                existing_token,
                 registration_mode,
                 reservation,
             )),
@@ -1428,7 +1542,13 @@ impl<H: JobHost> JobQueue<H> {
             let reservation = claimed
                 .as_ref()
                 .and_then(|c| c.reservation.clone())
-                .or_else(|| host.mark_reservation(&job));
+                .or_else(|| {
+                    let can_read = claimed.as_ref().is_none_or(|c| {
+                        !c.owns_reservation
+                            || self.owns_active_claim(&worker_url, job_type, c.token)
+                    });
+                    can_read.then(|| host.mark_reservation(&job)).flatten()
+                });
             if let Some(claim) = claim.as_mut() {
                 claim.reservation.clone_from(&reservation);
                 if let Some(res) = reservation.as_ref() {
@@ -1480,20 +1600,44 @@ impl<H: JobHost> JobQueue<H> {
                             H::Job::shown_key(job_type, &worker_url)
                         ));
                     }
-                    let claim_marked = AttemptState::retire_mark(
+                    if matches!(effective_on_displaced, OnDisplaced::Defer) {
+                        if job.is_removal() {
+                            let claim_marked = AttemptState::retire_mark(
+                                &self.attempts.claim_cancel_marks,
+                                &self.attempts.claim_mark_holders,
+                                &c.token,
+                            );
+                            if claim_marked {
+                                if let Some(res) = reservation.as_ref() {
+                                    self.set_reservation_cancel_mark(res);
+                                }
+                            }
+                            Self::keep_with_claim(
+                                &self.kept,
+                                &self.attempts,
+                                &worker_url,
+                                job,
+                                None,
+                            );
+                            self.attempts.finish_claim(c.token);
+                        } else {
+                            // Preserve explicit attempt identity across genuine deferred reclaims.
+                            Self::keep_with_claim(
+                                &self.kept,
+                                &self.attempts,
+                                &worker_url,
+                                job,
+                                Some(c.token),
+                            );
+                        }
+                        self.start_kept_turn(job_type, &worker_url);
+                        return Ok(false);
+                    }
+                    AttemptState::retire_mark(
                         &self.attempts.claim_cancel_marks,
                         &self.attempts.claim_mark_holders,
                         &c.token,
                     );
-                    if matches!(effective_on_displaced, OnDisplaced::Defer) {
-                        if claim_marked {
-                            if let Some(res) = reservation.as_ref() {
-                                self.set_reservation_cancel_mark(res);
-                            }
-                        }
-                        Self::keep(&self.kept, &worker_url, job);
-                        self.start_kept_turn(job_type, &worker_url);
-                    }
                     self.attempts.finish_claim(c.token);
                     return Ok(false);
                 };
@@ -1504,6 +1648,7 @@ impl<H: JobHost> JobQueue<H> {
                 Some(&self.attempts),
                 &worker_url,
                 job_type,
+                None,
                 job.registration_mode(),
                 reservation.as_ref(),
             ),
@@ -1601,32 +1746,80 @@ impl<H: JobHost> JobQueue<H> {
         self.host.upgrade()
     }
 
-    /// Returns the claim token of an in-flight `CreateOnly` registration (`pending` or `processing`)
-    /// for `url` (or any in-flight registration when the job type reports no mode).
+    /// Returns the claim token of an in-flight or deferred `CreateOnly` registration for `url`
+    /// (or any in-flight registration when the job type reports no mode).
     pub fn active_registration_claim(&self, url: &str) -> Option<ClaimToken> {
-        let token = {
-            let status = self.status_map.get(url)?;
-            if status.job_type != H::Job::REGISTRATION_TYPE
-                || !matches!(status.status.as_str(), "pending" | "processing")
-            {
-                return None;
+        let active_token = self.status_map.get(url).and_then(|status| {
+            (status.job_type == H::Job::REGISTRATION_TYPE
+                && matches!(status.status.as_str(), "pending" | "processing"))
+            .then(|| self.attempts.claim_tokens.get(url).map(|t| ClaimToken(*t)))
+            .flatten()
+        });
+        if let Some(token) = active_token {
+            let is_create_only = self
+                .attempts
+                .claim_records
+                .get(&token)
+                .is_none_or(|record| {
+                    record
+                        .registration_mode
+                        .as_ref()
+                        .is_none_or(|mode| matches!(mode, WorkerRegistrationMode::CreateOnly))
+                });
+            if is_create_only {
+                return Some(token);
             }
-            self.attempts
-                .claim_tokens
-                .get(url)
-                .map(|t| ClaimToken(*t))?
-        };
-        let is_create_only = self
+        }
+        self.kept.get(url).and_then(|slots| {
+            let other = slots.other.as_ref()?;
+            let is_create_only = other.job_type() == H::Job::REGISTRATION_TYPE
+                && other
+                    .registration_mode()
+                    .is_none_or(|mode| matches!(mode, WorkerRegistrationMode::CreateOnly));
+            is_create_only.then_some(slots.other_claim).flatten()
+        })
+    }
+
+    /// Suppresses any terminal or provisional failure at or below `reservation.generation()`,
+    /// keeping the floor in `failure_generations` only while an older attempt remains active.
+    pub fn suppress_failures_for_reservation(&self, reservation: &Reservation) {
+        let id = reservation.id().as_str();
+        let generation = reservation.generation();
+        let status_entry = self.status_map.entry(id.to_string());
+        self.attempts
+            .provisional_failures
+            .remove_if(id, |_, (prov_gen, _)| *prov_gen <= generation);
+        let min_active = self
             .attempts
-            .claim_records
-            .get(&token)
-            .is_none_or(|record| {
-                record
-                    .registration_mode
-                    .as_ref()
-                    .is_none_or(|mode| matches!(mode, WorkerRegistrationMode::CreateOnly))
-            });
-        is_create_only.then_some(token)
+            .active_reservations
+            .get(id)
+            .and_then(|active| active.iter().copied().min());
+        if let Entry::Occupied(occupied) = status_entry {
+            let remove_status = self
+                .attempts
+                .failure_generations
+                .get(id)
+                .is_none_or(|recorded| *recorded <= generation);
+            if remove_status {
+                occupied.remove();
+            }
+        }
+        if min_active.is_some_and(|min| min < generation) {
+            let mut recorded = self
+                .attempts
+                .failure_generations
+                .entry(id.to_string())
+                .or_insert(generation);
+            if *recorded < generation {
+                *recorded = generation;
+            }
+        } else {
+            self.attempts
+                .failure_generations
+                .remove_if(id, |_, &recorded| {
+                    recorded <= generation && min_active.is_none_or(|min| min >= recorded)
+                });
+        }
     }
 
     #[cfg(test)]

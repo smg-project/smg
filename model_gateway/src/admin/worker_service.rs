@@ -724,12 +724,26 @@ impl WorkerService {
                 worker_id,
             });
         };
+        #[cfg(test)]
+        tests::honour_create_worker_hold(
+            &worker_url,
+            tests::CreateWorkerHoldPoint::AfterClaimBeforeReserve,
+        )
+        .await;
 
-        // The stable id for the 202, reserved behind the claim. A mapping
-        // found here has no job behind it: a reservation left over (a
-        // data-parallel registration leaves its base URL's once its ranks are
-        // registered under their own URLs), adopted as it always was.
-        let reservation = self.worker_registry.reserve_for_url(&worker_url);
+        // The stable id for the 202, reserved behind the claim only while this claim still owns
+        // the URL so a displaced caller cannot advance or later unbind a winner's reservation.
+        let Some(reservation) = self.worker_registry.reserve_for_url_if(&worker_url, || {
+            queue.owns_active_claim(&worker_url, job.job_type(), claim_token)
+        }) else {
+            queue.abandon_unsubmitted_claim(&worker_url, job.job_type(), claim_token);
+            return Err(WorkerServiceError::QueueSubmitFailed {
+                message: format!(
+                    "Job claim for {} was displaced before reservation",
+                    WorkerSpec::new(worker_url).redacted_url()
+                ),
+            });
+        };
         let worker_id = reservation.id().clone();
 
         queue
@@ -981,14 +995,47 @@ impl WorkerService {
                 CancelRegistrationOutcome::NotInFlight => {}
             }
         }
+        #[cfg(test)]
+        tests::honour_delete_worker_hold(
+            &url,
+            tests::DeleteWorkerHoldPoint::BeforeCancelledRemoval,
+        )
+        .await;
 
         if let Some(pins) = cancelled_pins {
-            let has_own_worker =
-                initial_own_worker || self.worker_registry.get(&worker_id).is_some();
-            if !has_own_worker && pins.is_empty() {
+            let own_worker_belongs_to_attempt =
+                if initial_own_worker || pins.contains_id(worker_id.as_str()) {
+                    true
+                } else if self.worker_registry.get(&worker_id).is_some() {
+                    if initial_reservation.is_some() {
+                        let current_claim = job_queue.active_registration_claim(&url);
+                        let current = self.worker_registry.get_reservation_by_url(&url);
+                        matches!(
+                            classify_attempt_reservation(
+                                job_queue,
+                                &worker_id,
+                                initial_claim,
+                                initial_reservation.as_ref(),
+                                current_claim,
+                                current.as_ref(),
+                            ),
+                            AttemptReservationState::SameAttempt
+                        )
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+            if !own_worker_belongs_to_attempt && pins.is_empty() {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }
-            let job = Self::removal_job_for_snapshot(&url, &worker_id, pins, has_own_worker);
+            let job = Self::removal_job_for_snapshot(
+                &url,
+                &worker_id,
+                pins,
+                own_worker_belongs_to_attempt,
+            );
             job_queue
                 .submit_or_defer(job)
                 .await
@@ -1047,10 +1094,11 @@ impl WorkerService {
                         initial_claim,
                         initial_reservation.as_ref(),
                     );
-                    if !has_own_worker && pins.is_empty() {
+                    let owns_base_id = initial_own_worker || pins.contains_id(worker_id.as_str());
+                    if !owns_base_id && pins.is_empty() {
                         return Ok(DeleteWorkerResult { worker_id, url });
                     }
-                    Self::removal_job_for_snapshot(&url, &worker_id, pins, has_own_worker)
+                    Self::removal_job_for_snapshot(&url, &worker_id, pins, owns_base_id)
                 }
                 AttemptReservationState::Superseded => {
                     return Ok(DeleteWorkerResult { worker_id, url });
@@ -1082,18 +1130,19 @@ impl WorkerService {
         pins: RemovalPinSnapshot,
         has_own_worker: bool,
     ) -> Job {
-        if !pins.is_empty() && (!has_own_worker || pins.contains_id(worker_id.as_str())) {
-            Job::RemoveWorkerWithPins {
+        if pins.is_empty() {
+            Job::RemoveWorker {
                 url: url.to_string(),
-                pins,
+                expected_revisions: Some(HashMap::from([(worker_id.as_str().to_string(), None)])),
                 asker: WorkerJobAsker::Api,
             }
         } else {
-            let mut entries = pins.to_map();
-            entries.insert(worker_id.as_str().to_string(), None);
-            Job::RemoveWorker {
+            let extra_revisions = (has_own_worker && !pins.contains_id(worker_id.as_str()))
+                .then(|| HashMap::from([(worker_id.as_str().to_string(), None)]));
+            Job::RemoveWorkerWithPins {
                 url: url.to_string(),
-                expected_revisions: Some(entries),
+                pins: vec![pins],
+                extra_revisions,
                 asker: WorkerJobAsker::Api,
             }
         }

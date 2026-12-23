@@ -2780,6 +2780,24 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn reserve_for_url(&self, url: &str) -> Reservation {
         // Under the fleet lock, so a removal mid-teardown cannot hand out the id it is unbinding.
         let _update = self.lock_global_for_reservation();
+        self.reserve_for_url_locked(url)
+    }
+
+    /// Reserve (or adopt) a stable UUID for `url` only when `still_owns_claim` holds under the
+    /// reservation lock, so a displaced caller cannot advance or later unbind a winner's id.
+    pub fn reserve_for_url_if(
+        &self,
+        url: &str,
+        still_owns_claim: impl FnOnce() -> bool,
+    ) -> Option<Reservation> {
+        let _update = self.lock_global_for_reservation();
+        if !still_owns_claim() {
+            return None;
+        }
+        Some(self.reserve_for_url_locked(url))
+    }
+
+    fn reserve_for_url_locked(&self, url: &str) -> Reservation {
         let id = self.url_to_id.entry(url.to_string()).or_default().clone();
         let generation = self
             .next_reservation_generation

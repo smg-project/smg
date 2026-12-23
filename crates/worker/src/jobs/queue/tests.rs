@@ -1947,3 +1947,64 @@ async fn dropping_a_cancelled_blocked_retry_suppresses_older_failure_before_unbi
         "active_reservations must be empty once all attempts finish"
     );
 }
+
+#[tokio::test]
+async fn deferred_registration_preserves_explicit_claim_token_and_abandon_retires_marks() {
+    let registry = Arc::new(crate::test_support::WorkerRegistry::new());
+    let script = ScriptQueue::<WorkerJob>::new(false);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&script.host),
+    );
+    let url = "http://deferred-token-preserve:8000";
+    let add = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+
+    // Conditional claim ownership detects displacement and abandons cleanly without leaking marks.
+    let token_a = queue.claim_token_if_idle(&add).expect("claim A");
+    assert!(queue.owns_active_claim(url, add.job_type(), token_a));
+    queue.set_claim_cancel_mark(token_a);
+    queue
+        .status_map
+        .insert(url.to_string(), JobStatus::processing("UpdateWorker", url));
+    assert!(!queue.owns_active_claim(url, add.job_type(), token_a));
+    queue.abandon_unsubmitted_claim(url, add.job_type(), token_a);
+    assert!(!queue.attempts.claim_cancel_marks.contains(&token_a));
+    assert!(!queue.attempts.claim_mark_holders.contains_key(&token_a));
+
+    // A CreateOnly job deferred behind UpdateWorker receives a stable ClaimToken kept through run_kept.
+    assert_eq!(queue.submit_or_defer(add).await, Ok(false));
+    let deferred_token = queue
+        .active_registration_claim(url)
+        .expect("deferred CreateOnly exposes explicit ClaimToken");
+    assert_ne!(deferred_token, token_a);
+
+    // suppress_failures_for_reservation removes terminal + provisional failures and prunes when idle.
+    let res1 = registry.reserve_for_url(url);
+    let res2 = registry.reserve_for_url(url);
+    queue.attempts.record_provisional_failure(
+        res1.id().as_str(),
+        res1.generation(),
+        JobStatus::failed("AddWorker", url, "old".to_string()),
+    );
+    queue.attempts.restore_provisional_failure(
+        &queue.status_map,
+        res1.id().as_str(),
+        res2.generation(),
+    );
+    assert!(queue.get_status(res1.id().as_str()).is_some());
+    queue.suppress_failures_for_reservation(&res2);
+    assert!(queue.get_status(res1.id().as_str()).is_none());
+    assert!(!queue
+        .attempts
+        .failure_generations
+        .contains_key(res1.id().as_str()));
+    drop(script);
+}

@@ -72,10 +72,12 @@ pub enum Job {
         expected_revisions: Option<HashMap<String, Option<u64>>>,
         asker: WorkerJobAsker,
     },
-    /// Pinned worker removal carrying an immutable shared pin snapshot from the worker crate.
+    /// Pinned worker removal carrying immutable shared pin snapshots from the worker crate,
+    /// deferring merge materialization until workflow execution.
     RemoveWorkerWithPins {
         url: String,
-        pins: RemovalPinSnapshot,
+        pins: Vec<RemovalPinSnapshot>,
+        extra_revisions: Option<HashMap<String, Option<u64>>>,
         asker: WorkerJobAsker,
     },
     InitializeWorkersFromConfig {
@@ -183,54 +185,125 @@ impl QueueJob for Job {
     }
 
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
-        enum RemovePins {
-            Owned(Option<HashMap<String, Option<u64>>>),
-            Snapshot(RemovalPinSnapshot),
+        if !held.is_removal() || !newer.is_removal() || held.asker() != newer.asker() {
+            return Err((held, newer));
         }
-        let to_remove = |job: Self| match job {
-            Self::RemoveWorker {
-                url,
-                expected_revisions,
-                asker,
-            } => Ok((url, RemovePins::Owned(expected_revisions), asker)),
-            Self::RemoveWorkerWithPins { url, pins, asker } => {
-                Ok((url, RemovePins::Snapshot(pins), asker))
+        let merge_extra = |base: Option<HashMap<String, Option<u64>>>,
+                           added: Option<HashMap<String, Option<u64>>>| {
+            match (base, added) {
+                (None, other) | (other, None) => other,
+                (Some(mut pins), Some(newer)) => {
+                    for (id, revision) in newer {
+                        pins.entry(id)
+                            .and_modify(|pin| {
+                                *pin = pin.zip(revision).map(|(one, other)| one.max(other));
+                            })
+                            .or_insert(revision);
+                    }
+                    Some(pins)
+                }
             }
-            other => Err(other),
         };
-        let from_remove = |(url, pins, asker)| match pins {
-            RemovePins::Owned(expected_revisions) => Self::RemoveWorker {
-                url,
-                expected_revisions,
-                asker,
-            },
-            RemovePins::Snapshot(pins) => Self::RemoveWorkerWithPins { url, pins, asker },
-        };
-        let (held, newer) = match (to_remove(held), to_remove(newer)) {
-            (Ok(h), Ok(n)) => (h, n),
-            (Ok(h), Err(n)) => return Err((from_remove(h), n)),
-            (Err(h), Ok(n)) => return Err((h, from_remove(n))),
-            (Err(h), Err(n)) => return Err((h, n)),
-        };
-        if held.2 != newer.2 {
-            return Err((from_remove(held), from_remove(newer)));
-        }
-        if let (RemovePins::Snapshot(h_pins), RemovePins::Snapshot(n_pins)) = (&held.1, &newer.1) {
-            if h_pins.ptr_eq(n_pins) {
-                return Ok(from_remove(held));
-            }
-        }
-        let into_worker_job = |(url, pins, asker)| WorkerJob::Remove {
-            url,
-            expected_revisions: match pins {
-                RemovePins::Owned(expected_revisions) => expected_revisions,
-                RemovePins::Snapshot(pins) => Some(pins.to_map()),
-            },
-            asker,
-        };
-        WorkerJob::merge_removals(into_worker_job(held), into_worker_job(newer))
+        match (held, newer) {
+            (
+                Self::RemoveWorker {
+                    url,
+                    expected_revisions,
+                    asker,
+                },
+                Self::RemoveWorker {
+                    url: newer_url,
+                    expected_revisions: newer_revisions,
+                    asker: newer_asker,
+                },
+            ) => WorkerJob::merge_removals(
+                WorkerJob::Remove {
+                    url,
+                    expected_revisions,
+                    asker,
+                },
+                WorkerJob::Remove {
+                    url: newer_url,
+                    expected_revisions: newer_revisions,
+                    asker: newer_asker,
+                },
+            )
             .map(Self::from)
-            .map_err(|(held, newer)| (held.into(), newer.into()))
+            .map_err(|(held, newer)| (held.into(), newer.into())),
+            (
+                Self::RemoveWorkerWithPins {
+                    url,
+                    mut pins,
+                    extra_revisions,
+                    asker,
+                },
+                Self::RemoveWorkerWithPins {
+                    pins: newer_pins,
+                    extra_revisions: newer_extra,
+                    ..
+                },
+            ) => {
+                for snap in newer_pins {
+                    if !snap.is_empty() && !pins.iter().any(|held| held.ptr_eq(&snap)) {
+                        pins.push(snap);
+                    }
+                }
+                Ok(Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions: merge_extra(extra_revisions, newer_extra),
+                    asker,
+                })
+            }
+            (
+                Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions,
+                    asker,
+                },
+                Self::RemoveWorker {
+                    expected_revisions, ..
+                },
+            ) => Ok(match expected_revisions {
+                None => Self::RemoveWorker {
+                    url,
+                    expected_revisions: None,
+                    asker,
+                },
+                Some(newer_map) => Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions: merge_extra(extra_revisions, Some(newer_map)),
+                    asker,
+                },
+            }),
+            (
+                Self::RemoveWorker {
+                    url,
+                    expected_revisions,
+                    asker,
+                },
+                Self::RemoveWorkerWithPins {
+                    pins,
+                    extra_revisions,
+                    ..
+                },
+            ) => Ok(match expected_revisions {
+                None => Self::RemoveWorker {
+                    url,
+                    expected_revisions: None,
+                    asker,
+                },
+                Some(held_map) => Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions: merge_extra(Some(held_map), extra_revisions),
+                    asker,
+                },
+            }),
+            (held, newer) => Err((held, newer)),
+        }
     }
 
     fn asker(&self) -> Option<&WorkerJobAsker> {
@@ -319,14 +392,8 @@ pub(crate) fn classify_attempt_reservation(
     current_claim: Option<ClaimToken>,
     current_reservation: Option<&Reservation>,
 ) -> AttemptReservationState {
-    if let Some(current) = current_claim.filter(|claim| Some(*claim) != initial_claim) {
-        // A deferred job re-claims its key under a fresh token while keeping its reservation.
-        let ours = initial_claim
-            .and_then(|claim| queue.reservation_for_claim(claim))
-            .or_else(|| initial_reservation.cloned());
-        if ours.is_none() || queue.reservation_for_claim(current) != ours {
-            return AttemptReservationState::Superseded;
-        }
+    if current_claim.is_some() && current_claim != initial_claim {
+        return AttemptReservationState::Superseded;
     }
     let Some(current) = current_reservation else {
         return if initial_reservation.is_some() {
@@ -412,15 +479,25 @@ pub(crate) async fn cancel_registration(
             current_reservation,
         )
     };
+    let suppress_released = |claim: Option<ClaimToken>, res: Option<&Reservation>| {
+        let target = claim
+            .and_then(|token| queue.reservation_for_claim(token))
+            .or_else(|| res.cloned());
+        if let Some(target) = target.as_ref() {
+            queue.suppress_failures_for_reservation(target);
+        }
+    };
     let initial_active_claim = queue.active_registration_claim(worker_url);
     let initial_active_res = context.worker_registry.get_reservation_by_url(worker_url);
     match classify(initial_active_claim, initial_active_res.as_ref()) {
         AttemptReservationState::Superseded => return Ok(CancelRegistrationOutcome::Superseded),
         AttemptReservationState::Released => {
+            let released_claim = initial_active_claim.or(initial_claim);
+            suppress_released(released_claim, initial_reservation);
             return Ok(CancelRegistrationOutcome::Cancelled {
                 published_pins: published_pins_for_attempt(
                     queue,
-                    initial_active_claim.or(initial_claim),
+                    released_claim,
                     initial_reservation,
                 ),
             });
@@ -441,10 +518,12 @@ pub(crate) async fn cancel_registration(
     match classify(claim, reservation.as_ref()) {
         AttemptReservationState::Superseded => return Ok(CancelRegistrationOutcome::Superseded),
         AttemptReservationState::Released => {
+            let released_claim = claim.or(initial_claim);
+            suppress_released(released_claim, initial_reservation);
             return Ok(CancelRegistrationOutcome::Cancelled {
                 published_pins: published_pins_for_attempt(
                     queue,
-                    claim.or(initial_claim),
+                    released_claim,
                     initial_reservation,
                 ),
             });
@@ -507,6 +586,7 @@ pub(crate) async fn cancel_registration(
                 });
             }
             AttemptReservationState::Released => {
+                suppress_released(Some(claim_token), effective_res);
                 queue.clear_claim_cancel_mark(claim_token);
                 return Ok(CancelRegistrationOutcome::Cancelled {
                     published_pins: published_pins_for_attempt(
@@ -522,7 +602,6 @@ pub(crate) async fn cancel_registration(
             }
         }
     }
-    queue.clear_claim_cancel_mark(claim_token);
     match classify_attempt_reservation(
         queue,
         worker_id,
@@ -531,15 +610,22 @@ pub(crate) async fn cancel_registration(
         current_claim,
         current_reservation.as_ref(),
     ) {
-        AttemptReservationState::SameAttempt => Ok(CancelRegistrationOutcome::NotInFlight),
-        AttemptReservationState::Released => Ok(CancelRegistrationOutcome::Cancelled {
-            published_pins: published_pins_for_attempt(
-                queue,
-                current_claim.or(Some(claim_token)),
-                effective_res,
-            ),
-        }),
-        AttemptReservationState::Superseded => Ok(CancelRegistrationOutcome::Superseded),
+        AttemptReservationState::SameAttempt => {
+            queue.clear_claim_cancel_mark(claim_token);
+            Ok(CancelRegistrationOutcome::NotInFlight)
+        }
+        AttemptReservationState::Released => {
+            let released_claim = current_claim.or(Some(claim_token));
+            suppress_released(released_claim, effective_res);
+            queue.clear_claim_cancel_mark(claim_token);
+            Ok(CancelRegistrationOutcome::Cancelled {
+                published_pins: published_pins_for_attempt(queue, released_claim, effective_res),
+            })
+        }
+        AttemptReservationState::Superseded => {
+            queue.clear_claim_cancel_mark(claim_token);
+            Ok(CancelRegistrationOutcome::Superseded)
+        }
     }
 }
 
@@ -899,14 +985,19 @@ impl JobHost for AppContext {
         else {
             return false;
         };
-        matches!(
+        #[cfg(test)]
+        tests::honour_release_unsubmitted_before(&config.url);
+        let released = matches!(
             self.worker_registry.release_reservation_if_generation(
                 &config.url,
                 reservation,
                 before_release,
             ),
             ReleaseReservationOutcome::Released
-        )
+        );
+        #[cfg(test)]
+        tests::honour_release_unsubmitted_after(&config.url);
+        released
     }
 
     async fn execute(self: &Arc<Self>, job: &Job, run: &JobRun<'_>) -> Result<String, String> {
@@ -1151,8 +1242,27 @@ impl AppContext {
                 expected_revisions,
                 asker,
             } => run_worker_removal(context, url, expected_revisions.clone(), asker).await,
-            Job::RemoveWorkerWithPins { url, pins, asker } => {
-                run_worker_removal(context, url, Some(pins.to_map()), asker).await
+            Job::RemoveWorkerWithPins {
+                url,
+                pins,
+                extra_revisions,
+                asker,
+            } => {
+                let merged = match (extra_revisions, pins.as_slice()) {
+                    (None, [single]) => single.to_map(),
+                    (extra, _) => {
+                        let mut map = extra.clone().unwrap_or_default();
+                        for snap in pins {
+                            if let Some(entries) = snap.as_map() {
+                                for id in entries.keys() {
+                                    map.insert(id.clone(), None);
+                                }
+                            }
+                        }
+                        map
+                    }
+                };
+                run_worker_removal(context, url, Some(merged), asker).await
             }
             Job::AddWasmModule { config } => {
                 let engines = workflow_engines(context)?;
