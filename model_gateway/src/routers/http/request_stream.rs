@@ -14,10 +14,8 @@ use futures_util::Stream;
 use tokio::{sync::Notify, time::Instant};
 
 const NOT_WAITING: u64 = u64::MAX;
-/// Skip latency sampling only when cumulative client wait reaches both 5 ms and 20% of elapsed
-/// time, keeping worst-case wait inflation (1.25x) below the 1.35x tie band without dropping fast
-/// multi-chunk uploads under scheduling load.
-const MIN_MATERIAL_CLIENT_WAIT_US: u64 = 5_000;
+/// Skip latency sampling whenever cumulative client wait reaches 20% of header elapsed time,
+/// keeping worst-case wait inflation below 1.25x (within the 1.35x tie band) across all durations.
 const MATERIAL_WAIT_SHARE_DIVISOR: u64 = 5;
 
 /// Worker backpressure leaves the body unpolled and must not count as a client stall.
@@ -61,10 +59,11 @@ impl StreamProgress {
     }
 
     fn client_progress(&self) {
-        let since = self.waiting_since_us.swap(NOT_WAITING, Ordering::Relaxed);
+        let since = self.waiting_since_us.load(Ordering::Relaxed);
         if since != NOT_WAITING {
             let waited = self.elapsed_micros().saturating_sub(since);
             self.client_wait_us.fetch_add(waited, Ordering::Relaxed);
+            self.waiting_since_us.store(NOT_WAITING, Ordering::Release);
         }
     }
 
@@ -77,7 +76,6 @@ impl StreamProgress {
     }
 
     fn body_completed(&self) {
-        self.client_progress();
         self.body_complete.store(true, Ordering::Relaxed);
     }
 
@@ -90,20 +88,24 @@ impl StreamProgress {
         self.inbound_error.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn client_wait(&self) -> Duration {
+    fn client_wait_micros(&self, now_us: u64) -> u64 {
+        let since = self.waiting_since_us.load(Ordering::Acquire);
         let mut total = self.client_wait_us.load(Ordering::Relaxed);
-        let since = self.waiting_since_us.load(Ordering::Relaxed);
         if since != NOT_WAITING {
-            total = total.saturating_add(self.elapsed_micros().saturating_sub(since));
+            total = total.saturating_add(now_us.saturating_sub(since));
         }
-        Duration::from_micros(total)
+        total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_wait(&self) -> Duration {
+        Duration::from_micros(self.client_wait_micros(self.elapsed_micros()))
     }
 
     pub(crate) fn upload_wait_material(&self) -> bool {
-        let waited = u64::try_from(self.client_wait().as_micros()).unwrap_or(u64::MAX);
         let elapsed = self.elapsed_micros();
-        waited >= MIN_MATERIAL_CLIENT_WAIT_US
-            && waited.saturating_mul(MATERIAL_WAIT_SHARE_DIVISOR) >= elapsed
+        let waited = self.client_wait_micros(elapsed);
+        waited > 0 && waited.saturating_mul(MATERIAL_WAIT_SHARE_DIVISOR) >= elapsed
     }
 
     pub(crate) async fn stalled(&self, idle: Option<Duration>) {

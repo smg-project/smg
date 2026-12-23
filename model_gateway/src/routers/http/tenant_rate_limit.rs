@@ -620,7 +620,10 @@ pub(crate) fn usage_from_body(
     body: &[u8],
 ) -> Option<UsageSettlement> {
     if route == "/generate" {
-        return generate_usage(generate_counts(body)?, samples_per_prompt);
+        return generate_usage(
+            generate_counts(body, samples_per_prompt)?,
+            samples_per_prompt,
+        );
     }
     let usage = &body_usage(body)?;
     let (input, output) = match route {
@@ -648,7 +651,7 @@ fn generate_usage(counts: GenerateCounts, samples_per_prompt: u32) -> Option<Usa
         return None;
     }
     Some(UsageSettlement {
-        actual_input_tokens: u32::try_from(counts.prompt_tokens.div_ceil(samples)).ok()?,
+        actual_input_tokens: u32::try_from(counts.prompt_tokens).ok()?,
         completion_tokens: u32::try_from(counts.completion_tokens).ok()?,
         ..UsageSettlement::default()
     })

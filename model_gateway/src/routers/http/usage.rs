@@ -225,20 +225,20 @@ fn read_for(
     }
 }
 
-/// Every entry of a prompt repeats its count and the reader counts each prompt once; `samples` is
-/// `None` where nobody read the request, in which case a single-object answer infers one sample
-/// while an array stays uncounted.
+/// Every entry of a prompt repeats its count and the reader counts each prompt once by summing
+/// per-prompt maxima for `prompt_tokens` and `cached_tokens`; `samples` is `None` where nobody
+/// read the request, in which case a single-object answer infers one sample while an array stays
+/// uncounted.
 fn generate_usage_with_multi(samples: Option<u32>, body: &[u8]) -> Option<(ReportedUsage, bool)> {
     let group = samples.unwrap_or(1).max(1);
-    let counts = generate_counts_for(body, group)?;
+    let counts = generate_counts(body, group)?;
     if samples.is_none() && counts.is_array {
         return None;
     }
-    let samples = u64::from(group);
-    if !counts.entries.is_multiple_of(samples) {
+    if !counts.entries.is_multiple_of(u64::from(group)) {
         return None;
     }
-    let input_tokens = u32::try_from(counts.prompt_tokens.div_ceil(samples)).ok()?;
+    let input_tokens = u32::try_from(counts.prompt_tokens).ok()?;
     let output_tokens = u32::try_from(counts.completion_tokens).ok()?;
     let cached_tokens = counts
         .cached_tokens
@@ -296,14 +296,11 @@ pub(crate) struct GenerateCounts {
     pub(crate) prompt_tokens: u64,
     pub(crate) completion_tokens: u64,
     pub(crate) cached_tokens: Option<u64>,
-    prompt_cached_max: Option<u64>,
+    prompt_group_max: u64,
+    cached_group_max: Option<u64>,
 }
 
-pub(crate) fn generate_counts(body: &[u8]) -> Option<GenerateCounts> {
-    generate_counts_for(body, 1)
-}
-
-fn generate_counts_for(body: &[u8], samples: u32) -> Option<GenerateCounts> {
+pub(crate) fn generate_counts(body: &[u8], samples: u32) -> Option<GenerateCounts> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let counts = GenerateSeed(u64::from(samples.max(1)))
         .deserialize(&mut deserializer)
@@ -799,31 +796,46 @@ impl<'de> Visitor<'de> for GenerateSeed {
 
 impl GenerateCounts {
     fn add(self, (prompt, completion, cached): (u32, u32, Option<u64>), samples: u64) -> Self {
-        let prompt_cached_max = if self.entries.is_multiple_of(samples) {
+        let prompt = u64::from(prompt);
+        let group_start = self.entries.is_multiple_of(samples);
+        let prompt_group_max = if group_start {
+            prompt
+        } else {
+            self.prompt_group_max.max(prompt)
+        };
+        let cached_group_max = if group_start {
             cached
         } else {
-            self.prompt_cached_max.zip(cached).map(|(a, b)| a.max(b))
+            self.cached_group_max.zip(cached).map(|(a, b)| a.max(b))
         };
         let entries = self.entries + 1;
-        let (cached_tokens, prompt_cached_max) = if entries.is_multiple_of(samples) {
-            let total = if entries == samples {
-                prompt_cached_max
+        let (prompt_tokens, prompt_group_max, cached_tokens, cached_group_max) =
+            if entries.is_multiple_of(samples) {
+                let total_prompt = self.prompt_tokens.saturating_add(prompt_group_max);
+                let total_cached = if entries == samples {
+                    cached_group_max
+                } else {
+                    self.cached_tokens
+                        .zip(cached_group_max)
+                        .map(|(sum, max)| sum.saturating_add(max))
+                };
+                (total_prompt, 0, total_cached, None)
             } else {
-                self.cached_tokens
-                    .zip(prompt_cached_max)
-                    .map(|(sum, max)| sum.saturating_add(max))
+                (
+                    self.prompt_tokens,
+                    prompt_group_max,
+                    self.cached_tokens,
+                    cached_group_max,
+                )
             };
-            (total, None)
-        } else {
-            (self.cached_tokens, prompt_cached_max)
-        };
         Self {
             entries,
             is_array: self.is_array,
-            prompt_tokens: self.prompt_tokens + u64::from(prompt),
-            completion_tokens: self.completion_tokens + u64::from(completion),
+            prompt_tokens,
+            completion_tokens: self.completion_tokens.saturating_add(u64::from(completion)),
             cached_tokens,
-            prompt_cached_max,
+            prompt_group_max,
+            cached_group_max,
         }
     }
 }
@@ -953,6 +965,7 @@ pub(crate) struct SseUsageTracker {
     frame: Option<Box<FrameScan>>,
     latest: Option<ReportedUsage>,
     multi_sequence: bool,
+    ambiguous_multi: bool,
     messages: MessagesStreamState,
 }
 
@@ -1048,7 +1061,18 @@ impl SseUsageTracker {
             frame: None,
             latest: None,
             multi_sequence: false,
+            ambiguous_multi: false,
             messages: MessagesStreamState::default(),
+        }
+    }
+
+    fn withholds_feedback(&self) -> bool {
+        self.multi_sequence || self.ambiguous_multi
+    }
+
+    fn note_skipped_event(&mut self) {
+        if matches!(self.route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE) {
+            self.ambiguous_multi = true;
         }
     }
 
@@ -1079,6 +1103,7 @@ impl SseUsageTracker {
                     before,
                     payload,
                 );
+                self.note_skipped_event();
                 self.skip_event = true;
                 self.event_data.clear();
                 None
@@ -1144,6 +1169,7 @@ impl SseUsageTracker {
             if let Some(frame) = self.frame.as_mut() {
                 frame.feed(rest);
             }
+            self.note_skipped_event();
             self.line_buf.clear();
             self.skip_line = true;
             return;
@@ -1191,6 +1217,7 @@ impl SseUsageTracker {
                 self.route,
                 &mut self.event_data,
                 &mut self.skip_event,
+                &mut self.ambiguous_multi,
                 &mut self.frame,
                 payload,
             );
@@ -1221,6 +1248,7 @@ impl SseUsageTracker {
                 self.route,
                 &mut self.event_data,
                 &mut self.skip_event,
+                &mut self.ambiguous_multi,
                 &mut self.frame,
                 payload,
             );
@@ -1232,6 +1260,7 @@ impl SseUsageTracker {
         route: &str,
         event_data: &mut Vec<u8>,
         skip_event: &mut bool,
+        ambiguous_multi: &mut bool,
         frame: &mut Option<Box<FrameScan>>,
         payload: &[u8],
     ) {
@@ -1248,6 +1277,9 @@ impl SseUsageTracker {
             Self::pass_bound(route, frame, false, event_data, Some(payload));
             event_data.clear();
             *skip_event = true;
+            if matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE) {
+                *ambiguous_multi = true;
+            }
         } else {
             if !event_data.is_empty() {
                 event_data.push(b'\n');
@@ -1260,17 +1292,23 @@ impl SseUsageTracker {
         if self.skip_event {
             self.skip_event = false;
             self.event_data.clear();
-            if let Some((placed, prompt, completion, cached)) =
-                self.frame.take().and_then(|scan| scan.end())
-            {
-                Self::sample_ended(
-                    &mut self.latest,
-                    &mut self.multi_sequence,
-                    placed,
-                    prompt,
-                    completion,
-                    cached,
-                );
+            if let Some(scan) = self.frame.take() {
+                self.multi_sequence |= scan.placed;
+                if scan.broken && self.route == GENERATE_ROUTE {
+                    self.ambiguous_multi = true;
+                }
+                if let Some((placed, prompt, completion, cached)) = scan.end() {
+                    Self::sample_ended(
+                        &mut self.latest,
+                        &mut self.multi_sequence,
+                        placed,
+                        prompt,
+                        completion,
+                        cached,
+                    );
+                }
+            } else if self.route == GENERATE_ROUTE {
+                self.ambiguous_multi = true;
             }
             return false;
         }
@@ -1278,14 +1316,13 @@ impl SseUsageTracker {
         if data.is_empty() {
             return false;
         }
-        let mut alone = false;
-        Self::process_event(
+        let alone = Self::process_event(
             self.route,
             &mut self.latest,
             &mut self.multi_sequence,
+            &mut self.ambiguous_multi,
             &mut self.messages,
             data,
-            &mut alone,
         );
         self.event_data.clear();
         alone
@@ -1295,40 +1332,41 @@ impl SseUsageTracker {
         route: &'static str,
         latest: &mut Option<ReportedUsage>,
         multi_sequence: &mut bool,
+        ambiguous_multi: &mut bool,
         messages: &mut MessagesStreamState,
         data: &[u8],
-        alone: &mut bool,
-    ) {
+    ) -> bool {
         if data == b"[DONE]" {
-            return;
+            return false;
         }
         let has_usage = memchr::memmem::find(data, b"usage").is_some();
         match route {
             CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => {
                 if !*multi_sequence && !has_usage && has_nonfirst_choice_hint(data) {
-                    *multi_sequence |= serde_json::from_slice::<ChoiceCheck>(data)
-                        .is_ok_and(|chunk| chunk.choices.is_multi());
+                    match serde_json::from_slice::<ChoiceCheck>(data) {
+                        Ok(chunk) => *multi_sequence |= chunk.choices.is_multi(),
+                        Err(_) => *ambiguous_multi = true,
+                    }
                 }
                 if !has_usage {
-                    return;
+                    return false;
                 }
                 let Ok(frame) = serde_json::from_slice::<StreamChunk>(data) else {
-                    return;
+                    *ambiguous_multi = true;
+                    return false;
                 };
-                if frame.choices.invalid {
-                    return;
-                }
                 *multi_sequence |= frame.choices.is_multi();
                 if let Some(Usage(Some(usage))) = frame.usage {
                     if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
-                    *alone = frame.choices.count == 0;
+                    return !frame.choices.invalid && frame.choices.count == 0;
                 }
+                false
             }
             RESPONSES_ROUTE => {
                 if !has_usage {
-                    return;
+                    return false;
                 }
                 #[derive(Deserialize)]
                 struct ResponseFrame<'a> {
@@ -1337,23 +1375,24 @@ impl SseUsageTracker {
                     response: Option<UsageOnly>,
                 }
                 let Ok(frame) = serde_json::from_slice::<ResponseFrame<'_>>(data) else {
-                    return;
+                    return false;
                 };
                 if !matches!(
                     frame.event_type,
                     Some(ResponseEvent::COMPLETED | ResponseEvent::INCOMPLETE)
                 ) {
-                    return;
+                    return false;
                 }
                 if let Some(Usage(Some(usage))) = frame.response.and_then(|resp| resp.usage) {
                     if let Some(parsed) = parse_route_usage(RESPONSES_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
                 }
+                false
             }
             MESSAGES_ROUTE => {
                 if !has_usage && memchr::memmem::find(data, b"message_stop").is_none() {
-                    return;
+                    return false;
                 }
                 #[derive(Deserialize)]
                 struct MessagesFrame<'a> {
@@ -1363,7 +1402,7 @@ impl SseUsageTracker {
                     usage: Option<Usage>,
                 }
                 let Ok(frame) = serde_json::from_slice::<MessagesFrame<'_>>(data) else {
-                    return;
+                    return false;
                 };
                 match frame.event_type {
                     Some("message_start") => {
@@ -1381,9 +1420,13 @@ impl SseUsageTracker {
                     }
                     _ => {}
                 }
+                false
             }
-            GENERATE_ROUTE => Self::generate_frame(latest, multi_sequence, data),
-            _ => {}
+            GENERATE_ROUTE => {
+                Self::generate_frame(latest, multi_sequence, data);
+                false
+            }
+            _ => false,
         }
     }
 
@@ -1818,6 +1861,7 @@ impl StreamUsageObserver {
         }
         held.extend_from_slice(&chunk[start..]);
         if held.len() > MAX_SSE_USAGE_EVENT_BYTES || tracker.skip_event {
+            tracker.note_skipped_event();
             tracker.skip_event = true;
             tracker.event_data.clear();
             let mut all = out.unwrap_or_else(|| chunk[..start].to_vec());
@@ -1847,7 +1891,7 @@ impl StreamUsageObserver {
     pub(crate) fn state(&self, end: &RequestEnd) {
         let Some(cached) = self
             .states
-            .filter(|_| !self.tracker.multi_sequence || self.limits_tokens)
+            .filter(|_| !self.tracker.withholds_feedback() || self.limits_tokens)
         else {
             return;
         };

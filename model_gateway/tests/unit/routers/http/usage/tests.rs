@@ -1484,6 +1484,46 @@ fn only_an_event_of_usage_alone_is_kept() {
             let read = read_through(&mut keeping(route), [event]);
             assert_eq!(String::from_utf8_lossy(&read), event, "{route}");
         }
+
+        // Non-array `choices` must still pass through AND account for independently valid usage.
+        let invalid_choices_with_usage = "data: {\"choices\":{\"delta\":{\"content\":\"hi\"}},\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n";
+        let expected = ReportedUsage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        };
+        let limited = limiting_tokens();
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            route,
+            &end,
+            limited.callers(),
+            CachedPart::Stated,
+            true,
+        )
+        .expect("observer");
+        let read = read_through(&mut observer, [invalid_choices_with_usage]);
+        assert_eq!(
+            String::from_utf8_lossy(&read),
+            invalid_choices_with_usage,
+            "{route} passthrough"
+        );
+        assert_eq!(observer.tracker.reported(), Some(expected), "{route}");
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 1 out 2",
+            "{route} accounting"
+        );
+        assert_eq!(
+            observer.tracker.finish_clean(),
+            UsageOutcome::Reported(expected),
+            "{route} tenant outcome"
+        );
     }
 }
 
@@ -1959,6 +1999,161 @@ fn generate_buffered_cached_tokens_takes_max_per_prompt_and_sums_prompts() {
     end.report(200, || true);
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200 in 9 out 8 cached 6");
+}
+
+#[test]
+fn generate_buffered_varying_prompts_sum_per_prompt_maxima_for_input_and_cached() {
+    let prompt_one = br#"[
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":1,"cached_tokens":4}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":2,"cached_tokens":5}}
+    ]"#;
+    let prompt_two = br#"[
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":3,"cached_tokens":0}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":4,"cached_tokens":0}}
+    ]"#;
+    let batched = br#"[
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":1,"cached_tokens":4}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":2,"cached_tokens":5}},
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":3,"cached_tokens":0}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":4,"cached_tokens":0}}
+    ]"#;
+    let u1 = generate_usage(Some(2), prompt_one).expect("prompt 1");
+    let u2 = generate_usage(Some(2), prompt_two).expect("prompt 2");
+    let batch = generate_usage(Some(2), batched).expect("batched");
+    assert_eq!(
+        u1,
+        ReportedUsage {
+            input_tokens: 5,
+            output_tokens: 3,
+            cached_tokens: Some(5),
+            cache_write_tokens: None,
+        }
+    );
+    assert_eq!(
+        u2,
+        ReportedUsage {
+            input_tokens: 5,
+            output_tokens: 7,
+            cached_tokens: Some(0),
+            cache_write_tokens: None,
+        }
+    );
+    assert_eq!(
+        batch,
+        ReportedUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cached_tokens: Some(5),
+            cache_write_tokens: None,
+        }
+    );
+    assert_eq!(
+        batch.input_tokens - batch.cached_tokens.unwrap(),
+        (u1.input_tokens - u1.cached_tokens.unwrap())
+            + (u2.input_tokens - u2.cached_tokens.unwrap())
+    );
+    assert_eq!(
+        usage_from_body(GENERATE_ROUTE, 2, batched)
+            .map(|s| (s.actual_input_tokens, s.completion_tokens)),
+        Some((10, 10))
+    );
+
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        GENERATE_ROUTE,
+        batched,
+        None,
+        &end,
+        limited.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 10 out 10 cached 5");
+}
+
+#[test]
+fn oversized_choice_event_withholds_feedback_but_preserves_accounting() {
+    use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+    let feedback_doc: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":["latency-feedback"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let feedback_spec = AppliedSpec::validate(&feedback_doc).expect("valid spec");
+    let feedback = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    feedback.callers().read_spec(&feedback_spec);
+    let limited = limiting_tokens();
+
+    let sse = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
+         data: {{\"choices\":[{{\"index\":1,\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n\
+         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":256,\"completion_tokens\":128}}}}\n\n\
+         data: [DONE]\n\n",
+        "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 128)
+    );
+    let bytes = sse.as_bytes();
+    let expected = ReportedUsage {
+        input_tokens: 256,
+        output_tokens: 128,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
+        for cut in [bytes.len(), bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200",
+                "{route} cut={cut}: skipped oversized choice event must withhold feedback"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{route} cut={cut}: tenant billing must still receive usage"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("limited observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 256 out 128",
+                "{route} cut={cut}: token rate limit accounting must still state usage"
+            );
+        }
+    }
 }
 
 #[test]

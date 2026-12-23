@@ -1202,3 +1202,160 @@ async fn fast_multi_chunk_real_listener_upload_is_sampled_by_latency_feedback() 
     assert_eq!(out[0], 1.0, "fast worker must score 1.0, got {out:?}");
     assert!(out[1] < 0.5, "slow worker must score < 0.5, got {out:?}");
 }
+
+#[tokio::test]
+async fn unread_multi_sequence_streamed_upload_with_oversized_choice_one_skips_feedback() {
+    use smg_grand_central::{
+        engine::{worker_id, Candidate, RequestFacts, Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet, Lease, Outcome},
+    };
+
+    #[derive(Debug)]
+    struct Seen(Arc<Mutex<Vec<(u32, u32)>>>);
+    impl Lifecycle for Seen {
+        fn on_completed(&self, _: &Lease, o: &Outcome) {
+            self.0
+                .lock()
+                .expect("seen")
+                .push((o.tokens_in, o.tokens_out));
+        }
+        fn hears(&self) -> EventSet {
+            EventSet::NONE.with(EventKind::Completed)
+        }
+    }
+    impl Scorer for Seen {
+        fn name(&self) -> &'static str {
+            "seen"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let oversized_choice_one = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
+         data: {{\"choices\":[{{\"index\":1,\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n\
+         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":256,\"completion_tokens\":128}}}}\n\n\
+         data: [DONE]\n\n",
+        "x".repeat((1 << 20) + 128)
+    );
+    let sse_payload: Arc<str> = Arc::from(oversized_choice_one);
+    let app = axum::Router::new().fallback(axum::routing::any(move |_body: Bytes| {
+        let body = Arc::clone(&sse_payload);
+        async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            ([(CONTENT_TYPE, "text/event-stream")], body.to_string())
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![plain_worker(&url)],
+    );
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy"],
+                "score": [
+                    {"latency-feedback": {"decay_ms": 0}},
+                    {"seen": {"weight": 0.0001}}
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{"match": {"model": "*"}, "profile": "p"}]
+    }))
+    .expect("valid policy doc");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("seen", move || Box::new(Seen(Arc::clone(&sink))))
+        .expect("register seen");
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+    engine_on(&router.policy_registry, spec);
+
+    for (idx, (route, part1, part2)) in [
+        (
+            "/v1/chat/completions",
+            br#"{"model":"m","stream":true,"n":2,"#.as_slice(),
+            br#""messages":[{"role":"user","content":"hi"}]}"#.as_slice(),
+        ),
+        (
+            "/v1/completions",
+            br#"{"model":"m","stream":true,"n":2,"#.as_slice(),
+            br#""prompt":"hi"}"#.as_slice(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Brief 1 ms mid-body wait (< 20% of 40 ms worker delay) so upload_wait_material is false.
+        let body = Body::from_stream(stream::unfold(0u8, move |step| async move {
+            match step {
+                0 => Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(part1)), 1)),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    Some((Ok(Bytes::from_static(part2)), 2))
+                }
+                _ => None,
+            }
+        }));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(route)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(http::header::CONTENT_LENGTH, part1.len() + part2.len())
+            .body(body)
+            .unwrap();
+        let resp = router
+            .route_streaming_request(req, route, false)
+            .await
+            .expect("unread upload must stream");
+        let _ = read(resp).await;
+        let want = idx + 1;
+        for _ in 0..1_000 {
+            if seen.lock().expect("seen").len() >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(0, 0), (0, 0)],
+        "unread n=2 streamed uploads must withhold feedback when choice 1 is dropped as oversized"
+    );
+
+    let w = &router.worker_registry.get_all()[0];
+    let engine = router.policy_registry.engine().expect("gc engine");
+    let spec = engine.spec();
+    let feedback = &spec.engine().profiles()[0].scorers[0].scorer;
+    let mut cand = Candidate::default();
+    cand.id = worker_id(w.as_ref());
+    cand.health.healthy = true;
+    let mut out = [0.0f32; 1];
+    feedback.score(&RequestFacts::default(), &[cand], &[0], &mut out);
+    assert_eq!(out, [1.0]);
+}
