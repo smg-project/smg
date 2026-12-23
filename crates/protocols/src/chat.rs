@@ -2179,6 +2179,11 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
                     ..
                 } = slot;
                 let provider = ProviderProfile::for_model(&model);
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    hot_kind < fast_json::HOT_RICH
+                        || fast_json::fast_shape_ok(&messages, hot_kind == fast_json::HOT_PLAIN)
+                );
                 let fast_ok = match provider {
                     ProviderProfile::Generic => {
                         let root = hot_kind < fast_json::HOT_RICH
@@ -2186,21 +2191,9 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
                                 &model,
                                 &mut messages,
                             );
-                        debug_assert!(
-                            root || !crate::profile::normalize_generic_chat_and_check_root_parts(
-                                &model,
-                                &mut messages,
-                            )
-                        );
                         !root && !messages.is_empty()
                     }
                     ProviderProfile::OpenAi if hot_kind == fast_json::HOT_PLAIN => {
-                        debug_assert!(
-                            !crate::profile::normalize_generic_chat_and_check_root_parts(
-                                &model,
-                                &mut messages,
-                            )
-                        );
                         !messages.is_empty()
                     }
                     ProviderProfile::OpenAi => {
@@ -2250,6 +2243,21 @@ mod fast_json {
     pub(super) const HOT_SERDE: u8 = 1;
     pub(super) const HOT_RICH: u8 = 2;
     pub(super) const HOT_PLAIN: u8 = 3;
+
+    #[cfg(debug_assertions)]
+    pub(super) fn fast_shape_ok(messages: &[ChatMessage], plain: bool) -> bool {
+        use crate::ext::ProviderExt;
+        messages.iter().all(|m| match m {
+            ChatMessage::User { ext, .. } => ext.is_empty(),
+            ChatMessage::System { ext, .. } => ext.is_empty(),
+            ChatMessage::Developer { ext, .. } => ext.is_empty(),
+            ChatMessage::Assistant {
+                ext, tool_calls, ..
+            } => ext.is_empty() && !(plain && tool_calls.is_some()),
+            ChatMessage::Tool { .. } => !plain,
+            ChatMessage::Root { .. } | ChatMessage::Function { .. } => false,
+        })
+    }
 
     thread_local! { static TAIL: Cell<Vec<ChatMessage>> = const { Cell::new(Vec::new()) }; }
 
@@ -2342,8 +2350,8 @@ mod fast_json {
 
     #[cold]
     #[inline(never)]
-    fn push_plain_cold(msgs: &mut Msgs, role: u8, content: MessageContent) {
-        let _ = push_msg(msgs, role, Some(content), None, None, None);
+    fn push_plain_cold(msgs: &mut Msgs, role: u8, content: MessageContent) -> Option<()> {
+        push_msg(msgs, role, Some(content), None, None, None)
     }
 
     macro_rules! msg_ctors {
@@ -2757,7 +2765,7 @@ mod fast_json {
                     let t = self.resume::<127, TailMsgs>();
                     (t, TAIL.with(|c| drop(c.take()))).0?.0
                 };
-                write_fresh_field(msgs, r);
+                *msgs = r;
                 return Some(false);
             }
             (*used_one, self.0) = (true, elem);
@@ -2815,10 +2823,10 @@ mod fast_json {
                                         }
                                     });
                                 } else {
-                                    push_plain_cold(msgs, role, content);
+                                    push_plain_cold(msgs, role, content)?;
                                 }
                             } else {
-                                push_plain_cold(msgs, role, MessageContent::Text(val.to_owned()));
+                                push_plain_cold(msgs, role, MessageContent::Text(val.to_owned()))?;
                             }
                             if let Some(r) = after.strip_prefix(',') {
                                 s = self.ws_str(r);
@@ -7038,7 +7046,8 @@ mod content_tests {
             http::header::CONTENT_TYPE,
         };
 
-        use crate::validated::ValidatedJson;
+        use super::{fast_json, ChatPollSlot};
+        use crate::{profile::ProviderProfile, validated::ValidatedJson};
 
         async fn run(ct: &'static str, body: &[u8]) -> Result<Vec<u8>, (u16, Vec<u8>)> {
             let req = Request::builder()
@@ -7059,98 +7068,152 @@ mod content_tests {
             }
         }
 
-        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+        assert_eq!(ProviderProfile::for_model("m"), ProviderProfile::Generic);
+        assert_eq!(
+            ProviderProfile::for_model("gpt-4o"),
+            ProviderProfile::OpenAi
+        );
+        assert_eq!(ProviderProfile::for_model("kimi-k2"), ProviderProfile::Kimi);
+        assert_eq!(
+            ProviderProfile::for_model("MiniMax-M2"),
+            ProviderProfile::Minimax
+        );
+        assert_eq!(
+            ProviderProfile::for_model("deepseek-v4-flash"),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(ProviderProfile::for_model("glm-5"), ProviderProfile::Zai);
+
+        // (label, body, expected fast_json::parse kind when asserting fast-path entry)
+        let mut cases: Vec<(String, Vec<u8>, Option<u8>)> = vec![
             (
-                "generic_plain_2",
+                "generic_plain_2".into(),
                 br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Hello!"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "openai_plain_2",
+                "openai_plain_2".into(),
                 br#"{"model":"gpt-4o","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "openai_rich_tool_no_calls",
+                "openai_rich_tool_no_calls".into(),
                 br#"{"model":"gpt-4o","messages":[{"role":"tool","tool_call_id":"c1","content":"ok"}]}"#.to_vec(),
+                Some(fast_json::HOT_RICH),
             ),
             (
-                "openai_rich_tool_calls",
+                "openai_rich_tool_calls".into(),
                 br#"{"model":"gpt-4o","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}"#.to_vec(),
+                Some(fast_json::HOT_RICH),
             ),
             (
-                "generic_empty_messages",
+                "generic_empty_messages".into(),
                 br#"{"model":"m","messages":[]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "openai_empty_messages",
+                "openai_empty_messages".into(),
                 br#"{"model":"gpt-4o","messages":[]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "generic_root_message_refused",
+                "generic_root_message_refused".into(),
                 br#"{"model":"m","messages":[{"role":"root","content":"r"}]}"#.to_vec(),
+                Some(fast_json::HOT_SERDE),
             ),
             (
-                "generic_foreign_ext_stripped",
+                "generic_foreign_ext_stripped".into(),
                 br#"{"model":"m","messages":[{"role":"system","content":"s","tools":[{"type":"function","function":{"name":"f"}}]}]}"#.to_vec(),
+                Some(fast_json::HOT_SERDE),
             ),
             (
-                "openai_foreign_ext_stripped",
+                "openai_foreign_ext_stripped".into(),
                 br#"{"model":"gpt-4o","messages":[{"role":"user","content":"u","tools":[]}]}"#.to_vec(),
+                Some(fast_json::HOT_SERDE),
             ),
             (
-                "kimi_vendor_plain",
+                "kimi_vendor_plain".into(),
                 br#"{"model":"kimi-k2","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "minimax_vendor_root",
+                "minimax_vendor_root".into(),
                 br#"{"model":"MiniMax-M2","messages":[{"role":"root","content":"r"},{"role":"user","content":"u"}]}"#.to_vec(),
+                Some(fast_json::HOT_SERDE),
             ),
             (
-                "deepseek_vendor_plain",
-                br#"{"model":"deepseek-v4","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+                "deepseek_vendor_plain".into(),
+                br#"{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "zai_vendor_plain",
+                "zai_vendor_plain".into(),
                 br#"{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "plain_assistant_developer",
+                "plain_assistant_developer".into(),
                 br#"{"model":"m","messages":[{"role":"developer","content":"d"},{"role":"assistant","content":"a"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "reversed_keys_compact",
+                "reversed_keys_compact".into(),
                 br#"{"messages":[{"role":"user","content":"hi"}],"model":"m"}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "pretty_whitespace_bounds",
+                "pretty_whitespace_bounds".into(),
                 b" \n { \"model\" : \"m\" , \"messages\" : [ { \"role\" : \"user\" , \"content\" : \"hi\" } ] } \t ".to_vec(),
+                None,
             ),
             (
-                "dup_model_after_messages",
+                "ws_after_plain_push".into(),
+                b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"} ,{\"role\":\"user\",\"content\":\"b\"}\n]}".to_vec(),
+                Some(fast_json::HOT_PLAIN),
+            ),
+            (
+                "dup_model_after_messages".into(),
                 br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"model":"m2"}"#.to_vec(),
+                None,
             ),
             (
-                "dup_messages_after_messages",
+                "dup_messages_after_messages".into(),
                 br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"messages":[]}"#.to_vec(),
+                None,
             ),
             (
-                "trailing_garbage_after_close",
+                "trailing_garbage_after_close".into(),
                 br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}x"#.to_vec(),
+                None,
             ),
             (
-                "trailing_ws_after_close",
+                "trailing_ws_after_close".into(),
                 b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}  \n".to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "escaped_model_plain_messages",
+                "escaped_model_plain_messages".into(),
                 br#"{"model":"m\u0031","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "plain_5_messages_grows_vec",
+                "plain_5_messages_grows_vec".into(),
                 br#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"1"},{"role":"user","content":"2"},{"role":"user","content":"3"},{"role":"user","content":"4"}]}"#.to_vec(),
+                Some(fast_json::HOT_PLAIN),
             ),
             (
-                "dup_tools_refused",
+                "dup_tools_refused".into(),
                 br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[],"tools":[]}"#.to_vec(),
+                None,
+            ),
+            (
+                "gpt4o_over_32k_lone_tool".into(),
+                format!(
+                    r#"{{"model":"gpt-4o","messages":[{{"role":"tool","tool_call_id":"c1","content":"{}"}}]}}"#,
+                    "x".repeat(33_000)
+                )
+                .into_bytes(),
+                Some(fast_json::HOT_SERDE),
             ),
         ];
 
@@ -7160,9 +7223,10 @@ mod content_tests {
         ] {
             let s = format!("{}🚀é你好", "a".repeat(pad));
             cases.push((
-                "utf8_straddle",
+                format!("utf8_straddle@{pad}"),
                 format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{s}"}}]}}"#)
                     .into_bytes(),
+                Some(fast_json::HOT_PLAIN),
             ));
         }
 
@@ -7172,39 +7236,52 @@ mod content_tests {
             b.resize(b.len() + off, b'a');
             b.push(0x01);
             b.extend_from_slice(br#"z"}]}"#);
-            cases.push(("ctrl_byte", b));
+            cases.push((format!("ctrl_byte@{off}"), b, None));
         }
 
-        // 200-turn plain history verifying O(N) direct push and growth parity.
+        // 200-turn alternating user/assistant history verifying direct push, Vec growth, and parity.
         let turns: String = (0..200)
             .map(|i| {
-                let role = if i % 2 == 0 { "user" } else { "system" };
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
                 format!(r#"{{"role":"{role}","content":"turn-{i}"}}"#)
             })
             .collect::<Vec<_>>()
             .join(",");
         cases.push((
-            "plain_200_turns",
+            "plain_200_turns".into(),
             format!(r#"{{"model":"m","messages":[{turns}]}}"#).into_bytes(),
+            Some(fast_json::HOT_PLAIN),
         ));
         cases.push((
-            "model_256b_then_temp",
+            "model_256b_then_temp".into(),
             format!(
                 r#"{{"model":"{}","temperature":0.7,"messages":[{{"role":"user","content":"hi"}}]}}"#,
                 "m".repeat(256)
             )
             .into_bytes(),
+            Some(fast_json::COLD),
         ));
         cases.push((
-            "model_2kb_then_stream",
+            "model_2kb_then_stream".into(),
             format!(
                 r#"{{"model":"{}","stream":true,"messages":[{{"role":"user","content":"hi"}}]}}"#,
                 "m".repeat(2048)
             )
             .into_bytes(),
+            Some(fast_json::COLD),
         ));
 
-        for (label, body) in &cases {
+        for (label, body, want_kind) in &cases {
+            if let Some(expected) = *want_kind {
+                let text = std::str::from_utf8(body).expect("utf8");
+                let mut slot = ChatPollSlot {
+                    messages: Vec::new(),
+                    model: String::new(),
+                    cold: std::task::Poll::Pending,
+                };
+                let got = fast_json::parse(text, &mut slot, std::marker::PhantomData::<()>);
+                assert_eq!(got, Some(expected), "fast_json kind mismatch on {label}");
+            }
             let direct = run("application/json", body).await;
             let stock = run("application/vnd.api+json", body).await;
             assert_eq!(direct, stock, "parity mismatch on {label}");
