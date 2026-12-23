@@ -768,6 +768,7 @@ mod tests {
                     source_fps,
                     frame_indices,
                 }),
+                ..MediaItemInfo::default()
             }]
         };
         let replace = |media: &[MediaItemInfo]| {
