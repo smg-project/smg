@@ -1320,8 +1320,11 @@ It reads the frame's block hashes in its cache-event index over the model's work
 - So two bindings that the estimate tells apart read the same key sources, and their profiles read a hash ring alike or not at all.
   The controller refuses a spec where they differ, by the later binding's `sessions` or `profile`.
 
+- Where one binding's canary states a hash ring place of its own, every binding the estimate tells apart has a canary reading that ring alike.
+  The controller refuses a difference at the later binding's `canary.profile`, or `profile` where it names none.
+
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
-  Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.
+  Such a frame states no key and no ring place, so the controller refuses a key, a profile's ring, or a canary's own ring at `canary.profile`.
 
 - It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 

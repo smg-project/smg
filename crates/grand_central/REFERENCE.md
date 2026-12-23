@@ -206,7 +206,10 @@ Each refusal that prints "is not in this build" has an item here.
   Two bindings the estimate tells apart must read the same key sources.
   If their sessions rules give them different sources, the service refuses the later binding at `bindings[N].sessions`.
   Their profiles must also read the ring by the same rule or both leave it unread.
+  Where one binding's canary states a ring place of its own, every binding the estimate tells apart must have a canary reading that ring alike.
+  The service refuses a difference at the later binding's `bindings[N].canary.profile`, or `bindings[N].profile` where it names none.
   A binding with a `max` needs a later binding that takes every request it leaves if it reads a key or a ring.
+  That holds where its canary alone states a ring place of its own, refused at `bindings[N].canary.profile`.
   For a key, the refusal names `view.routing_key` where the view writes the block, and `bindings[N].sessions` otherwise.
   Where a frame is made no estimate is taken: a prompt longer than `max` finds no binding there, so its frame states neither a key nor a ring's place.
   A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.

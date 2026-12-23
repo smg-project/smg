@@ -1169,7 +1169,8 @@ fn check_estimated_alike(
             return None;
         }
         let second = b.canary.as_ref()?.profile.one().and_then(ring)?;
-        (!rings_alike(binding_ring(b), Some(second))).then_some(second)
+        (*second.1 != RingRead::Apart && !rings_alike(binding_ring(b), Some(second)))
+            .then_some(second)
     };
     let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
@@ -1242,24 +1243,74 @@ fn target_of(view: &ViewSpec) -> Option<usize> {
     sources.iter().position(|source| source.target)
 }
 
-fn reads_number(binding: &Binding, plain: &[bool]) -> bool {
+#[derive(Clone, Copy)]
+enum TargetRead<'a> {
+    No,
+    Every,
+    By(&'a super::CanarySpec),
+}
+
+fn target_covered(given: TargetRead<'_>, found: Option<TargetRead<'_>>) -> bool {
+    match (given, found) {
+        (TargetRead::No, _) | (_, Some(TargetRead::Every)) => true,
+        (TargetRead::By(g), Some(TargetRead::By(f)))
+            if !g.tenants.is_empty() && !f.tenants.is_empty() =>
+        {
+            g.tenants.iter().all(|t| f.tenants.contains(t))
+        }
+        (TargetRead::By(g), Some(TargetRead::By(f))) => match (&g.header, &f.header) {
+            (Some(g), Some(f)) => {
+                g.name == f.name
+                    && (f.values.is_empty()
+                        || (!g.values.is_empty() && g.values.iter().all(|v| f.values.contains(v))))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn reads_number<'a>(
+    binding: &Binding,
+    spec: &'a BindingSpec,
+    positions: &BTreeMap<&str, u16>,
+    plain: &[bool],
+) -> TargetRead<'a> {
     let is_plain = |profile: u16| plain.get(usize::from(profile)).copied().unwrap_or(false);
     let decode = binding
         .decode_profile
         .filter(|_| binding.plan != Plan::Single);
-    is_plain(binding.profile) || decode.is_some_and(is_plain)
+    if is_plain(binding.profile) || decode.is_some_and(is_plain) {
+        return TargetRead::Every;
+    }
+    let canary = spec
+        .canary
+        .as_ref()
+        .filter(|_| binding.plan == Plan::Single);
+    let taken = canary.filter(|c| {
+        c.profile
+            .one()
+            .and_then(|name| positions.get(name).copied())
+            .is_some_and(is_plain)
+    });
+    match taken {
+        Some(c) if c.percent.is_some() => TargetRead::Every,
+        Some(c) => TargetRead::By(c),
+        None => TargetRead::No,
+    }
 }
 
-fn check_estimated_targets(
+fn check_estimated_targets<'a>(
     document: &PolicySpec,
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
-    reads: impl Fn(usize) -> bool,
+    reads: impl Fn(usize) -> TargetRead<'a>,
 ) -> Result<(), SpecError> {
     let Some(source) = target_of(&document.view) else {
         return Ok(());
     };
-    let unfound = |given: usize, found: Option<usize>| reads(given) && !found.is_some_and(&reads);
+    let unfound =
+        |given: usize, found: Option<usize>| !target_covered(reads(given), found.map(&reads));
     let refused = || SpecError::NotInBuild {
         path: format!("view.routing_key.sources[{source}].target"),
         what: TARGET_BY_ESTIMATE,
@@ -1839,8 +1890,12 @@ impl PolicySpec {
                 rings_apart = by_request && second().is_some();
             }
             let reads = |at: usize| {
-                let binding = bindings.get(at);
-                binding.is_some_and(|binding| reads_number(binding, &plain))
+                bindings
+                    .get(at)
+                    .zip(self.bindings.get(at))
+                    .map_or(TargetRead::No, |(binding, spec)| {
+                        reads_number(binding, spec, &positions, &plain)
+                    })
             };
             check_estimated_targets(self, &beside, &asked, reads)?;
             // The ring profiles are checked ahead of the rules below; a host that states the

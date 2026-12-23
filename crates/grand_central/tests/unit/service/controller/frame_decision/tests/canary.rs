@@ -1215,3 +1215,132 @@ fn estimated_bindings_must_agree_on_canary_alt_hash_ring_under_controller() {
         None
     );
 }
+
+#[test]
+fn estimated_bindings_reject_mismatched_canary_target_eligibility_under_controller() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let parse = |first_val: &str, second_val: &str| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{
+                "headers": ["x-can"],
+                "routing_key": {{
+                  "sources": [
+                    {{ "header": "x-session" }},
+                    {{ "header": "x-target", "target": true }}
+                  ]
+                }}
+              }},
+              "profiles": {{
+                "live": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                "plain": {{ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{
+                  "match": {{ "model": "m", "uncached_tokens": {{ "min": 64 }} }},
+                  "profile": "live",
+                  "canary": {{ "profile": "plain", "header": {{ "name": "x-can", "values": ["{first_val}"] }} }}
+                }},
+                {{
+                  "match": {{ "model": "m" }},
+                  "profile": "live",
+                  "canary": {{ "profile": "plain", "header": {{ "name": "x-can", "values": ["{second_val}"] }} }}
+                }}
+              ]
+            }}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("spec");
+        doc.validate_in(&catalog, &[]).err()
+    };
+    assert_eq!(
+        parse("a", "b"),
+        Some(SpecError::NotInBuild {
+            path: "view.routing_key.sources[1].target".to_owned(),
+            what: "a target source chosen by a request's estimated uncached tokens",
+        })
+    );
+    assert_eq!(parse("a", "a"), None);
+}
+
+#[test]
+fn estimated_bindings_accept_multi_depth_canary_without_separate_ring_positions() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let parse = |bindings: &str| {
+        let mut profiles = vec![r#""plain": { "filter": ["healthy"], "pick": "random" }"#];
+        if bindings.contains("\"live\"") {
+            profiles.push(
+                r#""live": {
+                  "filter": ["healthy"],
+                  "score": [
+                    { "consistent-hash": { "prefix_tokens": 256 } },
+                    { "consistent-hash": { "prefix_tokens": 512 } }
+                  ],
+                  "pick": "best"
+                }"#,
+            );
+        }
+        if bindings.contains("\"next\"") {
+            profiles.push(
+                r#""next": {
+                  "filter": ["healthy"],
+                  "score": [
+                    { "consistent-hash": { "prefix_tokens": 256 } },
+                    { "consistent-hash": { "prefix_tokens": 512 } }
+                  ],
+                  "pick": "best"
+                }"#,
+            );
+        }
+        if bindings.contains("\"one_head\"") {
+            profiles.push(
+                r#""one_head": {
+                  "filter": ["healthy"],
+                  "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                  "pick": "best"
+                }"#,
+            );
+        }
+        let profiles = profiles.join(",");
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{{profiles}}},
+              "bindings": [{bindings}]
+            }}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("spec");
+        doc.validate_in(&catalog, &[])
+    };
+    let same_apart = parse(
+        r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","canary":{"profile":"next","percent":10}},
+           {"match":{"model":"m"},"profile":"live"}"#,
+    )
+    .expect("multi-depth canary without lent positions stays valid");
+    assert!(!same_apart.canary_places_apart());
+
+    let alone_apart = parse(
+        r#"{"match":{"model":"m","uncached_tokens":{"max":64}},"profile":"plain","canary":{"profile":"next","percent":10}}"#,
+    )
+    .expect("multi-depth canary behind max needs no lent positions");
+    assert!(alone_apart.canary_places_apart());
+
+    let no_canary = parse(r#"{"match":{"model":"m"},"profile":"plain"}"#).expect("no canary");
+    assert!(!no_canary.canary_places_apart());
+
+    let head_canary = parse(
+        r#"{"match":{"model":"m","uncached_tokens":{"min":64}},"profile":"live","canary":{"profile":"one_head","percent":10}},
+           {"match":{"model":"m"},"profile":"live"}"#,
+    )
+    .err();
+    assert_eq!(
+        head_canary,
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].profile".to_owned(),
+            what: "a reading of a hash ring chosen by a request's estimated uncached tokens",
+            other: 0,
+        })
+    );
+}

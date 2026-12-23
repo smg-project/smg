@@ -1146,6 +1146,81 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
 
 #[cfg(feature = "in-process")]
 #[test]
+fn a_target_source_beside_an_estimate_checks_canary_target_eligibility() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .stating_tenants();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned(), "x-other".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let with_canary = |head: &str, canary: &str| {
+        if canary.is_empty() {
+            format!(r#"{{{head},"profile":"second"}}"#)
+        } else {
+            format!(r#"{{{head},"profile":"second","canary":{{"profile":"ring",{canary}}}}}"#)
+        }
+    };
+    let min_head = r#""match":{"model":"m","uncached_tokens":{"min":64}}"#;
+    let max_head = r#""match":{"model":"m","uncached_tokens":{"max":64}}"#;
+    let fallback_head = r#""match":{"model":"m"}"#;
+    let hdr_a = r#""header":{"name":"x-can","values":["a"]}"#;
+    let hdr_b = r#""header":{"name":"x-can","values":["b"]}"#;
+    let hdr_ab = r#""header":{"name":"x-can","values":["a","b"]}"#;
+    let hdr_any = r#""header":{"name":"x-can"}"#;
+    let hdr_other = r#""header":{"name":"x-other","values":["a"]}"#;
+    let ten_a = r#""tenants":["t1"]"#;
+    let ten_b = r#""tenants":["t2"]"#;
+    let ten_ab = r#""tenants":["t1","t2"]"#;
+    let share = r#""percent":50"#;
+    for (first, second, lacks) in [
+        (hdr_a, hdr_b, true),
+        (hdr_a, hdr_a, false),
+        (hdr_ab, hdr_a, false),
+        (hdr_any, hdr_a, false),
+        (hdr_a, hdr_any, true),
+        (hdr_a, hdr_other, true),
+        (ten_a, ten_b, true),
+        (ten_ab, ten_a, false),
+        (ten_a, ten_ab, true),
+        (ten_a, hdr_a, true),
+        (hdr_a, share, true),
+        (share, hdr_a, false),
+        (share, share, false),
+        ("", hdr_a, true),
+        (hdr_a, "", false),
+    ] {
+        let bindings = format!(
+            "{},{}",
+            with_canary(min_head, first),
+            with_canary(fallback_head, second)
+        );
+        assert_eq!(
+            checked(&bindings).as_ref(),
+            lacks.then_some(&refused),
+            "{bindings}"
+        );
+    }
+    for canary in [hdr_a, share] {
+        let alone = with_canary(max_head, canary);
+        assert_eq!(checked(&alone).as_ref(), Some(&refused), "{alone}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
 fn a_target_source_stands_over_two_bindings_that_share_no_request() {
     const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
     let placing = StageRegistry::builtin().asking_by_placing_calls();

@@ -209,6 +209,7 @@ impl Engine {
                 holds,
             });
             self.seat_flags |= CANARIES;
+            self.canary_places_apart |= ring_apart;
         }
         Ok(())
     }
@@ -240,12 +241,9 @@ impl Engine {
         })
     }
 
-    pub(crate) fn canary_places_apart(&self) -> bool {
-        let mut canaries = self
-            .bindings
-            .iter()
-            .filter_map(|entry| entry.canary.as_ref());
-        canaries.any(|canary| canary.ring_apart)
+    #[inline]
+    pub(crate) const fn canary_places_apart(&self) -> bool {
+        self.canary_places_apart
     }
 
     #[cfg(feature = "in-process")]

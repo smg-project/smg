@@ -1222,6 +1222,7 @@ async fn the_frame_states_canary_ring_positions_for_a_canary_with_a_ring_of_its_
         serde_json::from_value(serde_json::json!({ "profile": "zz-next", "percent": 50 })).ok();
     let spec = AppliedSpec::validate_in(&shared, &stages, &[]).expect("share validates");
     let share_host = Host::of(InProcess::new(spec), 2, &peer);
+    crate::same_seeds_each_run(0);
     let mut counts = [0_u32; 2];
     for id in 7_u8..23 {
         let name = char::from(id).to_string();
