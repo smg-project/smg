@@ -7221,24 +7221,29 @@ async fn request_room_keyed_sized_wake_checks_only_picked_member_without_scannin
         "quiet request-room pick must not leak shared owes"
     );
 
-    // Reconciliation on the next arrival checks w1 and grants the deferred 600-token head
-    // (which takes the second of two free turns alongside t_300, holding the probe arrival).
-    let Err(Unplaced::Held(t_probe)) = engine.place(&PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(tok_50),
-            ..Prompt::NONE
-        },
-        priority: 0,
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
-    }) else {
-        panic!("reconciling arrival must hold after t_300 and t_600 take both turns");
-    };
+    // Next arrival does not scan sibling w1 synchronously; off-request deferred order
+    // reconciliation wakes the 600-token head on w1.
+    let probe = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tok_50),
+                ..Prompt::NONE
+            },
+            priority: 0,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+        })
+        .expect("next arrival places without scanning sibling w1 under Tickets::file");
+    assert!(
+        turn_600.as_mut().poll(&mut noop_cx).is_pending(),
+        "next arrival leaves unresolved observable-only fit for off-request reconciliation"
+    );
+    drop(probe);
+    engine.wake_tickets(Instant::now());
     assert_eq!(
         turn_600.as_mut().poll(&mut noop_cx),
         Poll::Ready(Turn::Now),
-        "deferred 600-token fit on sibling w1 wakes on reconciling arrival"
+        "deferred 600-token fit on sibling w1 wakes on off-request reconciliation"
     );
-    engine.give_up(t_probe, ReleaseReason::ClientGone);
     engine.give_up(t_300, ReleaseReason::ClientGone);
     engine.give_up(t_600, ReleaseReason::ClientGone);
     drop((pick_holder, keep_w1, w0_a));
@@ -7723,7 +7728,7 @@ async fn keyed_verified_wake_retries_rules_when_later_unbounded_in_flight_rule_p
 }
 
 #[tokio::test]
-async fn observable_only_withheld_retry_does_not_steal_other_rooms_owes_or_scan_unrelated_unobservable_workers(
+async fn observable_only_keyed_miss_does_not_steal_other_rooms_owes_or_scan_unrelated_unobservable_workers(
 ) {
     use smg_worker::test_support::without_runtime_state;
 
@@ -7912,8 +7917,8 @@ async fn observable_only_withheld_retry_does_not_steal_other_rooms_owes_or_scan_
         "room A has only observable members"
     );
     assert!(
-        room_a.needs_unobservable_recheck(),
-        "keyed miss on observable sized room A sets unobservable_withheld"
+        !room_a.needs_unobservable_recheck(),
+        "observable-only keyed miss defers via Told::defer_order instead of setting unobservable_withheld"
     );
     assert!(turn_a.as_mut().poll(&mut noop).is_pending());
 
@@ -7927,27 +7932,42 @@ async fn observable_only_withheld_retry_does_not_steal_other_rooms_owes_or_scan_
             tokens: Some(tok_5),
             ..Prompt::NONE
         },
-        priority: -100,
+        priority: 0,
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members_a.lent()))
     });
 
     assert_eq!(
         b0_reads.load(Ordering::SeqCst),
         0,
-        "observable-only withheld retry must not trigger a global scan over unrelated unobservable room B"
+        "observable-only arrival must not trigger a global scan over unrelated unobservable room B"
     );
     assert!(
         turn_b.as_mut().poll(&mut noop).is_pending(),
-        "room A withheld retry must not wake unrelated room B"
+        "room A arrival must not wake unrelated room B"
+    );
+    assert!(
+        turn_a.as_mut().poll(&mut noop).is_pending(),
+        "room A arrival must leave unresolved first-fit head to off-request reconciliation"
+    );
+
+    engine.wake_tickets(Instant::now());
+    assert_eq!(
+        b0_reads.load(Ordering::SeqCst),
+        0,
+        "off-request deferred order wake must not scan unrelated unobservable room B"
+    );
+    assert!(
+        turn_b.as_mut().poll(&mut noop).is_pending(),
+        "off-request deferred order wake for room A must not wake unrelated room B"
     );
     assert!(
         admitted.takes_owed(),
-        "observable-only withheld retry must not steal room B's pending shared owes"
+        "room A reconciliation must not steal room B's pending shared owes"
     );
     assert_eq!(
         turn_a.as_mut().poll(&mut noop),
         Poll::Ready(Turn::Now),
-        "room A's own deferred first-fit waiter still wakes via scoped Wake::Checked"
+        "room A's own deferred first-fit waiter wakes via off-request wake_deferred_orders"
     );
     assert!(!room_a.needs_unobservable_recheck());
 
@@ -7966,4 +7986,323 @@ async fn observable_only_withheld_retry_does_not_steal_other_rooms_owes_or_scan_
     engine.give_up(t_a, ReleaseReason::ClientGone);
     engine.give_up(t_b, ReleaseReason::ClientGone);
     let _ = admitted.unbook_quiet(Key::Seed(1), FIRST);
+}
+
+/// One `first-fit` queue below priority 0 over a `sent.tokens` and `candidate.in_flight` limit.
+fn first_fit_in_flight_engine(limit: u32) -> &'static InProcess {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": limit,
+                        "metrics": [
+                            { "name": "sent.tokens" },
+                            { "name": "candidate.in_flight" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" }
+        ]
+    }))
+    .expect("a first-fit spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+/// Wakes a mixed first-fit order, by its observable member's key or in full, while that member's
+/// `load()` panics once with a payload whose destructor gives a second ticket up and so takes
+/// `Tickets::file`.
+fn load_panic_payload_gives_a_ticket_up(keyed: bool) {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::engine::{
+        decision::Target,
+        framework::admission::booked::{tests::reopened_for_test, Key},
+        in_process::tickets::Wake as TicketWake,
+    };
+
+    struct GiveUpOnDrop {
+        engine: &'static InProcess,
+        ticket: Ticket,
+        dropped: Arc<AtomicBool>,
+        saw_locked: Arc<AtomicBool>,
+    }
+
+    impl Drop for GiveUpOnDrop {
+        fn drop(&mut self) {
+            let locked = self.engine.tickets.file_locked();
+            self.saw_locked.store(locked, Ordering::SeqCst);
+            self.engine.give_up(self.ticket, ReleaseReason::ClientGone);
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let engine = first_fit_in_flight_engine(10);
+    let raw = pool(2);
+    let w0 = Arc::clone(&raw[0]);
+    let w1 = without_runtime_state(Arc::clone(&raw[1]));
+    let (w0_id, w1_id) = (worker_id(w0.as_ref()), worker_id(w1.as_ref()));
+    let w0_url = w0.url().to_owned();
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([w0, w1]))));
+    let ask = |tokens: Option<&'static [u32]>| {
+        engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens,
+                ..Prompt::NONE
+            },
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+        })
+    };
+    drop(ask(None).expect("the first ask staffs the room"));
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 0);
+    for (seed, id) in [(1, w0_id), (2, w1_id)] {
+        let part = Part {
+            tokens: 10,
+            uncached: 0,
+            output: 0,
+        };
+        let on = Target {
+            id,
+            ..Target::default()
+        };
+        assert!(admitted.record(Key::Seed(seed), &room, part, FIRST, &on).0);
+    }
+    let Err(Unplaced::Held(t_5)) = ask(Some(&[1; 5])) else {
+        panic!("the first waiter files while both workers are full");
+    };
+    let Err(Unplaced::Held(t_other)) = ask(Some(&[1; 5])) else {
+        panic!("the second waiter files while both workers are full");
+    };
+    let _ = admitted.unbook_quiet(Key::Seed(1), FIRST);
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let (dropped_at, locked_at) = (Arc::clone(&dropped), Arc::clone(&saw_locked));
+    let woken = Arc::clone(&room);
+    let (done_tx, done_rx) = mpsc::channel();
+    let waker = thread::spawn(move || {
+        let armed = AtomicBool::new(true);
+        let _hook = on_worker_load(move |worker| {
+            if worker.url() == w0_url && armed.swap(false, Ordering::SeqCst) {
+                std::panic::panic_any(GiveUpOnDrop {
+                    engine,
+                    ticket: t_other,
+                    dropped: Arc::clone(&dropped_at),
+                    saw_locked: Arc::clone(&locked_at),
+                });
+            }
+        });
+        let wake = if keyed {
+            TicketWake::Keyed(reopened_for_test(w0_id, 0))
+        } else {
+            TicketWake::Full
+        };
+        let now = Instant::now();
+        engine
+            .tickets
+            .wake_one((&woken, MODEL), wake, &*engine.in_force(), now);
+        let _ = done_tx.send(());
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "the wake deadlocked on Tickets::file while it dropped the load() panic payload"
+    );
+    waker.join().expect("the wake returned");
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the wake read w0's load, and the payload's destructor gave its ticket up"
+    );
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "the payload's destructor runs with Tickets::file released"
+    );
+    let waiting: u32 = engine.tickets.waiting().iter().map(|held| held.1).sum();
+    assert_eq!(waiting, 1, "the destructor's give_up took its ticket off");
+    let mut turn_5 = pin!(engine.turn(t_5));
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(
+        turn_5.as_mut().poll(&mut noop).is_pending(),
+        "a worker whose load() panicked reads as full"
+    );
+
+    engine.sweep(Instant::now());
+    assert_eq!(
+        turn_5.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "a clean sweep reads w0 again and wakes the waiter"
+    );
+    engine.give_up(t_5, ReleaseReason::ClientGone);
+    let _ = admitted.unbook_quiet(Key::Seed(2), FIRST);
+}
+
+#[tokio::test]
+async fn keyed_sizing_wake_drops_a_load_panic_payload_with_the_file_released() {
+    load_panic_payload_gives_a_ticket_up(true);
+}
+
+#[tokio::test]
+async fn full_sizing_wake_drops_a_load_panic_payload_with_the_file_released() {
+    load_panic_payload_gives_a_ticket_up(false);
+}
+
+#[tokio::test]
+async fn observable_only_keyed_sizing_miss_is_sized_off_request_not_by_the_next_placement() {
+    use crate::engine::{
+        decision::Target,
+        framework::admission::booked::{tests::reopened_for_test, Key},
+        in_process::tickets::Wake as TicketWake,
+    };
+
+    let engine = first_fit_in_flight_engine(1000);
+    let workers = pool(3);
+    let ids: Vec<_> = workers.iter().map(|w| worker_id(w.as_ref())).collect();
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(workers)));
+    let ask = |tokens: Option<&'static [u32]>, priority: i32| {
+        engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens,
+                ..Prompt::NONE
+            },
+            priority,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+        })
+    };
+    drop(ask(None, -100).expect("the first ask staffs the room"));
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 0);
+
+    // Every worker keeps 550 tokens, so none has room for 600; 450 more fill each one while
+    // the two waiters file.
+    let book = |seed: u64, id, tokens: u32| {
+        let part = Part {
+            tokens,
+            uncached: 0,
+            output: 0,
+        };
+        let on = Target {
+            id,
+            ..Target::default()
+        };
+        assert!(admitted.record(Key::Seed(seed), &room, part, FIRST, &on).0);
+    };
+    for (at, &id) in (0_u64..).zip(&ids) {
+        book(10 + at, id, 550);
+        book(20 + at, id, 450);
+    }
+    let Err(Unplaced::Held(t_600)) = ask(Some(&[1; 600]), -100) else {
+        panic!("the 600-token waiter files while every worker is full");
+    };
+    let Err(Unplaced::Held(t_300)) = ask(Some(&[1; 300]), -100) else {
+        panic!("the 300-token waiter files while every worker is full");
+    };
+    let mut turn_600 = pin!(engine.turn(t_600));
+    let mut turn_300 = pin!(engine.turn(t_300));
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(turn_600.as_mut().poll(&mut noop).is_pending());
+    assert!(turn_300.as_mut().poll(&mut noop).is_pending());
+    for at in 0..3 {
+        let _ = admitted.unbook_quiet(Key::Seed(20 + at), FIRST);
+    }
+
+    let order_wake = engine.ticket_wake();
+    let mut order_notified = pin!(order_wake.notified());
+    assert!(order_notified.as_mut().poll(&mut noop).is_pending());
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        TicketWake::Keyed(reopened_for_test(ids[0], 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert_eq!(
+        turn_300.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "the keyed wake sizes the 300-token waiter on w0"
+    );
+    assert!(turn_600.as_mut().poll(&mut noop).is_pending());
+
+    let locked_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&locked_reads);
+    let _load_hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() {
+            reads.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let order_wakes = Arc::new(AtomicUsize::new(0));
+    let wakes = Arc::clone(&order_wakes);
+    at_the_wake_one(move || {
+        wakes.fetch_add(1, Ordering::SeqCst);
+    });
+    let next =
+        ask(Some(&[1; 50]), 0).expect("a request above the queue places while a worker has room");
+    assert_eq!(
+        locked_reads.load(Ordering::SeqCst),
+        0,
+        "the next placement sizes no member under Tickets::file"
+    );
+    assert_eq!(
+        order_wakes.load(Ordering::SeqCst),
+        0,
+        "the next placement runs no wake of the order"
+    );
+    assert!(
+        !room.needs_unobservable_recheck(),
+        "a keyed miss beside observable members alone leaves no recheck to an arrival"
+    );
+    assert_eq!(
+        order_notified.as_mut().poll(&mut noop),
+        Poll::Ready(()),
+        "the keyed miss schedules the order's off-request wake"
+    );
+    assert!(turn_600.as_mut().poll(&mut noop).is_pending());
+
+    // w1 gains room for the head with no wake of its own: the deferred order wake alone sizes it.
+    let _ = admitted.unbook_quiet(Key::Seed(11), FIRST);
+    engine.wake_tickets(Instant::now());
+    assert_eq!(
+        turn_600.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "the off-request order wake sizes the head on the other members"
+    );
+
+    drop(next);
+    engine.give_up(t_300, ReleaseReason::ClientGone);
+    engine.give_up(t_600, ReleaseReason::ClientGone);
+    for seed in [10, 12] {
+        let _ = admitted.unbook_quiet(Key::Seed(seed), FIRST);
+    }
 }

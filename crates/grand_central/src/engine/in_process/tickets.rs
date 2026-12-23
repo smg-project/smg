@@ -41,7 +41,8 @@ use crate::{
             admission::{
                 booked::{Measure, Reopened, Under, Verified},
                 put_out::{Carried, PutOut},
-                BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+                BandEntries, BandTerms, DeferredPayloads, FirstPass, LoadDefer, LoadLimits, Part,
+                TicketEnd, DECODES,
             },
             contained,
         },
@@ -2336,6 +2337,13 @@ impl File {
                 .deferred_for(admission, model, &handed, under, at)
                 .is_some();
         if (verified.withheld.get() || skipped) && self.order_has_waiting(admission, model) {
+            if !room.has_unobservable_recheck() {
+                // No member waits on an arrival's recheck: the order's off-request wake sizes it.
+                if let Some(order) = self.held.get(admission).and_then(|h| h.orders.get(model)) {
+                    self.turned.defer_order(order, &self.tickets);
+                }
+                return deferred;
+            }
             let _ = room.set_unobservable_withheld(true);
             if retry_raw && !room.unobservable_partial() && room.set_unobservable_withheld(false) {
                 self.wake(admission, model, room, passes, under, at);
@@ -3798,7 +3806,8 @@ impl Tickets {
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
     /// `Wake::Keyed` revalidates only its pool-0 key and excludes other unobservable members'
     /// cached capacity until reconciliation; on a sized room it sizes on that member alone and
-    /// leaves other fits to the next arrival or sweep. `Wake::Checked` reuses a prior check.
+    /// leaves other fits to the order's off-request wake, or beside unobservable members to the
+    /// next arrival or sweep. `Wake::Checked` reuses a prior check.
     pub(crate) fn wake_one(
         &self,
         (room, model): (&Arc<LoadLimits>, &str),
@@ -3812,6 +3821,9 @@ impl Tickets {
             tests::run_at_the_wake_one();
         }
         let under = rooms.number();
+        // Declared before the file lock: a load panic's payload drops after the unlock.
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let deferred = {
             let mut file = self.file.lock();
             if under != file.under || !room.has_waiters() {
