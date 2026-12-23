@@ -4762,6 +4762,149 @@ fn seqlock_rollover_boundary_keeps_generation_for_removal_and_clear() {
     }
 }
 
+#[test]
+fn stale_parent_rejection_drops_conflicting_placements_and_handles_cap() {
+    for reuse_run in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let w0 = index.intern_worker("w0").expect("w0");
+        let w1 = index.intern_worker("w1").expect("w1");
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+        let x = StoredBlock {
+            seq_hash: SequenceHash(20),
+            content_hash: content(94, 0),
+        };
+        let z = StoredBlock {
+            seq_hash: SequenceHash(30),
+            content_hash: content(95, 0),
+        };
+        let y = StoredBlock {
+            seq_hash: SequenceHash(21),
+            content_hash: content(96, 0),
+        };
+        let a_10 = StoredBlock {
+            seq_hash: SequenceHash(10),
+            content_hash: content(97, 0),
+        };
+        let a_11 = StoredBlock {
+            seq_hash: SequenceHash(11),
+            content_hash: content(97, 0),
+        };
+        let b = StoredBlock {
+            seq_hash: SequenceHash(40),
+            content_hash: content(98, 0),
+        };
+
+        index.apply_stored(w0, &[x], None, &mut m0).expect("x");
+        index.apply_stored(w0, &[z], None, &mut m0).expect("z");
+        let err_missing = index.apply_stored(w0, &[x], Some(SequenceHash(999)), &mut m0);
+        assert!(matches!(err_missing, Err(ApplyError::ParentBlockNotFound)));
+        assert!(m0.contains_key(x.seq_hash));
+        assert_eq!(scores(&index, &[x.content_hash]), vec![(w0, 1)]);
+
+        index
+            .apply_stored(w0, &[a_10], None, &mut m0)
+            .expect("a 10");
+        index
+            .apply_stored(w0, &[a_11], None, &mut m0)
+            .expect("a 11");
+        let stale_ref = m0.get(a_10.seq_hash).expect("a 10 mapped");
+        index.apply_removed(w0, &[a_11.seq_hash], &mut m0);
+        if reuse_run {
+            index.apply_stored(w1, &[b], None, &mut m1).expect("b");
+            assert_eq!(m1.get(b.seq_hash), Some(stale_ref));
+        }
+
+        let stale_tracked = m0.get_tracked(a_10.seq_hash).expect("a 10 tracked");
+        assert_eq!(
+            index.resolve(stale_tracked.at, stale_tracked.generation),
+            None
+        );
+        let err_stale = index.apply_stored(w0, &[y, x], Some(a_10.seq_hash), &mut m0);
+        assert!(matches!(err_stale, Err(ApplyError::ParentBlockNotFound)));
+        assert!(!m0.contains_key(a_10.seq_hash));
+        assert!(!m0.contains_key(x.seq_hash));
+        assert!(m0.contains_key(z.seq_hash));
+        assert_eq!(scores(&index, &[x.content_hash]), Vec::new());
+        assert_eq!(scores(&index, &[z.content_hash]), vec![(w0, 1)]);
+        assert_eq!(index.worker_block_count(w0), 1);
+        if reuse_run {
+            assert_eq!(scores(&index, &[b.content_hash]), vec![(w1, 1)]);
+        }
+
+        index
+            .apply_stored(w0, &[x], None, &mut m0)
+            .expect("re-store x");
+        let err_chained = index.apply_stored(w0, &[x], Some(a_10.seq_hash), &mut m0);
+        assert!(matches!(err_chained, Err(ApplyError::ParentBlockNotFound)));
+        assert!(!m0.contains_key(x.seq_hash));
+        assert_eq!(scores(&index, &[x.content_hash]), Vec::new());
+        assert_eq!(scores(&index, &[z.content_hash]), vec![(w0, 1)]);
+
+        index
+            .apply_stored(w0, &[x], None, &mut m0)
+            .expect("re-store x 2");
+        let err_descendant = index.apply_stored(w0, &[x], Some(y.seq_hash), &mut m0);
+        assert!(matches!(
+            err_descendant,
+            Err(ApplyError::ParentBlockNotFound)
+        ));
+        assert!(!m0.contains_key(x.seq_hash));
+        assert_eq!(scores(&index, &[x.content_hash]), Vec::new());
+
+        index.apply_cleared(w0, &mut m0);
+        index.apply_stored(w0, &[x], None, &mut m0).expect("x post");
+        let err_after_clear = index.apply_stored(w0, &[x], Some(SequenceHash(999)), &mut m0);
+        assert!(matches!(
+            err_after_clear,
+            Err(ApplyError::ParentBlockNotFound)
+        ));
+        assert!(m0.contains_key(x.seq_hash));
+        assert_eq!(scores(&index, &[x.content_hash]), vec![(w0, 1)]);
+    }
+
+    let index = ChainIndex::with_max_workers(16);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let (mut map_a, mut map_b) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..12).map(|p| content(99, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(a, &blocks, None, &mut map_a).expect("a");
+    index.apply_stored(b, &blocks, None, &mut map_b).expect("b");
+    let twin_a = StoredBlock {
+        seq_hash: SequenceHash(500),
+        content_hash: content(100, 0),
+    };
+    let twin_b = StoredBlock {
+        seq_hash: SequenceHash(501),
+        content_hash: content(100, 0),
+    };
+    index
+        .apply_stored(a, &[twin_a], None, &mut map_a)
+        .expect("twin a");
+    index
+        .apply_stored(a, &[twin_b], None, &mut map_a)
+        .expect("twin b");
+    index.apply_removed(a, &[twin_b.seq_hash], &mut map_a);
+    index.apply_removed(b, &[blocks[3].seq_hash], &mut map_b);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+
+    let stale_twin = map_a.get_tracked(twin_a.seq_hash).expect("twin a tracked");
+    assert_eq!(index.resolve(stale_twin.at, stale_twin.generation), None);
+    let err_cap = index.apply_stored(a, &[blocks[7]], Some(twin_a.seq_hash), &mut map_a);
+    assert!(matches!(
+        err_cap,
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.stats().cap_refusals, 1);
+    assert!(map_a.is_empty());
+    assert_eq!(index.worker_block_count(a), 0);
+    assert_eq!(scores(&index, &chain), vec![(b, 3)]);
+}
+
 fn arena_fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
     let (_, after) = source
         .split_once(signature)

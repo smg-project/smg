@@ -1389,3 +1389,14 @@ fn randomized_tracked_operations_across_compact_gen_and_wide() {
     exp_places.sort_unstable();
     assert_eq!(got_places, exp_places);
 }
+
+#[test]
+fn stale_parent_flag_defaults_false_and_resets_on_default() {
+    let mut map = ChainBlockMap::default();
+    assert!(!map.saw_stale_parent());
+    map.mark_stale_parent();
+    assert!(map.saw_stale_parent());
+    let fresh = std::mem::take(&mut map);
+    assert!(fresh.saw_stale_parent());
+    assert!(!map.saw_stale_parent());
+}

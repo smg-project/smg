@@ -41,8 +41,8 @@ pub struct StoredBlock {
 pub enum ApplyError {
     /// Worker has no entries in the index — cannot resolve parent block.
     WorkerNotTracked,
-    /// `parent_seq_hash` is absent from this worker's lane map, or names a position the index no
-    /// longer holds (a stale twin, which is removed from the lane map).
+    /// `parent_seq_hash` is absent from this worker's lane map, or names a dead/recycled run (a
+    /// stale twin, dropped from the lane map along with any conflicting placements of the store).
     ParentBlockNotFound,
     /// Both index and lane map keep only the `placed` leading blocks, including matches.
     ArenaCapReached { placed: usize },

@@ -116,6 +116,7 @@ pub struct ChainBlockMap {
     zero: Option<TrackedRef>,
     len: usize,
     shift: u32,
+    stale_parent_seen: bool,
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
@@ -129,6 +130,7 @@ impl Default for ChainBlockMap {
             zero: None,
             len: 0,
             shift: 64,
+            stale_parent_seen: false,
             key_xor: keyed::drawn_word(),
         }
     }
@@ -162,6 +164,16 @@ impl ChainBlockMap {
     /// Slots allocated (12 bytes compact, 16 with generations, 20 wide).
     pub fn capacity(&self) -> usize {
         self.keys.len()
+    }
+
+    #[inline]
+    pub(crate) fn mark_stale_parent(&mut self) {
+        self.stale_parent_seen = true;
+    }
+
+    #[inline]
+    pub(crate) fn saw_stale_parent(&self) -> bool {
+        self.stale_parent_seen
     }
 
     #[inline]

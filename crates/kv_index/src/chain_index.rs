@@ -1228,7 +1228,7 @@ impl ChainIndex {
 
     /// Store `blocks` for `worker` after `parent` (position 0 when `None`). Returns
     /// [`ApplyError::ParentBlockNotFound`] when `parent` is absent from `map` or resolves to a
-    /// dead or recycled run, dropping that stale hash from `map`.
+    /// dead or recycled run, dropping that stale hash and any conflicting placements of `blocks`.
     pub fn apply_stored(
         &self,
         worker: u32,
@@ -1247,7 +1247,12 @@ impl ChainIndex {
                 }
                 match map.get_tracked(hash) {
                     Some(tracked) => Some((hash, tracked)),
-                    None => return Err(ApplyError::ParentBlockNotFound),
+                    None => {
+                        if map.saw_stale_parent() {
+                            return self.reject_stale_parent(worker, blocks, map);
+                        }
+                        return Err(ApplyError::ParentBlockNotFound);
+                    }
                 }
             }
         };
@@ -1255,7 +1260,7 @@ impl ChainIndex {
             match self.store_walk(worker, blocks, origin, map) {
                 Walk::Done => return Ok(()),
                 Walk::Restart => {}
-                Walk::NoParent => return Err(ApplyError::ParentBlockNotFound),
+                Walk::NoParent => return self.reject_stale_parent(worker, blocks, map),
                 Walk::AtCap(placed) => {
                     self.cap_refusals.fetch_add(1, Ordering::Relaxed);
                     return Err(ApplyError::ArenaCapReached { placed });
@@ -1348,6 +1353,7 @@ impl ChainIndex {
             Some((hash, tracked)) => {
                 let Some((at, generation)) = self.resolve(tracked.at, tracked.generation) else {
                     map.remove(hash);
+                    map.mark_stale_parent();
                     return Walk::NoParent;
                 };
                 map.insert_tracked(hash, TrackedRef { at, generation });
@@ -1860,6 +1866,28 @@ impl ChainIndex {
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_stale_parent(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        map: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        let mut stale: Vec<TrackedRef> = Vec::new();
+        for block in blocks {
+            if let Some(old) = map.remove_tracked(block.seq_hash) {
+                stale.push(old);
+            }
+        }
+        if self.apply_removals(worker, stale) {
+            self.apply_cleared(worker, map);
+            self.cap_refusals.fetch_add(1, Ordering::Relaxed);
+            return Err(ApplyError::ArenaCapReached { placed: 0 });
+        }
+        Err(ApplyError::ParentBlockNotFound)
     }
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
