@@ -25,7 +25,7 @@ use super::{
 use crate::{
     engine_link::ConnectInputs,
     kv_events::{KvEventRelay, LoadFromState},
-    servicer, ServicerError, SharedError,
+    record_error, servicer, ServicerError, SharedError,
 };
 
 #[derive(Default)]
@@ -123,7 +123,35 @@ impl Drop for TeardownGuard {
     }
 }
 
-/// Cloneable weak handle to a `VllmInProcessServicer`'s state; calls become no-ops after shutdown.
+struct PanicRecorder(Option<(Arc<State>, SharedError)>);
+
+impl Drop for PanicRecorder {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some((state, last_error)) = self.0.take() {
+                let msg = "in-process engine connector panicked".to_string();
+                state.shared.engine.fail(msg.clone());
+                record_error(&last_error, msg);
+            }
+        }
+    }
+}
+
+fn own_ipc_data_path(path: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        #[cfg(unix)]
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            meta.file_type().is_socket()
+        }
+        #[cfg(not(unix))]
+        Ok(_) => false,
+    }
+}
+
+/// Cloneable weak handle to a `VllmInProcessServicer`'s state; mutating calls become no-ops after
+/// shutdown while `last_error()` remains readable.
 #[derive(Clone)]
 pub struct VllmInProcessHandle {
     state: Weak<State>,
@@ -189,9 +217,12 @@ impl VllmInProcessHandle {
         let Some(s) = self.live_state(&guard) else {
             return Ok(None);
         };
+        let entered = match &*guard {
+            RuntimeState::Serving(rt) => Some(rt.enter()),
+            RuntimeState::Idle | RuntimeState::Stopped => None,
+        };
         let prev = s.shared.store_kv_relay(Arc::clone(&relay))?;
-        if let RuntimeState::Serving(rt) = &*guard {
-            let _entered = rt.enter();
+        if entered.is_some() {
             relay.start_at_boot();
         }
         Ok(prev)
@@ -298,7 +329,10 @@ impl VllmInProcessServicer {
             .filter(|base| !base.is_empty())
         {
             for suffix in ["-in.sock", "-out.sock"] {
-                ipc.push(format!("{base}{suffix}"));
+                let path = format!("{base}{suffix}");
+                if own_ipc_data_path(&path) {
+                    ipc.push(path);
+                }
             }
         }
         let weak = Arc::downgrade(&self.state);
@@ -313,6 +347,7 @@ impl VllmInProcessServicer {
             }
         }
         let connect_state = Arc::clone(&self.state);
+        let connect_last_error = Arc::clone(&self.inputs.last_error);
         let inputs = self.inputs;
         #[cfg(test)]
         let connect_hook = self.connect_hook;
@@ -321,11 +356,14 @@ impl VllmInProcessServicer {
             reason = "aborted and awaited on shutdown or aborted by TeardownGuard on drop"
         )]
         let connect_task = tokio::spawn(async move {
+            let mut on_panic =
+                PanicRecorder(Some((Arc::clone(&connect_state), connect_last_error)));
             connect_engine(connect_state, inputs).await;
             #[cfg(test)]
             if let Some(hook) = connect_hook {
                 hook();
             }
+            on_panic.0 = None;
         });
         #[expect(
             clippy::disallowed_methods,
@@ -333,6 +371,7 @@ impl VllmInProcessServicer {
         )]
         let stats_task = tokio::spawn(info::log_engine_stats(Arc::clone(&self.state)));
         let drain = Arc::clone(&self.state);
+        let drain_runtime = Arc::clone(&self.runtime);
         let mut guard = TeardownGuard {
             connect_task: Some(connect_task),
             stats_task: Some(stats_task),
@@ -342,6 +381,8 @@ impl VllmInProcessServicer {
         };
         let shutdown: crate::Shutdown = shutdown
             .map(move |grace| {
+                *drain_runtime.lock().unwrap_or_else(PoisonError::into_inner) =
+                    RuntimeState::Stopped;
                 drain.shared.set_serving(false);
                 if let Err(error) = drain.shared.registry.cancel_all() {
                     tracing::warn!(%error, "could not cancel active in-process requests");

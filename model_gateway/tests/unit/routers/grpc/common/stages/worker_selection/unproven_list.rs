@@ -235,9 +235,7 @@ async fn held_grpc_missing_model_after_restart(
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let body = async {
         assert_eq!(
@@ -276,9 +274,7 @@ async fn held_grpc_missing_model_after_restart(
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(

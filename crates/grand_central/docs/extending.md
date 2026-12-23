@@ -131,8 +131,11 @@ This holds there in this build:
   A request that states none is charged one request and no token.
 
 - A limit of tokens trues a request up at its lease's end, so the pick of a request that it charges takes a lease.
-  A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
+  An end that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
   A pair settles at its decode's end.
+
+- An end that is not `TransportClass::Ok` refunds no input and confirms no cached estimate: it takes the output and any prompt overrun.
+  A handle dropped with counts and no report ends `TransportClass::Cancelled`.
 
 - Under such a spec a placement that holds a lease asks its host for the request's end.
   `Placement::owes_events` answers `true`, and the handle of `RequestEnd::of` is not empty.
