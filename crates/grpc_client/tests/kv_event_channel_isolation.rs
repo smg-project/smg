@@ -2641,7 +2641,6 @@ async fn previous_publisher_stall_clears_when_vip_replaces_with_poll_only_publis
         false,
         false,
     ));
-    monitor.start_event_loop();
 
     let conn = worker
         .engine_connection()
@@ -2698,7 +2697,6 @@ async fn previous_publisher_stall_clears_when_vip_replaces_with_poll_only_publis
     // verdict, so cutting primary conn 1 immediately transitions Wedged -> Unreachable BEFORE any
     // redial aborts pod A's sibling, preserving pod A's engine_stalled verdict into Unreachable.
     for seq in 11u64..=13 {
-        tokio::time::sleep(Duration::from_millis(750)).await;
         let tx = state_a
             .kv_senders
             .lock()
@@ -2721,6 +2719,7 @@ async fn previous_publisher_stall_clears_when_vip_replaces_with_poll_only_publis
                 }))
                 .await;
         }
+        tokio::time::sleep(Duration::from_millis(750)).await;
     }
     state_a.cut_connection(1);
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -2736,6 +2735,7 @@ async fn previous_publisher_stall_clears_when_vip_replaces_with_poll_only_publis
     // and pushes zero load records. Primary redial aborts pod A's sibling, and once the
     // collector detects the publisher change onto pod B, pod A's stall MUST be retired.
     let _ = allow_b_tx.send(());
+    monitor.start_event_loop();
     tokio::time::timeout(Duration::from_secs(8), async {
         while worker.stall_reason().is_some() || runtime.engine_stalled() {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -2920,7 +2920,9 @@ async fn draining_primary_recovery_probe_discarded_after_in_place_h2_redial() {
                                 .header("grpc-message", "draining h2 connection")
                                 .body(())
                                 .expect("unavailable reply");
-                            let _ = respond.send_response(reply, true);
+                            respond
+                                .send_response(reply, true)
+                                .expect("draining conn 1 Unavailable reply sent");
                             if let Some(tx) =
                                 sent.lock().unwrap_or_else(PoisonError::into_inner).take()
                             {
@@ -3000,20 +3002,30 @@ async fn draining_primary_recovery_probe_discarded_after_in_place_h2_redial() {
     );
     assert!(!runtime.transport_failure_pending());
 
-    // Release draining conn 1's Unavailable completion; because the primary transport generation
-    // already moved to conn 3, this stale completion must be discarded without re-arming failure.
+    // Stop the subscription loop so only the in-flight recovery probe task still holds `worker`,
+    // then release conn 1's Unavailable reply and wait until that task finishes and drops `worker`.
+    collector.stop().await;
+    assert!(
+        Arc::strong_count(&worker) >= 2,
+        "draining recovery probe task must still be in flight before release"
+    );
     let _ = release_draining_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), draining_sent_rx)
         .await
         .expect("draining reply sent")
         .expect("sent");
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&worker) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("draining recovery probe task finished handling conn 1's Unavailable");
 
     assert!(
         !runtime.transport_failure_pending(),
         "stale Unavailable from draining H2 connection after in-place redial must not re-arm transport_failure_pending"
     );
 
-    collector.stop().await;
     server_task.abort();
 }

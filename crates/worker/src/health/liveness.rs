@@ -630,12 +630,31 @@ pub(crate) fn needs_recovery(w: &Arc<dyn Worker>) -> bool {
 }
 pub(crate) fn on_sibling_ended(workers: &[Arc<dyn Worker>], moved: bool) {
     for w in workers {
-        if !is_superseded(w) {
-            w.runtime_state().inspect(|s| s.clear_sibling_contact());
+        let Some(state) = w.runtime_state() else {
+            continue;
+        };
+        let _liveness = state.liveness_lock();
+        if is_superseded(w) {
+            continue;
         }
-        moved.then(|| retire_engine_stall(w, "publisher changed"));
+        state.clear_sibling_contact();
+        if moved && state.engine_stalled() {
+            state.note_engine_stall(false);
+            if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+                set(w, Some(&state), None, "publisher changed");
+            }
+        } else if state.stall_reason() == Some(StallReason::Unreachable) {
+            state.note_engine_stall(false);
+        }
     }
 }
+
+fn recovery_stall(state: Option<&WorkerRuntime>) -> Option<StallReason> {
+    state.and_then(|s| {
+        (s.engine_stalled() && s.has_live_sibling(thresholds().2)).then_some(StallReason::Wedged)
+    })
+}
+
 fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
@@ -651,8 +670,7 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     {
         return;
     }
-    let next = state.and_then(|s| s.engine_stalled().then_some(StallReason::Wedged));
-    set(worker, state, next, "contact");
+    set(worker, state, recovery_stall(state), "contact");
     drop(liveness);
     signal_if_demoted(worker);
 }
@@ -728,8 +746,7 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
         {
             return;
         }
-        let next = state.and_then(|s| s.engine_stalled().then_some(StallReason::Wedged));
-        set(worker, state, next, "probe");
+        set(worker, state, recovery_stall(state), "probe");
     }
 }
 
@@ -820,8 +837,11 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
+    let unreachable = worker.stall_reason() == Some(StallReason::Unreachable);
     state
-        .filter(|s| records_stopped || (silent_after_failure && !s.has_live_sibling(stale)))
+        .filter(|s| {
+            records_stopped || ((silent_after_failure || unreachable) && !s.has_live_sibling(stale))
+        })
         .inspect(|s| s.note_engine_stall(false));
     match worker.stall_reason() {
         Some(u @ StallReason::Unreachable) => {
@@ -5419,6 +5439,7 @@ mod tests {
         assert!(!rt.engine_stalled());
 
         // Sibling reports an engine silence past the wedge bound while Unreachable stands.
+        on_sibling_contact(&w);
         on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
         assert!(
@@ -5443,6 +5464,7 @@ mod tests {
         // Same check for probe recovery, and for sibling clearing stall before recovery.
         rt.note_transport_failure();
         set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_sibling_contact(&w);
         on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
         assert!(rt.engine_stalled());
         on_probe_passed(&w);
@@ -5454,6 +5476,7 @@ mod tests {
 
         rt.note_transport_failure();
         set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_sibling_contact(&w);
         on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
         on_load_report_with(&w, 0, Some(Duration::ZERO), true, None, wedge);
         assert!(!rt.engine_stalled());
@@ -5766,5 +5789,96 @@ mod tests {
             rt.transport_failure_pending(),
             "older health probe completion must not clear transport_failure_pending after a newer recovery probe failure"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_end_or_staleness_while_unreachable_does_not_leave_recovered_worker_wedged() {
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_sibling_contact(&w);
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(4)),
+            true,
+            None,
+            DEFAULT_WEDGE,
+        );
+        assert!(rt.engine_stalled());
+        assert!(rt.has_live_sibling(DEFAULT_STALE));
+        on_sibling_ended(&[Arc::clone(&w)], false);
+        assert!(!rt.has_live_sibling(DEFAULT_STALE));
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "primary contact after sibling ended without publisher change must readmit"
+        );
+        assert!(!rt.engine_stalled());
+
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_sibling_contact(&w);
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(4)),
+            true,
+            None,
+            DEFAULT_WEDGE,
+        );
+        assert!(rt.engine_stalled());
+        on_sibling_ended(&[Arc::clone(&w)], false);
+        on_probe_passed(&w);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "probe recovery after sibling ended without publisher change must readmit"
+        );
+        assert!(!rt.engine_stalled());
+
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_sibling_contact(&w);
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(4)),
+            true,
+            None,
+            DEFAULT_WEDGE,
+        );
+        assert!(rt.engine_stalled());
+        tokio::time::advance(DEFAULT_STALE).await;
+        assert!(!rt.has_live_sibling(DEFAULT_STALE));
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "primary recovery after sibling contact went stale must readmit"
+        );
+        assert!(!rt.engine_stalled());
+
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_sibling_contact(&w);
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(4)),
+            true,
+            None,
+            DEFAULT_WEDGE,
+        );
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "primary recovery with a live fresh sibling stall must still transition to Wedged"
+        );
+        assert!(rt.engine_stalled());
     }
 }

@@ -1113,7 +1113,13 @@ impl Rounds {
             Drained::Ended { result, applied } => (result, applied),
             Drained::Shutdown => return Round::Shutdown,
         };
-        if isolated && !matches!(&result, StreamResult::ResyncRequested) {
+        let data_ending = matches!(
+            &result,
+            StreamResult::ResyncRequested
+                | StreamResult::GapDetected { .. }
+                | StreamResult::MalformedSnapshot(_)
+        ) || matches!(&result, StreamResult::Error(e) if e.code() == tonic::Code::DataLoss);
+        if isolated && !data_ending {
             liveness::on_sibling_ended(sub.roster.load().all(), false);
         }
         if applied && !matches!(&result, StreamResult::MalformedSnapshot(_)) {
@@ -7809,5 +7815,193 @@ mod tests {
                 ResyncReason::OutOfRange,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_data_level_endings_preserve_sibling_live_and_transport_end_retires_stall() {
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct IsolatedConn {
+            scripts: Mutex<VecDeque<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for IsolatedConn {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unavailable("primary outage"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::from_isolated(true))
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.scripts.lock().unwrap().pop_front().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+        }
+
+        struct GapSink;
+        impl KvEventSink for GapSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(&self, _: u8, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                if facts.sequence > 1 {
+                    BatchOutcome::Gap {
+                        expected: 2,
+                        received: facts.sequence,
+                    }
+                } else {
+                    BatchOutcome::Applied
+                }
+            }
+            fn reconnected(&self, _: u8) {}
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let gap_batch = KvEventBatch {
+            sequence_number: 5,
+            ..stored_batch(&[(2, 16)])
+        };
+        let bad_snapshot = KvEventBatch {
+            sequence_number: 1,
+            snapshot: Some(KvSnapshotChunk {
+                index: 1,
+                count: 2,
+                ..Default::default()
+            }),
+            ..stored_batch(&[(3, 16)])
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-data-endings.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .engine_connection(IsolatedConn {
+                    scripts: Mutex::new(VecDeque::from([
+                        Script::Stream(vec![Ok(stored_batch(&[(1, 16)])), Ok(gap_batch)]),
+                        Script::Stream(vec![Ok(bad_snapshot)]),
+                        Script::Stream(vec![Err(Status::data_loss("lagged"))]),
+                        Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]),
+                        Script::Stream(vec![Err(Status::unavailable("socket reset"))]),
+                    ])),
+                })
+                .build(),
+        );
+        let rt = worker.runtime_state().unwrap();
+        let stale = Duration::from_secs(15);
+        let sink = Arc::new(GapSink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 1 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+            incarnation: AtomicU64::new(0),
+        };
+        let mut backoff = Backoff::with_seed(1);
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+
+        rt.note_engine_stall(true);
+        rt.note_transport_failure();
+        worker.set_stall(Some(StallReason::Unreachable));
+
+        for (label, expected_again) in [
+            ("GapDetected", true),
+            ("MalformedSnapshot", false),
+            ("DataLoss", true),
+        ] {
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+            assert_eq!(
+                matches!(round, Round::Again),
+                expected_again,
+                "{label} round disposition"
+            );
+            assert!(
+                rt.has_live_sibling(stale),
+                "{label} must preserve sibling_live"
+            );
+            assert!(
+                rt.engine_stalled(),
+                "{label} must preserve engine_stalled while sibling stays live"
+            );
+        }
+        liveness::on_contact(&worker);
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        for label in ["Ended", "Error(Unavailable)"] {
+            rt.note_engine_stall(true);
+            rt.note_transport_failure();
+            worker.set_stall(Some(StallReason::Unreachable));
+            liveness::on_sibling_contact(&worker);
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+            assert!(matches!(round, Round::Backoff), "{label} must back off");
+            assert!(
+                !rt.has_live_sibling(stale),
+                "{label} must clear sibling_live"
+            );
+            assert!(
+                !rt.engine_stalled(),
+                "{label} must clear engine_stalled while primary is Unreachable"
+            );
+            liveness::on_contact(&worker);
+            assert_eq!(
+                worker.stall_reason(),
+                None,
+                "{label}: primary contact before any sweep must readmit"
+            );
+        }
     }
 }

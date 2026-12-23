@@ -1,5 +1,5 @@
-//! The engine clients' HTTP/2 channel: one connection per engine, every call
-//! run over h2 from the task that makes it.
+//! The engine clients' HTTP/2 channel: a primary connection per engine plus a
+//! lazily dialed KV-event sibling, every call run over h2 from its calling task.
 //!
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
@@ -696,12 +696,7 @@ impl Channel {
                         .call(req)
                         .await
                         .map_err(tonic::Status::from_error)?;
-                    if resp.status() == StatusCode::NOT_FOUND {
-                        return Ok(None);
-                    }
-                    if resp.status() != StatusCode::OK {
-                        return Err(http_probe_status(resp.status()));
-                    }
+                    let http = resp.status();
                     let id = resp
                         .headers()
                         .get(INSTANCE_ID_METADATA_KEY)
@@ -722,9 +717,7 @@ impl Channel {
                             if let Some(data) = frame.data_ref() {
                                 data_bytes = data_bytes.saturating_add(data.len());
                                 if data_bytes > MAX_PROBE_BODY_BYTES {
-                                    return Err(tonic::Status::internal(
-                                        "identity probe response body too large",
-                                    ));
+                                    break;
                                 }
                             } else if let Some(trailers) = frame.trailers_ref() {
                                 if let Some(v) = trailers.get(&GRPC_STATUS) {
@@ -734,11 +727,25 @@ impl Channel {
                         }
                         code
                     };
+                    // gRPC maps the HTTP status only when the answer has no `grpc-status`.
+                    let code = code.or(match http {
+                        StatusCode::NOT_FOUND => Some(Code::Unimplemented),
+                        StatusCode::FORBIDDEN => Some(Code::PermissionDenied),
+                        _ => None,
+                    });
                     match code {
                         Some(Code::Ok) => Ok(id),
-                        Some(Code::Unimplemented | Code::NotFound) => Ok(None),
-                        Some(c) => Err(grpc_probe_status(c)),
-                        None => Err(tonic::Status::unknown("identity probe missing grpc-status")),
+                        Some(Code::Unimplemented | Code::NotFound | Code::PermissionDenied) => {
+                            Ok(None)
+                        }
+                        // One retry-only code: a subscriber reads any other as its stream's answer.
+                        Some(c) => Err(tonic::Status::unavailable(format!(
+                            "identity probe answered gRPC status {c:?}"
+                        ))),
+                        None => Err(tonic::Status::unavailable(format!(
+                            "identity probe answered HTTP {} without grpc-status",
+                            http.as_u16()
+                        ))),
                     }
                 })
                 .await
@@ -927,27 +934,6 @@ impl Channel {
         let isolated = self.shared.transport_hook.is_some() && use_sibling;
         Ok(KvChannelPrep::for_transport(isolated, use_sibling, gen))
     }
-}
-
-fn http_probe_status(status: StatusCode) -> tonic::Status {
-    let code = match status.as_u16() {
-        400 => Code::Internal,
-        401 => Code::Unauthenticated,
-        403 => Code::PermissionDenied,
-        404 => Code::Unimplemented,
-        429 | 502 | 503 | 504 => Code::Unavailable,
-        _ => Code::Unknown,
-    };
-    tonic::Status::new(code, format!("identity probe HTTP {}", status.as_u16()))
-}
-
-fn grpc_probe_status(code: Code) -> tonic::Status {
-    let code = if code == Code::OutOfRange {
-        Code::Unavailable
-    } else {
-        code
-    };
-    tonic::Status::new(code, format!("identity probe gRPC status {code:?}"))
 }
 
 /// `endpoint` as the origin of a channel's calls: an `http://` or `https://` URI with

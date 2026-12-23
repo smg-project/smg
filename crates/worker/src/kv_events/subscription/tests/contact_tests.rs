@@ -156,6 +156,7 @@ async fn purged_roster_and_signalled_shutdown_suppress_contact_and_run_sink_clea
             Instant::now(),
             &mut snapshot,
             &mut shutdown_rx,
+            None,
         )
         .await;
         assert!(

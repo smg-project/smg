@@ -5388,7 +5388,7 @@ async fn stale_sibling_mismatch_while_live_slot_empty_cannot_cache_shared() {
 async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort_newer_sibling() {
     use std::sync::PoisonError;
 
-    use tokio::sync::{oneshot, Notify};
+    use tokio::sync::{oneshot, watch};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -5396,14 +5396,13 @@ async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort
     let (probe1_arrived_tx, probe1_arrived_rx) = oneshot::channel::<()>();
     let (probe1_release_tx, probe1_release_rx) = oneshot::channel::<()>();
     let (probe2_arrived_tx, probe2_arrived_rx) = oneshot::channel::<()>();
-    let probe2_notify = Arc::new(Notify::new());
+    let (hold_siblings_tx, hold_siblings_rx) = watch::channel(false);
     let p1_gate = Arc::new(Mutex::new(Some((probe1_arrived_tx, probe1_release_rx))));
     let p2_tx = Arc::new(Mutex::new(Some(probe2_arrived_tx)));
 
     let probes_srv = Arc::clone(&primary_probes);
     let p1_gate_srv = Arc::clone(&p1_gate);
     let p2_tx_srv = Arc::clone(&p2_tx);
-    let p2_notify_srv = Arc::clone(&probe2_notify);
     #[expect(
         clippy::disallowed_methods,
         reason = "test server for concurrent primary probes on unprobed primary"
@@ -5416,7 +5415,7 @@ async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort
             let probes = Arc::clone(&probes_srv);
             let p1 = Arc::clone(&p1_gate_srv);
             let p2 = Arc::clone(&p2_tx_srv);
-            let p2n = Arc::clone(&p2_notify_srv);
+            let mut hold = hold_siblings_rx.clone();
             #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
             tokio::spawn(async move {
                 let Ok(mut h2) = h2::server::handshake(io).await else {
@@ -5450,7 +5449,6 @@ async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort
                             }
                         }
                         if n == 2 {
-                            p2n.notify_waiters();
                             if let Some(tx) =
                                 p2.lock().unwrap_or_else(PoisonError::into_inner).take()
                             {
@@ -5477,14 +5475,10 @@ async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort
                         let _ = respond.send_response(reply, true);
                         continue;
                     }
-                    let notified = p2n.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
                     let seen = probes.load(Ordering::Acquire);
-                    let id = if seen < 2 {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
-                        "pod-a"
-                    } else if conn_idx == 3 && seen == 2 {
+                    let released = hold.wait_for(|held| !*held);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), released).await;
+                    let id = if seen < 2 || (conn_idx == 3 && seen == 2) {
                         "pod-a"
                     } else {
                         "pod-b"
@@ -5543,7 +5537,20 @@ async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort
         None
     };
 
+    // When the probes serialize, hold the first caller's sibling reply until the second commits.
+    let _ = hold_siblings_tx.send(!probe2_overlapped);
     let _ = probe1_release_tx.send(());
+    if !probe2_overlapped {
+        let pod_b = super::PeerId::Known(http::HeaderValue::from_static("pod-b"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while primary.shared.peer().id != pod_b {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the second caller commits pod-b while the first sibling reply is held");
+        let _ = hold_siblings_tx.send(false);
+    }
     let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(task_a, task_b)
     })
@@ -5591,9 +5598,7 @@ async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort
     accept_task.abort();
 }
 
-async fn assert_transient_primary_health_fault_preserves_draining_siblings(
-    faults: &[(u8, tonic::Code)],
-) {
+async fn assert_transient_primary_health_fault_preserves_draining_siblings(faults: &[u8]) {
     use std::{
         sync::{atomic::AtomicU8, PoisonError},
         task::Waker,
@@ -5755,6 +5760,40 @@ async fn assert_transient_primary_health_fault_preserves_draining_siblings(
                                 let _ = respond.send_response(reply, true);
                                 continue;
                             }
+                            7 => {
+                                let reply = http::Response::builder()
+                                    .status(404)
+                                    .header("grpc-status", "14")
+                                    .body(())
+                                    .expect("404 response with a status header");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
+                            8 => {
+                                let reply = http::Response::builder()
+                                    .status(404)
+                                    .body(())
+                                    .expect("404 response head");
+                                if let Ok(mut send) = respond.send_response(reply, false) {
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers.insert(
+                                        "grpc-status",
+                                        http::HeaderValue::from_static("14"),
+                                    );
+                                    let _ = send.send_trailers(trailers);
+                                }
+                                continue;
+                            }
+                            9 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "9")
+                                    .body(())
+                                    .expect("failed precondition response");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
                             _ => {}
                         }
                     }
@@ -5865,17 +5904,19 @@ async fn assert_transient_primary_health_fault_preserves_draining_siblings(
     .expect("client observed GOAWAY on conn 3");
 
     let gen_before = primary.shared.peer().gen;
-    for &(fault_mode, expected_code) in faults {
+    for &fault_mode in faults {
         primary_fault.store(fault_mode, Ordering::Release);
-        let loads_err = primary.kv_channel(Some(false), None).await.err().expect(
-            "transient primary health failure must propagate Err instead of PeerId::Missing",
-        );
-        assert_eq!(loads_err.code(), expected_code);
+        for ev_sub in [Some(false), Some(true)] {
+            let err = primary.kv_channel(ev_sub, None).await.err().expect(
+                "transient primary health failure must propagate Err instead of PeerId::Missing",
+            );
+            assert_eq!(err.code(), tonic::Code::Unavailable, "fault {fault_mode}");
+        }
         let prep_err = primary
             .prepare_sibling()
             .await
             .expect_err("transient primary health failure must propagate Err from prepare_sibling");
-        assert_eq!(prep_err.code(), expected_code);
+        assert_eq!(prep_err.code(), tonic::Code::Unavailable);
         {
             let g = primary.shared.peer();
             assert!(
@@ -5941,33 +5982,32 @@ async fn assert_transient_primary_health_fault_preserves_draining_siblings(
 
 #[tokio::test]
 async fn transient_primary_http_503_preserves_draining_siblings_and_identity() {
-    assert_transient_primary_health_fault_preserves_draining_siblings(&[(
-        1,
-        tonic::Code::Unavailable,
-    )])
-    .await;
+    assert_transient_primary_health_fault_preserves_draining_siblings(&[1]).await;
 }
 
 #[tokio::test]
 async fn transient_primary_grpc_unavailable_preserves_draining_siblings_and_identity() {
-    assert_transient_primary_health_fault_preserves_draining_siblings(&[
-        (2, tonic::Code::Unavailable),
-        (3, tonic::Code::Unavailable),
-        (4, tonic::Code::DeadlineExceeded),
-        (5, tonic::Code::Internal),
-        (6, tonic::Code::ResourceExhausted),
-    ])
-    .await;
+    assert_transient_primary_health_fault_preserves_draining_siblings(&[2, 3, 4, 5, 6]).await;
 }
 
 #[tokio::test]
-async fn idless_ok_and_unimplemented_health_probe_preserve_shared_fallback() {
-    for mode in [0u8, 1, 2] {
+async fn primary_probe_failed_precondition_reaches_every_caller_as_unavailable() {
+    assert_transient_primary_health_fault_preserves_draining_siblings(&[9]).await;
+}
+
+#[tokio::test]
+async fn http_404_carrying_grpc_status_preserves_draining_siblings_and_identity() {
+    assert_transient_primary_health_fault_preserves_draining_siblings(&[7, 8]).await;
+}
+
+#[tokio::test]
+async fn idless_ok_unimplemented_and_refused_health_probe_preserve_shared_fallback() {
+    for mode in [0u8, 1, 2, 3] {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         #[expect(
             clippy::disallowed_methods,
-            reason = "test server for ID-less OK and UNIMPLEMENTED health fallback"
+            reason = "test server for ID-less OK, UNIMPLEMENTED and refused health fallback"
         )]
         let accept_task = tokio::spawn(async move {
             while let Ok((io, _)) = listener.accept().await {
@@ -6006,9 +6046,9 @@ async fn idless_ok_and_unimplemented_health_probe_preserve_shared_fallback() {
                                 let reply = http::Response::builder()
                                     .status(200)
                                     .header("content-type", "application/grpc")
-                                    .header("grpc-status", "12")
+                                    .header("grpc-status", if mode == 2 { "12" } else { "7" })
                                     .body(())
-                                    .expect("unimplemented");
+                                    .expect("unimplemented or refused");
                                 let _ = respond.send_response(reply, true);
                             }
                         }
@@ -6024,7 +6064,7 @@ async fn idless_ok_and_unimplemented_health_probe_preserve_shared_fallback() {
         let prep = primary
             .prepare_sibling()
             .await
-            .expect("ID-less OK / UNIMPLEMENTED probe must fall back cleanly to shared primary");
+            .expect("an ID-less, unimplemented or refused probe must fall back to shared primary");
         assert!(
             !prep.is_isolated(),
             "mode {mode} must stay on shared primary"
@@ -6105,13 +6145,13 @@ async fn identity_probe_sends_te_trailers_required_by_strict_grpc_servers() {
 }
 
 #[tokio::test]
-async fn http_404_health_probe_preserves_shared_fallback() {
-    for with_body in [false, true] {
+async fn bare_http_404_and_403_health_probe_preserve_shared_fallback() {
+    for (status, body_len) in [(404u16, 0usize), (404, 18), (404, 70_000), (403, 0)] {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         #[expect(
             clippy::disallowed_methods,
-            reason = "test server answering HTTP 404 for identity health probes"
+            reason = "test server answering HTTP 404 or 403 for identity health probes"
         )]
         let accept_task = tokio::spawn(async move {
             while let Ok((io, _)) = listener.accept().await {
@@ -6122,14 +6162,13 @@ async fn http_404_health_probe_preserves_shared_fallback() {
                     };
                     while let Some(Ok((_req, mut respond))) = h2.accept().await {
                         let reply = http::Response::builder()
-                            .status(404)
+                            .status(status)
                             .header("content-type", "text/plain")
                             .body(())
-                            .expect("404 response");
-                        if with_body {
+                            .expect("error response");
+                        if body_len > 0 {
                             if let Ok(mut send) = respond.send_response(reply, false) {
-                                let _ =
-                                    send.send_data(Bytes::from_static(b"404 page not found"), true);
+                                let _ = send.send_data(Bytes::from(vec![b'x'; body_len]), true);
                             }
                         } else {
                             let _ = respond.send_response(reply, true);
@@ -6146,14 +6185,14 @@ async fn http_404_health_probe_preserves_shared_fallback() {
         let prep = primary
             .prepare_sibling()
             .await
-            .expect("plain HTTP 404 on health probe must fall back cleanly to shared primary");
+            .expect("a bare HTTP 404 or 403 on the health probe must fall back to shared primary");
         assert!(
             !prep.is_isolated(),
-            "with_body={with_body} must stay on shared primary"
+            "HTTP {status} with a {body_len}-byte body must stay on shared primary"
         );
         assert!(
             !prep.use_sibling(),
-            "with_body={with_body} must stay on shared primary"
+            "HTTP {status} with a {body_len}-byte body must stay on shared primary"
         );
         {
             let g = primary.shared.peer();
@@ -6162,10 +6201,6 @@ async fn http_404_health_probe_preserves_shared_fallback() {
         }
         accept_task.abort();
     }
-    assert_eq!(
-        super::http_probe_status(http::StatusCode::NOT_FOUND).code(),
-        tonic::Code::Unimplemented
-    );
 }
 
 struct StalledWriteIo {
@@ -6637,5 +6672,190 @@ async fn channel_dial_shares_one_deadline_across_connector_and_handshake() {
         dial_failure_without_peer(&status),
         Some(expected.as_str()),
         "{status:?}"
+    );
+}
+
+#[tokio::test]
+async fn primary_redial_after_kv_channel_carries_publisher_incarnation_to_new_peer() {
+    use std::net::SocketAddr;
+
+    use prost::Message as _;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::connection::test_hosts::HostOverride;
+    use crate::{
+        common_proto::{KvEventBatch, SubscribeKvEventsRequest},
+        vllm_proto::vllm_engine_client::VllmEngineClient,
+    };
+
+    type SeenSubs = Arc<Mutex<Vec<(u64, u64)>>>;
+
+    async fn spawn_peer(incarnation: u64) -> (SocketAddr, SeenSubs, mpsc::UnboundedSender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen: SeenSubs = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test peer for post-kv_channel redial"
+        )]
+        tokio::spawn(async move {
+            let mut conn_idx = 0usize;
+            while let Ok((io, _)) = listener.accept().await {
+                conn_idx += 1;
+                let seen_conn = Arc::clone(&seen_srv);
+                let mut kill_rx = if conn_idx == 1 {
+                    let (kill_tx, kill_rx) = oneshot::channel();
+                    let mut rx = std::mem::replace(&mut drop_rx, mpsc::unbounded_channel().1);
+                    #[expect(clippy::disallowed_methods, reason = "test primary cut trigger")]
+                    tokio::spawn(async move {
+                        let _ = rx.recv().await;
+                        let _ = kill_tx.send(());
+                    });
+                    Some(kill_rx)
+                } else {
+                    None
+                };
+                #[expect(clippy::disallowed_methods, reason = "test h2 connection handler")]
+                tokio::spawn(async move {
+                    let Ok(mut h2) = h2::server::handshake(io).await else {
+                        return;
+                    };
+                    loop {
+                        let kill = async {
+                            match kill_rx.as_mut() {
+                                Some(rx) => {
+                                    let _ = rx.await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        tokio::select! {
+                            () = kill => break,
+                            next = h2.accept() => {
+                                let Some(Ok((req, mut respond))) = next else { break };
+                                let path = req.uri().path().to_owned();
+                                if path == "/grpc.health.v1.Health/Check" {
+                                    let reply = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", "0")
+                                        .body(())
+                                        .expect("health reply");
+                                    let _ = respond.send_response(reply, true);
+                                    continue;
+                                }
+                                let mut recv = req.into_body();
+                                let mut raw = Vec::new();
+                                while let Some(Ok(chunk)) = recv.data().await {
+                                    let _ = recv.flow_control().release_capacity(chunk.len());
+                                    raw.extend_from_slice(&chunk);
+                                }
+                                let asked = SubscribeKvEventsRequest::decode(&raw[5..])
+                                    .expect("decode SubscribeKvEventsRequest");
+                                seen_conn
+                                    .lock()
+                                    .expect("seen")
+                                    .push((asked.start_sequence_number, asked.publisher_incarnation));
+                                if asked.publisher_incarnation != 0
+                                    && asked.publisher_incarnation != incarnation
+                                {
+                                    let reply = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", "11")
+                                        .header("grpc-message", "publisher incarnation mismatch")
+                                        .body(())
+                                        .expect("out-of-range reply");
+                                    let _ = respond.send_response(reply, true);
+                                    continue;
+                                }
+                                let mut payload = Vec::new();
+                                KvEventBatch {
+                                    sequence_number: asked.start_sequence_number + 1,
+                                    publisher_incarnation: incarnation,
+                                    ..Default::default()
+                                }
+                                .encode(&mut payload)
+                                .expect("encode batch");
+                                let mut frame = Vec::with_capacity(5 + payload.len());
+                                frame.push(0);
+                                frame.extend_from_slice(
+                                    &(u32::try_from(payload.len()).expect("len")).to_be_bytes(),
+                                );
+                                frame.extend_from_slice(&payload);
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .expect("stream head");
+                                if let Ok(mut send) = respond.send_response(reply, false) {
+                                    let _ = send.send_data(Bytes::from(frame), false);
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers.insert(
+                                        "grpc-status",
+                                        http::HeaderValue::from_static("0"),
+                                    );
+                                    let _ = send.send_trailers(trailers);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen, drop_tx)
+    }
+
+    let (addr_a, _seen_a, drop_a) = spawn_peer(111).await;
+    let (addr_b, seen_b, _drop_b) = spawn_peer(222).await;
+    let dns = HostOverride::bind("kv-redial-incarnation.test", vec![addr_a]);
+
+    let primary = Channel::unconnected(
+        "grpc://kv-redial-incarnation.test:80",
+        DEFAULT_CONNECT_TIMEOUT,
+    )
+    .expect("primary");
+    let prep = primary
+        .prepare_sibling()
+        .await
+        .expect("shared prepare on A");
+    assert!(
+        !prep.use_sibling(),
+        "ID-less peer A must use shared primary"
+    );
+    let (ch, _) = primary
+        .kv_channel(Some(true), Some(prep))
+        .await
+        .expect("kv_channel returns shared primary on A");
+    let conn_a = primary.shared.live().expect("live primary on A").end;
+
+    // Close primary on A after kv_channel returned and move DNS to peer B before dispatch.
+    let _ = drop_a.send(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !conn_a.closed.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("primary connection on A closed");
+    dns.set(vec![addr_b]);
+
+    let err = VllmEngineClient::new(ch)
+        .subscribe_kv_events(tonic::Request::new(SubscribeKvEventsRequest {
+            start_sequence_number: 5,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+            publisher_incarnation: 111,
+        }))
+        .await
+        .expect_err("new publisher B must reject stale incarnation 111 with OutOfRange");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    assert_eq!(*seen_b.lock().expect("seen_b"), vec![(5, 111)]);
+    assert_eq!(
+        primary.shared.peer().moved,
+        super::RESYNC_EVENTS | super::RESYNC_PREPARE
     );
 }

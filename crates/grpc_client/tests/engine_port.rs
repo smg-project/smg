@@ -465,6 +465,12 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
             assert_eq!(batch.sequence_number, 7, "{runtime}");
             let mut loads = port.subscribe_load_records().await.expect("the records");
             loads.next().await.expect("a batch").expect("a read");
+            let prep = port.prepare_kv_events_channel().await.expect("a verdict");
+            let mut prepared = port
+                .subscribe_kv_events_prepared(9, 77, prep)
+                .await
+                .expect("the prepared events");
+            prepared.message().await.expect("a read").expect("a batch");
             let asked = [
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 7,
@@ -479,6 +485,13 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
                     loads_only: true,
                     content_hashes_only: false,
                     publisher_incarnation: 0,
+                },
+                common::SubscribeKvEventsRequest {
+                    start_sequence_number: 9,
+                    load_records_before_first_batch: true,
+                    loads_only: false,
+                    content_hashes_only: false,
+                    publisher_incarnation: 77,
                 },
             ];
             assert_eq!(
