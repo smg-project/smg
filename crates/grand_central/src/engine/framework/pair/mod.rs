@@ -267,7 +267,7 @@ fn open_decodes(
     mut healthy: impl FnMut(&Candidate) -> bool,
 ) -> u32 {
     let mut open = places::rows(decodes, decode_cx)
-        .filter(|d| {
+        .filter(move |d| {
             d.pair_class != 0
                 && healthy(d)
                 && decode_profile
@@ -417,8 +417,6 @@ impl Engine {
         );
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
-        let prefill_healthy =
-            || self.session_needs_healthy(binding, prefill_index, false, &prefill_facts);
         let decode_healthy = self.session_needs_healthy(binding, decode_index, true, &decode_facts);
         let table = pools.table;
         let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
@@ -536,7 +534,12 @@ impl Engine {
                         prefills,
                         run_cx,
                     )
-                    .with_healthy(prefill_healthy());
+                    .with_healthy(self.session_needs_healthy(
+                        binding,
+                        prefill_index,
+                        false,
+                        &prefill_facts,
+                    ));
                     if takes.waits_among(&scratch.firsts) {
                         let limit = HasCapacity.name();
                         *room =
@@ -602,7 +605,8 @@ impl Engine {
         if let Decision::Shed(prefill_shed) = &prefill {
             if prefill_shed.reason != ShedReason::PolicyDeclined {
                 let first = prefill_index;
-                let prefill_h = prefill_healthy();
+                let prefill_h =
+                    self.session_needs_healthy(binding, prefill_index, false, &prefill_facts);
                 let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx)
                     .with_healthy(prefill_h);
                 if takes.waits_among(&scratch.classes) {
@@ -742,8 +746,9 @@ impl Engine {
         #[cfg(not(feature = "in-process"))]
         let _ = key;
         let lift_placed = !defaulted && lifted_run.is_some() && {
-            let shown =
-                Set::side(prefills, None, Some(&scratch.classes)).with_healthy(prefill_healthy());
+            let shown = Set::side(prefills, None, Some(&scratch.classes)).with_healthy(
+                self.session_needs_healthy(binding, prefill_index, false, &prefill_facts),
+            );
             let buf = &mut scratch.single;
             vetoed::all_vetoed(prefill_profile, &prefill_facts, shown, cx, buf)
         };

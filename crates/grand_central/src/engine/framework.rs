@@ -6,7 +6,7 @@ use std::{
     any::Any,
     collections::HashMap,
     fmt::Debug,
-    ops::{Deref, Range},
+    ops::{ControlFlow, Deref, Range},
     sync::{atomic::AtomicU64, Arc},
 };
 
@@ -2592,7 +2592,91 @@ pub(crate) fn retain_healthy_rows<P>(
     any
 }
 
+#[inline(always)]
+fn open_set(
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: &Set<'_>,
+) -> ControlFlow<Option<&'static str>, bool> {
+    let Set {
+        candidates,
+        class,
+        partnered,
+        encode,
+        ..
+    } = *set;
+    buf.reserve(candidates.len());
+    buf.reserve_exclusions(set.fold, facts.tried, cx.excluded);
+    buf.keep_none();
+    let mut intact = false;
+    match class {
+        Some(classes) if places::stated(cx) => {
+            buf.open(candidates.len(), cx);
+            buf.retain(|i| classed(classes, candidates[i as usize].pair_class));
+            if buf.is_empty() {
+                return ControlFlow::Break(Some(PARTNERS));
+            }
+            if let Some(number) = cx.target_worker {
+                let counted = cx.counted.then_some((candidates, classes));
+                if !buf.name_row(number, counted) {
+                    return ControlFlow::Break(Some(TARGET_WORKER));
+                }
+            }
+        }
+        Some(classes) => {
+            let rows = 0..candidates.len() as u32;
+            match only(classes) {
+                Some(one) => {
+                    buf.keep_rows(rows.filter(|&i| candidates[i as usize].pair_class == one));
+                }
+                None => buf.keep_rows(
+                    rows.filter(|&i| classed(classes, candidates[i as usize].pair_class)),
+                ),
+            }
+            if buf.is_empty() {
+                return ControlFlow::Break(Some(PARTNERS));
+            }
+        }
+        None if places::stated(cx) => {
+            if open_held(facts, cx, buf, set) {
+                return ControlFlow::Break(None);
+            }
+        }
+        None => {
+            buf.keep_rows(0..candidates.len() as u32);
+            intact = true;
+        }
+    }
+    if buf.is_empty() {
+        return ControlFlow::Break(Some(NO_STAGE));
+    }
+    if let Some(p) = partnered {
+        intact = false;
+        match only(p) {
+            Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
+            None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
+        }
+        if buf.is_empty() {
+            return ControlFlow::Break(Some(PARTNERED));
+        }
+    }
+    if encode {
+        intact = false;
+        buf.retain(|i| candidates[i as usize].ec_compatible);
+        if buf.is_empty() {
+            return ControlFlow::Break(Some(EC_COMPATIBLE));
+        }
+        buf.retain(|i| vision_fits(facts, &candidates[i as usize]));
+        if buf.is_empty() {
+            return ControlFlow::Break(Some(VISION));
+        }
+    }
+    ControlFlow::Continue(intact)
+}
+
 #[cold]
+#[inline(never)]
 fn filter_with_healthy(
     profile: Planned<'_>,
     facts: &RequestFacts<'_>,
@@ -2600,6 +2684,9 @@ fn filter_with_healthy(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> Option<&'static str> {
+    if let ControlFlow::Break(done) = open_set(facts, cx, buf, &set) {
+        return done;
+    }
     let candidates = set.candidates;
     let parts = profile.filter_parts();
     let (hard_len, soft_len) = match parts {
@@ -2700,6 +2787,7 @@ fn filter_with_healthy(
     None
 }
 
+#[inline(always)]
 fn filter(
     profile: Planned<'_>,
     facts: &RequestFacts<'_>,
@@ -2707,82 +2795,25 @@ fn filter(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> Option<&'static str> {
-    let Set {
-        candidates,
-        class,
-        partnered,
-        encode,
-        ..
-    } = set;
-    buf.reserve(candidates.len());
-    buf.reserve_exclusions(set.fold, facts.tried, cx.excluded);
-    buf.keep_none();
-    let mut intact = false;
-    match class {
-        Some(classes) if places::stated(cx) => {
-            buf.open(candidates.len(), cx);
-            buf.retain(|i| classed(classes, candidates[i as usize].pair_class));
-            if buf.is_empty() {
-                return Some(PARTNERS);
-            }
-            if let Some(number) = cx.target_worker {
-                let counted = cx.counted.then_some((candidates, classes));
-                if !buf.name_row(number, counted) {
-                    return Some(TARGET_WORKER);
-                }
-            }
-        }
-        Some(classes) => {
-            let rows = 0..candidates.len() as u32;
-            match only(classes) {
-                Some(one) => {
-                    buf.keep_rows(rows.filter(|&i| candidates[i as usize].pair_class == one));
-                }
-                None => buf.keep_rows(
-                    rows.filter(|&i| classed(classes, candidates[i as usize].pair_class)),
-                ),
-            }
-            if buf.is_empty() {
-                return Some(PARTNERS);
-            }
-        }
-        None if places::stated(cx) => {
-            if open_held(facts, cx, buf, &set) {
-                return None;
-            }
-        }
-        None => {
-            buf.keep_rows(0..candidates.len() as u32);
-            intact = true;
-        }
-    }
-    if buf.is_empty() {
-        return Some(NO_STAGE);
-    }
-    if let Some(p) = partnered {
-        intact = false;
-        match only(p) {
-            Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
-            None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
-        }
-        if buf.is_empty() {
-            return Some(PARTNERED);
-        }
-    }
-    if encode {
-        intact = false;
-        buf.retain(|i| candidates[i as usize].ec_compatible);
-        if buf.is_empty() {
-            return Some(EC_COMPATIBLE);
-        }
-        buf.retain(|i| vision_fits(facts, &candidates[i as usize]));
-        if buf.is_empty() {
-            return Some(VISION);
-        }
-    }
     if set.healthy {
-        return filter_with_healthy(profile, facts, cx, buf, set);
+        filter_with_healthy(profile, facts, cx, buf, set)
+    } else {
+        filter_plain(profile, facts, cx, buf, set)
     }
+}
+
+fn filter_plain(
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+) -> Option<&'static str> {
+    let mut intact = match open_set(facts, cx, buf, &set) {
+        ControlFlow::Continue(intact) => intact,
+        ControlFlow::Break(done) => return done,
+    };
+    let candidates = set.candidates;
     let (hard, soft) = match profile.filter_parts() {
         FilterParts::InOrder(hard, soft) => (hard, soft),
         FilterParts::Reordered(h, s) => {
