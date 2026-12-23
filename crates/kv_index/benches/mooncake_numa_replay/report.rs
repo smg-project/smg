@@ -80,6 +80,24 @@ pub(super) fn compute_paced_metrics(
     }
 }
 
+pub(super) fn format_exactness_verdict(
+    shard_local: bool,
+    live_blocks: usize,
+    checked_queries: usize,
+    total_queries: usize,
+) -> String {
+    let key = if shard_local {
+        "shard_local_lookups"
+    } else {
+        "lookups"
+    };
+    if checked_queries < total_queries {
+        format!("exactness ok (live={live_blocks},{key}_sampled={checked_queries}/{total_queries})")
+    } else {
+        format!("exactness ok (live={live_blocks},{key}={checked_queries})")
+    }
+}
+
 pub(super) fn format_summary(v: &ReportView<'_>) -> String {
     let mut line = String::with_capacity(320);
     let hwm_col = v
@@ -352,6 +370,17 @@ pub(super) fn self_test_report() -> Result<()> {
             && format_rate(-0.0) == "0.00"
             && format_rate(1e-15) == "1.000e-15",
         "unexpected boundary format_rate output"
+    );
+    ensure!(
+        format_exactness_verdict(false, 1, 1024, 1025)
+            == "exactness ok (live=1,lookups_sampled=1024/1025)"
+            && format_exactness_verdict(true, 1, 1024, 1025)
+                == "exactness ok (live=1,shard_local_lookups_sampled=1024/1025)"
+            && format_exactness_verdict(false, 2, 1025, 1025)
+                == "exactness ok (live=2,lookups=1025)"
+            && format_exactness_verdict(true, 2, 1025, 1025)
+                == "exactness ok (live=2,shard_local_lookups=1025)",
+        "unexpected exactness verdict formatting"
     );
     Ok(())
 }

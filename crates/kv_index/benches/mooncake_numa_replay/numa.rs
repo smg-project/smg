@@ -2,12 +2,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
+    fmt, fs,
+    path::Path,
     process::Command,
     thread,
 };
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::ValueEnum;
 use kv_index::{ChainBlockMap, ContentHash, SequenceHash, ShardedChainIndex, StoredBlock};
 
@@ -61,23 +62,32 @@ pub(super) struct NumaTopology {
 }
 
 impl NumaTopology {
-    pub(super) fn check_timed(&self, placement: Placement) -> Result<()> {
+    pub(super) fn check_placement(&self, placement: Placement) -> Result<()> {
         if placement == Placement::Unpinned {
             return Ok(());
         }
         ensure!(
             self.ok,
-            "cannot satisfy --placement {} under --bench: Linux NUMA/CPU topology unavailable",
+            "Linux NUMA/CPU topology unavailable for --placement {}",
             placement.as_str()
         );
         if placement == Placement::NumaLocalAlloc {
             ensure!(
                 self.mems_ok,
-                "cannot satisfy --placement {} under --bench: Linux NUMA memory policy/eligibility unavailable or unrecognized",
+                "Linux NUMA memory policy/eligibility unavailable or unrecognized for --placement {}",
                 placement.as_str()
             );
         }
         Ok(())
+    }
+
+    pub(super) fn check_timed(&self, placement: Placement) -> Result<()> {
+        self.check_placement(placement).with_context(|| {
+            format!(
+                "cannot satisfy --placement {} under --bench",
+                placement.as_str()
+            )
+        })
     }
 }
 
@@ -275,12 +285,101 @@ pub(super) fn discover_numa_nodes() -> NumaTopology {
     }
 }
 
-pub(super) fn pin(cpu: usize) -> bool {
-    let link = fs::read_link("/proc/thread-self").ok();
-    let tid = link.and_then(|p| p.file_name()?.to_str().map(str::to_owned));
-    let a = cpu.to_string();
-    let run = |id: String| Command::new("taskset").args(["-cp", &a, &id]).output();
-    tid.is_some_and(|id| run(id).is_ok_and(|o| o.status.success()))
+fn collapse_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn read_tid_from(path: &Path) -> Result<String> {
+    let link = fs::read_link(path).with_context(|| format!("failed to read {}", path.display()))?;
+    link.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("invalid {} target {}", path.display(), link.display()))
+}
+
+fn check_pin_output(
+    program: &str,
+    cpu: usize,
+    tid: &str,
+    success: bool,
+    status: &dyn fmt::Display,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> Result<()> {
+    if success {
+        return Ok(());
+    }
+    let detail = collapse_output(stderr);
+    let detail = if detail.is_empty() {
+        collapse_output(stdout)
+    } else {
+        detail
+    };
+    if detail.is_empty() {
+        bail!("`{program} -cp {cpu} {tid}` exited with {status}");
+    }
+    bail!("`{program} -cp {cpu} {tid}` failed ({status}): {detail}");
+}
+
+fn run_taskset(program: &str, cpu: usize, tid: &str) -> Result<()> {
+    let cpu_arg = cpu.to_string();
+    let out = Command::new(program)
+        .args(["-cp", &cpu_arg, tid])
+        .output()
+        .with_context(|| format!("failed to launch `{program} -cp {cpu} {tid}`"))?;
+    check_pin_output(
+        program,
+        cpu,
+        tid,
+        out.status.success(),
+        &out.status,
+        &out.stderr,
+        &out.stdout,
+    )
+}
+
+fn pin(cpu: usize) -> Result<()> {
+    let tid = read_tid_from(Path::new("/proc/thread-self"))?;
+    run_taskset("taskset", cpu, &tid)
+}
+
+fn apply_pin_with(
+    role: &str,
+    cpu: Option<usize>,
+    strict_pin: bool,
+    pin_fn: impl FnOnce(usize) -> Result<()>,
+) -> Result<(bool, Option<String>)> {
+    match cpu {
+        Some(c) => match pin_fn(c) {
+            Ok(()) => Ok((true, None)),
+            Err(err) => {
+                let err = err.context(format!("failed to pin {role} to cpu {c}"));
+                if strict_pin {
+                    Err(err)
+                } else {
+                    Ok((false, Some(format!("{err:#}"))))
+                }
+            }
+        },
+        None => {
+            ensure!(!strict_pin, "missing CPU assignment for {role}");
+            Ok((false, None))
+        }
+    }
+}
+
+pub(super) fn apply_pin(
+    role: &str,
+    cpu: Option<usize>,
+    strict_pin: bool,
+) -> Result<(bool, Option<String>)> {
+    apply_pin_with(role, cpu, strict_pin, pin)
 }
 
 pub(super) fn max_local_lps(
@@ -379,19 +478,9 @@ pub(super) fn build_index(
     pm: Placement,
     shard_cpus: &[Option<usize>],
     strict_pin: bool,
-) -> Result<(Vec<ShardedChainIndex>, bool)> {
-    let mk = |n: usize, cpu: Option<usize>| -> Result<(ShardedChainIndex, bool)> {
-        let pinned = match cpu {
-            Some(c) => {
-                let ok = pin(c);
-                ensure!(ok || !strict_pin, "failed to pin index builder to cpu {c}");
-                ok
-            }
-            None => {
-                ensure!(!strict_pin, "missing CPU assignment for index builder");
-                false
-            }
-        };
+) -> Result<(Vec<ShardedChainIndex>, bool, Option<String>)> {
+    let mk = |n: usize, cpu: Option<usize>| -> Result<(ShardedChainIndex, bool, Option<String>)> {
+        let (pinned, pin_err) = apply_pin("index builder", cpu, strict_pin)?;
         let idx = ShardedChainIndex::new(n, max_w);
         let b = [StoredBlock {
             seq_hash: SequenceHash(1),
@@ -403,7 +492,7 @@ pub(super) fn build_index(
             idx.apply_stored(w, &b, None, &mut m)?;
             idx.remove_worker(w, m);
         }
-        Ok((idx, pinned))
+        Ok((idx, pinned, pin_err))
     };
     let jobs: Vec<_> = match pm {
         Placement::Unpinned => vec![(shards, None)],
@@ -420,15 +509,106 @@ pub(super) fn build_index(
             .into_iter()
             .map(|(n, x)| sc.spawn(move || mk(n, x)))
             .collect();
-        hs.into_iter()
-            .try_fold((Vec::with_capacity(shards), true), |(mut out, ok), h| {
-                let (idx, p) = h
+        hs.into_iter().try_fold(
+            (Vec::with_capacity(shards), true, None::<String>),
+            |(mut out, ok, first_err), h| {
+                let (idx, p, perr) = h
                     .join()
                     .map_err(|_| anyhow!("index builder thread panicked"))??;
                 out.push(idx);
-                Ok((out, ok && p))
-            })
+                Ok((out, ok && p, first_err.or(perr)))
+            },
+        )
     })
+}
+
+fn self_test_pin_diagnostics() -> Result<()> {
+    let tid_err = read_tid_from(Path::new("/proc/smg-nonexistent-thread-self"))
+        .err()
+        .ok_or_else(|| anyhow!("missing /proc/thread-self must fail"))?;
+    let tid_msg = format!("{tid_err:#}");
+    ensure!(
+        tid_msg.contains("failed to read /proc/smg-nonexistent-thread-self"),
+        "missing thread-self context: {tid_msg}"
+    );
+    let launch_err = run_taskset("smg-nonexistent-taskset-bin", 3, "42")
+        .err()
+        .ok_or_else(|| anyhow!("missing taskset binary must fail"))?;
+    let launch_msg = format!("{launch_err:#}");
+    ensure!(
+        launch_msg.contains("failed to launch `smg-nonexistent-taskset-bin -cp 3 42`"),
+        "missing taskset launch context: {launch_msg}"
+    );
+    let stderr_err = check_pin_output(
+        "taskset",
+        7,
+        "1234",
+        false,
+        &"exit status: 1",
+        b"taskset: failed to set pid 1234's affinity: Invalid argument\n",
+        b"pid 1234's current affinity list: 0-3\n",
+    )
+    .err()
+    .ok_or_else(|| anyhow!("non-zero taskset must fail"))?;
+    let stderr_msg = format!("{stderr_err:#}");
+    ensure!(
+        stderr_msg.contains("exit status: 1")
+            && stderr_msg.contains("failed to set pid 1234's affinity: Invalid argument"),
+        "missing taskset stderr context: {stderr_msg}"
+    );
+    let stdout_err = check_pin_output(
+        "taskset",
+        7,
+        "1234",
+        false,
+        &"exit status: 1",
+        b"",
+        b"affinity denied\n",
+    )
+    .err()
+    .ok_or_else(|| anyhow!("non-zero taskset with stdout must fail"))?;
+    ensure!(
+        format!("{stdout_err:#}").contains("affinity denied"),
+        "missing stdout fallback: {stdout_err:#}"
+    );
+    let bare_err = check_pin_output("taskset", 7, "1234", false, &"exit status: 1", b"", b"")
+        .err()
+        .ok_or_else(|| anyhow!("non-zero taskset without output must fail"))?;
+    ensure!(
+        format!("{bare_err:#}").contains("exited with exit status: 1"),
+        "missing exit status fallback: {bare_err:#}"
+    );
+    check_pin_output("taskset", 7, "1234", true, &"exit status: 0", b"", b"")?;
+
+    let strict_err = apply_pin_with("index builder", Some(5), true, |_| Err(anyhow!("denied")))
+        .err()
+        .ok_or_else(|| anyhow!("strict apply_pin must propagate error"))?;
+    let strict_msg = format!("{strict_err:#}");
+    ensure!(
+        strict_msg.contains("failed to pin index builder to cpu 5")
+            && strict_msg.contains("denied"),
+        "strict apply_pin dropped cause: {strict_msg}"
+    );
+    let (smoke_ok, smoke_reason) = apply_pin_with("lane 2", Some(5), false, |_| {
+        Err(anyhow!("missing taskset"))
+    })?;
+    ensure!(
+        !smoke_ok
+            && smoke_reason
+                .as_deref()
+                .is_some_and(|m| m.contains("failed to pin lane 2 to cpu 5")
+                    && m.contains("missing taskset")),
+        "smoke apply_pin dropped fallback cause: ok={smoke_ok}, reason={smoke_reason:?}"
+    );
+    ensure!(
+        apply_pin_with("lane 0", Some(5), true, |_| Ok(()))? == (true, None)
+            && apply_pin_with("lane 0", None, false, |_| Ok(()))? == (false, None)
+            && apply_pin_with("lane 0", None, true, |_| Ok(()))
+                .err()
+                .is_some_and(|e| format!("{e:#}").contains("missing CPU assignment for lane 0")),
+        "unexpected apply_pin_with boundary behavior"
+    );
+    Ok(())
 }
 
 pub(super) fn self_test_numa_plan() -> Result<()> {
@@ -635,5 +815,6 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
                 .is_ok(),
         "timed numa-local-alloc must reject unreadable/unrecognized memory policy"
     );
+    self_test_pin_diagnostics()?;
     Ok(())
 }

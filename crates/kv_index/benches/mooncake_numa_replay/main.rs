@@ -34,12 +34,12 @@ use kv_index::{
     ReferenceIndexer, SequenceHash, ShardedChainIndex,
 };
 use numa::{
-    build_index, discover_numa_nodes, max_local_lps, pin, plan_numa_cpus, read_vm_hwm_mib,
+    apply_pin, build_index, discover_numa_nodes, max_local_lps, plan_numa_cpus, read_vm_hwm_mib,
     self_test_numa_plan, CpuPlan, Placement,
 };
 use report::{
-    compute_paced_metrics, format_result, format_summary, self_test_report, summarize_latencies,
-    ReportView,
+    compute_paced_metrics, format_exactness_verdict, format_result, format_summary,
+    self_test_report, summarize_latencies, ReportView,
 };
 
 const MAX_W: usize = 1024;
@@ -91,7 +91,7 @@ struct Args {
     /// Limit replay to the first N corpus ops after validating the full corpus.
     #[arg(long, value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     max_ops: Option<usize>,
-    /// Force ReferenceIndexer parity check (auto-enabled up to 100,000 ops).
+    /// Force full ReferenceIndexer block and lookup parity check (auto-enabled up to 100,000 ops).
     #[arg(long)]
     exactness: bool,
     /// Run built-in self-tests and the synthetic smoke replay, ignoring SMG_MOONCAKE_TRACE.
@@ -291,7 +291,14 @@ struct LaneOut {
     rejected: usize,
     first_err: Option<(u32, WorkerKey, EventFailure)>,
     pinned: bool,
+    pin_err: Option<String>,
     worker_ids: Vec<(usize, u32, WorkerKey)>,
+}
+
+struct IssuerOut {
+    span_ns: u64,
+    pinned: bool,
+    pin_err: Option<String>,
 }
 
 struct ReplayConfig<'a> {
@@ -314,6 +321,7 @@ struct ReplayStats {
     rejected: usize,
     first_err: Option<(u32, WorkerKey, EventFailure)>,
     all_pinned: bool,
+    pin_err: Option<String>,
     rev: BTreeMap<(usize, u32), WorkerKey>,
     ev_slots: BTreeMap<WorkerKey, u32>,
 }
@@ -321,6 +329,7 @@ struct ReplayStats {
 struct ExactnessSummary {
     live_blocks: usize,
     checked_queries: usize,
+    total_queries: usize,
     matched_queries: usize,
 }
 
@@ -340,6 +349,7 @@ struct ExactCtx<'a> {
     corpus: &'a Corpus,
     rev: &'a BTreeMap<(usize, u32), WorkerKey>,
     ids: &'a BTreeMap<WorkerKey, u32>,
+    check_all_queries: bool,
 }
 
 fn score_query(
@@ -399,7 +409,7 @@ fn check_lookup_parity(
     ctx: &ExactCtx<'_>,
     r: &ReferenceIndexer,
     worker_shard: &BTreeMap<u32, usize>,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, usize)> {
     let lps = ctx.lanes / ctx.shards;
     let query_ops: Vec<(usize, usize, usize)> = ctx
         .corpus
@@ -475,6 +485,7 @@ fn check_lookup_parity(
     };
     let mut checked = 0usize;
     let mut matched = 0usize;
+    let total;
     if query_ops.is_empty() {
         let roots: Vec<(usize, usize)> = ctx
             .corpus
@@ -489,7 +500,12 @@ fn check_lookup_parity(
                 _ => None,
             })
             .collect();
-        let skip = roots.len().saturating_sub(64);
+        total = roots.len();
+        let skip = if ctx.check_all_queries {
+            0
+        } else {
+            roots.len().saturating_sub(64)
+        };
         let mut probe = Vec::new();
         for &(start, len) in &roots[skip..] {
             probe.clear();
@@ -504,15 +520,26 @@ fn check_lookup_parity(
             checked += 1;
         }
     } else {
-        for idx in select_query_indices(query_ops.len()) {
+        total = query_ops.len();
+        let mut verify = |idx: usize| -> Result<()> {
             let (lane_shard, start, len) = query_ops[idx];
             if check_one(lane_shard, &ctx.corpus.query_hashes[start..start + len])? {
                 matched += 1;
             }
             checked += 1;
+            Ok(())
+        };
+        if ctx.check_all_queries {
+            for idx in 0..total {
+                verify(idx)?;
+            }
+        } else {
+            for idx in select_query_indices(total) {
+                verify(idx)?;
+            }
         }
     }
-    Ok((checked, matched))
+    Ok((checked, total, matched))
 }
 
 fn check_exact(ctx: &ExactCtx<'_>) -> Result<ExactnessSummary> {
@@ -566,10 +593,12 @@ fn check_exact(ctx: &ExactCtx<'_>) -> Result<ExactnessSummary> {
         }
     }
     ensure!(got == r.blocks(), "live block mismatch");
-    let (checked_queries, matched_queries) = check_lookup_parity(ctx, &r, &worker_shard)?;
+    let (checked_queries, total_queries, matched_queries) =
+        check_lookup_parity(ctx, &r, &worker_shard)?;
     Ok(ExactnessSummary {
         live_blocks: got.len(),
         checked_queries,
+        total_queries,
         matched_queries,
     })
 }
@@ -581,17 +610,7 @@ fn run_lane(job: LaneJob, env: &LaneEnv<'_>, gate: &Gate) -> Result<Option<LaneO
         queues: env.queues,
         armed: true,
     };
-    let pinned = match job.cpu {
-        Some(c) => {
-            let ok = pin(c);
-            ensure!(ok || !env.strict_pin, "failed to pin lane to cpu {c}");
-            ok
-        }
-        None => {
-            ensure!(!env.strict_pin, "missing CPU assignment for lane");
-            false
-        }
-    };
+    let (pinned, pin_err) = apply_pin(&format!("lane {}", job.lane), job.cpu, env.strict_pin)?;
     let (sh, sl) = sh_of(env.indexes, job.shard);
     let mut wmap = BTreeMap::new();
     for cw in job.workers {
@@ -601,8 +620,14 @@ fn run_lane(job: LaneJob, env: &LaneEnv<'_>, gate: &Gate) -> Result<Option<LaneO
     let queue = &env.queues[job.lane];
     queue.register();
     let n_ops = job.ops.len();
-    let mut lookup_ns = Vec::with_capacity(n_ops / 2);
-    let mut apply_ns = Vec::with_capacity(n_ops);
+    let n_queries = job
+        .ops
+        .iter()
+        .filter(|op| matches!(op.kind, OpKind::Query { .. }))
+        .count();
+    let n_applies = n_ops - n_queries;
+    let mut lookup_ns = Vec::with_capacity(n_queries);
+    let mut apply_ns = Vec::with_capacity(n_applies);
     let mut last_done_ns = None;
     let mut max_query_score = 0u32;
     let mut rejected = 0usize;
@@ -723,6 +748,7 @@ fn run_lane(job: LaneJob, env: &LaneEnv<'_>, gate: &Gate) -> Result<Option<LaneO
         rejected,
         first_err,
         pinned,
+        pin_err,
         worker_ids,
     }))
 }
@@ -887,29 +913,23 @@ fn run_issuer(
     queues: &[LaneQueue],
     aborted: &AtomicBool,
     gate: &Gate,
-) -> Result<Option<(u64, bool)>> {
+) -> Result<Option<IssuerOut>> {
     let mut guard = AbortGuard {
         gate,
         aborted,
         queues,
         armed: true,
     };
-    let pinned = match cpu {
-        Some(c) => {
-            let ok = pin(c);
-            ensure!(ok || !strict_pin, "failed to pin issuer to cpu {c}");
-            ok
-        }
-        None => {
-            ensure!(!strict_pin, "missing CPU assignment for issuer");
-            false
-        }
-    };
+    let (pinned, pin_err) = apply_pin("issuer", cpu, strict_pin)?;
     let Some(start) = gate.wait() else {
         guard.armed = false;
         return Ok(None);
     };
-    let out = issue_schedule(start, steps, updates, queues, aborted).map(|span| (span, pinned));
+    let out = issue_schedule(start, steps, updates, queues, aborted).map(|span_ns| IssuerOut {
+        span_ns,
+        pinned,
+        pin_err,
+    });
     guard.armed = false;
     Ok(out)
 }
@@ -932,7 +952,7 @@ fn execute_replay(
         "shard has {peak_ws} workers (max {MAX_W})"
     );
     let max_w = peak_ws.clamp(256, MAX_W);
-    let (idxs, build_pinned) = build_index(
+    let (idxs, build_pinned, build_pin_err) = build_index(
         cfg.shards,
         max_w,
         cfg.placement,
@@ -960,6 +980,7 @@ fn execute_replay(
         rejected: 0,
         first_err: None,
         all_pinned: cfg.pin_req && build_pinned,
+        pin_err: build_pin_err,
         rev: BTreeMap::new(),
         ev_slots: schedule.ev_slots,
     };
@@ -1035,9 +1056,12 @@ fn execute_replay(
         let mut issued = false;
         let mut err = None;
         match issuer_h.join() {
-            Ok(Ok(Some((span, issuer_pinned)))) => {
-                stats.issue_span_ns = span;
-                stats.all_pinned &= issuer_pinned;
+            Ok(Ok(Some(iss))) => {
+                stats.issue_span_ns = iss.span_ns;
+                stats.all_pinned &= iss.pinned;
+                if stats.pin_err.is_none() {
+                    stats.pin_err = iss.pin_err;
+                }
                 issued = true;
             }
             Ok(Ok(None)) => {}
@@ -1061,6 +1085,9 @@ fn execute_replay(
                         }
                     }
                     stats.all_pinned &= out.pinned;
+                    if stats.pin_err.is_none() {
+                        stats.pin_err = out.pin_err;
+                    }
                     stats
                         .rev
                         .extend(out.worker_ids.into_iter().map(|(s, id, cw)| ((s, id), cw)));
@@ -1119,9 +1146,10 @@ fn self_test_replay_semantics() -> Result<()> {
         corpus: &syn,
         rev: &stats1.rev,
         ids: &stats1.ev_slots,
+        check_all_queries: true,
     })?;
     ensure!(
-        ex1.checked_queries == 256 && ex1.matched_queries > 0,
+        ex1.checked_queries == 256 && ex1.total_queries == 256 && ex1.matched_queries > 0,
         "expected non-zero post-replay lookup matches"
     );
 
@@ -1177,6 +1205,7 @@ fn self_test_replay_semantics() -> Result<()> {
         corpus: &syn,
         rev: &stats2.rev,
         ids: &stats2.ev_slots,
+        check_all_queries: false,
     })?;
     ensure!(
         ex2.matched_queries > 0,
@@ -1218,6 +1247,7 @@ fn self_test_replay_semantics() -> Result<()> {
                 corpus: &syn,
                 rev: &stats2.rev,
                 ids: &stats2.ev_slots,
+                check_all_queries: false,
             },
             &r_check,
             &ws2,
@@ -1290,6 +1320,7 @@ fn self_test_replay_semantics() -> Result<()> {
         corpus: &tie_corpus,
         rev: &tie_stats.rev,
         ids: &tie_stats.ev_slots,
+        check_all_queries: true,
     })?;
     ensure!(
         tie_ex.live_blocks == 1 && tie_ex.matched_queries == 1,
@@ -1369,6 +1400,7 @@ fn self_test_replay_semantics() -> Result<()> {
         corpus: &sl_corpus,
         rev: &sl_stats.rev,
         ids: &sl_stats.ev_slots,
+        check_all_queries: true,
     })?;
     let mut s0_hits_cb = 0usize;
     score_query(&sl_idxs, 2, QueryMode::ShardLocal, 0, &[cb], |_, _, _| {
@@ -1397,6 +1429,7 @@ fn self_test_replay_semantics() -> Result<()> {
         corpus: &sl_corpus,
         rev: &lf_stats.rev,
         ids: &lf_stats.ev_slots,
+        check_all_queries: true,
     })?;
 
     // Zero-work rejection.
@@ -1560,11 +1593,167 @@ fn self_test_replay_semantics() -> Result<()> {
     Ok(())
 }
 
+fn self_test_exactness_sampling() -> Result<()> {
+    let (ch_ok, ch_768) = (
+        compute_content_hash(&[101, 0]),
+        compute_content_hash(&[102, 0]),
+    );
+    let (sq_ok, sq_768) = (
+        request_prefix_hashes(&[ch_ok])[0],
+        request_prefix_hashes(&[ch_768])[0],
+    );
+    let w0 = WorkerKey {
+        worker: 0,
+        dp_rank: 0,
+    };
+    let ops = (0..1025u32)
+        .map(|i| CorpusOp {
+            id: i,
+            deadline_ns: u64::from(i),
+            worker: w0,
+            kind: OpKind::Query {
+                start: usize::from(i == 768),
+                len: 1,
+            },
+        })
+        .collect();
+    let corpus = Corpus::from_parts(
+        "sampled-1025",
+        10_000,
+        vec![ch_ok, ch_768],
+        Vec::new(),
+        Vec::new(),
+        ops,
+    )?;
+    let idx = [ShardedChainIndex::new(1, 8)];
+    let raw_w = idx[0].intern_worker_in(0, "w-0-dp-0")?;
+    let mut lane_map = ChainBlockMap::default();
+    idx[0].apply_stored(raw_w, &[blk(sq_ok.0, ch_ok.0)], None, &mut lane_map)?;
+    let mut ref_idx = ReferenceIndexer::new();
+    ref_idx.apply_stored(0, &[blk(sq_ok.0, ch_ok.0)], None)?;
+    ref_idx.apply_stored(0, &[blk(sq_768.0, ch_768.0)], None)?;
+    let rev = BTreeMap::from([((0, raw_w), w0)]);
+    let ids = BTreeMap::from([(w0, 0)]);
+    let ws = BTreeMap::from([(0, 0)]);
+    let mut ctx = ExactCtx {
+        indexes: &idx,
+        shards: 1,
+        lanes: 1,
+        query_mode: QueryMode::AllShards,
+        corpus: &corpus,
+        rev: &rev,
+        ids: &ids,
+        check_all_queries: false,
+    };
+
+    let (checked, total, matched) = check_lookup_parity(&ctx, &ref_idx, &ws)?;
+    ensure!(
+        checked == MAX_EXACT_QUERIES && total == 1025 && matched == MAX_EXACT_QUERIES,
+        "sampled parity expected 1024/1025 (got {checked}/{total}, matched={matched})"
+    );
+    ctx.check_all_queries = true;
+    ensure!(
+        check_lookup_parity(&ctx, &ref_idx, &ws).is_err(),
+        "explicit full exactness must catch mismatch confined to query index 768"
+    );
+    idx[0].apply_stored(raw_w, &[blk(sq_768.0, ch_768.0)], None, &mut lane_map)?;
+    let (all_checked, all_total, all_matched) = check_lookup_parity(&ctx, &ref_idx, &ws)?;
+    ensure!(
+        all_checked == 1025 && all_total == 1025 && all_matched == 1025,
+        "full parity expected 1025/1025 (got {all_checked}/{all_total}, matched={all_matched})"
+    );
+    Ok(())
+}
+
+fn self_test_lane_latency_reservation() -> Result<()> {
+    let ch = compute_content_hash(&[103, 0]);
+    let sq = request_prefix_hashes(&[ch])[0];
+    let w0 = WorkerKey {
+        worker: 0,
+        dp_rank: 0,
+    };
+    let ops: Vec<CorpusOp> = std::iter::once(CorpusOp {
+        id: 0,
+        deadline_ns: 0,
+        worker: w0,
+        kind: OpKind::Stored {
+            parent: None,
+            start: 0,
+            len: 1,
+        },
+    })
+    .chain((1..=1001u32).map(|i| CorpusOp {
+        id: i,
+        deadline_ns: u64::from(i),
+        worker: w0,
+        kind: OpKind::Query { start: 0, len: 1 },
+    }))
+    .collect();
+    let lane_ops = ops
+        .iter()
+        .map(|op| LaneOp {
+            op_id: op.id,
+            worker: op.worker,
+            kind: op.kind,
+        })
+        .collect();
+    let corpus = Corpus::from_parts(
+        "query-heavy-lane",
+        10_000,
+        vec![ch],
+        vec![blk(sq.0, ch.0)],
+        Vec::new(),
+        ops,
+    )?;
+    let idxs = [ShardedChainIndex::new(1, 8)];
+    let queues = [LaneQueue::new()];
+    let aborted = AtomicBool::new(false);
+    let gate = Gate::new(1);
+    let env = LaneEnv {
+        indexes: &idxs,
+        shards: 1,
+        corpus: &corpus,
+        query_mode: QueryMode::AllShards,
+        strict_pin: false,
+        queues: &queues,
+        aborted: &aborted,
+    };
+    let job = LaneJob {
+        lane: 0,
+        shard: 0,
+        cpu: None,
+        ops: lane_ops,
+        workers: BTreeSet::from([w0]),
+    };
+    let out = thread::scope(|scope| -> Result<Option<LaneOut>> {
+        let (env_ref, gate_ref) = (&env, &gate);
+        let h = scope.spawn(move || run_lane(job, env_ref, gate_ref));
+        ensure!(gate.release().is_some(), "lane gate aborted unexpectedly");
+        queues[0].publish(1002);
+        h.join().map_err(|_| anyhow!("lane thread panicked"))?
+    })?
+    .context("query-heavy lane returned None")?;
+    ensure!(
+        out.lookup_ns.len() == 1001
+            && out.lookup_ns.capacity() == 1001
+            && out.apply_ns.len() == 1
+            && out.apply_ns.capacity() == 1,
+        "lane latency buffers must reserve exact counts (lookup={}/{}, apply={}/{})",
+        out.lookup_ns.len(),
+        out.lookup_ns.capacity(),
+        out.apply_ns.len(),
+        out.apply_ns.capacity()
+    );
+    Ok(())
+}
+
 fn run_self_tests() -> Result<()> {
     self_test_loader()?;
     self_test_numa_plan()?;
     self_test_report()?;
     self_test_replay_semantics()?;
+    self_test_exactness_sampling()?;
+    self_test_lane_latency_reservation()?;
     Ok(())
 }
 
@@ -1647,23 +1836,32 @@ fn run_bench() -> Result<()> {
             );
         }
     }
-    let (plan, pin_req) = if !is_local {
-        (CpuPlan::unpinned(shards, lanes), false)
+    let (plan, pin_req, pin_fallback_reason) = if !is_local {
+        (CpuPlan::unpinned(shards, lanes), false, None)
     } else if args.bench {
         (
             plan_numa_cpus(&topo.nodes, shards, lanes, require_local_mem)?,
             true,
+            None,
         )
-    } else if topo.ok
-        && (!require_local_mem || topo.mems_ok)
-        && topo.quota.is_none_or(|q| lanes < q)
-    {
-        match plan_numa_cpus(&topo.nodes, shards, lanes, require_local_mem) {
-            Ok(p) => (p, true),
-            Err(_) => (CpuPlan::unpinned(shards, lanes), false),
-        }
     } else {
-        (CpuPlan::unpinned(shards, lanes), false)
+        let smoke_plan = topo.check_placement(args.placement).and_then(|()| {
+            if let Some(q) = topo.quota {
+                ensure!(
+                    lanes < q,
+                    "requested {lanes} lane(s) + 1 issuer exceeds available CPU parallelism {q}"
+                );
+            }
+            plan_numa_cpus(&topo.nodes, shards, lanes, require_local_mem)
+        });
+        match smoke_plan {
+            Ok(p) => (p, true, None),
+            Err(e) => (
+                CpuPlan::unpinned(shards, lanes),
+                false,
+                Some(format!("{e:#}")),
+            ),
+        }
     };
 
     let win_ns = match args.offered_rate {
@@ -1696,9 +1894,15 @@ fn run_bench() -> Result<()> {
     if strict_pin {
         ensure!(
             stats.all_pinned,
-            "local placement {} requested under --bench but not all threads were pinned",
-            args.placement.as_str()
+            "local placement {} requested under --bench but not all threads were pinned{}",
+            args.placement.as_str(),
+            stats
+                .pin_err
+                .as_deref()
+                .map_or_else(String::new, |e| format!(": {e}"))
         );
+    } else if let Some(reason) = pin_fallback_reason.as_deref().or(stats.pin_err.as_deref()) {
+        eprintln!("note: CPU pinning unavailable; continuing unpinned ({reason})");
     }
     check_rejected(&stats)?;
 
@@ -1715,18 +1919,14 @@ fn run_bench() -> Result<()> {
             corpus: &corpus,
             rev: &stats.rev,
             ids: &stats.ev_slots,
+            check_all_queries: args.exactness,
         })?;
-        if args.query_mode == QueryMode::ShardLocal {
-            format!(
-                "exactness ok (live={},shard_local_lookups={})",
-                ex.live_blocks, ex.checked_queries
-            )
-        } else {
-            format!(
-                "exactness ok (live={},lookups={})",
-                ex.live_blocks, ex.checked_queries
-            )
-        }
+        format_exactness_verdict(
+            args.query_mode == QueryMode::ShardLocal,
+            ex.live_blocks,
+            ex.checked_queries,
+            ex.total_queries,
+        )
     } else {
         "exactness skipped".into()
     };
