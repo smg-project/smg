@@ -1034,6 +1034,31 @@ impl InProcess {
         }
     }
 
+    /// [`Self::wake_owed`] for a word no `word_caught` encloses, such as a guard's drop: a
+    /// waker's panic counts toward [`Self::unheard`] instead of unwinding.
+    #[inline(always)]
+    pub(super) fn wake_owed_in_word(&self, document: &InForce) {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.takes_owed()) {
+            self.woken_caught(document);
+        }
+        if document.applied != self.applied.load(Acquire) {
+            self.wake_in_force_caught();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn woken_caught(&self, document: &InForce) {
+        self.word_caught(|| self.woken(document));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_in_force_caught(&self) {
+        self.word_caught(|| self.wake_in_force());
+    }
+
     #[cold]
     #[inline(never)]
     fn wake_in_force(&self) {
@@ -1054,7 +1079,7 @@ impl InProcess {
             }
         };
         if frees {
-            self.wake_owed(document);
+            self.wake_owed_in_word(document);
         }
     }
 

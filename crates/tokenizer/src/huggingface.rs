@@ -3445,6 +3445,20 @@ thread_local! {
     /// The skip tests of this thread (`skipped_in_window`): what a unit test
     /// counts to tell which tokens a step asks.
     static SKIP_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Total owner bytes constructed by `decode_window_owners` on this thread.
+    static TRACKED_OWNER_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` of tracked window ownership built on this thread.
+#[cfg(test)]
+fn count_tracked_owner_bytes(bytes: usize) {
+    TRACKED_OWNER_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+/// Total owner bytes built by `decode_window_owners` on this thread so far.
+#[cfg(test)]
+pub(crate) fn tracked_owner_bytes() -> u64 {
+    TRACKED_OWNER_BYTES.with(std::cell::Cell::get)
 }
 
 /// Counts one skip test on this thread.
@@ -4092,6 +4106,147 @@ impl Decoder for HuggingFaceTokenizer {
 
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
         (self.sequence_stream)(self, skip_special_tokens)
+    }
+
+    fn decode_window_owners(
+        &self,
+        query: &crate::traits::WindowOwnersQuery<'_>,
+    ) -> Option<crate::traits::WindowOwners> {
+        let ids = query.ids;
+        let held = query.prefix_index.min(ids.len());
+        let skip_special_tokens = query.skip_special_tokens;
+        let finish = query.finish;
+        let emitted = query.emitted;
+        let active_ids = match finish {
+            Some(unseeded) if self.has_byte_fallback => {
+                let pending = &ids[held..];
+                let through_stages = (unseeded && self.end_reads_through_stages)
+                    .then(|| {
+                        self.cut_tail_through_stages(pending, &ids[..held], skip_special_tokens)
+                    })
+                    .flatten();
+                let cut =
+                    through_stages.unwrap_or_else(|| self.cut_tail(pending, skip_special_tokens));
+                &ids[..ids.len() - cut]
+            }
+            _ => ids,
+        };
+        let seeded_prefix;
+        let prefix = if query.prefix.is_empty() && held > 0 {
+            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
+            seeded_prefix.as_str()
+        } else {
+            query.prefix
+        };
+        let full_pending_boundaries = ids.len().saturating_sub(held) + 1;
+        let (full_text, full_owners, mut pending_dense, base_dense) =
+            if let Some(table) = &self.pieces {
+                table.render_tracked(active_ids, held, skip_special_tokens)
+            } else {
+                let added = self.core.tokenizer.get_added_vocabulary();
+                let mut pieces = Vec::with_capacity(active_ids.len());
+                let mut pending_dense = Vec::with_capacity(full_pending_boundaries);
+                let mut dense = 0u32;
+                let mut base_dense = 0u32;
+                for (tok_idx, &id) in active_ids.iter().enumerate() {
+                    if tok_idx == held {
+                        base_dense = dense;
+                        pending_dense.push(0);
+                    }
+                    let Some(token) = self.core.pipeline().id_to_token(id) else {
+                        if tok_idx >= held {
+                            pending_dense.push(dense - base_dense);
+                        }
+                        continue;
+                    };
+                    if skip_special_tokens && added.is_special_token(&token) {
+                        if tok_idx >= held {
+                            pending_dense.push(dense - base_dense);
+                        }
+                        continue;
+                    }
+                    let own = (dense, dense + 1);
+                    dense += 1;
+                    if tok_idx >= held {
+                        pending_dense.push(dense - base_dense);
+                    }
+                    pieces.push(crate::tracked_decode::TrackedPiece::new(token, own));
+                }
+                if pending_dense.is_empty() {
+                    base_dense = dense;
+                    pending_dense.push(0);
+                }
+                let abs_cuts: Option<Vec<u32>> = query.query_boundaries.map(|bounds| {
+                    let tail = pending_dense.last().copied().unwrap_or(0);
+                    let mut cuts = Vec::with_capacity(bounds.len() + 1);
+                    cuts.push(base_dense);
+                    for &k in bounds {
+                        let rel = pending_dense.get(k).copied().unwrap_or(tail);
+                        cuts.push(base_dense + rel);
+                    }
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    cuts
+                });
+                let (text, owners) = crate::tracked_decode::decode_chain_tracked(
+                    self.core.tokenizer.get_decoder(),
+                    pieces,
+                    finish.is_some(),
+                    abs_cuts.as_deref(),
+                )?;
+                (text, owners, pending_dense, base_dense)
+            };
+        let tail_dense = pending_dense.last().copied().unwrap_or(0);
+        pending_dense.resize(full_pending_boundaries, tail_dense);
+        let skip_bytes = if full_text.starts_with(prefix) {
+            prefix.len()
+        } else {
+            let run_start = self
+                .streamed_run_start(active_ids, held, skip_special_tokens, prefix)
+                .ok()?;
+            let (rest, _) = remainder_after_rewrite(&full_text, prefix, run_start);
+            full_text.len() - rest.len()
+        };
+        if &full_text[skip_bytes..] == emitted {
+            let byte_owners: Vec<(u32, u32)> = full_owners[skip_bytes..]
+                .iter()
+                .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
+                .collect();
+            #[cfg(test)]
+            count_tracked_owner_bytes(byte_owners.len());
+            return Some(crate::traits::WindowOwners {
+                byte_owners,
+                pending_dense,
+            });
+        }
+        if self.has_byte_fallback && emitted.len().is_multiple_of(3) {
+            let (chunks, _) = emitted.as_bytes().as_chunks::<3>();
+            if chunks.iter().all(|c| *c == [0xEF, 0xBF, 0xBD]) {
+                let mut byte_owners = Vec::with_capacity(emitted.len());
+                let mut lost_dense = Vec::with_capacity(full_pending_boundaries);
+                let mut dense = 0u32;
+                lost_dense.push(0);
+                for &id in &active_ids[held..] {
+                    if !self.skipped_in_window(id, skip_special_tokens)
+                        && self.byte_fallback_value(id).is_some()
+                    {
+                        byte_owners.extend(std::iter::repeat_n((dense, dense + 1), 3));
+                        dense += 1;
+                    }
+                    lost_dense.push(dense);
+                }
+                lost_dense.resize(full_pending_boundaries, dense);
+                if byte_owners.len() == emitted.len() {
+                    #[cfg(test)]
+                    count_tracked_owner_bytes(byte_owners.len());
+                    return Some(crate::traits::WindowOwners {
+                        byte_owners,
+                        pending_dense: lost_dense,
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn finish_decode(
