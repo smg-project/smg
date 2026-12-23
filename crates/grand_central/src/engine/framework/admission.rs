@@ -880,6 +880,13 @@ impl LoadLimits {
     }
 
     #[inline(always)]
+    pub(super) fn mark_report_refused_dirty(&self, pool: usize) {
+        if pool == 0 && self.report_only_single && self.filtered_pools & 1 != 0 {
+            self.report_refused_dirty.store(true, SeqCst);
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn moved_report_vetoed(&self, pool: usize, was: u64, is: u64) {
         if pool != 0 || !self.report_only_single || self.filtered_pools & 1 == 0 {
             return;
@@ -1679,6 +1686,7 @@ impl Drop for Member {
         if self.pool == 0 && self.load_limits.report_only_single {
             let was = self.since.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
             if was & RETIRED == 0 {
+                self.load_limits.mark_report_refused_dirty(self.pool);
                 self.load_limits
                     .moved_report_vetoed(self.pool, was, was | RETIRED);
             }
@@ -2570,9 +2578,17 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
-fn sync_report_refused(known: &mut [Known], workers: &FxHashMap<Key, Held>, whole: bool) {
+fn sync_report_refused(
+    known: &mut [Known],
+    workers: &FxHashMap<Key, Held>,
+    dirty: &FxHashMap<Key, u16>,
+    whole: bool,
+) {
     use crate::engine::RefusedPlaces as _;
 
+    if !dirty.is_empty() {
+        return;
+    }
     for entry in known {
         let limits = &entry.load_limits;
         if !limits.report_only_single || limits.filtered_pools & 1 == 0 {
@@ -4197,7 +4213,7 @@ impl Admitted {
                 reopened = true;
             }
         }
-        sync_report_refused(known, workers, whole);
+        sync_report_refused(known, workers, dirty, whole);
         self.latched(known);
         self.valid_through.store(through, Release);
         for key in cleared {
@@ -4297,6 +4313,7 @@ impl Admitted {
         let Kept {
             known,
             workers,
+            dirty,
             retry,
             ..
         } = &mut *kept;
@@ -4319,7 +4336,7 @@ impl Admitted {
                 }
             }
         }
-        sync_report_refused(known, workers, false);
+        sync_report_refused(known, workers, dirty, false);
         self.latched(known);
         let faults = defer.sink().faults;
         drop(kept);

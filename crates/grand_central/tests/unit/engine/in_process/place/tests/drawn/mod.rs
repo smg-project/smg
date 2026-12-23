@@ -1311,7 +1311,11 @@ fn a_non_draw_policy_does_not_register_a_report_refused_bitmap() {
 
 #[test]
 fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
-    use crate::engine::in_process::admitted::DrawnVerdicts;
+    use std::cell::Cell;
+
+    use smg_worker::runtime::PoolRoutingSummary;
+
+    use crate::engine::{in_process::admitted::DrawnVerdicts, records::RECORDS_WRITTEN};
 
     let variant = |verdicts: DrawnVerdicts<'_>| match verdicts {
         DrawnVerdicts::None => "None",
@@ -1324,7 +1328,8 @@ fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(8);
     let tried = [worker_id(list[0].as_ref())];
-    let members = PublishedList::new(Arc::clone(&list));
+    let members =
+        PublishedList::with_summary(Arc::clone(&list), PoolRoutingSummary::from_workers(&list));
     let retried = PlaceRequest {
         attempt: 1,
         tried: &tried,
@@ -1343,6 +1348,15 @@ fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
         variant(loaded.drawn_verdicts(&facts, own, None, Instant::now())),
         "AllClear",
         "retry-initialized single slot must answer AllClear when no worker is vetoed"
+    );
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    let _ = engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect("plain draw places healthy worker before reports");
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        2,
+        "plain placement before reports must use the two-row draw path"
     );
 
     let vetoed = worker_id(list[2].as_ref());
@@ -1364,13 +1378,20 @@ fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
         other => panic!("expected Refused, got {}", variant(other)),
     }
     for _ in 0..32 {
+        RECORDS_WRITTEN.with(|written| written.set(0));
         let placed = engine
             .place(&stated(&members, Prompt::NONE))
             .expect("plain draw places healthy worker");
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            2,
+            "plain placement under report veto must exercise the two-row bitmap draw"
+        );
         assert_ne!(placed.id(), vetoed);
     }
 
-    let members_b = PublishedList::new(Arc::clone(&list));
+    let members_b =
+        PublishedList::with_summary(Arc::clone(&list), PoolRoutingSummary::from_workers(&list));
     let retried_b = PlaceRequest {
         attempt: 1,
         tried: &tried,
@@ -1391,6 +1412,166 @@ fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
             assert!(!set.is_refused(0));
         }
         other => panic!("expected Refused on members_b, got {}", variant(other)),
+    }
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    let placed_b_plain = engine
+        .place(&stated(&members_b, Prompt::NONE))
+        .expect("plain draw places healthy worker on members_b");
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        2,
+        "plain placement on members_b must exercise the two-row bitmap draw"
+    );
+    assert_ne!(placed_b_plain.id(), vetoed);
+}
+
+#[test]
+fn a_failed_join_after_rebinding_keeps_report_refused_dirty_until_senders_sync() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    use smg_worker::{
+        runtime::PoolRoutingSummary,
+        test_support::{panicking_reads, PANIC_URL},
+    };
+
+    use crate::engine::in_process::admitted::DrawnVerdicts;
+
+    let variant = |verdicts: DrawnVerdicts<'_>| match verdicts {
+        DrawnVerdicts::None => "None",
+        DrawnVerdicts::AllClear => "AllClear",
+        DrawnVerdicts::Refused(_) => "Refused",
+        DrawnVerdicts::Fallback => "Fallback",
+    };
+
+    for pre_vetoed in [true, false] {
+        let engine = hosted(engine_of(&report_only_spec(false)));
+        assert_eq!(first_under(engine), SingleFirst::Drawn);
+        let list = pool(16);
+        list[0].set_overloaded(true);
+        let members =
+            PublishedList::with_summary(Arc::clone(&list), PoolRoutingSummary::from_workers(&list));
+        let tried = [worker_id(list[1].as_ref())];
+        let retried = PlaceRequest {
+            attempt: 1,
+            tried: &tried,
+            ..stated(&members, Prompt::NONE)
+        };
+        let placed = engine
+            .place(&retried)
+            .expect("retry initializes fresh list");
+        assert_ne!(placed.id(), tried[0]);
+
+        let snap_from_original = || {
+            let rows: Vec<_> = (0..16)
+                .map(|i| {
+                    let kv = if i == 0 { 0.95 } else { 0.2 };
+                    (list[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+                })
+                .collect();
+            LoadSnapshot::from_loads_with_sources_for_test(rows, |url| {
+                list.iter().find(|w| w.url() == url).cloned()
+            })
+        };
+
+        let loaded = engine.loaded();
+        let spec = &loaded.document.spec;
+        let own = loaded.members_of(members.lent());
+        let facts = RequestFacts {
+            model: MODEL,
+            ..RequestFacts::default()
+        };
+        if pre_vetoed {
+            engine.reported(&snap_from_original(), Instant::now());
+            match loaded.drawn_verdicts(&facts, own, None, Instant::now()) {
+                DrawnVerdicts::Refused(set) => {
+                    assert!(set.is_refused(0), "worker 0 must be vetoed initially");
+                    assert!(!set.is_refused(1));
+                }
+                other => panic!("expected RefusedSet initially, got {}", variant(other)),
+            }
+        } else {
+            assert_eq!(
+                variant(loaded.drawn_verdicts(&facts, own, None, Instant::now())),
+                "AllClear"
+            );
+        }
+
+        let replacement: Arc<dyn Worker> = ready_worker(list[0].url(), MODEL);
+        let panic_mask = Arc::new(AtomicU8::new(0));
+        let panicking = panicking_reads(
+            ready_worker("http://panic-join-worker:8000", MODEL),
+            Arc::clone(&panic_mask),
+        );
+        let list2: Arc<[Arc<dyn Worker>]> = Arc::from([replacement, panicking]);
+        let members2 = PublishedList::new(Arc::clone(&list2));
+        let _ = loaded
+            .members_of(members2.lent())
+            .records(spec, &loaded.clock);
+        panic_mask.store(PANIC_URL, SeqCst);
+        let refused = engine
+            .place(&stated(&members2, Prompt::NONE))
+            .expect_err("second list join must fault on panicking url()");
+        assert!(
+            matches!(refused, Unplaced::Refused(DecisionRefused::Faulted)),
+            "{refused:?}"
+        );
+        panic_mask.store(0, SeqCst);
+
+        if pre_vetoed {
+            engine.reported(&snap_from_original(), Instant::now());
+        }
+        let verdict = variant(loaded.drawn_verdicts(&facts, own, None, Instant::now()));
+        let (profile, _) = own.alone(spec, MODEL).expect("list profile");
+        let request = stated(&members, Prompt::NONE);
+        let call = Call::default();
+        let made = Made::asked(loaded, &request, &call);
+        let plain = made.plain().expect("plain request");
+        let admits = |_: &dyn Worker| true;
+        for seed in 0..128u64 {
+            let now = Instant::now();
+            let mut facts = made.bare(plain, seed).facts;
+            let drawn = loaded
+                .place_drawn_ruled(own, profile, &mut facts, now, false, &admits)
+                .expect("ruled draw succeeds");
+            let mut whole = None;
+            loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
+            let (bare, _) = whole.expect("ordinary decision");
+            let ordinary = *picked(&bare.decision)
+                .expect("ordinary pick")
+                .targets
+                .first()
+                .expect("ordinary target");
+            assert_ne!(
+                drawn.position, 0,
+                "pre_vetoed={pre_vetoed} seed={seed} verdict={verdict}: ruled draw must not clear worker 0 overload flag or pick worker 0"
+            );
+            assert_eq!(
+                drawn, ordinary,
+                "pre_vetoed={pre_vetoed} seed={seed} verdict={verdict}"
+            );
+        }
+        assert_eq!(
+            verdict, "Fallback",
+            "pre_vetoed={pre_vetoed}: drawn_verdicts must stay Fallback while unpublished sender changes remain dirty"
+        );
+
+        let admitted = spec.engine().admitted().expect("admitted");
+        let (drops, _) = admitted.swept(&loaded.clock, Instant::now());
+        drop(drops);
+        engine.reported(&snap_from_original(), Instant::now());
+        match loaded.drawn_verdicts(&facts, own, None, Instant::now()) {
+            DrawnVerdicts::Refused(set) => {
+                assert!(
+                    set.is_refused(0),
+                    "pre_vetoed={pre_vetoed}: sweep + report restores RefusedSet with worker 0 vetoed"
+                );
+                assert!(!set.is_refused(1));
+            }
+            other => panic!(
+                "pre_vetoed={pre_vetoed}: expected RefusedSet once sweep publishes senders, got {}",
+                variant(other)
+            ),
+        }
     }
 }
 

@@ -1131,6 +1131,7 @@ impl Since {
 
     /// A booking can outlive the worker. A retired member does not count unless reactivated.
     pub(super) fn gone(&self) {
+        self.load_limits.mark_report_refused_dirty(self.pool);
         self.memberships.store(0, SeqCst);
         let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
         if slot != super::sizing::NO_SLOT {
