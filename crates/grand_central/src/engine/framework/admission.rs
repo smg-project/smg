@@ -18,7 +18,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, ReentrantMutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -242,8 +242,8 @@ impl LoadLimitRule {
         }
     }
 
-    /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
-    /// worker's rank range and signal row. Only a running-window limit reads `window`.
+    /// Returns use, ceiling, the host's sends in that use (for share accounting) and reported use.
+    /// Supply the worker's rank range and signal row. Only a running-window limit reads `window`.
     /// `None` means a required field or fresh signal is missing or signal capacity is nonpositive.
     /// Under a running-window limit, a worker with no running window counts with no ceiling.
     ///
@@ -266,7 +266,7 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         stated_out: &Stated,
-    ) -> Option<(f64, f64, f64)> {
+    ) -> Option<(f64, f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
             let (stated, _) = report?;
@@ -325,11 +325,10 @@ impl LoadLimitRule {
         } else {
             (used, self.bound, reported)
         };
-        stated_out.reported.store(reported.to_bits(), SeqCst);
         if let Some(before_end) = stated_out.before_end.as_deref() {
             before_end.state(reported, units);
         }
-        Some((used, bound, sends))
+        Some((used, bound, sends, reported))
     }
 
     fn by_own(
@@ -1063,7 +1062,7 @@ impl LoadLimits {
         self.rules.iter().map(unstated).collect()
     }
 
-    fn no_parts(&self) -> Vec<Option<(f64, f64, f64)>> {
+    fn no_parts(&self) -> Vec<Option<(f64, f64, f64, f64)>> {
         vec![None; self.rules.len()]
     }
 
@@ -1148,7 +1147,9 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    room_lock: Option<Box<Mutex<()>>>,
+    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
+    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    judging: ReentrantMutex<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -1164,7 +1165,7 @@ thread_local! {
     static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
-    static ROOM_LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static ROOM_SECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static ROOM_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_ROOM_PUBLISHES: RefCell<Vec<DeferredRoomPublish>> = const { RefCell::new(Vec::new()) };
     static WAKE_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -1225,12 +1226,12 @@ fn observer_deferred() -> bool {
     OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0)
 }
 
-pub(super) struct RoomLockSectionGuard;
+pub(super) struct RoomSectionGuard;
 
-impl Drop for RoomLockSectionGuard {
+impl Drop for RoomSectionGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        let should_drain = ROOM_LOCK_DEPTH.with(|depth| {
+        let should_drain = ROOM_SECTION_DEPTH.with(|depth| {
             let next = depth.get().saturating_sub(1);
             depth.set(next);
             next == 0 && ROOM_HAS_DEFERRED.with(|has| has.replace(false))
@@ -1241,17 +1242,17 @@ impl Drop for RoomLockSectionGuard {
     }
 }
 
-/// Marks this thread as inside a `room_lock` section: until the outermost guard drops, nested
-/// load judgments run inline without taking any `room_lock`, and `publish_request_room` is queued.
+/// Marks this thread as inside a judgment that stores request rooms: until the outermost guard
+/// drops, nested load judgments run inline and store none, and `publish_request_room` is queued.
 #[inline(always)]
-pub(super) fn enter_room_lock_section() -> RoomLockSectionGuard {
-    ROOM_LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-    RoomLockSectionGuard
+pub(super) fn enter_room_section() -> RoomSectionGuard {
+    ROOM_SECTION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    RoomSectionGuard
 }
 
 #[inline(always)]
-pub(super) fn in_room_lock_section() -> bool {
-    ROOM_LOCK_DEPTH.with(|depth| depth.get() != 0)
+pub(super) fn in_room_section() -> bool {
+    ROOM_SECTION_DEPTH.with(|depth| depth.get() != 0)
 }
 
 pub(super) struct WakeDeferGuard;
@@ -1270,7 +1271,7 @@ impl Drop for WakeDeferGuard {
     }
 }
 
-/// Defer only wake callbacks until `Admitted::kept` or `room_lock` unlocks so inline load
+/// Defer only wake callbacks until `Admitted::kept` or `judging` unlocks so inline load
 /// judgments preserve `candidate.in_flight` hysteresis.
 #[inline(always)]
 pub(super) fn defer_in_flight_wakes() -> WakeDeferGuard {
@@ -1399,7 +1400,7 @@ fn run_observer_event(since_weak: &Weak<Since>, wake: Option<&InFlightWake>, op:
     let Some(since) = since_weak.upgrade() else {
         return;
     };
-    let defer_room = in_room_lock_section() && since.load.room_lock.is_some();
+    let defer_room = in_room_section() && since.load_limits.reads_request();
     match op {
         ObserverOp::Increment => {
             if since.judged() {
@@ -1563,6 +1564,15 @@ impl WorkerLoad {
     #[inline(always)]
     pub(super) fn in_flight_past_near(&self) -> bool {
         self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
+    }
+
+    pub(super) fn in_flight_past_near_deferred(
+        &self,
+        deferred: &mut worker::DeferredPanics,
+    ) -> bool {
+        self.live_worker.is_some()
+            && self.read_in_flight(ReadMode::AdmitDeferred(deferred))
+                >= self.near.requests.load(SeqCst)
     }
 
     /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
@@ -1805,7 +1815,7 @@ struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
-    parts: Vec<Option<(f64, f64, f64)>>,
+    parts: Vec<Option<(f64, f64, f64, f64)>>,
     last_in_flight: i64,
     warned: u8,
     unobservable: bool,
@@ -2228,7 +2238,7 @@ impl Held {
                     continue;
                 }
                 if at < prev_parts.len() {
-                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
+                    prev_parts[at] = part.map(|(u, c, _, _)| (u, c));
                 }
                 *part = rule.part(
                     id,
@@ -2238,8 +2248,7 @@ impl Held {
                     now_micros,
                     stated,
                 );
-                let Some((used, cap, sends)) = *part else {
-                    stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                let Some((used, cap, sends, _)) = *part else {
                     if load_limits.uncounts_without_part(rule) {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
@@ -2255,9 +2264,22 @@ impl Held {
                     let lowest = rule.marks(entries, entries.levels() - 1, cap).0;
                     rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
                 }
-                stated.load.store(used.to_bits(), SeqCst);
-                stated.sends.store(sends.to_bits(), SeqCst);
-                stated.cap.store(cap.to_bits(), SeqCst);
+            }
+            let judging = load.judging.lock();
+            for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
+                if rule.pool != pool {
+                    continue;
+                }
+                if let Some((used, cap, sends, reported)) = *part {
+                    stated.load.store(used.to_bits(), SeqCst);
+                    #[cfg(test)]
+                    tests::run_the_stated_step();
+                    stated.sends.store(sends.to_bits(), SeqCst);
+                    stated.cap.store(cap.to_bits(), SeqCst);
+                    stated.reported.store(reported.to_bits(), SeqCst);
+                } else {
+                    stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                }
             }
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
@@ -2265,7 +2287,7 @@ impl Held {
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
-                let Some((used, cap, sends)) = *part else {
+                let Some((used, cap, sends, _)) = *part else {
                     continue;
                 };
                 #[cfg(test)]
@@ -2339,8 +2361,8 @@ impl Held {
                     }
                 }
             }
-            let finite_in_flight = |rule: &LoadLimitRule, part: &Option<(f64, f64, f64)>| {
-                rule.terms.in_flight != 0.0 && part.is_some_and(|(_, cap, _)| cap.is_finite())
+            let finite_in_flight = |rule: &LoadLimitRule, part: &Option<(f64, f64, f64, f64)>| {
+                rule.terms.in_flight != 0.0 && part.is_some_and(|(_, cap, _, _)| cap.is_finite())
             };
             let record_panicked = |last: &mut i64| {
                 *last = i64::MAX;
@@ -2365,8 +2387,7 @@ impl Held {
                     }
                 }
             }
-            if let Some(lock) = load.room_lock.as_deref() {
-                let _guard = lock.lock();
+            if load_limits.reads_request() {
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
                 } else if since.store_rooms(&rooms) && ready && !reads_full {
@@ -2377,6 +2398,7 @@ impl Held {
                 member.parts.fill(None);
             }
             let (mut cleared, mut gained) = since.restated(was, is, owed);
+            drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
@@ -2554,7 +2576,7 @@ impl Held {
                         worker: (id, first, self.ranks),
                         report_at: AtomicU64::new(0),
                         load_panicked: AtomicBool::new(false),
-                        room_lock: load_limits.reads_request().then(Box::default),
+                        judging: ReentrantMutex::new(()),
                     });
                     load.near.state((i64::MAX, i64::MAX, i64::MAX));
                     let since = Arc::new(Since {
@@ -2628,7 +2650,7 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
-            if let Some(Some((used, cap, _))) = member.parts.get(at) {
+            if let Some(Some((used, cap, _, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
@@ -3165,7 +3187,7 @@ impl Admission {
 
 #[derive(Debug)]
 struct Limited {
-    name: Box<str>,
+    name: Arc<str>,
     limits: Box<[Limit]>,
     enforces: bool,
     trues: bool,
@@ -3354,6 +3376,12 @@ impl Admitted {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
         Some((&limited.limits, limited.enforces, &limited.name))
+    }
+
+    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&Arc<str>> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some(&limited.name)
     }
 
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {

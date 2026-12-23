@@ -39,12 +39,11 @@ use smg_worker::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
-    clear_set_step, expiring_queued_rule, index::on_rebind_step, load_limit,
-    load_panics::on_worker_load, on_forget_step, on_join_runtime_state, on_set_step, on_takes_step,
-    queued_and_sent, rebind_scans, worker_id, Admitted, BandEntries, CostTerm, DecisionClock,
-    DispatchCredit, Hold, IncrementalSink, LoadLimitRule, LoadLimits, Part, QueuedSample, Role,
-    SentSettings, WorkerId, WorkerVerdict, COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED,
-    SHARE_ISOLATED,
+    expiring_queued_rule, index::on_rebind_step, load_limit, load_panics::on_worker_load, look,
+    on_forget_step, on_join_runtime_state, on_takes_step, queued_and_sent, rebind_scans, worker_id,
+    Admitted, BandEntries, CostTerm, DecisionClock, DispatchCredit, Hold, IncrementalSink,
+    LoadLimitRule, LoadLimits, Part, QueuedSample, Role, SentSettings, WorkerId, WorkerVerdict,
+    COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED, SHARE_ISOLATED,
 };
 use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec, QueueOrder},
@@ -1747,14 +1746,6 @@ fn recording_waker() -> (Arc<RecordingWake>, Waker) {
     (wake, waker)
 }
 
-struct ClearSetStepGuard;
-
-impl Drop for ClearSetStepGuard {
-    fn drop(&mut self) {
-        clear_set_step();
-    }
-}
-
 fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
     let worker = Arc::clone(&placement.worker);
     let side = Box::new(placement.kept().sides().0);
@@ -2042,8 +2033,8 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
         let completed = Arc::new(AtomicBool::new(false));
         let fired_hook = Arc::clone(&fired);
         let completed_hook = Arc::clone(&completed);
-        let _clear = ClearSetStepGuard;
-        on_set_step(move || {
+        // Inside the restate's turn and before it holds `judging`, which the release takes.
+        look::at_the_look(move || {
             if !fired_hook.swap(true, SeqCst)
                 && go_drop_tx.send(()).is_ok()
                 && dropped_rx.recv_timeout(Duration::from_secs(5)).is_ok()
@@ -2054,7 +2045,6 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
 
         panic_flag.store(true, SeqCst);
         engine.reported(&s1, t0 + Duration::from_secs(1));
-        drop(_clear);
         panic_flag.store(false, SeqCst);
         releaser.join().expect("releaser thread completes");
 
