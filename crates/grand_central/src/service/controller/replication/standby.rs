@@ -1265,9 +1265,9 @@ impl Standby {
                     self.follower.restore(cut, generation.as_ref(), spending)
                 }) {
                     Ok(true) => {}
-                    // The rows landed alone. A redial must not vouch for the cut's spending.
+                    // Snapshot did not install at this position; ask for a fresh snapshot on redial.
                     Ok(false) if self.follower.place() == at => {
-                        let why = "snapshot spending did not install; asking for snapshot";
+                        let why = "snapshot did not install; asking for snapshot";
                         return self.lost(leader, at, landed, Some(why));
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
