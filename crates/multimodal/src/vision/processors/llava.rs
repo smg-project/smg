@@ -2901,6 +2901,29 @@ mod tests {
     }
 
     #[test]
+    fn check_pixel_limit_reports_exact_byte_count_past_u64_max() {
+        let err = check_pixel_limit((u32::MAX, u32::MAX), RGB_PIXEL_BYTES, "canvas")
+            .expect_err("u32::MAX square must be refused");
+        let TransformError::ShapeError(msg) = err else {
+            panic!("expected ShapeError, got {err:?}");
+        };
+        assert!(
+            msg.contains("needs 55340232195358851075 bytes"),
+            "unexpected message: {msg}"
+        );
+
+        let edge = check_pixel_limit((13_378, 13_378), RGB_PIXEL_BYTES, "canvas")
+            .expect_err("13_378 square must be refused");
+        let TransformError::ShapeError(edge_msg) = edge else {
+            panic!("expected ShapeError, got {edge:?}");
+        };
+        assert!(
+            edge_msg.contains("needs 536912652 bytes"),
+            "unexpected message: {edge_msg}"
+        );
+    }
+
+    #[test]
     fn llava_next_direct_canvas_refuses_wrapping_target_before_allocation() {
         static REFUSAL_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let img = DynamicImage::ImageRgb8(gradient(64, 64, 1));
