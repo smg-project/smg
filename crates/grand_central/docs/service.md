@@ -52,7 +52,7 @@ Then use the service:
 
 - [The controller's wire test](../tests/controller_cases/decisions.rs) is a complete local example of registration and the decision stream.
 
-- The [deployment chart](../../../deploy/helm/smg/README.md#grand-central) can mount `grandCentral.spec` as a file or `grandCentral.specStoreClaim` as a store.
+- The [deployment chart](../../../deploy/helm/smg/README.md#grand-central) mounts `grandCentral.spec` as a watched spec file.
 
 The tables below list the flags by purpose.
 [Worker discovery](#worker-discovery) has its own flags.
@@ -63,16 +63,12 @@ The tables below list the flags by purpose.
 |---|---|---|
 | `--help`, `--version` | none | Show help or the version, and exit. |
 | `--controller-id` | the value of `HOSTNAME` | The controller's name. Use letters, digits, `.`, `_` and `-`. |
-| `--spec-file` | none | The policy spec as a watched YAML or JSON file. |
-| `--spec-store` | none | The policy spec as an existing directory, managed through the spec calls. |
+| `--spec-file` | none (required) | The policy spec as a watched YAML or JSON file. |
 
-Choose exactly one of `--spec-file` and `--spec-store`.
+Pass `--spec-file` on every start.
 
-- A spec store works with one controller alone: the start refuses it with `--lease-file` or `--lease-name`.
-
-- A store with no generation on file is a source too.
-  The controller starts, and its `/readiness` answers 200.
-  Until the first apply it answers each request `Busy` with an unspecified reason, and the request's gateway decides it, or holds it and asks again.
+- A controller that holds no spec yet answers each request `Busy` with an unspecified reason.
+  The request's gateway decides it, or holds it and asks again.
   `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` counts those answers.
 
 ### Listeners
@@ -963,7 +959,7 @@ It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read, preview, apply or roll back a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read and preview a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). Enforce, audit and rollback return `UNIMPLEMENTED`. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
 | Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |

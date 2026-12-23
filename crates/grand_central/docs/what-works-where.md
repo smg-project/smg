@@ -83,7 +83,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An admission's [`share: auto`](policy-spec.md#admissions), the default | Its part follows the count of gateways that its mesh or its Ready pods under `--router-selector` give. Any other gateway takes the whole ([`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto); numbered share [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half)) | Yes: a pushed spec parts budgets by the controller's count ([`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto)). A fresh gateway under a new leader reads not ready until that count, 12 seconds while its session holds | It judges at the whole share | `stating_hosts`, and a count stated through `InProcess::set_hosts`: the part follows the count. Without them the program takes the whole |
 | A named tenant's own amounts under a rate limit, [`tenants`](rate-limit-tenants.md#one-tenants-own-amounts) | Yes in `enforce` on a `single` binding over HTTP, for requests and for tokens of every kind together. Otherwise not yet proved | Yes in `enforce` on a `single` binding over HTTP, for requests ([`controller/named-tenant-own-amount`](../../gateway_e2e/cells/controller/named-tenant-own-amount)). Otherwise not yet proved | Yes | `stating_tenants` |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
-| An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
+| An [audit](guarantees.md#an-audit) of a whole spec | No | No | No (`UNIMPLEMENTED`) | No |
 | A spec change without a restart | Yes: the gateway watches its spec file | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
 
 A gateway, alone or under a controller, refuses `issue_session_id` as not in this build where the id would return under `x-request-id`.
@@ -122,14 +122,13 @@ This list adds the limits that no table row holds.
   A standby keeps [sampled spending](guarantees.md#replication) and can miss charges since the last sample.
 - The record of sent prefixes, kept when another controller replica becomes the leader.
   A standby that takes the lead starts with an empty record.
-- A spec store with more than one controller.
-  A controller's start refuses `--spec-store` beside `--lease-file` or `--lease-name`: a standby gets its specs from a spec file only.
+- Spec writes, audits and rollbacks over gRPC (`ApplyPolicySpec` in `ENFORCE` or `AUDIT` mode, `RollbackPolicySpec`) and `--spec-store`.
+  The controller requires `--spec-file` and serves reads and dry runs only.
 - An exclusive claim on the lease for the successor a `StepDown` call names.
   Other standbys that read the name check again after one renew period.
   They still wait two renew periods from their first sight of the release if unsynced.
 - A gateway's liveness veto of a worker, sent to the controller.
   Under a controller the gateway runs no liveness check, and sends its circuit breaker's veto alone.
-- A dry run of an audit.
 - A load report told to a stage that keeps reports.
   A controller tells none yet, so a spec that holds such a stage reads no load report under it.
   No stock stage keeps reports: such a stage is one of your own.

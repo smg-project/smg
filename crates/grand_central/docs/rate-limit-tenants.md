@@ -366,7 +366,7 @@ Requests that ask more than one gateway's part raise that minute: each gateway c
 It can then reach three budgets and one more for each gateway: seven with four gateways.
 The rate does not rise: each such gateway then refuses until the refill has paid.
 
-Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
+Under a controller the spec is the controller's `--spec-file`.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
 Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
 If the answer arrives after `--grand-central-answer-wait-ms`, both the controller and the gateway can charge the request.
