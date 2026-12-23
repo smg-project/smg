@@ -517,6 +517,126 @@ fn a_ranks_tls_classification_follows_its_dial_address_not_its_registration_key(
 }
 
 #[test]
+fn mixed_http_grpc_ranks_with_https_engine_require_grpc_tls() {
+    let mixed_key = "grpcs://10.0.0.12:50051@0";
+    let mixed_engine = "https://10.0.0.12:50051";
+    let http_only_key = "https://10.0.0.13:8000@0";
+    let http_only_engine = "https://10.0.0.13:8000";
+
+    let rank = |key: &str, engine: &str, wire_modes: WireModes| WorkerFacts {
+        wire_modes,
+        models: vec!["served".to_owned()],
+        ..rank_facts(key, engine, 0)
+    };
+    let mixed_facts = rank(
+        mixed_key,
+        mixed_engine,
+        WireModes::HTTP.union(WireModes::GRPC),
+    );
+    let http_facts = rank(http_only_key, http_only_engine, WireModes::HTTP);
+
+    let follower_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let follower =
+        Objects::new(Arc::clone(&follower_registry)).with_connector(Arc::new(StubConnector(false)));
+    follower.follow_as(GatewayId(11));
+    let follower_store = MemoryStore::new();
+    follower.upsert(
+        &follower_store,
+        mixed_facts.clone(),
+        found_by_discovery(mixed_key),
+    );
+    follower.upsert(
+        &follower_store,
+        http_facts.clone(),
+        found_by_discovery(http_only_key),
+    );
+    assert!(
+        follower_registry.get_by_url(mixed_key).is_none(),
+        "mixed HTTP|GRPC rank with https:// engine must stay out of non-TLS follower registry"
+    );
+    assert!(
+        follower_registry.get_by_url(http_only_key).is_some(),
+        "HTTP-only rank with https:// engine must enter non-TLS follower registry"
+    );
+
+    let tls_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let tls_follower = Objects::new(Arc::clone(&tls_registry))
+        .with_connector(Arc::new(StubConnector(true)))
+        .with_followed_grpc_tls(true);
+    tls_follower.follow_as(GatewayId(12));
+    let tls_store = MemoryStore::new();
+    tls_follower.upsert(
+        &tls_store,
+        mixed_facts.clone(),
+        found_by_discovery(mixed_key),
+    );
+    assert!(
+        tls_registry.get_by_url(mixed_key).is_some(),
+        "TLS-capable follower must register mixed HTTP|GRPC rank with https:// engine"
+    );
+
+    #[cfg(feature = "in-process")]
+    {
+        let controller_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let controller = Objects::new(Arc::clone(&controller_registry))
+            .with_connector(Arc::new(StubConnector(true)));
+        let controller_store = MemoryStore::new();
+        let mixed_id = controller
+            .upsert(
+                &controller_store,
+                mixed_facts,
+                found_by_discovery(mixed_key),
+            )
+            .expect("mixed rank")
+            .id();
+        let http_id = controller
+            .upsert(
+                &controller_store,
+                http_facts,
+                found_by_discovery(http_only_key),
+            )
+            .expect("http-only rank")
+            .id();
+        assert!(
+            controller.reach_of(mixed_id).expect("mixed reach").tls,
+            "mixed HTTP|GRPC rank with https:// engine must be classified as TLS on controller"
+        );
+        assert!(
+            !controller.reach_of(http_id).expect("http reach").tls,
+            "HTTP-only rank with https:// engine must stay non-TLS on controller"
+        );
+
+        #[cfg(feature = "controller")]
+        {
+            use crate::{engine::view::Role, worker_host::reach::Projected};
+
+            let gen = controller_registry
+                .model_generation("served")
+                .expect("served generation");
+            let list_reach = controller.reach(&gen, Role::Single);
+            let mut hold = None;
+            let Projected::Narrowed(places, undialed) =
+                list_reach.project(GatewayId(11), None, None, false, &mut hold)
+            else {
+                panic!("expected narrowed non-TLS view excluding mixed HTTP|GRPC rank");
+            };
+            assert_eq!(undialed, 1);
+            assert_eq!(places.len(), 1);
+            let workers = controller.lent(&gen, Role::Single).workers;
+            assert_eq!(workers[places[0] as usize].url(), http_only_key);
+            assert!(matches!(
+                list_reach.project(GatewayId(11), Some(WireModes::GRPC), None, false, &mut hold),
+                Projected::Emptied(_, 2)
+            ));
+            assert!(matches!(
+                list_reach.project(GatewayId(12), None, None, true, &mut hold),
+                Projected::Whole
+            ));
+        }
+    }
+}
+
+#[test]
 fn http2_probe_client_selects_only_discovered_clear_text_http2_rows_not_already_dialing_http2() {
     const TLS: &str = "https://tls:8000";
     let answered = |key, http_version| WorkerFacts {

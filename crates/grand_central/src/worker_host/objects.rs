@@ -1335,7 +1335,7 @@ fn needs_grpc_tls(url: &str, wire_modes: WireModes) -> bool {
     use smg_worker::identity::endpoint::Scheme;
     match Scheme::split_from(url) {
         Some((Scheme::Grpcs, _)) => true,
-        Some((Scheme::Https, _)) => wire_modes == WireModes::GRPC,
+        Some((Scheme::Https, _)) => wire_modes.contains(WireModes::GRPC),
         _ => false,
     }
 }

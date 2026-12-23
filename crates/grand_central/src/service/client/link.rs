@@ -138,7 +138,9 @@ impl Link {
     }
 
     /// Like [`Link::connect`], advertising `x-smg-grpc-tls: 1` on `Decide` (and every later
-    /// [`Link::redial`]) when `dials_grpc_tls` is true.
+    /// [`Link::redial`]) when `dials_grpc_tls` is true. Pass
+    /// [`Objects::supports_grpc_tls`](crate::worker_host::Objects::supports_grpc_tls) of the
+    /// `Objects` the host's watcher writes, as `LinkKeeper` does.
     pub async fn connect_with_grpc_tls(
         endpoint: Endpoint,
         gateway_id: &str,
@@ -162,7 +164,9 @@ impl Link {
         self.shared.state_breaker_settings(settings);
     }
 
-    /// Sets whether later dials advertise `x-smg-grpc-tls: 1` on their `Decide` stream.
+    /// Sets whether later dials advertise `x-smg-grpc-tls: 1` on their `Decide` stream. Pass
+    /// [`Objects::supports_grpc_tls`](crate::worker_host::Objects::supports_grpc_tls) of the
+    /// `Objects` the host's watcher writes, as `LinkKeeper` does.
     pub fn state_grpc_tls(&self, enabled: bool) {
         self.shared.state_grpc_tls(enabled);
     }

@@ -1103,6 +1103,7 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
     Ok(())
 }
 
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_public_tls_follower_using_link_and_watcher_receives_grpcs_workers_across_redials(
 ) -> Result<(), Box<dyn Error>> {

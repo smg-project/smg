@@ -1,10 +1,16 @@
 use crate::engine::view::{Candidate, Constraints};
 
-/// With stated places, whole-pool filter tests, draws, scorers' engine walks and keyed pin or ring
-/// lookups defer to the staged pass.
+/// With stated places, whole-pool filter tests, draws other than a picker's `draws_places` draw,
+/// scorers' engine walks and keyed pin or ring lookups defer to the staged pass.
 #[inline]
 pub(super) const fn stated(cx: &Constraints<'_>) -> bool {
     cx.places.is_some()
+}
+
+#[inline]
+pub(super) fn contains(cx: &Constraints<'_>, place: u32) -> bool {
+    cx.places
+        .is_none_or(|places| places.binary_search(&place).is_ok())
 }
 
 #[inline]

@@ -769,3 +769,60 @@ fn joins_cache_separates_non_tls_and_tls_veto_views_for_one_gateway() {
         "one cached join per TLS capability without collision"
     );
 }
+
+#[test]
+fn mixed_http_grpc_rank_with_https_engine_is_excluded_from_non_tls_gateway() {
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            key: "grpcs://10.0.0.20:50051@0".to_owned(),
+            engine: "https://10.0.0.20:50051".to_owned(),
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_rank: 0,
+            dp_size: 2,
+            wire_modes: HTTP.union(GRPC),
+            ..WorkerFacts::default()
+        },
+        Registrant::Control,
+    );
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            key: "grpc://10.0.0.21:50051@0".to_owned(),
+            engine: "grpc://10.0.0.21:50051".to_owned(),
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_rank: 0,
+            dp_size: 2,
+            wire_modes: GRPC,
+            ..WorkerFacts::default()
+        },
+        Registrant::Control,
+    );
+    let gen = registry.model_generation(MODEL).expect("model generation");
+    let reach = objects.reach(&gen, Role::Single);
+    let workers = objects.lent(&gen, Role::Single).workers;
+    let plain_pos = workers
+        .iter()
+        .position(|w| w.url() == "grpc://10.0.0.21:50051@0")
+        .expect("plain rank") as u32;
+
+    let mut buffers = GatewayPlaces::default();
+    let Taken::Held(held) = buffers.taken(reach, plain(ASKER), std::iter::empty()) else {
+        panic!("expected non-TLS gateway view to narrow out mixed HTTP|GRPC https:// rank");
+    };
+    assert_eq!(
+        held.places,
+        Some([plain_pos].as_slice()),
+        "mixed HTTP|GRPC https:// rank must be excluded from non-TLS gateway"
+    );
+    assert_eq!(buffers.undialed(), 1);
+    assert_eq!(
+        Answer::from(buffers.taken(reach, with_tls(plain(ASKER)), std::iter::empty())),
+        whole()
+    );
+}

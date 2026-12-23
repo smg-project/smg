@@ -748,3 +748,122 @@ fn power_of_two_draws_bounded_records_from_precomputed_places_on_mixed_tls_pool(
         }
     }
 }
+
+#[test]
+fn exhausted_power_of_two_draw_over_sparse_places_only_writes_eligible_rows() {
+    use crate::policies::power_of_two::PowerOfTwoMetric;
+
+    const TOTAL: usize = 512;
+    const ELIGIBLE: usize = 16;
+
+    let places: Vec<u32> = (0..ELIGIBLE as u32).map(|i| i * 17).collect();
+    let docs = [
+        (
+            "power_of_two",
+            PolicySpec::preset("power_of_two").expect("preset"),
+        ),
+        (
+            "power_of_two_count_first",
+            PolicySpec::power_of_two(PowerOfTwoMetric::Requests).expect("count-first preset"),
+        ),
+    ];
+
+    for (name, document) in docs {
+        let spec = applied_of(document);
+        let clock = DecisionClock::new();
+        let workers = fleet(TOTAL);
+        for &pos in &places {
+            workers[pos as usize].set_status(WorkerStatus::NotReady);
+        }
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let cx = Constraints {
+            places: Some(&places),
+            ..Constraints::default()
+        };
+
+        for seed in 0..8u64 {
+            let now = Instant::now();
+            let live = Live::at(spec.engine(), &clock, now, None, None);
+            let mut facts = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                ..single()
+            };
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let got = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+            let read = RECORDS_WRITTEN.with(Cell::get) as usize;
+            assert!(
+                !got.trace().drew_first(),
+                "{name} seed {seed}: all-NotReady places must exhaust the draw"
+            );
+            assert!(
+                matches!(got, Decision::Shed(_)),
+                "{name} seed {seed}: excluded Ready rows must not be picked"
+            );
+            assert_eq!(
+                read, ELIGIBLE,
+                "{name} seed {seed}: exhausted sparse draw must write only the {ELIGIBLE} eligible rows, wrote {read}"
+            );
+        }
+
+        // One Ready row among 16 eligible still exhausts 8 refusals on most seeds and must touch
+        // only eligible rows while still selecting that Ready worker.
+        let one_ready = places[0];
+        workers[one_ready as usize].set_status(WorkerStatus::Ready);
+        let unsaid = pool.facts(
+            &Live::at(spec.engine(), &clock, Instant::now(), None, None),
+            false,
+        );
+        let mut rows = vec![Candidate::default(); TOTAL];
+        let mut scratch = Scratch::default();
+        let mut exhausted = 0usize;
+        for seed in 0..32u64 {
+            let req = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                ..single()
+            };
+            let drawn = spec
+                .engine()
+                .drawn_for(&req, &unsaid, TOTAL)
+                .expect("power_of_two draws");
+            let mut touched = Vec::new();
+            let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                touched.push(fixed.position);
+                *row = *fixed;
+                row.health.healthy =
+                    fixed.position == one_ready || !places.contains(&fixed.position);
+            };
+            let got = spec.engine().decide_drawn::<false>(
+                drawn,
+                &req,
+                &unsaid,
+                &pool.fixed,
+                &mut rows,
+                &mut write,
+                &cx,
+                &mut scratch,
+            );
+            assert!(
+                !got.trace().drew_first(),
+                "{name} seed {seed}: single Ready eligible worker cannot form a 2-row draw"
+            );
+            exhausted += 1;
+            let picked = targets(&got);
+            assert_eq!(
+                picked.len(),
+                1,
+                "{name} seed {seed}: fallback picks the one Ready place"
+            );
+            assert_eq!(picked[0].0, one_ready, "{name} seed {seed}");
+            assert!(
+                touched.iter().all(|pos| places.contains(pos)),
+                "{name} seed {seed}: fallback touched excluded row outside places: {touched:?}"
+            );
+            assert_eq!(
+                touched.len(),
+                ELIGIBLE,
+                "{name} seed {seed}: fallback must write each of the {ELIGIBLE} eligible places once"
+            );
+        }
+        assert_eq!(exhausted, 32);
+    }
+}
