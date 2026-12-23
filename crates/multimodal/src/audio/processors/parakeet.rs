@@ -1275,20 +1275,15 @@ mod tests {
         );
     }
 
-    // Debug-only: release builds clamp out-of-range bands to keep bin loops bounds-check-free.
+    // The band bounds assertion exists only when debug assertions are enabled.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
-    fn parakeet_malformed_band_past_bins_panics_in_debug() {
-        call_power_and_mel_with_malformed_band((300, 320));
-    }
-
-    // Debug-only: release builds clamp out-of-range bands to keep bin loops bounds-check-free.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic]
-    fn parakeet_malformed_band_straddling_bins_panics_in_debug() {
-        call_power_and_mel_with_malformed_band((200, 300));
+    fn parakeet_malformed_bands_panic_in_debug() {
+        for bad_band in [(300, 320), (200, 300), (10, 5)] {
+            let res =
+                std::panic::catch_unwind(move || call_power_and_mel_with_malformed_band(bad_band));
+            assert!(res.is_err(), "band {bad_band:?} must panic in debug builds");
+        }
     }
 
     #[test]
