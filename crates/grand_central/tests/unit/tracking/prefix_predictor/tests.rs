@@ -1628,3 +1628,44 @@ fn sweep_step_respects_queued_holders_and_children() {
         (34, 34, true)
     );
 }
+
+#[test]
+fn a_delayed_write_repopulating_a_dead_block_resets_its_stamp() {
+    let mut pred = PrefixPredictor::new(64);
+    let prompt = keys(SEED, &[1, 2, 3, 4]);
+    pred.record_stamped(&prompt, prompt.len(), 0, worker(1), 1, (1_100, &[]));
+    pred.forget(worker(1));
+    pred.record_stamped(&prompt, prompt.len(), 0, worker(2), 1, (1_000, &[]));
+    let found = pred.deepest(&prompt);
+    assert_eq!(found.blocks(), 4);
+    assert!(found.stamped_within(1_200, 200));
+    assert!(!found.stamped_within(1_201, 200));
+}
+
+#[test]
+fn room_after_evict_bounds_wide_group_membership_scans() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut pred = PrefixPredictor::new(25_000);
+    let raw: Vec<u64> = (1..=64).collect();
+    let shared = keys(SEED, &raw);
+    for w in 1..=299u64 {
+        pred.record(&shared, worker(w), 1);
+    }
+    pred.record(&shared[..63], worker(300), 1);
+    let keep = pred.find(shared[63]).expect("block 64");
+    let own = pred.find(shared[62]).expect("block 63");
+    let mut budget = cap;
+    reset_walk_steps();
+    assert!(pred
+        .room_after_evict(keep, worker(300), &[], (1, 10), &mut budget)
+        .is_none());
+    assert_eq!(budget, 0);
+    assert!(walk_steps() <= cap);
+
+    let sim = pred.sweep_sim();
+    let mut sim_budget = cap;
+    reset_walk_steps();
+    let avail = pred.room_after_evict_sim(keep, Some(own), &[], (1, 10), (&sim, &mut sim_budget));
+    assert_eq!(avail, Some(25_000 - 63 * 299));
+    assert!(walk_steps() <= 65);
+}

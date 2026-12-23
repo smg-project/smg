@@ -502,3 +502,59 @@ fn a_partial_slice_retains_unplaced_carried_stamps_for_later_slices() {
             .expect("the writer");
     });
 }
+
+#[test]
+fn a_merged_retry_replays_unresolved_ends_after_the_final_sweep() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (affinity, _, _) = hosted(false);
+                let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                bed.decide(&request(&two, 7, NOW), Some(0));
+                bed.decide(&request(&two, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&three, 7, NOW), Some(1));
+                    bed.decide(&request(&two, 7, NOW), Some(1));
+                });
+                bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                bed.decide(&request(&three, 7, NOW), Some(1));
+                assert_eq!(bed.holders(&two, NOW), [(1, 0, 2), (2, 0, 2)]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                bed.decide(&request(&two, 7, NOW), Some(0));
+                bed.decide(&request(&two, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&three, 7, NOW + 10 * MS), Some(1));
+                    bed.decide(&request(&two, 7, NOW + 100 * MS), Some(1));
+                });
+                bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                bed.decide(&request(&three, 7, NOW + 150 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 350 * MS), [(1, 0, 2), (2, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
