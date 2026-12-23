@@ -1,0 +1,66 @@
+shows: Over gRPC, an epd binding with round-robin on all three sides skips encode for text requests and places image requests across encode, prefill and decode workers in turn.
+
+not_under:
+  - file: not-under-encode-passthrough.yaml
+    why: Passthrough pins every image to one encoder instead of rotating across both.
+
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+    args: [--supports-vision, "true"]
+  - name: e2
+    wire: grpc
+    role: encode
+    args: [--supports-vision, "true"]
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: p2
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+  - name: d2
+    wire: grpc
+    role: decode
+
+script:
+  - send: { as: text, count: 2 }
+  - send:
+      as: images
+      count: 6
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages:
+          - role: user
+            content:
+              - { type: text, text: hello }
+              - type: image_url
+                image_url:
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
+
+expect:
+  - answers:
+      of: text
+      status: 200
+      worker: { e1: 0, e2: 0, d1: 1, d2: 1 }
+      in_turn: true
+      attempts: 2
+  - answers:
+      of: images
+      status: 200
+      worker: { e1: 3, e2: 3, d1: 3, d2: 3 }
+      in_turn: true
+      attempts: 2
+  - received: { e1: 3, e2: 3, p1: 4, p2: 4, d1: 4, d2: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { worker_type: encode }
+      is: 6
+  - metric:
+      name: smg_worker_pool_size
+      labels: { worker_type: encode }
+      is: 2

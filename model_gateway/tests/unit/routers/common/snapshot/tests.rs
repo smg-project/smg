@@ -1051,6 +1051,13 @@ fn cold_list_on_request_path_takes_no_routing_summaries_lock_and_builds_no_summa
                 .pool_summary(RoutingPool::GrpcPipelineRegular)
                 .expect("regular pool summary"),
         ));
+        assert!(Arc::ptr_eq(
+            reg_lent.member_index().expect("regular member index"),
+            snap_t
+                .routing()
+                .pool_member_index(RoutingPool::GrpcPipelineRegular)
+                .expect("regular pool member index"),
+        ));
         assert!(reg_sum.all_available());
         let single_req = PlaceRequest::of("llama-3", WorkerLists::Single(reg_lent));
         assert!(single_engine.place(&single_req).is_ok());
@@ -1075,6 +1082,20 @@ fn cold_list_on_request_path_takes_no_routing_summaries_lock_and_builds_no_summa
                 .routing()
                 .pool_summary(RoutingPool::GrpcDecode)
                 .expect("decode pool summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            prefill_lent.member_index().expect("prefill member index"),
+            snap_t
+                .routing()
+                .pool_member_index(RoutingPool::GrpcPrefill)
+                .expect("prefill pool member index"),
+        ));
+        assert!(Arc::ptr_eq(
+            decode_lent.member_index().expect("decode member index"),
+            snap_t
+                .routing()
+                .pool_member_index(RoutingPool::GrpcDecode)
+                .expect("decode pool member index"),
         ));
         let pair_req = PlaceRequest::of(
             "llama-3",

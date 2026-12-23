@@ -636,7 +636,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 27);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -654,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 110),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 118),
+        ("responses-parts-all-variants", LEADING_TYPE, 51),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 52),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
@@ -814,13 +814,13 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         refusal_body,
         ExpectShape::Refusal,
     );
-    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
-    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 909);
+    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 525);
+    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 270);
     assert_entry_check_pin(
         "responses-parts-refusal-128",
         refusal_calls,
         refusal_bytes,
-        2155,
+        873,
     );
 
     let zeros = ",0".repeat(100_000);
@@ -1389,5 +1389,231 @@ fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
     assert!(
         seq_4096_peak <= seq_16_peak + 1024,
         "sequence-form ignored arrays must stream without buffering (n16={seq_16_peak}, n4096={seq_4096_peak})"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_large_array_fallback_returns_live_bytes_to_baseline() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime");
+    let body: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"gpt\u002d4","messages":[{{"role":"user","content":"hi"}}],"ext":[{}0]}}"#,
+            "0,".repeat(1250)
+        )
+        .into_boxed_str(),
+    );
+    let posted = || {
+        Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request builds")
+    };
+    let warm = runtime
+        .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            posted(),
+            &(),
+        ))
+        .expect("warm large array-ext fallback must succeed");
+    assert_eq!(warm.0.model, "gpt-4");
+    drop(warm);
+
+    let live_before = LIVE.with(Cell::get);
+    let parsed = runtime
+        .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            posted(),
+            &(),
+        ))
+        .expect("large array-ext fallback must succeed");
+    assert_eq!(parsed.0.messages.len(), 1);
+    drop(parsed);
+    let live_after = LIVE.with(Cell::get);
+    eprintln!(
+        "chat large array-ext fallback live delta: {}",
+        live_after - live_before
+    );
+    assert_eq!(
+        live_after,
+        live_before,
+        "large array-ext replay leaked {} bytes",
+        live_after - live_before
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_multiturn_escaped_and_tool_round_chat_requests() {
+    let esc_turn = format!(
+        r#"{{"role":"user","content":"{}"}}"#,
+        "line of conversation text with a newline\\n".repeat(12)
+    );
+    let plain_turn = format!(
+        r#"{{"role":"user","content":"{}"}}"#,
+        "line of conversation text with a newline  ".repeat(12)
+    );
+    let esc_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            vec![esc_turn; 10].join(",")
+        )
+        .into_boxed_str(),
+    );
+    let plain_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            vec![plain_turn; 10].join(",")
+        )
+        .into_boxed_str(),
+    );
+
+    let mut tool_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "Follow all instructions carefully and cite sources.\\n".repeat(30)
+        ),
+        r#"{"role":"user","content":"Inspect all ten services and summarize status."}"#.to_string(),
+    ];
+    for i in 0..10 {
+        tool_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_{i}","type":"function","function":{{"name":"lookup_{i}","arguments":"{{\"key\":\"svc-{i}\",\"fields\":[\"a\",\"b\",\"c\"],\"limit\":10}}"}}}}]}}"#
+        ));
+        tool_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_{i}","content":"{{\"key\":\"svc-{i}\",\"status\":\"ok\",\"notes\":\"shard healthy for svc-{i}\",\"metrics\":[1,2,3]}}"}}"#
+        ));
+    }
+    let tool_rounds_10: &'static str = Box::leak(
+        format!(r#"{{"model":"m","messages":[{}]}}"#, tool_msgs.join(",")).into_boxed_str(),
+    );
+
+    let mut stress_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "alpha beta gamma delta ".repeat(10)
+        ),
+        r#"{"role":"user","content":"Run lookup tools for this tenant."}"#.to_string(),
+    ];
+    for t in 0..2 {
+        stress_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0_{t}","type":"function","function":{{"name":"lookup_{t}","arguments":"{{\"fields\":[\"a\",\"b\",\"c\"],\"key\":\"k0-{t}\",\"limit\":10}}"}}}}]}}"#
+        ));
+        stress_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_0_{t}","content":"{{\"a\":\"one two three four five six\",\"b\":{t},\"c\":[1,2,3],\"key\":\"k0-{t}\"}}"}}"#
+        ));
+        stress_msgs.push(format!(
+            r#"{{"role":"user","content":"Follow up on turn {t} results."}}"#
+        ));
+    }
+    let mut stress_tools = Vec::new();
+    for t in 0..4 {
+        stress_tools.push(format!(
+            r#"{{"type":"function","function":{{"name":"lookup_{t}","description":"Lookup records for key","parameters":{{"type":"object","properties":{{"key":{{"type":"string"}},"fields":{{"type":"array","items":{{"type":"string"}}}},"limit":{{"type":"integer"}}}},"required":["key"]}}}}}}"#
+        ));
+    }
+    let stress_body: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}],"tools":[{}],"tool_choice":"auto","max_tokens":16,"stream":false}}"#,
+            stress_msgs.join(","),
+            stress_tools.join(",")
+        )
+        .into_boxed_str(),
+    );
+
+    let (r_esc, esc_calls, esc_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-multiturn-escaped", esc_10)
+            .expect("escaped 10-turn accepted");
+    let (r_plain, plain_calls, plain_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-multiturn-plain", plain_10)
+            .expect("plain 10-turn accepted");
+    let (r_tools, tool_calls, tool_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-tool-rounds-10", tool_rounds_10)
+            .expect("10-round tool conversation accepted");
+    let (r_stress, stress_calls, stress_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-stress-tools", stress_body)
+            .expect("stress tools body accepted");
+
+    assert_eq!(r_esc.messages.len(), 10);
+    assert_eq!(r_plain.messages.len(), 10);
+    assert_eq!(r_tools.messages.len(), 22);
+    assert_eq!(r_stress.messages.len(), 8);
+    assert_eq!(
+        esc_calls, plain_calls,
+        "escaped plain turns must not allocate extra scratch buffers (esc={esc_calls}/{esc_bytes}B vs plain={plain_calls}/{plain_bytes}B)"
+    );
+    assert_entry_check_pin("chat-multiturn-escaped", esc_calls, esc_bytes, 15);
+    assert_entry_check_pin("chat-tool-rounds-10", tool_calls, tool_bytes, 78);
+    assert_entry_check_pin("chat-stress-tools", stress_calls, stress_bytes, 156);
+
+    // 10 rounds of reasoning_content (~400 B w/ \n) + tool_calls + plain tool turn.
+    let mut reasoning_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "Follow all instructions carefully and cite sources.\\n".repeat(30)
+        ),
+        r#"{"role":"user","content":"Inspect all ten services and summarize status."}"#.to_string(),
+    ];
+    let reason_body = "Step by step analysis of the service metrics and logs.\\n".repeat(7);
+    for i in 0..10 {
+        reasoning_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"reasoning_content":"{reason_body}","tool_calls":[{{"id":"call_{i}","type":"function","function":{{"name":"lookup_{i}","arguments":"{{\"key\":\"svc-{i}\",\"fields\":[\"a\",\"b\",\"c\"],\"limit\":10}}"}}}}]}}"#
+        ));
+        reasoning_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_{i}","content":"{{\"key\":\"svc-{i}\",\"status\":\"ok\",\"notes\":\"shard healthy for svc-{i}\",\"metrics\":[1,2,3]}}"}}"#
+        ));
+    }
+    let reasoning_rounds_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            reasoning_msgs.join(",")
+        )
+        .into_boxed_str(),
+    );
+    let (r_reason, reason_calls, reason_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-reasoning-tool-rounds-10",
+        reasoning_rounds_10,
+    )
+    .expect("10-round reasoning+tool conversation accepted");
+    assert_eq!(r_reason.messages.len(), 22);
+    assert_entry_check_pin(
+        "chat-reasoning-tool-rounds-10",
+        reason_calls,
+        reason_bytes,
+        88,
+    );
+
+    // 11-turn history with vs without a trailing `name`: only the `name` field allocates.
+    let plain_11: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            [r#"{"role":"user","content":"plain conversation turn text"}"#; 11].join(",")
+        )
+        .into_boxed_str(),
+    );
+    let mut late_name_turns =
+        vec![r#"{"role":"user","content":"plain conversation turn text"}"#; 10];
+    late_name_turns
+        .push(r#"{"role":"user","content":"plain conversation turn text","name":"alice"}"#);
+    let late_name_11: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            late_name_turns.join(",")
+        )
+        .into_boxed_str(),
+    );
+    let (_, p11_calls, p11_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-plain-11", plain_11)
+            .expect("11-turn plain accepted");
+    let (_, ln11_calls, ln11_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-plain-10-late-name", late_name_11)
+            .expect("10-plain + late name accepted");
+    assert_eq!(
+        ln11_calls,
+        p11_calls + 1,
+        "only the trailing name field should add an allocation (plain={p11_calls}/{p11_bytes}B vs late_name={ln11_calls}/{ln11_bytes}B)"
     );
 }
