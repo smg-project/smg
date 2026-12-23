@@ -353,7 +353,14 @@ impl OwedSend {
         let door = self.send.door();
         let (worker, rank) = self.send.target();
         if door.reads_in_flight() {
-            let _ = InProcess::in_flight_guard_added(door, worker, rank, None, booked::FIRST_POOL);
+            let _ = InProcess::in_flight_guard_added(
+                door,
+                worker,
+                rank,
+                None,
+                booked::FIRST_POOL,
+                None,
+            );
         }
         self.attach_in_flight_drop(guard)
     }
@@ -409,7 +416,7 @@ fn attach_in_flight(target: DropTarget, guard: WorkerLoadGuard) -> WorkerLoadGua
     if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker_id, rank)) {
         return guard;
     }
-    let _ = InProcess::replica_guard_added(door, worker_id, rank, None, booked::FIRST_POOL);
+    let _ = InProcess::replica_guard_added(door, worker_id, rank, None, booked::FIRST_POOL, None);
     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
 }
 
@@ -1285,7 +1292,14 @@ impl ByEngine {
                     None => (WorkerLoadGuard::with_key(worker, key), None),
                 };
                 let primary = target.and_then(|(door, (worker_id, rank), lease, pool)| {
-                    InProcess::primary_guard_added(door, worker_id, rank, lease, pool)
+                    InProcess::primary_guard_added(
+                        door,
+                        worker_id,
+                        rank,
+                        lease,
+                        pool,
+                        Some(guard.worker()),
+                    )
                 });
                 side.sent();
                 if keeping_end {
@@ -1305,9 +1319,14 @@ impl ByEngine {
             }
             Err(Some((door, (worker_id, rank), lease, pool))) => {
                 let guard = WorkerLoadGuard::with_key(worker, key);
-                if let Some(hold) =
-                    InProcess::in_flight_guard_added(door, worker_id, rank, lease, pool)
-                {
+                if let Some(hold) = InProcess::in_flight_guard_added(
+                    door,
+                    worker_id,
+                    rank,
+                    lease,
+                    pool,
+                    Some(guard.worker()),
+                ) {
                     guard.keeping_with_release(Box::new(hold))
                 } else {
                     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
@@ -1443,7 +1462,7 @@ impl ByEngine {
         target: Option<InFlightTarget>,
     ) -> WorkerLoadGuard {
         let hold = target.and_then(|(door, (worker_id, rank), lease, pool)| {
-            InProcess::primary_guard_added(door, worker_id, rank, lease, pool)
+            InProcess::primary_guard_added(door, worker_id, rank, lease, pool, Some(guard.worker()))
         });
         let has_hold = hold.is_some();
         let plain_target = target.map(|(door, wr, lease, _)| (door, wr, lease));
@@ -1485,7 +1504,14 @@ impl ByEngine {
                     }) {
                         None
                     } else {
-                        InProcess::primary_guard_added(door, worker, rank, lease, pool)
+                        InProcess::primary_guard_added(
+                            door,
+                            worker,
+                            rank,
+                            lease,
+                            pool,
+                            Some(guard.worker()),
+                        )
                     }
                 });
                 side.sent();
@@ -1515,9 +1541,14 @@ impl ByEngine {
                 let lease = lease.filter(|&id| {
                     !guard.has_kept::<GuardHold>(|h| h.lease() == id && h.pool() == pool_idx)
                 });
-                if let Some(hold) =
-                    InProcess::in_flight_guard_added(door, worker, rank, lease, pool)
-                {
+                if let Some(hold) = InProcess::in_flight_guard_added(
+                    door,
+                    worker,
+                    rank,
+                    lease,
+                    pool,
+                    Some(guard.worker()),
+                ) {
                     guard.keeping_with_release(Box::new(hold))
                 } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
                     && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))

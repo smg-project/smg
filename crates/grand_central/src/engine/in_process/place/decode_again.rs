@@ -124,7 +124,7 @@ impl InProcess {
                 if let Some((doc, binding, first_dec, first_lease, answer)) = pending.into_inner() {
                     let own = engine.under(decided_doc(&doc, binding, named));
                     let at = engine.clock.micros(now);
-                    pair::commit_decode(own, &answer, (&first_dec, &first_lease), at);
+                    pair::commit_decode(own, &answer, (&first_dec, &first_lease), &decode, at);
                 }
                 request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((decode, made.key()))

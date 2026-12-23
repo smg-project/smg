@@ -1694,6 +1694,7 @@ pub(super) fn commit_decode(
     own: Loaded<'_, '_>,
     answer: &DecideOutcome,
     (first, lease): (&Decision, &Lease),
+    decode: &Arc<dyn Worker>,
     now_micros: u64,
 ) {
     let Some(leased) = answer.lease else { return };
@@ -1714,7 +1715,7 @@ pub(super) fn commit_decode(
         let current = lease.generation == doc.spec.generation();
         own.word_caught(|| decode_held(own, first, lease, current, heard));
     }
-    own.word_caught(|| own.decode_listed(answer));
+    own.word_caught(|| own.decode_listed(answer, decode));
     if !in_line {
         own.word_caught(|| own.wake_owed(doc));
     }

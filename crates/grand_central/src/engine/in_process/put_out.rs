@@ -16,7 +16,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use smg_worker::identity::basic::GuardKept;
+use smg_worker::identity::basic::{GuardKept, Worker};
 
 #[cfg(feature = "controller")]
 use super::Loaded;
@@ -39,7 +39,7 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
-            put_out::{Carried, Handoff, List, Listed},
+            put_out::{Carried, GuardOwner, Handoff, List, Listed},
             suppress_in_flight_decrement, Admitted, LoadLimits, Part, DECODES, FIRST,
         },
         lease_events,
@@ -237,7 +237,8 @@ impl Listings {
         &self,
         lease: u64,
         pool: usize,
-    ) -> Option<(Arc<LoadLimits>, Arc<Listed>)> {
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(Arc<LoadLimits>, Arc<Listed>, GuardOwner)> {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -247,8 +248,13 @@ impl Listings {
         if !listing.room.reads_in_flight_on(pool) {
             return None;
         }
-        listing.listed.guard_added(pool);
-        Some((Arc::clone(&listing.room), Arc::clone(&listing.listed)))
+        let owner = GuardOwner::of(worker);
+        listing.listed.guard_added(pool, owner.clone());
+        Some((
+            Arc::clone(&listing.room),
+            Arc::clone(&listing.listed),
+            owner,
+        ))
     }
 
     fn counted(&self, lease: u64, side: Side, tokens: impl FnOnce() -> (u32, u32)) {
@@ -428,7 +434,7 @@ impl Loaded<'_, '_> {
                 match (side, counted, rebind) {
                     (Side::Decode, Some((tokens, _)), true) => {
                         let placed = went();
-                        listed.set_decode(Some(admitted), &room, &placed, tokens);
+                        listed.set_decode(Some(admitted), &room, &placed, tokens, None);
                     }
                     _ => room.sent_listed(&listed, side, counted),
                 }
@@ -665,7 +671,21 @@ impl InProcess {
             let rooms = self.in_force();
             let admitted = rooms.spec.engine().admitted()?;
             let stated = (offer.part, offer.pools, offer.band);
-            let listed = admitted.list_placed(&offer.room, stated, &on, offer.carried)?;
+            let owners = placed.as_ref().ok().map_or([None, None], |p| {
+                [
+                    offer
+                        .room
+                        .reads_in_flight_on(0)
+                        .then(|| GuardOwner::of(&p.worker)),
+                    offer
+                        .room
+                        .reads_in_flight_on(1)
+                        .then(|| p.decode.as_ref().map(GuardOwner::of))
+                        .flatten(),
+                ]
+            });
+            let listed =
+                admitted.list_placed_for(&offer.room, stated, &on, offer.carried, owners)?;
             // No lease's number is given twice: a listing that stood under this one is of a
             // lease that ended with no word.
             if let Some(before) = self.listings.keep(lease, &offer.room, &listed, !chosen) {
@@ -688,22 +708,44 @@ impl InProcess {
         wait
     }
 
-    fn count_decode(&self, lease: u64, generation: u64, target: &Target, tokens: Option<u32>) {
+    fn count_decode(
+        &self,
+        lease: u64,
+        generation: u64,
+        target: &Target,
+        tokens: Option<u32>,
+        worker: Option<&Arc<dyn Worker>>,
+    ) {
         self.listings.edit(lease, |item| {
             item.decode_owed = true;
-            let Some(tokens) = tokens else { return };
+            let owner = worker
+                .filter(|_| item.room.reads_in_flight_on(1))
+                .map(GuardOwner::of);
+            let Some(tokens) = tokens else {
+                if let Some(owner) = owner {
+                    item.listed.set_decode_owner(owner);
+                }
+                return;
+            };
             let rooms = self.in_force_for(generation);
             let admitted = rooms.spec.engine().admitted().map(Arc::as_ref);
-            item.listed.set_decode(admitted, &item.room, target, tokens);
+            item.listed
+                .set_decode(admitted, &item.room, target, tokens, owner);
         });
     }
 
-    pub(super) fn decode_listed(&self, answer: &DecideOutcome) {
+    pub(super) fn decode_listed(&self, answer: &DecideOutcome, worker: &Arc<dyn Worker>) {
         if let Some(issued) = answer.lease {
             if let Some(target) = answer.decision.pick().and_then(|pick| pick.targets.first()) {
                 let tokens = lease_events::stages_hear(&answer.decision, Side::Decode)
                     .then(|| issued.lease.prompt_size());
-                self.count_decode(issued.lease.id.0, issued.lease.generation, target, tokens);
+                self.count_decode(
+                    issued.lease.id.0,
+                    issued.lease.generation,
+                    target,
+                    tokens,
+                    Some(worker),
+                );
             }
         }
     }
@@ -782,7 +824,7 @@ impl InProcess {
                     && dispatch.target_index == 0;
                 let tokens = (!at_issue)
                     .then(|| lease_events::held_at_send(held, side, dispatch.target_index).0);
-                self.count_decode(lease, held.lease.generation, held.target, tokens);
+                self.count_decode(lease, held.lease.generation, held.target, tokens, None);
             } else {
                 self.listings.counted(lease, side, || {
                     lease_events::held_at_send(held, side, dispatch.target_index)
@@ -908,7 +950,7 @@ impl LoadReleased for InProcess {
     }
 
     fn in_flight_replica(&'static self, worker: WorkerId, rank: u16) {
-        let _ = Self::replica_guard_added(self, worker, rank, None, FIRST);
+        let _ = Self::replica_guard_added(self, worker, rank, None, FIRST, None);
     }
 
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
@@ -973,6 +1015,7 @@ pub(crate) struct GuardHold {
     target: Target,
     lease: u64,
     pool: usize,
+    owner: GuardOwner,
     released: bool,
 }
 
@@ -981,10 +1024,9 @@ impl GuardHold {
         door: &'static dyn LoadReleased,
         room: Arc<LoadLimits>,
         listed: Arc<Listed>,
-        worker: WorkerId,
-        dp_rank: u16,
-        lease: u64,
-        pool: usize,
+        (worker, dp_rank): (WorkerId, u16),
+        (lease, pool): (u64, usize),
+        owner: GuardOwner,
     ) -> Self {
         Self {
             door,
@@ -997,6 +1039,7 @@ impl GuardHold {
             },
             lease,
             pool,
+            owner,
             released: false,
         }
     }
@@ -1030,7 +1073,7 @@ impl GuardHold {
     pub(crate) fn before_release(&mut self) {
         if !self.released {
             self.released = true;
-            self.listed.guard_removed(self.pool);
+            self.listed.guard_removed(self.pool, &self.owner);
         }
     }
 }

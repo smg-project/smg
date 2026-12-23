@@ -951,6 +951,12 @@ impl Since {
 
     #[inline(always)]
     fn judged_with(&self, publish: bool) -> bool {
+        if self.is_retired() {
+            self.rejudge_retired();
+            if self.is_retired() {
+                return false;
+            }
+        }
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
@@ -1134,12 +1140,87 @@ impl Since {
         false
     }
 
+    pub(super) fn is_retired(&self) -> bool {
+        self.load.over.load(SeqCst) & RETIRED != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudge_retired(&self) {
+        let load_limits = &*self.load_limits;
+        let entries = &load_limits.hold.entries;
+        loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.load.leave_to_restate(turn) {
+                    return;
+                }
+                continue;
+            }
+            let was = self.load.over.load(SeqCst);
+            if was & RETIRED == 0 {
+                return;
+            }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            let mut next = was;
+            for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                if rule.pool != self.pool || !rule.reads_sends() {
+                    continue;
+                }
+                let (held, cap) = stated.read();
+                if cap.is_infinite() {
+                    continue;
+                }
+                let (held, added) = rule.live_with(&self.load, turn, held, stated, None, 0);
+                for level in 0..entries.levels() {
+                    let (over, back) = rule.marks(entries, level, cap);
+                    let bit = over_bit(at, level);
+                    let overloaded = if was & bit != 0 {
+                        !load_limits.is_back((over, back), held, added, 0.0)
+                    } else {
+                        load_limits.reaches(over, held, added)
+                    };
+                    if overloaded {
+                        next |= bit;
+                    } else {
+                        next &= !bit;
+                    }
+                }
+            }
+            if self.load.restating.load(SeqCst) != turn
+                || (!panicked_before && self.load.load_panicked.load(SeqCst))
+            {
+                continue;
+            }
+            if next == was {
+                if self.load.load_panicked.load(SeqCst) && self.load.over.load(SeqCst) != was {
+                    continue;
+                }
+                return;
+            }
+            if self
+                .load
+                .over
+                .compare_exchange(was, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                fence(SeqCst);
+            }
+        }
+    }
+
     /// Reconciles overload marks on this member until both clearing CAS
     /// transitions (re-crossed before publishing `+free`) and newly added CAS
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        if self.is_retired() {
+            self.rejudge_retired();
+            if self.is_retired() {
+                return false;
+            }
+        }
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
@@ -1203,6 +1284,18 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
+            if was & RETIRED != 0 {
+                drop(room_guard);
+                self.rejudge_retired();
+                if self.is_retired() {
+                    return RecheckStep {
+                        cleared: 0,
+                        added: 0,
+                        deferred: true,
+                    };
+                }
+                continue;
+            }
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
@@ -1345,7 +1438,19 @@ impl Since {
     }
 
     pub(super) fn reactivate(&self) {
+        let _turn = Turn::begin(&self.load.restating);
         let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = (was & OVER_MASK) | UNCOUNTED | UNREPORTED;
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1361,17 +1466,6 @@ impl Since {
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
-        let mut was = self.load.over.load(SeqCst);
-        loop {
-            let next = (was & OVER_MASK) | UNCOUNTED | UNREPORTED;
-            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
-                Ok(_) => {
-                    self.load_limits.moved_over(was, next);
-                    break;
-                }
-                Err(now) => was = now,
-            }
-        }
         self.memberships.store(2, SeqCst);
     }
 

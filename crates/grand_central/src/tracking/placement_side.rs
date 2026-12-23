@@ -783,11 +783,17 @@ impl RequestEnd {
             .or_else(|| guard.kept_ref::<GuardedSide>()?.side.in_flight_target());
         let mut replica = guard.replicate();
         if let Some((door, (worker, rank), lease, pool)) = target {
-            let hook: Box<dyn GuardKept> =
-                match InProcess::replica_guard_added(door, worker, rank, lease, pool) {
-                    Some(hold) => Box::new(hold),
-                    None => Box::new(InFlightDrop::new(door, worker, rank)),
-                };
+            let hook: Box<dyn GuardKept> = match InProcess::replica_guard_added(
+                door,
+                worker,
+                rank,
+                lease,
+                pool,
+                Some(guard.worker()),
+            ) {
+                Some(hold) => Box::new(hold),
+                None => Box::new(InFlightDrop::new(door, worker, rank)),
+            };
             replica = replica.keeping_with_release(hook);
         } else if let Some(drop) = guard.kept_ref::<InFlightDrop>() {
             replica = replica.keeping_with_release(Box::new(drop.replicate()));

@@ -968,12 +968,19 @@ impl InProcess {
         rank: u16,
         lease: Option<u64>,
         pool: u8,
+        guard_worker: Option<&Arc<dyn Worker>>,
     ) -> Option<GuardHold> {
         let lease = lease?;
+        let guard_worker = guard_worker?;
         let pool = usize::from(pool == booked::DECODE_POOL);
-        let (room, listed) = door.listings.guard_added(lease, pool)?;
+        let (room, listed, owner) = door.listings.guard_added(lease, pool, guard_worker)?;
         Some(GuardHold::new(
-            door, room, listed, worker, rank, lease, pool,
+            door,
+            room,
+            listed,
+            (worker, rank),
+            (lease, pool),
+            owner,
         ))
     }
 
@@ -986,6 +993,7 @@ impl InProcess {
         rank: u16,
         lease: Option<u64>,
         pool: u8,
+        guard_worker: Option<&Arc<dyn Worker>>,
     ) -> Option<GuardHold> {
         if door.reads_in_flight.load(Ordering::Acquire) {
             let document = door.in_force();
@@ -1002,7 +1010,7 @@ impl InProcess {
                 });
             }
         }
-        Self::primary_guard_added(door, worker, rank, lease, pool)
+        Self::primary_guard_added(door, worker, rank, lease, pool, guard_worker)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -1011,6 +1019,7 @@ impl InProcess {
         rank: u16,
         lease: Option<u64>,
         pool: u8,
+        guard_worker: Option<&Arc<dyn Worker>>,
     ) -> Option<GuardHold> {
         let document = door.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
@@ -1031,10 +1040,16 @@ impl InProcess {
             }
         }
         let lease = lease?;
+        let guard_worker = guard_worker?;
         let pool = usize::from(pool == booked::DECODE_POOL);
-        let (room, listed) = door.listings.guard_added(lease, pool)?;
+        let (room, listed, owner) = door.listings.guard_added(lease, pool, guard_worker)?;
         Some(GuardHold::new(
-            door, room, listed, worker, rank, lease, pool,
+            door,
+            room,
+            listed,
+            (worker, rank),
+            (lease, pool),
+            owner,
         ))
     }
 

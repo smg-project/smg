@@ -1070,7 +1070,7 @@ impl Admitted {
     pub(crate) fn counted_decode(&self, lease: u64, placed: &Target, tokens: u32) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         if let Some(OfLease::Listed { room, listed }) = standing.outs.get_mut(&lease) {
-            listed.set_decode(Some(self), room, placed, tokens);
+            listed.set_decode(Some(self), room, placed, tokens, None);
         }
     }
 

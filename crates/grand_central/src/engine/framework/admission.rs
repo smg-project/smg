@@ -1303,11 +1303,16 @@ fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremen
     }
     if wake.is_some_and(|w| in_flight_decrement_suppressed(w.id)) {
         since.mark_sizing_dirty();
+        if since.is_retired() {
+            since.rejudge_retired();
+        }
         return;
     }
-    let _ = since.rejudged();
-    if let Some(w) = wake {
-        (w.wake)();
+    let woke = since.rejudged();
+    if woke || !since.is_retired() {
+        if let Some(w) = wake {
+            (w.wake)();
+        }
     }
 }
 
@@ -2497,13 +2502,23 @@ impl Held {
         new: Self,
         key: Key,
         wake: Option<&InFlightWake>,
+        parked: &mut ParkedMap,
     ) -> (Arc<dyn Worker>, bool) {
         let old = std::mem::replace(self, new);
         let mut reopened = false;
-        for member in old.of {
+        for mut member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
-            let _ = self.join(&member.load_limits, member.pool, key, wake, None);
+            park_since(
+                parked,
+                member.load_limits.number(),
+                member.pool,
+                key,
+                &old.worker,
+                &member.since,
+                member._observer.take(),
+            );
+            let _ = self.join(&member.load_limits, member.pool, key, wake, Some(parked));
         }
         (old.worker, reopened)
     }
@@ -2514,22 +2529,25 @@ impl Held {
         pool: usize,
         key: Key,
         unobservable: bool,
-        parked: Option<&ParkedMap>,
-    ) -> Option<(Arc<Since>, ParkedKey)> {
+        parked: Option<&mut ParkedMap>,
+    ) -> Option<(Arc<Since>, Option<LoadObserverGuard>)> {
         let parked = parked?;
         let pk = (load_limits.number(), pool, key, self.object().addr());
-        let entry = parked.get(&pk)?;
-        let same_worker = entry
-            .worker
-            .upgrade()
-            .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
-        let since = entry.since.upgrade()?;
-        let retired = since.load.over.load(SeqCst) & RETIRED != 0;
-        (same_worker
-            && retired
-            && since.worker.2 == self.ranks
-            && since.unobservable == unobservable)
-            .then_some((since, pk))
+        let since = parked.get(&pk).and_then(|entry| {
+            let same_worker = entry
+                .worker
+                .upgrade()
+                .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
+            let since = entry.since.upgrade()?;
+            let retired = since.load.over.load(SeqCst) & RETIRED != 0;
+            (same_worker
+                && retired
+                && since.worker.2 == self.ranks
+                && since.unobservable == unobservable)
+                .then_some(since)
+        })?;
+        let entry = parked.remove(&pk)?;
+        Some((since, entry.observer))
     }
 
     fn join(
@@ -2538,8 +2556,8 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-        parked: Option<&ParkedMap>,
-    ) -> Option<Option<ParkedKey>> {
+        parked: Option<&mut ParkedMap>,
+    ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
@@ -2550,8 +2568,8 @@ impl Held {
             let unobservable = reads_if && runtime.is_none();
             let recheck = pool == 0 && unobservable;
             let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, parked);
-            let (since, resumed_key) = match resumed {
-                Some((since, pk)) => (since, Some(pk)),
+            let (since, old_observer, was_resumed) = match resumed {
+                Some((since, old_observer)) => (since, old_observer, true),
                 None => {
                     let live_runtime = runtime.as_ref().map(Arc::downgrade);
                     let load = Arc::new(WorkerLoad {
@@ -2583,7 +2601,7 @@ impl Held {
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
                     });
-                    (since, None)
+                    (since, None, false)
                 }
             };
             let observer = runtime.map(|runtime| {
@@ -2593,7 +2611,8 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
-            if resumed_key.is_some() {
+            drop(old_observer);
+            if was_resumed {
                 since.reactivate();
             }
             if let Some(sizing) = load_limits.sizing(pool) {
@@ -2613,9 +2632,9 @@ impl Held {
                 unobservable: recheck,
                 _observer: observer,
             });
-            return Some(resumed_key);
+            return true;
         }
-        None
+        false
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -2700,6 +2719,7 @@ type ParkedKey = (u64, usize, Key, usize);
 struct ParkedSince {
     worker: Weak<dyn Worker>,
     since: Weak<Since>,
+    observer: Option<LoadObserverGuard>,
 }
 
 impl ParkedSince {
@@ -2713,6 +2733,29 @@ impl ParkedSince {
 }
 
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
+
+fn park_since(
+    parked: &mut ParkedMap,
+    number: u64,
+    pool: usize,
+    key: Key,
+    worker: &Arc<dyn Worker>,
+    since: &Arc<Since>,
+    observer: Option<LoadObserverGuard>,
+) {
+    let pk = (number, pool, key, object(worker).addr());
+    if parked.get(&pk).is_some_and(ParkedSince::live) {
+        return;
+    }
+    parked.insert(
+        pk,
+        ParkedSince {
+            worker: Arc::downgrade(worker),
+            since: Arc::downgrade(since),
+            observer,
+        },
+    );
+}
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
 
 fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
@@ -2911,6 +2954,7 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
+    parked: &mut ParkedMap,
 ) -> (Arc<dyn Worker>, bool) {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
@@ -2923,7 +2967,7 @@ fn rebind_held(
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    held.stand_as(incoming, key, wake, parked)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -3712,7 +3756,6 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
-        let mut resumed_parked = Vec::new();
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -3722,7 +3765,8 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let (old, woke) =
+                            rebind_held(held, worker, key, wake, by_url, expiries, parked);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3738,11 +3782,8 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some(parked)) {
+            if held.join(load_limits, pool, key, wake, Some(parked)) {
                 mark_dirty(dirty, key, held.ranks);
-                if let Some(pk) = resumed {
-                    resumed_parked.push(pk);
-                }
             }
             if held.of.last().is_some_and(|m| m.unobservable) {
                 sync_unobservable(unobservable, key, held);
@@ -3763,9 +3804,6 @@ impl Admitted {
         let standing = &mut known[known_idx].lists[pool];
         if !standing.iter().any(same) {
             standing.push((listed, token, labels, keys));
-        }
-        for pk in resumed_parked {
-            parked.remove(&pk);
         }
     }
 
@@ -4044,19 +4082,21 @@ impl Admitted {
                 if !leave.is_empty() {
                     mark_dirty(dirty, *key, held.ranks);
                 }
-                for member in leave {
+                for mut member in leave {
                     let number = member.load_limits.number();
                     if member.unobservable {
                         unindex_unobservable(unobservable, number, *key);
                     }
                     member.since.gone();
                     if park_expired.contains(&(number, member.pool, *key)) {
-                        parked.insert(
-                            (number, member.pool, *key, held.object().addr()),
-                            ParkedSince {
-                                worker: Arc::downgrade(&held.worker),
-                                since: Arc::downgrade(&member.since),
-                            },
+                        park_since(
+                            parked,
+                            number,
+                            member.pool,
+                            *key,
+                            &held.worker,
+                            &member.since,
+                            member._observer.take(),
                         );
                     }
                 }
@@ -4075,6 +4115,7 @@ impl Admitted {
                             self.in_flight_wake.get(),
                             by_url,
                             expiries,
+                            parked,
                         );
                         retry.remove(key);
                         if woke {

@@ -4,6 +4,7 @@
 use std::{
     cell::Cell,
     cmp::Reverse,
+    ptr,
     sync::{
         atomic::{
             AtomicI32, AtomicU32, AtomicU64, AtomicU8,
@@ -16,6 +17,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
@@ -183,10 +185,114 @@ pub(crate) enum Handoff {
     Done,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GuardOwner {
+    worker: Weak<dyn Worker>,
+    runtime: Option<Weak<WorkerRuntime>>,
+}
+
+impl GuardOwner {
+    pub(crate) fn of(worker: &Arc<dyn Worker>) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            runtime: worker.runtime_state().map(|rt| Arc::downgrade(&rt)),
+        }
+    }
+
+    fn same_worker(&self, other: &Self) -> bool {
+        ptr::addr_eq(Weak::as_ptr(&self.worker), Weak::as_ptr(&other.worker))
+    }
+
+    fn matches_load(&self, load: &WorkerLoad) -> bool {
+        let same_worker = load
+            .live_worker
+            .as_ref()
+            .is_some_and(|live| ptr::addr_eq(Weak::as_ptr(live), Weak::as_ptr(&self.worker)));
+        let same_runtime = self
+            .runtime
+            .as_ref()
+            .zip(load.live_runtime.as_ref())
+            .is_some_and(|(owner, live)| ptr::addr_eq(Weak::as_ptr(live), Weak::as_ptr(owner)));
+        same_worker || same_runtime
+    }
+
+    fn matches_since(&self, since: &Since) -> bool {
+        since.load.live_worker.is_none() || self.matches_load(&since.load)
+    }
+}
+
+#[derive(Debug, Default)]
+struct GuardCounts {
+    inline: [Option<(GuardOwner, u32)>; 2],
+    extra: Vec<(GuardOwner, u32)>,
+}
+
+impl GuardCounts {
+    fn add(&mut self, owner: GuardOwner) {
+        for (existing, count) in self.inline.iter_mut().flatten().chain(&mut self.extra) {
+            if existing.same_worker(&owner) {
+                *count += 1;
+                return;
+            }
+        }
+        if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((owner, 1));
+        } else {
+            self.extra.push((owner, 1));
+        }
+    }
+
+    fn remove(&mut self, owner: &GuardOwner) {
+        for slot in &mut self.inline {
+            if let Some((existing, count)) = slot {
+                if existing.same_worker(owner) {
+                    *count -= 1;
+                    if *count == 0 {
+                        *slot = None;
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(pos) = self.extra.iter().position(|(o, _)| o.same_worker(owner)) {
+            self.extra[pos].1 -= 1;
+            if self.extra[pos].1 == 0 {
+                self.extra.swap_remove(pos);
+            }
+        }
+    }
+
+    fn count_for(&self, load: &WorkerLoad) -> u32 {
+        self.inline
+            .iter()
+            .flatten()
+            .chain(&self.extra)
+            .filter(|(owner, _)| owner.matches_load(load))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    fn has_match(&self, load: &WorkerLoad) -> bool {
+        self.inline
+            .iter()
+            .flatten()
+            .chain(&self.extra)
+            .any(|(owner, count)| *count > 0 && owner.matches_load(load))
+    }
+}
+
+#[derive(Debug, Default)]
+struct FirstGuards {
+    pin: Option<Arc<Since>>,
+    guards: GuardCounts,
+}
+
 #[derive(Debug)]
 struct DecodeState {
     on: Option<Weak<Since>>,
+    owner: Option<GuardOwner>,
     pin: Option<Arc<Since>>,
+    guards: GuardCounts,
     tokens: Option<u32>,
 }
 
@@ -208,10 +314,9 @@ pub(crate) struct Listed {
     handoff: Mutex<Handoff>,
     /// Pool 0 membership; `Weak` avoids keeping a departed worker alive once its guards drop.
     on: Option<Weak<Since>>,
-    /// Strong hold on pool 0's membership while at least one pool-0 `GuardHold` is live.
-    first_pin: Mutex<Option<Arc<Since>>>,
-    /// Active decode membership, live-guard pin, and token credit (`None` when not holding) under
-    /// one lock.
+    /// Strong hold and per-worker guard counts on pool 0 while matching `GuardHold`s are live.
+    first: Mutex<FirstGuards>,
+    /// Active decode membership, placed worker owner, live-guard pin, and token credit under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
     shard: u8,
@@ -266,43 +371,67 @@ impl Listed {
         self.in_flight_sent.load(Acquire) & (1 << pool) != 0
     }
 
-    pub(crate) fn guard_added(&self, pool: usize) {
+    pub(crate) fn guard_added(&self, pool: usize, owner: GuardOwner) {
         match pool {
             0 => {
-                let mut pin = self.first_pin.lock();
+                let mut first = self.first.lock();
+                first.guards.add(owner);
                 let prev = self.live_guards[0].fetch_add(1, SeqCst);
                 #[cfg(test)]
                 self.peak_live_guards[0].fetch_max(prev + 1, SeqCst);
-                if prev == 0 {
-                    *pin = self.on.as_ref().and_then(Weak::upgrade);
+                let _ = prev;
+                if first.pin.is_none() {
+                    first.pin = self
+                        .on
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .filter(|since| first.guards.has_match(&since.load));
                 }
             }
             1 => {
                 let mut decode = self.decode.lock();
+                decode.guards.add(owner);
                 let prev = self.live_guards[1].fetch_add(1, SeqCst);
                 #[cfg(test)]
                 self.peak_live_guards[1].fetch_max(prev + 1, SeqCst);
-                if prev == 0 {
-                    decode.pin = decode.on.as_ref().and_then(Weak::upgrade);
+                let _ = prev;
+                if decode.pin.is_none() {
+                    decode.pin = decode
+                        .on
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .filter(|since| decode.guards.has_match(&since.load));
                 }
             }
             _ => {}
         }
     }
 
-    pub(crate) fn guard_removed(&self, pool: usize) {
+    pub(crate) fn guard_removed(&self, pool: usize, owner: &GuardOwner) {
         let released = match pool {
             0 => {
-                let mut pin = self.first_pin.lock();
-                if self.live_guards[0].fetch_sub(1, SeqCst) == 1 {
-                    pin.take()
+                let mut first = self.first.lock();
+                first.guards.remove(owner);
+                self.live_guards[0].fetch_sub(1, SeqCst);
+                if first
+                    .pin
+                    .as_ref()
+                    .is_some_and(|since| !first.guards.has_match(&since.load))
+                {
+                    first.pin.take()
                 } else {
                     None
                 }
             }
             1 => {
                 let mut decode = self.decode.lock();
-                if self.live_guards[1].fetch_sub(1, SeqCst) == 1 {
+                decode.guards.remove(owner);
+                self.live_guards[1].fetch_sub(1, SeqCst);
+                if decode
+                    .pin
+                    .as_ref()
+                    .is_some_and(|since| !decode.guards.has_match(&since.load))
+                {
                     decode.pin.take()
                 } else {
                     None
@@ -311,6 +440,17 @@ impl Listed {
             _ => None,
         };
         drop(released);
+    }
+
+    fn live_guards_for(&self, pool: usize, load: &WorkerLoad) -> u32 {
+        if self.live_guards_on(pool) == 0 {
+            return 0;
+        }
+        match pool {
+            0 => self.first.lock().guards.count_for(load),
+            1 => self.decode.lock().guards.count_for(load),
+            _ => 0,
+        }
     }
 
     pub(crate) fn live_guards_on(&self, pool: usize) -> u32 {
@@ -437,42 +577,74 @@ impl Listed {
         self.mark.stands()
     }
 
+    pub(crate) fn set_decode_owner(&self, owner: GuardOwner) {
+        if self.pools & DECODES != 0 {
+            let old_pin = {
+                let mut decode = self.decode.lock();
+                let keep_on = decode
+                    .on
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|since| owner.matches_since(&since));
+                decode.owner = Some(owner);
+                if keep_on {
+                    None
+                } else {
+                    decode.on = None;
+                    decode.pin.take()
+                }
+            };
+            drop(old_pin);
+        }
+    }
+
     pub(crate) fn set_decode(
         &self,
         admitted: Option<&Admitted>,
         room: &Arc<LoadLimits>,
         placed: &Target,
         tokens: u32,
+        owner: Option<GuardOwner>,
     ) {
         if self.pools & DECODES != 0 {
-            let on = admitted.and_then(|admitted| {
+            let candidate = admitted.and_then(|admitted| {
                 let [_, on] = admitted.members_of(room, DECODES, placed);
                 on
             });
             let tokens = Some(SendSize::stated(tokens).tokens());
             let old_pin = {
                 let mut decode = self.decode.lock();
-                let on = on.or_else(|| {
-                    admitted?;
-                    let pair = placed.pair?;
-                    decode
-                        .on
-                        .as_ref()
-                        .filter(|prev| {
-                            prev.upgrade().is_some_and(|since| {
-                                let (id, first, ranks) = since.worker;
-                                id == pair.decode_id
-                                    && pair.decode_dp_rank >= first
-                                    && pair.decode_dp_rank - first < ranks
+                if let Some(owner) = owner {
+                    decode.owner = Some(owner);
+                }
+                let matches_owner =
+                    |since: &Since| decode.owner.as_ref().is_none_or(|o| o.matches_since(since));
+                let on = candidate
+                    .filter(|cand| cand.upgrade().is_some_and(|since| matches_owner(&since)))
+                    .or_else(|| {
+                        admitted?;
+                        let pair = placed.pair?;
+                        decode
+                            .on
+                            .as_ref()
+                            .filter(|prev| {
+                                prev.upgrade().is_some_and(|since| {
+                                    let (id, first, ranks) = since.worker;
+                                    id == pair.decode_id
+                                        && pair.decode_dp_rank >= first
+                                        && pair.decode_dp_rank - first < ranks
+                                        && matches_owner(&since)
+                                })
                             })
-                        })
-                        .cloned()
-                });
-                let pin = (self.live_guards[1].load(SeqCst) > 0)
-                    .then(|| on.as_ref().and_then(Weak::upgrade))
-                    .flatten();
-                let prev = std::mem::replace(&mut *decode, DecodeState { on, pin, tokens });
-                prev.pin
+                            .cloned()
+                    });
+                let pin = on
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .filter(|since| decode.guards.has_match(&since.load));
+                decode.on = on;
+                decode.tokens = tokens;
+                std::mem::replace(&mut decode.pin, pin)
             };
             drop(old_pin);
         }
@@ -577,6 +749,7 @@ impl List {
         &self,
         (part, pools, band): (Part, u8, i32),
         on: [Option<Weak<Since>>; 2],
+        decode_owner: Option<GuardOwner>,
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -606,10 +779,12 @@ impl List {
             #[cfg(test)]
             peak_live_guards: [AtomicU32::new(0), AtomicU32::new(0)],
             handoff: Mutex::new(Handoff::Pending),
-            first_pin: Mutex::new(None),
+            first: Mutex::new(FirstGuards::default()),
             decode: Mutex::new(DecodeState {
                 on: decode,
+                owner: decode_owner,
                 pin: None,
+                guards: GuardCounts::default(),
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
             on: first,
@@ -868,8 +1043,12 @@ impl LoadLimits {
         // already lowered `worker.load()` before this restate is reflected here.
         let dispatched = listed.sent_on(pool);
         let dispatched_if = listed.in_flight_sent_on(pool);
-        let live_guards = i64::from(listed.live_guards_on(pool));
         let reads_live = load.live_worker.is_some();
+        let live_guards = if reads_live {
+            i64::from(listed.live_guards_for(pool, load))
+        } else {
+            0
+        };
         let off_if = if !reads_live {
             0
         } else if dispatched_if {
@@ -1014,7 +1193,7 @@ impl LoadLimits {
             && (!reads_live
                 || (listed.sent_on(pool) == dispatched
                     && listed.in_flight_sent_on(pool) == dispatched_if
-                    && i64::from(listed.live_guards_on(pool)) == live_guards));
+                    && i64::from(listed.live_guards_for(pool, load)) == live_guards));
         frees && unchanged
     }
 
@@ -1193,6 +1372,7 @@ impl LoadLimits {
 }
 
 impl Admitted {
+    #[cfg(test)]
     pub(crate) fn list_placed(
         &self,
         room: &Arc<LoadLimits>,
@@ -1200,9 +1380,37 @@ impl Admitted {
         placed: &Target,
         carried: Carried,
     ) -> Option<Arc<Listed>> {
+        self.list_placed_for(room, (part, pools, band), placed, carried, [None, None])
+    }
+
+    pub(crate) fn list_placed_for(
+        &self,
+        room: &Arc<LoadLimits>,
+        (part, pools, band): (Part, u8, i32),
+        placed: &Target,
+        carried: Carried,
+        owners: [Option<GuardOwner>; 2],
+    ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
+        let [first, decode] = self.members_of(room, pools, placed);
+        let [first_owner, decode_owner] = owners;
+        let filter_owner = |member: Option<Weak<Since>>, owner: Option<&GuardOwner>| {
+            member.filter(|weak| {
+                owner.is_none_or(|o| weak.upgrade().is_some_and(|since| o.matches_since(&since)))
+            })
+        };
+        let on = [
+            filter_owner(first, first_owner.as_ref()),
+            filter_owner(decode, decode_owner.as_ref()),
+        ];
+        list.list_as(
+            (part, pools, band),
+            on,
+            decode_owner,
+            Mark::new(),
+            Some(carried),
+            |_| {},
+        )
     }
 
     #[cfg(feature = "controller")]
@@ -1216,7 +1424,14 @@ impl Admitted {
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
         let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
+        list.list_as(
+            (part, pools, band),
+            on,
+            None,
+            Mark::waking(waker),
+            None,
+            sent,
+        )
     }
 }
 
