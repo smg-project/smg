@@ -983,9 +983,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 
 - A standby that follows an older leader's audit says `AUDIT` on reads and snapshots.
-  It holds its file as stood where the file is the audit's base, under no `generation` line or a lower one, so a take-over keeps the audit.
-  Two moves of the file end it through a take-over: a changed spec, and a line above the audit's number.
-  The same bytes written again end it at the leader's look, and a file that states the audit's own number is refused as changed under its line.
+  It holds its standing file as the audit's base under no `generation` line or a lower one, keeping the audit across take-over.
+
+- Two moves of that file end the audit on take-over: a changed spec, or a `generation` above the audit's number.
+  Rewriting the same bytes ends it when the leader looks; restating the audit's own number is refused.
 
 - A gateway that follows is pushed the composed spec.
   One that refuses it keeps its spec, and the audit then runs at the controller alone.
