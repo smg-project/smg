@@ -781,7 +781,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Release background work owned by this worker instance.
     fn abort_background_tasks(&self) {}
 
-    /// Flush the KV cache on this worker's backend.
+    /// Flush the KV cache on this worker's backend. `WorkerManager` admin fan-out dispatches
+    /// directly per engine group and does not invoke this trait method.
     async fn flush_cache(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -808,7 +809,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// Start a profiling run on this worker's backend.
+    /// Start a profiling run on this worker's backend. `WorkerManager` admin fan-out dispatches
+    /// directly per engine group and does not invoke this trait method.
     async fn start_profile(&self, options: &ProfileOptions) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -843,6 +845,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 
     /// Stop the in-flight profiling run on this worker's backend and export traces.
+    /// `WorkerManager` admin fan-out dispatches directly per engine group and does not invoke
+    /// this trait method.
     async fn stop_profile(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -1618,36 +1622,47 @@ impl BasicWorker {
 
     async fn grpc_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
-        let maybe = self.engine_connection().await?;
-        let Some(backend_client) = maybe else {
-            tracing::error!(
-                "Worker {} is not a gRPC worker but connection mode is gRPC",
-                self.metadata.redacted_url
-            );
-            return Ok(false);
-        };
-
-        match time::timeout(timeout, backend_client.health_check()).await {
-            Ok(Ok(healthy)) => {
-                tracing::debug!(
-                    "gRPC health OK for {}: healthy={}",
-                    self.metadata.redacted_url,
-                    healthy
-                );
-                Ok(healthy)
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    "gRPC health RPC error for {}: {err:?}",
+        let rpc_started = AtomicBool::new(false);
+        let probe = async {
+            let Some(backend_client) = self.engine_connection().await? else {
+                tracing::error!(
+                    "Worker {} is not a gRPC worker but connection mode is gRPC",
                     self.metadata.redacted_url
                 );
-                Ok(false)
+                return Ok(false);
+            };
+            rpc_started.store(true, Ordering::Relaxed);
+            match backend_client.health_check().await {
+                Ok(healthy) => {
+                    tracing::debug!(
+                        "gRPC health OK for {}: healthy={}",
+                        self.metadata.redacted_url,
+                        healthy
+                    );
+                    Ok(healthy)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "gRPC health RPC error for {}: {err:?}",
+                        self.metadata.redacted_url
+                    );
+                    Ok(false)
+                }
             }
-            Err(_) => {
-                tracing::warn!("gRPC health timed out for {}", self.metadata.redacted_url);
-                Ok(false)
-            }
-        }
+        };
+        time::timeout(timeout, probe).await.unwrap_or_else(|_| {
+            let phase = if rpc_started.load(Ordering::Relaxed) {
+                "awaiting the health RPC"
+            } else {
+                "connecting"
+            };
+            tracing::warn!(
+                "gRPC health timed out after {}s {phase} for {}",
+                timeout.as_secs(),
+                self.metadata.redacted_url
+            );
+            Ok(false)
+        })
     }
 
     /// Liveness check for a ZMQ worker.

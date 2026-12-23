@@ -5046,24 +5046,27 @@ fn write_fresh_responses_field<T>(slot: &mut T, value: T) {
     std::mem::forget(std::mem::replace(slot, value));
 }
 
-// Every slot must stay heap-free: `write_fresh_responses_field` forgets the default it replaces.
 #[inline(always)]
-fn wire_default_responses_request() -> ResponsesRequest {
+fn wire_default_responses_request_with(
+    model: String,
+    input: ResponseInput,
+    store: Option<bool>,
+) -> ResponsesRequest {
     ResponsesRequest {
         include: None,
         background: None,
-        input: ResponseInput::Text(String::new()),
+        input,
         instructions: None,
         max_output_tokens: None,
         max_tool_calls: None,
         metadata: None,
-        model: String::new(),
+        model,
         conversation: None,
         parallel_tool_calls: None,
         previous_response_id: None,
         reasoning: None,
         service_tier: None,
-        store: None,
+        store,
         stream: None,
         temperature: default_temperature(),
         tool_choice: None,
@@ -5094,6 +5097,12 @@ fn wire_default_responses_request() -> ResponsesRequest {
         min_p: 0.0,
         repetition_penalty: default_repetition_penalty(),
     }
+}
+
+// Every slot must stay heap-free: `write_fresh_responses_field` forgets the default it replaces.
+#[inline(always)]
+fn wire_default_responses_request() -> ResponsesRequest {
+    wire_default_responses_request_with(String::new(), ResponseInput::Text(String::new()), None)
 }
 
 macro_rules! responses_seq_field {
@@ -5176,6 +5185,23 @@ macro_rules! responses_request_fields {
                 seen |= bit;
                 field = next;
             }
+        }
+
+        #[cfg(feature = "axum")]
+        #[inline(never)]
+        fn read_responses_serde_field<const TAG: u8>(
+            req: &mut ResponsesRequest,
+            field: ResponsesRequestField,
+            cursor: &mut fast_json::Cursor<'_>,
+        ) -> Option<()> {
+            match field {
+                $(
+                    ResponsesRequestField::$variant => {
+                        write_fresh_responses_field(&mut req.$field, cursor.resume_value()?);
+                    }
+                )*
+            }
+            Some(())
         }
 
         #[cold]
@@ -5326,9 +5352,12 @@ fn missing_required_responses_field<E: serde::de::Error>(seen: u64) -> E {
     }
 }
 
-impl<'de> Deserialize<'de> for ResponsesRequest {
+impl ResponsesRequest {
     #[inline(always)]
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize_into<'de, D: serde::Deserializer<'de>>(
+        &mut self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
         struct ResponsesRequestVisitor<'a>(&'a mut ResponsesRequest);
 
         impl<'de> serde::de::Visitor<'de> for ResponsesRequestVisitor<'_> {
@@ -5377,15 +5406,998 @@ impl<'de> Deserialize<'de> for ResponsesRequest {
             }
         }
 
-        let mut req = wire_default_responses_request();
         deserializer.deserialize_struct(
             "ResponsesRequest",
             RESPONSES_REQUEST_FIELDS,
-            ResponsesRequestVisitor(&mut req),
-        )?;
+            ResponsesRequestVisitor(self),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponsesRequest {
+    #[inline(always)]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut req = wire_default_responses_request();
+        req.deserialize_into(deserializer)?;
         Ok(req)
     }
 }
+
+#[cfg(feature = "axum")]
+mod fast_json {
+    use std::borrow::Cow;
+
+    use serde::Deserialize;
+
+    use super::{
+        is_valid_input_item, push_input_item, read_responses_serde_field,
+        wire_default_responses_request, wire_default_responses_request_with,
+        write_fresh_responses_field, Detail, FileDetail, MessagePhase, ResponseContentPart,
+        ResponseInput, ResponseInputOutputItem, ResponsesRequest, ResponsesRequestField,
+        SimpleInputMessageTypeTag, StringOrContentParts, SummaryTextContent,
+    };
+
+    pub(crate) type ResponsesPoll = std::task::Poll<
+        Result<crate::validated::ValidatedJson<ResponsesRequest>, axum::response::Response>,
+    >;
+
+    struct PollSlot<'a> {
+        model: Cow<'a, str>,
+        input: Cow<'a, str>,
+        cold: ResponsesPoll,
+    }
+
+    pub(super) struct Cursor<'a> {
+        text: &'a str,
+        pos: usize,
+        depth_safe: bool,
+    }
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) -> Option<u8> {
+            let b = *self.text.as_bytes().get(self.pos)?;
+            if b > b' ' {
+                Some(b)
+            } else {
+                self.skip_ws_slow()
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn skip_ws_slow(&mut self) -> Option<u8> {
+            let rest = self.text.as_bytes().get(self.pos..)?;
+            let n = rest
+                .iter()
+                .position(|&b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))?;
+            self.pos += n;
+            Some(rest[n])
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_escaped(&mut self, quote_pos: usize) -> Option<String> {
+            let (text, rest) = unescape_str(self.text.get(quote_pos..)?)?;
+            self.pos = self.text.len() - rest.len();
+            Some(text)
+        }
+
+        #[inline(always)]
+        fn read_key(&mut self) -> Option<Cow<'a, str>> {
+            (self.skip_ws()? == b'"').then_some(())?;
+            let key = self.read_str()?;
+            (self.skip_ws()? == b':').then(|| {
+                self.pos += 1;
+                key
+            })
+        }
+
+        #[inline(always)]
+        fn read_str(&mut self) -> Option<Cow<'a, str>> {
+            self.pos += 1;
+            let start = self.pos;
+            let rest = self.text.as_bytes().get(start..)?;
+            let mut i = 0;
+            for c in rest.as_chunks::<16>().0 {
+                if c.iter()
+                    .fold(false, |h, &b| h | (b < 0x20) | (b == b'"') | (b == b'\\'))
+                {
+                    break;
+                }
+                i += 16;
+            }
+            while let Some(&b) = rest.get(i) {
+                match b {
+                    b'"' => {
+                        self.pos = start + i + 1;
+                        return Some(Cow::Borrowed(self.text.get(start..start + i)?));
+                    }
+                    b'\\' => return Some(Cow::Owned(self.read_escaped(start - 1)?)),
+                    0..0x20 => return None,
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn eat(&mut self, b: u8) -> Option<()> {
+            (self.skip_ws()? == b).then(|| self.pos += 1)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_str_slow(&mut self) -> Option<Cow<'a, str>> {
+            self.read_str()
+        }
+
+        #[inline(always)]
+        fn swar_str(&mut self) -> Option<Cow<'a, str>> {
+            let start = self.pos + 1;
+            let bytes = self.text.as_bytes().get(start..)?;
+            let mut off = 0usize;
+            #[cfg(target_endian = "little")]
+            for &chunk in bytes.get(..64).unwrap_or(bytes).as_chunks::<8>().0 {
+                let mask = swar_str_mask(chunk);
+                if mask != 0 {
+                    off += (mask.trailing_zeros() >> 3) as usize;
+                    if bytes[off] == b'"' {
+                        self.pos = start + off + 1;
+                        return Some(Cow::Borrowed(self.text.get(start..start + off)?));
+                    }
+                    return (bytes[off] == b'\\')
+                        .then(|| self.read_escaped(self.pos).map(Cow::Owned))?;
+                }
+                off += 8;
+            }
+            if off < 64 {
+                while let Some(&b) = bytes.get(off) {
+                    if b == b'"' {
+                        self.pos = start + off + 1;
+                        return Some(Cow::Borrowed(self.text.get(start..start + off)?));
+                    }
+                    if b == b'\\' {
+                        return self.read_escaped(self.pos).map(Cow::Owned);
+                    }
+                    if b < 0x20 {
+                        return None;
+                    }
+                    off += 1;
+                }
+                return None;
+            }
+            self.read_str_slow()
+        }
+
+        #[inline(always)]
+        fn swar_key(&mut self) -> Option<Cow<'a, str>> {
+            if self.skip_ws()? != b'"' {
+                return None;
+            }
+            let t = &self.text.as_bytes()[self.pos..];
+            let (k, n): (&'static str, usize) = match *t.get(1)? {
+                b't' if t.starts_with(b"\"type\":") => ("type", 7),
+                b't' if t.starts_with(b"\"text\":") => ("text", 7),
+                b'r' if t.starts_with(b"\"role\":") => ("role", 7),
+                b'c' if t.starts_with(b"\"content\":") => ("content", 10),
+                b'c' if t.starts_with(b"\"call_id\":") => ("call_id", 10),
+                b'i' if t.starts_with(b"\"id\":") => ("id", 5),
+                b'i' if t.starts_with(b"\"image_url\":") => ("image_url", 12),
+                b'd' if t.starts_with(b"\"detail\":") => ("detail", 9),
+                b's' if t.starts_with(b"\"status\":") => ("status", 9),
+                b's' if t.starts_with(b"\"summary\":") => ("summary", 10),
+                b'n' if t.starts_with(b"\"name\":") => ("name", 7),
+                b'a' if t.starts_with(b"\"arguments\":") => ("arguments", 12),
+                b'a' if t.starts_with(b"\"annotations\":") => ("annotations", 14),
+                b'o' if t.starts_with(b"\"output\":") => ("output", 9),
+                b'p' if t.starts_with(b"\"phase\":") => ("phase", 8),
+                _ => return self.swar_key_slow(),
+            };
+            self.pos += n;
+            Some(Cow::Borrowed(k))
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn swar_key_slow(&mut self) -> Option<Cow<'a, str>> {
+            let k = self.swar_str()?;
+            self.eat(b':').map(|()| k)
+        }
+
+        #[inline(always)]
+        fn opt_str(&mut self) -> Option<Option<Cow<'a, str>>> {
+            match self.skip_ws()? {
+                b'"' => self.swar_str().map(Some),
+                b'n' if self.text[self.pos..].starts_with("null") => Some((self.pos += 4, None).1),
+                _ => None,
+            }
+        }
+
+        #[inline]
+        fn read_opt_bool(&mut self) -> Option<Option<bool>> {
+            let _ = self.skip_ws()?;
+            let (v, n) = match self.text.as_bytes().get(self.pos..)? {
+                [b't', b'r', b'u', b'e', ..] => (Some(true), 4),
+                [b'f', b'a', b'l', b's', b'e', ..] => (Some(false), 5),
+                [b'n', b'u', b'l', b'l', ..] => (None, 4),
+                _ => return None,
+            };
+            self.pos += n;
+            Some(v)
+        }
+
+        #[inline(always)]
+        fn more(&mut self, close: u8) -> Option<bool> {
+            let b = self.skip_ws()?;
+            (b == b',' || b == close).then(|| (self.pos += 1, b == b',').1)
+        }
+
+        #[inline(always)]
+        fn next_delim(&mut self) -> Option<bool> {
+            let b = self.skip_ws()?;
+            self.pos += 1;
+            if b == b',' {
+                Some(true)
+            } else {
+                (b == b'}' && self.skip_ws().is_none()).then_some(false)
+            }
+        }
+
+        #[inline(never)]
+        pub(super) fn resume_value<T: for<'de> Deserialize<'de>>(&mut self) -> Option<T> {
+            if !self.depth_safe && (self.skip_ws()? | 0x20) == b'{' {
+                let rest = &self.text.as_bytes()[self.pos..];
+                if rest.len() >= 254 && exceeds_depth(rest, 126) {
+                    return None;
+                }
+                self.depth_safe = true;
+            }
+            let mut stream =
+                serde_json::Deserializer::from_str(self.text.get(self.pos..)?).into_iter::<T>();
+            let val = stream.next()?.ok()?;
+            self.pos += stream.byte_offset();
+            Some(val)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exceeds_depth(bytes: &[u8], max_depth: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (chunks, rem) = bytes.as_chunks::<224>();
+        if chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) <= max_depth {
+            return false;
+        }
+        let (mut depth, mut i) = (0usize, 0usize);
+        while let Some(&b) = bytes.get(i) {
+            i += 1;
+            if b == b'"' {
+                for c in bytes[i..].as_chunks::<16>().0 {
+                    if c.iter().fold(false, |h, &x| h | (x == b'"') | (x == b'\\')) {
+                        break;
+                    }
+                    i += 16;
+                }
+                while let Some(&c) = bytes.get(i) {
+                    i += 1 + usize::from(c == b'\\');
+                    if c == b'"' {
+                        break;
+                    }
+                }
+            } else if (b | 0x20) == b'{' {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            } else if (b | 0x20) == b'}' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        false
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn swar_str_mask(chunk: [u8; 8]) -> u64 {
+        let w = u64::from_le_bytes(chunk);
+        let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+        ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_u_escape(bytes: &[u8]) -> Option<(char, usize)> {
+        fn hex4(b: &[u8]) -> Option<u16> {
+            b.iter().try_fold(0u16, |a, &c| {
+                let d = match c {
+                    b'0'..=b'9' => c - b'0',
+                    b'a'..=b'f' => c - b'a' + 10,
+                    b'A'..=b'F' => c - b'A' + 10,
+                    _ => return None,
+                };
+                Some((a << 4) | u16::from(d))
+            })
+        }
+        let c = hex4(bytes.get(2..6)?)?;
+        if (0xD800..=0xDBFF).contains(&c) {
+            (bytes.get(6..8) == Some(b"\\u")).then_some(())?;
+            let lo = hex4(bytes.get(8..12)?).filter(|v| (0xDC00..=0xDFFF).contains(v))?;
+            let cp = 0x1_0000 + (((u32::from(c) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
+            Some((char::from_u32(cp)?, 12))
+        } else {
+            Some((char::from_u32(u32::from(c))?, 6))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unescape_str(start: &str) -> Option<(String, &str)> {
+        let body = start.strip_prefix('"')?;
+        let bytes = body.as_bytes();
+        let (mut buf, mut len, mut i) = ([0u8; 64], 0usize, 0usize);
+        while len < 64 {
+            let b = *bytes.get(i)?;
+            match b {
+                b'"' => {
+                    return Some((
+                        std::str::from_utf8(&buf[..len]).ok()?.to_owned(),
+                        body.get(i + 1..)?,
+                    ));
+                }
+                b'\\' => {
+                    let asc = match *bytes.get(i + 1)? {
+                        e @ (b'"' | b'\\' | b'/') => e,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        _ => break,
+                    };
+                    buf[len] = asc;
+                    len += 1;
+                    i += 2;
+                }
+                0x20..=0x7F => {
+                    buf[len] = b;
+                    len += 1;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        let mut out = String::with_capacity(len.max(64));
+        out.push_str(std::str::from_utf8(&buf[..len]).ok()?);
+        while i < bytes.len() {
+            let seg = i;
+            #[cfg(target_endian = "little")]
+            for &chunk in bytes[i..].as_chunks::<8>().0 {
+                let mask = swar_str_mask(chunk);
+                if mask != 0 {
+                    i += (mask.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                i += 8;
+            }
+            while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
+                i += 1;
+            }
+            if i > seg {
+                out.push_str(body.get(seg..i)?);
+            }
+            match *bytes.get(i)? {
+                b'"' => return Some((out, body.get(i + 1..)?)),
+                b'\\' => {
+                    let asc = match *bytes.get(i + 1)? {
+                        e @ (b'"' | b'\\' | b'/') => e,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        b'u' => {
+                            let (ch, step) = decode_u_escape(&bytes[i..])?;
+                            out.push(ch);
+                            i += step;
+                            continue;
+                        }
+                        _ => return None,
+                    };
+                    out.push(asc as char);
+                    i += 2;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    macro_rules! field {
+        ($seen:expr, $b:expr, $e:expr) => {{
+            ($seen & (1u16 << $b) == 0).then(|| $seen |= 1u16 << $b)?;
+            $e
+        }};
+    }
+
+    fn parse_detail(cur: &mut Cursor<'_>) -> Option<(Option<Detail>, Option<FileDetail>)> {
+        let t = cur.text.as_bytes().get(cur.pos..)?;
+        if t.starts_with(b"\"auto\"") {
+            cur.pos += 6;
+            return Some((Some(Detail::Auto), Some(FileDetail::Auto)));
+        }
+        if t.starts_with(b"\"low\"") {
+            cur.pos += 5;
+            return Some((Some(Detail::Low), Some(FileDetail::Low)));
+        }
+        if t.starts_with(b"\"high\"") {
+            cur.pos += 6;
+            return Some((Some(Detail::High), Some(FileDetail::High)));
+        }
+        if t.starts_with(b"\"original\"") {
+            cur.pos += 10;
+            return Some((Some(Detail::Original), None));
+        }
+        let tag = if cur.eat(b'{').is_some() {
+            let k = cur.swar_key()?;
+            if cur.eat(b'{').is_some() {
+                cur.eat(b'}')?;
+            } else if cur.opt_str()?.is_some() {
+                return None;
+            }
+            (cur.eat(b'}')?, Some(k)).1
+        } else {
+            cur.opt_str()?
+        };
+        Some(match tag.as_deref() {
+            None => (None, None),
+            Some("auto") => (Some(Detail::Auto), Some(FileDetail::Auto)),
+            Some("low") => (Some(Detail::Low), Some(FileDetail::Low)),
+            Some("high") => (Some(Detail::High), Some(FileDetail::High)),
+            Some("original") => (Some(Detail::Original), None),
+            _ => return None,
+        })
+    }
+
+    fn parse_arr<T>(c: &mut Cursor<'_>, f: fn(&mut Cursor<'_>) -> Option<T>) -> Option<Vec<T>> {
+        if c.eat(b'[').is_none() {
+            return c.opt_str()?.is_none().then(Vec::new);
+        }
+        if c.eat(b']').is_some() {
+            return Some(Vec::new());
+        }
+        let v0 = f(c)?;
+        if !c.more(b']')? {
+            return Some(vec![v0]);
+        }
+        let mut out = vec![v0, f(c)?];
+        while c.more(b']')? {
+            out.push(f(c)?);
+        }
+        Some(out)
+    }
+
+    fn parse_part(cur: &mut Cursor<'_>) -> Option<ResponseContentPart> {
+        use ResponseContentPart as P;
+        cur.eat(b'{')?;
+        let (mut seen, mut kind, mut det) = (0u16, 0u8, (None, None));
+        let mut s = [const { None }; 5];
+        while {
+            match cur.swar_key()?.as_ref() {
+                "type" => field!(seen, 0, {
+                    let t = &cur.text.as_bytes()[cur.pos..];
+                    kind = if t.starts_with(b"\"input_text\"") {
+                        (cur.pos += 12, 1).1
+                    } else if t.starts_with(b"\"output_text\"") {
+                        (cur.pos += 13, 2).1
+                    } else if t.starts_with(b"\"input_image\"") {
+                        (cur.pos += 13, 3).1
+                    } else if t.starts_with(b"\"input_file\"") {
+                        (cur.pos += 12, 4).1
+                    } else if t.starts_with(b"\"refusal\"") {
+                        (cur.pos += 9, 5).1
+                    } else {
+                        match cur.opt_str()?.as_deref()? {
+                            "input_text" => 1,
+                            "output_text" => 2,
+                            "input_image" => 3,
+                            "input_file" => 4,
+                            "refusal" => 5,
+                            _ => return None,
+                        }
+                    };
+                }),
+                "annotations" => field!(seen, 3, {
+                    if cur.text.as_bytes()[cur.pos..].starts_with(b"[]") {
+                        cur.pos += 2;
+                    } else {
+                        cur.eat(b'[').and_then(|()| cur.eat(b']'))?;
+                    }
+                }),
+                "detail" => field!(seen, 4, det = parse_detail(cur)?),
+                k @ ("text" | "refusal" | "file_id" | "image_url" | "file_url" | "file_data"
+                | "filename") => {
+                    let (b, idx) = match k {
+                        "text" => (1, 0),
+                        "refusal" => (2, 0),
+                        "file_id" => (5, 1),
+                        "image_url" => (6, 2),
+                        "file_url" => (7, 2),
+                        "file_data" => (8, 3),
+                        _ => (9, 4),
+                    };
+                    field!(seen, b, s[idx] = cur.opt_str()?);
+                }
+                _ => return None,
+            }
+            cur.more(b'}')?
+        } {}
+        let [t, file_id, file_url, file_data, filename] = s.map(|c| c.map(Cow::into_owned));
+        Some(match kind {
+            1 if seen == 3 => P::InputText { text: t? },
+            2 if (seen & 3) == 3 && (seen & !11) == 0 => P::OutputText {
+                text: t?,
+                annotations: Vec::new(),
+                logprobs: None,
+            },
+            3 if (seen & !113) == 0 => P::InputImage {
+                detail: det.0,
+                file_id,
+                image_url: file_url,
+            },
+            4 if (seen & !945) == 0 && (det.0.is_none() || det.1.is_some()) => P::InputFile {
+                detail: det.1,
+                file_data,
+                file_id,
+                file_url,
+                filename,
+            },
+            5 if seen == 5 => P::Refusal { refusal: t? },
+            _ => return None,
+        })
+    }
+
+    fn parse_summary_item(c: &mut Cursor<'_>) -> Option<SummaryTextContent> {
+        if c.text
+            .as_bytes()
+            .get(c.pos..)
+            .is_some_and(|t| t.starts_with(b"{\"type\":\"summary_text\",\"text\":\""))
+        {
+            c.pos += 30;
+            let text = c.swar_str()?.into_owned();
+            c.eat(b'}')?;
+            return Some(SummaryTextContent::SummaryText { text });
+        }
+        let ((), k0, v0) = (c.eat(b'{')?, c.swar_key()?, c.opt_str()??);
+        let ((), k1, v1, ()) = (c.eat(b',')?, c.swar_key()?, c.opt_str()??, c.eat(b'}')?);
+        let text = match (k0.as_ref(), k1.as_ref()) {
+            ("type", "text") if v0 == "summary_text" => v1.into_owned(),
+            ("text", "type") if v1 == "summary_text" => v0.into_owned(),
+            _ => return None,
+        };
+        Some(SummaryTextContent::SummaryText { text })
+    }
+
+    fn push_hot_item(cur: &mut Cursor<'_>, out: &mut Vec<ResponseInputOutputItem>) -> Option<bool> {
+        use ResponseInputOutputItem as I;
+        use StringOrContentParts as S;
+        cur.eat(b'{')?;
+        let (mut seen, mut kind, mut phase) = (0u16, 0u8, None);
+        let (mut s, mut tp, mut summary) = ([const { None }; 6], [const { None }; 2], Vec::new());
+        while {
+            match cur.swar_key()?.as_ref() {
+                "type" => field!(seen, 0, {
+                    let t = &cur.text.as_bytes()[cur.pos..];
+                    kind = if t.starts_with(b"\"message\"") {
+                        (cur.pos += 9, 1).1
+                    } else if t.starts_with(b"\"reasoning\"") {
+                        (cur.pos += 11, 2).1
+                    } else if t.starts_with(b"\"function_call\"") {
+                        (cur.pos += 15, 3).1
+                    } else if t.starts_with(b"\"function_call_output\"") {
+                        (cur.pos += 22, 4).1
+                    } else {
+                        match cur.opt_str()?.as_deref()? {
+                            "message" => 1,
+                            "reasoning" => 2,
+                            "function_call" => 3,
+                            "function_call_output" => 4,
+                            _ => return None,
+                        }
+                    };
+                }),
+                k @ ("content" | "output") => field!(seen, if k == "content" { 3 } else { 10 }, {
+                    tp[usize::from(k != "content")] = match cur.skip_ws()? {
+                        b'"' => Some(S::String(cur.swar_str()?.into_owned())),
+                        b'n' => cur.opt_str()?.is_none().then_some(None)?,
+                        b'[' => Some(S::Array(parse_arr(cur, parse_part)?)),
+                        _ => return None,
+                    };
+                }),
+                "summary" => field!(seen, 6, summary = parse_arr(cur, parse_summary_item)?),
+                "phase" => field!(seen, 4, {
+                    phase = match cur.opt_str()?.as_deref() {
+                        None => None,
+                        Some("commentary") => Some(MessagePhase::Commentary),
+                        Some("final_answer") => Some(MessagePhase::FinalAnswer),
+                        _ => return None,
+                    };
+                }),
+                k @ ("id" | "role" | "status" | "call_id" | "name" | "arguments") => {
+                    let (b, idx) = match k {
+                        "id" => (1, 0),
+                        "role" => (2, 1),
+                        "status" => (5, 2),
+                        "call_id" => (7, 3),
+                        "name" => (8, 4),
+                        _ => (9, 5),
+                    };
+                    field!(seen, b, s[idx] = cur.opt_str()?);
+                }
+                _ => return None,
+            }
+            cur.more(b'}')?
+        } {}
+        let ([c, output], caller, namespace, encrypted_content) = (tp, None, None, None);
+        let no_c = c.is_none() || matches!(&c, Some(S::Array(p)) if p.is_empty());
+        let ok_shape = match kind {
+            0 | 1 => {
+                (seen & 12) == 12
+                    && ((seen & !29) == 0
+                        || ((seen & 15) == 15
+                            && (seen & !63) == 0
+                            && matches!(c, Some(S::Array(_)))))
+            }
+            2 => (seen & !107) == 0 && no_c,
+            3 => (seen & 897) == 897 && (seen & !1955) == 0 && !matches!(output, Some(S::Array(_))),
+            4 => (seen & 1025) == 1025 && (seen & !1443) == 0,
+            _ => false,
+        };
+        if !ok_shape {
+            return None;
+        }
+        let [id, role, status, call_id, name, args] = s.map(|c| c.map(Cow::into_owned));
+        if out.is_empty() {
+            let next = cur.skip_ws()?;
+            if next != b',' && next != b']' {
+                return None;
+            }
+            let cap = if next == b']' {
+                1
+            } else {
+                ((cur.text.len() - cur.pos) / 160 + 2).clamp(4, 16)
+            };
+            out.reserve_exact(cap);
+        }
+        out.push(match kind {
+            0 | 1 if (seen & 12) == 12 && (seen & !29) == 0 => I::SimpleInputMessage {
+                content: c?,
+                role: role?,
+                r#type: (kind == 1).then_some(SimpleInputMessageTypeTag::Message),
+                phase,
+            },
+            1 if (seen & 15) == 15 && (seen & !63) == 0 => match c? {
+                S::Array(content) => I::Message {
+                    id: id?,
+                    role: role?,
+                    status,
+                    phase,
+                    content,
+                },
+                S::String(_) => return None,
+            },
+            2 if (seen & !107) == 0 && no_c => I::Reasoning {
+                id,
+                summary,
+                content: Vec::new(),
+                encrypted_content,
+                status,
+            },
+            3 if (seen & 897) == 897 && (seen & !1955) == 0 => I::FunctionToolCall {
+                id,
+                call_id: call_id?,
+                caller,
+                name: name?,
+                namespace,
+                arguments: args?,
+                status,
+                output: match output {
+                    None => None,
+                    Some(S::String(v)) => Some(v),
+                    Some(S::Array(_)) => return None,
+                },
+            },
+            4 if (seen & 1025) == 1025 && (seen & !1443) == 0 => I::FunctionCallOutput {
+                id,
+                call_id,
+                caller,
+                name,
+                namespace,
+                status,
+                output: output?,
+            },
+            _ => return None,
+        });
+        Some(kind >= 2 || out.last().is_some_and(is_valid_input_item))
+    }
+
+    #[cold]
+    fn resume_one_item(cur: &mut Cursor<'_>, item_start: usize) -> Option<ResponseInputOutputItem> {
+        struct One(ResponseInputOutputItem);
+        impl<'de> Deserialize<'de> for One {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let mut v = Vec::with_capacity(1);
+                push_input_item(d, &mut v)?;
+                v.pop()
+                    .map(Self)
+                    .ok_or_else(|| serde::de::Error::custom(""))
+            }
+        }
+        cur.pos = item_start;
+        let r = &cur.text.as_bytes()[item_start..];
+        (cur.depth_safe || r.len() < 252 || !exceeds_depth(r, 125))
+            .then(|| cur.depth_safe = true)?;
+        let _guard = crate::kind_read::enter_direct::<ResponsesRequest>();
+        cur.resume_value::<One>().map(|v| v.0)
+    }
+
+    #[inline(never)]
+    fn parse_input_items(
+        cur: &mut Cursor<'_>,
+    ) -> Option<(Option<Vec<ResponseInputOutputItem>>, bool)> {
+        cur.eat(b'[')?;
+        let mut items = Vec::new();
+        if cur.eat(b']').is_some() {
+            return Some((Some(items), false));
+        }
+        let mut valid = true;
+        while {
+            let start = cur.pos;
+            match push_hot_item(cur, &mut items) {
+                Some(ok) => valid &= ok,
+                None => {
+                    if items.is_empty() {
+                        return Some((None, false));
+                    }
+                    valid = false;
+                    items.push(resume_one_item(cur, start)?);
+                }
+            }
+            cur.more(b']')?
+        } {}
+        Some((Some(items), valid))
+    }
+
+    #[inline(never)]
+    fn check_poll(out: &mut ResponsesPoll) {
+        if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = out {
+            if let Err(err) = crate::validated::check(req) {
+                *out = std::task::Poll::Ready(Err(err));
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn poll_serde_direct<const TAG: u8>(text: &str) -> ResponsesPoll {
+        let mut out = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+            wire_default_responses_request(),
+        )));
+        let mut ok = false;
+        if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut out {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
+            ok = req.deserialize_into(&mut de).is_ok() && de.end().is_ok();
+            drop(guard);
+        }
+        if ok {
+            check_poll(&mut out);
+            return out;
+        }
+        std::task::Poll::Pending
+    }
+
+    #[inline(never)]
+    fn finish_cold<const TAG: u8>(
+        cursor: &mut Cursor<'_>,
+        slot: &mut PollSlot<'_>,
+        mut seen: u64,
+        field: Option<ResponsesRequestField>,
+        pre_items: Option<Vec<ResponseInputOutputItem>>,
+    ) -> Option<u8> {
+        const REQUIRED_MASK: u64 =
+            ResponsesRequestField::Input.bit() | ResponsesRequestField::Model.bit();
+
+        if field.is_some()
+            && cursor.text.len() >= (cursor.pos + 254).max(cursor.pos * 5)
+            && (cursor.skip_ws()? | 0x20) == b'{'
+        {
+            return Some(2);
+        }
+        slot.cold = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+            wire_default_responses_request_with(
+                std::mem::take(&mut slot.model).into_owned(),
+                ResponseInput::Text(std::mem::take(&mut slot.input).into_owned()),
+                None,
+            ),
+        )));
+        let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut slot.cold
+        else {
+            return None;
+        };
+        if let Some(v) = pre_items {
+            req.input = ResponseInput::Items(v);
+        }
+        let Some(mut field) = field else {
+            return Some(0);
+        };
+        let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
+        let parsed = (|| -> Option<()> {
+            loop {
+                match field {
+                    ResponsesRequestField::Instructions if cursor.skip_ws()? == b'"' => {
+                        let s = cursor.read_str()?.into_owned();
+                        write_fresh_responses_field(&mut req.instructions, Some(s));
+                    }
+                    ResponsesRequestField::Store
+                    | ResponsesRequestField::Stream
+                    | ResponsesRequestField::Background => {
+                        let dst = match field {
+                            ResponsesRequestField::Store => &mut req.store,
+                            ResponsesRequestField::Stream => &mut req.stream,
+                            _ => &mut req.background,
+                        };
+                        write_fresh_responses_field(dst, cursor.read_opt_bool()?);
+                    }
+                    other => read_responses_serde_field::<TAG>(req, other, cursor)?,
+                }
+                if !cursor.next_delim()? {
+                    return (seen & REQUIRED_MASK == REQUIRED_MASK).then_some(());
+                }
+                let next = ResponsesRequestField::from_str(&cursor.read_key()?)?;
+                (seen & next.bit() == 0).then_some(())?;
+                seen |= next.bit();
+                field = next;
+            }
+        })();
+        drop(guard);
+        parsed.map(|()| 0)
+    }
+
+    #[inline(never)]
+    fn scan_poll<'a, const TAG: u8>(text: &'a str, slot: &mut PollSlot<'a>) -> Option<u8> {
+        const MODEL_BIT: u64 = ResponsesRequestField::Model.bit();
+        const INPUT_BIT: u64 = ResponsesRequestField::Input.bit();
+        const REQUIRED_MASK: u64 = MODEL_BIT | INPUT_BIT;
+
+        let mut cursor = Cursor {
+            text,
+            pos: 0,
+            depth_safe: false,
+        };
+        (cursor.skip_ws()? == b'{').then_some(())?;
+        cursor.pos += 1;
+        let mut seen = 0u64;
+        loop {
+            let tail = cursor.text.as_bytes().get(cursor.pos..)?;
+            let key = if tail.starts_with(b"\"model\":") {
+                cursor.pos += 8;
+                Cow::Borrowed("model")
+            } else if tail.starts_with(b"\"input\":") {
+                cursor.pos += 8;
+                Cow::Borrowed("input")
+            } else {
+                cursor.read_key()?
+            };
+            match key.as_ref() {
+                "model" if seen & MODEL_BIT == 0 && cursor.skip_ws()? == b'"' => {
+                    seen |= MODEL_BIT;
+                    slot.model = cursor.read_str()?;
+                }
+                "input" if seen & INPUT_BIT == 0 && cursor.skip_ws()? == b'"' => {
+                    seen |= INPUT_BIT;
+                    slot.input = cursor.read_str()?;
+                }
+                "input" if seen & INPUT_BIT == 0 && cursor.skip_ws()? == b'[' => {
+                    seen |= INPUT_BIT;
+                    let arr_start = cursor.pos;
+                    let (f, items) = match parse_input_items(&mut cursor)? {
+                        (None, _) => {
+                            (
+                                cursor.pos = arr_start,
+                                (Some(ResponsesRequestField::Input), None),
+                            )
+                                .1
+                        }
+                        (Some(v), _) if cursor.next_delim()? => {
+                            let n = ResponsesRequestField::from_str(&cursor.read_key()?)?;
+                            (seen & n.bit() == 0).then(|| seen |= n.bit())?;
+                            (Some(n), Some(v))
+                        }
+                        (Some(v), true) if seen == REQUIRED_MASK => {
+                            let req = wire_default_responses_request_with(
+                                std::mem::take(&mut slot.model).into_owned(),
+                                ResponseInput::Items(v),
+                                Some(true),
+                            );
+                            debug_assert!(validator::Validate::validate(&req).is_ok());
+                            slot.cold =
+                                std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)));
+                            return Some(1);
+                        }
+                        (Some(v), _) => ((seen == REQUIRED_MASK).then_some(())?, (None, Some(v))).1,
+                    };
+                    return finish_cold::<TAG>(&mut cursor, slot, seen, f, items);
+                }
+                other => {
+                    let field = match other {
+                        "input" if seen & INPUT_BIT == 0 => ResponsesRequestField::Input,
+                        "model" | "input" => return None,
+                        _ => ResponsesRequestField::from_str(other)?,
+                    };
+                    return finish_cold::<TAG>(
+                        &mut cursor,
+                        slot,
+                        seen | field.bit(),
+                        Some(field),
+                        None,
+                    );
+                }
+            }
+            if !cursor.next_delim()? {
+                return (seen == REQUIRED_MASK).then_some(3);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn typed_poll_responses<B: Into<bytes::Bytes>>(bytes: B) -> ResponsesPoll {
+        let bytes = bytes.into();
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let mut slot = PollSlot {
+                model: Cow::Borrowed(""),
+                input: Cow::Borrowed(""),
+                cold: std::task::Poll::Pending,
+            };
+            if let Some(mode) = scan_poll::<0>(text, &mut slot) {
+                if mode == 2 {
+                    let out = poll_serde_direct::<0>(text);
+                    if out.is_ready() {
+                        return (drop(bytes), out).1;
+                    }
+                } else if mode < 2 {
+                    let mut cold = slot.cold;
+                    drop(bytes);
+                    if mode == 0 {
+                        check_poll(&mut cold);
+                    }
+                    return cold;
+                } else if !slot.input.is_empty() {
+                    let (m, i) = (slot.model.into_owned(), slot.input.into_owned());
+                    drop(bytes);
+                    #[cfg(debug_assertions)]
+                    {
+                        let req = wire_default_responses_request_with(
+                            m,
+                            ResponseInput::Text(i),
+                            Some(true),
+                        );
+                        debug_assert!(validator::Validate::validate(&req).is_ok());
+                        return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)));
+                    }
+                    #[cfg(not(debug_assertions))]
+                    return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+                        wire_default_responses_request_with(m, ResponseInput::Text(i), Some(true)),
+                    )));
+                }
+            }
+        }
+        crate::validated::poll_stock_ready(bytes)
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) use fast_json::typed_poll_responses;
 
 /// The request's `input`: the conversation as an array of input items, or
 /// one text.
@@ -9546,6 +10558,99 @@ mod tests {
             let val_ok = serde_json::from_str::<Value>(&body).is_ok();
             let req_ok = serde_json::from_str::<ResponsesRequest>(&body).is_ok();
             assert_eq!(req_ok, val_ok, "depth {depth} mismatch");
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn fast_json_structured_items_real_stock_parity() {
+        use axum::{
+            body::Body,
+            extract::FromRequest,
+            http::{header::CONTENT_TYPE, Request},
+        };
+
+        use crate::validated::ValidatedJson;
+
+        async fn run(ct: &'static str, body: Vec<u8>) -> Result<Value, (u16, Vec<u8>)> {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, ct)
+                .body(Body::from(body))
+                .expect("request builds");
+            match ValidatedJson::<ResponsesRequest>::from_request(req, &()).await {
+                Ok(ValidatedJson(r)) => Ok(serde_json::to_value(&r).expect("serialize")),
+                Err(resp) => {
+                    let status = resp.status().as_u16();
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .expect("error body")
+                        .to_vec();
+                    Err((status, bytes))
+                }
+            }
+        }
+
+        let many = |n: usize| {
+            let items: String = (0..n)
+                .map(|i| format!(r#"{{"type":"message","role":"user","content":"m{i}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"model":"m","input":[{items}]}}"#).into_bytes()
+        };
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("items_1", many(1)),
+            ("items_2", many(2)),
+            ("items_4", many(4)),
+            ("items_6", many(6)),
+            ("items_20", many(20)),
+            ("items_100", many(100)),
+            ("empty_items_refused", br#"{"model":"m","input":[]}"#.to_vec()),
+            ("empty_str_content_refused", br#"{"model":"m","input":[{"role":"user","content":""}]}"#.to_vec()),
+            ("empty_parts_refused", br#"{"model":"m","input":[{"role":"user","content":[]}]}"#.to_vec()),
+            ("invalid_role_refused", br#"{"model":"m","input":[{"role":"bogus","content":"hi"}]}"#.to_vec()),
+            ("additional_tools_normalize", br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"additional_tools","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]}]}"#.to_vec()),
+            ("additional_tools_empty_name_refused", br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"additional_tools","tools":[{"type":"function","name":"","parameters":{"type":"object"}}]}]}"#.to_vec()),
+            ("dense_escapes", br#"{"model":"m","input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"\"\\\/\b\f\n\r\t\u0041\uD83D\uDE80"}]}"#.to_vec()),
+            ("escaped_keys_and_ws", b"{\"model\":\"m\",\"input\":[{\"\\u0074ype\" : \"message\" , \"\\u0072ole\" : \"user\" , \"\\u0063ontent\" : \"ok\"}]}".to_vec()),
+            ("lone_high_surrogate", br#"{"model":"m","input":[{"role":"user","content":"\uD800"}]}"#.to_vec()),
+            ("lone_low_surrogate", br#"{"model":"m","input":[{"role":"user","content":"\uDC00"}]}"#.to_vec()),
+            ("plus_u_escape", br#"{"model":"m","input":[{"role":"user","content":"\u+041"}]}"#.to_vec()),
+            ("raw_ctrl_byte", b"{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"a\x01b\"}]}".to_vec()),
+            ("invalid_escape", br#"{"model":"m","input":[{"role":"user","content":"\x"}]}"#.to_vec()),
+            ("lone_surrogate_in_resumed_ignored", br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"item_reference","id":"ir_1","ignored":"\uD800"}]}"#.to_vec()),
+            ("bad_delim_after_item0", br#"{"model":"m","input":[{"role":"user","content":"hi"} x]}"#.to_vec()),
+            ("malformed_detail_brace_null", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{"high":{null}}}]}]}"#.to_vec()),
+            ("escaped_4k", format!(r#"{{"model":"m","input":[{{"role":"user","content":"{}"}}]}}"#, "hello world\\n".repeat(320)).into_bytes()),
+        ];
+        for len in [63usize, 64, 65, 500] {
+            let pad = "a".repeat(len);
+            cases.push((
+                "len_boundary",
+                format!(r#"{{"model":"m","input":[{{"role":"user","content":"{pad}🚀"}}]}}"#)
+                    .into_bytes(),
+            ));
+        }
+        for (prefix, item0) in [
+            ("d_item0", ""),
+            ("d_item1", r#"{"role":"user","content":"ok"},"#),
+        ] {
+            for total_depth in 126..=129usize {
+                let inner = total_depth - 3;
+                let mut body = format!(
+                    r#"{{"model":"m","input":[{item0}{{"type":"tool_search_call","arguments":"#
+                )
+                .into_bytes();
+                body.resize(body.len() + inner, b'[');
+                body.resize(body.len() + inner, b']');
+                body.extend_from_slice(b"}]}");
+                cases.push((prefix, body));
+            }
+        }
+        for (label, body) in cases {
+            let fast = run("application/json", body.clone()).await;
+            let stock = run("application/vnd.api+json", body).await;
+            assert_eq!(fast, stock, "real-stock parity mismatch for {label}");
         }
     }
 }

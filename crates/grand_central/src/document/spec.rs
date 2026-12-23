@@ -1834,7 +1834,7 @@ pub struct AdmissionLoadLimit {
         default = "AdmissionLoadLimit::default_reopen",
         skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
     )]
-    #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1))]
+    #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1, "default" = 90))]
     pub reopen_at_percent: f64,
     /// The percentage kept free on each worker, a whole number from 0 to 99.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -1877,7 +1877,7 @@ impl AdmissionLoadLimit {
     /// capacity again where the document writes none.
     const REOPEN_AT_PERCENT: f64 = 90.0;
 
-    /// A flag's threshold has no headroom or reopen band.
+    /// A flag's threshold keeps no headroom and uses the default reopen mark.
     pub(crate) fn for_threshold(name: &str, limit: f64) -> Self {
         Self {
             limit: Some(Capacity::Fixed(limit)),
@@ -1885,7 +1885,7 @@ impl AdmissionLoadLimit {
                 name: name.to_owned(),
                 multiplier: LoadLimitMetric::one(),
             }],
-            reopen_at_percent: 100.0,
+            reopen_at_percent: Self::REOPEN_AT_PERCENT,
             headroom_percent: 0.0,
             pool: None,
             used: None,

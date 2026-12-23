@@ -17,8 +17,7 @@ The spec that main reads today is on [Spec field reference](spec-field-reference
   The plan `single` has one role, `pd-pair` has `prefill` and `decode`, and `epd` has `encode` too.
 - A request's *priority* is a number: a bigger number is more urgent, and `view.priority` says how it is read.
 - A worker's *load* under a load limit is each metric times its multiplier, added up.
-- A worker is *overloaded* while its load is at or over a load limit that is not an admission's cap on requests in flight.
-  A written `reopen_at_percent` keeps it overloaded longer.
+- A worker is *overloaded* from reaching a non-cap load limit until its load falls to `reopen_at_percent` of it (90 by default) and below it.
 - A worker is *full* while it is at an admission's cap on requests in flight and is not overloaded.
   A request waits for a full worker, and no filter refuses for it.
 - To *evict* a request is to stop it at its worker, so that a more urgent one can go.
@@ -182,8 +181,8 @@ admissions:                        # at most 16
             - name: load.waiting_uncached_tokens   # required; one name of the list below
               multiplier: 1        # what one unit of the metric counts; above 0
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
-          reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
-                                   # at 100, the default, it has capacity again as soon as its load is under the limit;
+          reopen_at_percent: 90    # a worker that reached the limit is overloaded until its load falls to this percent of it;
+                                   # at 100 it has capacity again as soon as its load is under the limit;
                                    # a whole number, 1 to 100
           headroom_percent: 0      # the percent of the limit kept free; a whole number, 0 to 99
       decode:
@@ -211,9 +210,9 @@ admissions:                        # at most 16
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;
                                    # a whole number, 1 to 100; not above that of the queue over it
-          starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities; unset = it never does
+          starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities (and starts 1:3 interleaving under smallest-first); unset = it never does
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
-                                   # a request that waited half of timeout_ms is passed no more;
+                                   # past half of timeout_ms a request is passed no more; smallest-first instead lets up to 3 smaller go per arrival-order turn, from that age or from starvation_threshold_ms;
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
           can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
                                    # true is refused where no queue under it writes preemptible: before_first_byte or always
@@ -476,17 +475,15 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 |---|---|---|
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
-| The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
+| The filter `has-capacity`, with `refuse_when_all_overloaded` and `refusal` | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
 | `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
 | `scheduler.mode` | Removed | A scheduler that is written holds requests. |
-| No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | Under a scheduler, each listed non-`encode` role's load limits name a `sent.` name, or `candidate.in_flight` on `single` or `prefill` | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
-| `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |
-| No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |
+| `queues[].preemptible`, `never` by default; only an embedded host puts an evicted request back | `queues[].preemptible` | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
 | `bindings[].match.phase` | Removed | A single request passes over a binding of `pd-pair` or `epd`. A spec writes those bindings first. |
 | `bindings[].match.labels` | `bindings[].labels` | Moved out of `match`: labels choose workers, not requests. |

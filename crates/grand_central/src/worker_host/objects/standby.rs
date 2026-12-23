@@ -3,9 +3,9 @@
 
 use std::sync::{atomic::Ordering::Release, Arc};
 
-use smg_worker::registry::Generation;
+use smg_worker::{identity::basic::BasicWorker, registry::Generation};
 
-use super::{leave_whole, status::served, Objects, OldLife, Since};
+use super::{card_labels_changed, leave_whole, status::served, Objects, OldLife, Since};
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -28,8 +28,8 @@ impl<G: Generation> Objects<G> {
         change: MembershipChange,
         row: Option<WorkerRow>,
     ) -> bool {
-        let _turn = self.turn.lock();
-        match (change, row) {
+        let turn = self.turn.lock();
+        let out = match (change, row) {
             (MembershipChange::Removed { id }, None) => {
                 let mut before = self.row_before(id);
                 let told = || store.follow_landed(at, epoch, change, None, before.as_mut());
@@ -60,7 +60,13 @@ impl<G: Generation> Objects<G> {
                 if let Some(admitted) = around.then(|| store.admitted_at(row.id)).flatten() {
                     row.admitted_at = admitted;
                 }
-                let built = self.build(&row);
+                let warn_labels = !in_place
+                    || self
+                        .object_of(row.id)
+                        .as_deref()
+                        .and_then(|object| object.as_any().downcast_ref::<BasicWorker>())
+                        .is_none_or(|standing| card_labels_changed(standing, &row));
+                let built = Arc::new(self.built(&row, warn_labels));
                 let told = Some(row.clone());
                 // The write that takes the old life's row out is counted in `leaving` until the put
                 // lays the new object in the old one's place.
@@ -113,7 +119,11 @@ impl<G: Generation> Objects<G> {
                 }
                 landed
             }
-        }
+        };
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     /// The turn prevents replacement on a follower but permits concurrent edits to model cards.
@@ -130,8 +140,12 @@ impl<G: Generation> Objects<G> {
     }
 
     pub(crate) fn restore_from(&self, store: &MemoryStore, cut: StoreCheckpoint) -> bool {
-        let _turn = self.turn.lock();
-        self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends)
+        let turn = self.turn.lock();
+        let out = self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends);
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     #[cfg_attr(
@@ -139,12 +153,16 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
     )]
     pub(crate) fn watch_from(&self, store: &MemoryStore, mut cut: StoreCheckpoint) -> bool {
-        let _turn = self.turn.lock();
+        let turn = self.turn.lock();
         self.follow_overload();
         for row in &mut cut.rows {
             self.keep_admitted(row);
         }
-        self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn)
+        let out = self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn);
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     fn laid_whole(

@@ -2326,6 +2326,82 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
     assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_igw() {
+    use std::num::NonZeroU16;
+
+    let http_url = "http://127.0.0.1:9";
+    let (registry, _ctx, http_router, gateway, grpc_hits) = igw_grpc_switch_setup(http_url).await;
+    holding_rpm_on(&http_router, 1).await;
+
+    let mut req_http = streamed_chat();
+    req_http
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:http-preempt")));
+    HandedBack::carry(
+        &mut req_http,
+        "m",
+        HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+    );
+    let caller_http = req_http
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let (answer_http, rows_http) = with_rows(
+        "smg_router_request_errors_total{",
+        http_router.route_chat(None, &caller_http, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
+    assert_eq!(answer_http.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer_http),
+        placement::PREEMPTED_CODE
+    );
+    assert_eq!(rows_http.len(), 1, "{rows_http:?}");
+    assert!(
+        rows_http[0].contains(r#"error_type="unavailable""#)
+            && rows_http[0].contains(r#"reason="overload_shed""#)
+            && rows_http[0].ends_with(" 1"),
+        "{rows_http:?}"
+    );
+
+    assert!(registry.remove_by_url(http_url).is_some());
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50058", "m")));
+    let mut req_igw = streamed_chat();
+    req_igw
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:igw-preempt")));
+    HandedBack::carry(
+        &mut req_igw,
+        "m",
+        HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+    );
+    let caller_igw = req_igw
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let (answer_igw, rows_igw) = with_rows(
+        "smg_router_request_errors_total{",
+        gateway.route_chat(None, &caller_igw, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
+    assert_eq!(answer_igw.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer_igw),
+        placement::PREEMPTED_CODE
+    );
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(rows_igw.len(), 1, "{rows_igw:?}");
+    assert!(
+        rows_igw[0].contains(r#"error_type="unavailable""#)
+            && rows_igw[0].contains(r#"reason="overload_shed""#)
+            && rows_igw[0].ends_with(" 1"),
+        "{rows_igw:?}"
+    );
+}
+
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
     let worker = worker.health_config(no_health_check());
@@ -3180,4 +3256,44 @@ mod under_controller {
         ))
         .await;
     }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test(start_paused = true)]
+async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
+    use smg_worker::inference_pool::InferencePoolKey;
+    const MODEL: &str = "carried-timeout/kimi-k3";
+    let (url, taken, _go) = holding_worker().await;
+    let worker = worker_of(&url, MODEL);
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let caller =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model":MODEL,"messages":[{"role":"user","content":"hi"}],"thinking":{"effort":"high"}
+    }))
+    .expect("valid chat");
+    let mut request = streamed(&chat);
+    request.extensions_mut().insert(caller);
+    let mut refusal = error::too_many_requests(placement::HOLD_TIMEOUT_CODE, "hold timeout");
+    refusal
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("3"));
+    HandedBack::carry_refusal(&mut request, MODEL, SelectionRefusal::Ready(refusal));
+    let caller = request
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .expect("caller");
+    let answer = router.route_chat(None, caller, Arc::new(chat), MODEL).await;
+    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&answer),
+        placement::HOLD_TIMEOUT_CODE
+    );
+    assert_eq!(answer.headers()[RETRY_AFTER], "3");
+    assert_eq!(taken.load(Ordering::SeqCst), 0);
+    assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
 }

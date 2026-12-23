@@ -1300,6 +1300,13 @@ pub(crate) mod scripted {
             Err(Status::unimplemented(""))
         }
 
+        async fn flush_worker_cache(
+            &self,
+            _request: Request<proto::FlushWorkerCacheRequest>,
+        ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn get_snapshot(
             &self,
             _request: Request<proto::SnapshotRequest>,

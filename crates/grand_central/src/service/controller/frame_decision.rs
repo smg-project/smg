@@ -6,7 +6,10 @@ pub(super) mod filing;
 use std::{
     cell::Cell,
     mem,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{fence, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -236,7 +239,7 @@ fn named_front<'w>(
             known
         } else if target_honored() {
             0
-        } else if let Some(generation) = generation_of(objects, frame.model()) {
+        } else if let Some(generation) = ready_generation_of(objects, frame.model()) {
             let role = phase.role();
             let lent = objects.lent(&generation, role);
             let members = front.members_of(lent);
@@ -250,7 +253,7 @@ fn named_front<'w>(
         maker = maker.estimated(held_tokens);
     }
     let (named, accepted) = front.naming(&maker, phase, frame.named_profile())?;
-    if let Some(generation) = generation_of(objects, frame.model()) {
+    if let Some(generation) = ready_generation_of(objects, frame.model()) {
         for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
             front.members_of(objects.lent(&generation, role));
         }
@@ -356,7 +359,10 @@ fn decide_at(
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    let (leaving, generation) = leaving_then_generation((store, world), objects, model);
+    let (leaving, generation, list_rev) =
+        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    #[cfg(test)]
+    tests::after_pinned_generation();
     let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
@@ -387,7 +393,9 @@ fn decide_at(
                         maker
                     };
                     let asker = taken.asker();
-                    let front = front.for_ticket(asker.ticket, asker.gateway);
+                    let front = front
+                        .for_ticket(asker.ticket, asker.gateway)
+                        .for_list_revision(list_rev);
                     let stated = frame.named_worker();
                     match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
                         None => {
@@ -636,6 +644,11 @@ fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>
     registry.model_generation(model)
 }
 
+fn ready_generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
+    let generation = generation_of(objects, model)?;
+    objects.ready_generation(generation, || generation_of(objects, model))
+}
+
 /// The leaving count, then `model`'s generation: the other way round, a list could lend a worker
 /// whose leave the count no longer shows. [`named_front`]'s earlier read decides nothing.
 #[inline(always)]
@@ -643,9 +656,39 @@ fn leaving_then_generation<'a>(
     (store, world): Leaving<'a>,
     objects: &Objects<Members>,
     model: &str,
-) -> (Option<Leaving<'a>>, Option<Arc<Members>>) {
-    let leaving = objects.leaving().then_some((store, world));
-    (leaving, generation_of(objects, model))
+    keeps_loads: bool,
+) -> (Option<Leaving<'a>>, Option<Arc<Members>>, Option<u64>) {
+    if !keeps_loads {
+        let mut leaving = objects.leaving().then_some((store, world));
+        let Some(generation) = generation_of(objects, model) else {
+            return (leaving, None, None);
+        };
+        let generation = objects.ready_generation(generation, || {
+            leaving = objects.leaving().then_some((store, world));
+            generation_of(objects, model)
+        });
+        return (leaving, generation, None);
+    }
+    let load = || {
+        let leaving = objects.leaving().then_some((store, world));
+        let rev1 = objects.list_revision();
+        let generation = generation_of(objects, model);
+        fence(Ordering::SeqCst);
+        let rev2 = objects.list_revision();
+        let list_rev = (rev1 == rev2 && rev1 & 1 == 0).then_some(rev1);
+        (leaving, generation, list_rev)
+    };
+    let (mut leaving, generation, mut list_rev) = load();
+    let Some(generation) = generation else {
+        return (leaving, None, list_rev);
+    };
+    let generation = objects.ready_generation(generation, || {
+        let (next_leaving, next_gen, next_rev) = load();
+        leaving = next_leaving;
+        list_rev = next_rev;
+        next_gen
+    });
+    (leaving, generation, list_rev)
 }
 
 #[inline(always)]
@@ -663,7 +706,7 @@ fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
-    (reach, records): (&ListReach, &PoolRecords),
+    (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
@@ -685,7 +728,7 @@ fn taken_of<'a>(
 fn taken_of_members<'a>(
     places: &'a mut GatewayPlaces,
     (store, world): Leaving<'_>,
-    (reach, records): (&ListReach, &PoolRecords),
+    (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
@@ -803,8 +846,8 @@ fn decide_named(
     }
 }
 
-/// A stage that keeps reports is told each report by its engine's own task, which a controller does
-/// not run, so its document's decisions read no report here.
+/// Decisions under a stage that keeps reports read the snapshot kept on the engine after
+/// `frame_loads::tell_engine` tells those stages, never the channel's newer snapshot directly.
 fn hands_reports(spec: &AppliedSpec) -> bool {
     let needs = spec.needs();
     (needs.loads || needs.signal_cells) && !spec.engine().keeps_loads()
@@ -895,7 +938,8 @@ fn decide_sides(
         index_models,
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    let (leaving, generation) = leaving_then_generation((store, world), objects, model);
+    let (leaving, generation, list_rev) =
+        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
     let mut said = [None; 2];
     let mut held_tokens = 0;
     let (decision, _) = match generation.as_ref() {
@@ -981,7 +1025,9 @@ fn decide_sides(
                             maker
                         };
                         let (asker, mut maker) = (taken.asker(), maker);
-                        let front = front.for_ticket(asker.ticket, asker.gateway);
+                        let front = front
+                            .for_ticket(asker.ticket, asker.gateway)
+                            .for_list_revision(list_rev);
                         let named = || {
                             let f = || found_by(spec, frame, &read, Phase::Prefill);
                             sides_named(spec, frame, f).0 == [false; 2]
@@ -1414,7 +1460,8 @@ pub(crate) fn decide_decode(
         ..Target::default()
     };
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(est);
-    let (leaving, generation) = leaving_then_generation((store, world), objects, model);
+    let (leaving, generation, list_rev) =
+        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         index_models.note(frame, lent.workers.first(), None);
@@ -1486,14 +1533,16 @@ pub(crate) fn decide_decode(
                     } else {
                         maker
                     };
-                    front.decide_decode_without_lease_beside(
-                        &maker,
-                        &held,
-                        claimed,
-                        issued_micros,
-                        now,
-                        Some(&mut said),
-                    )
+                    front
+                        .for_list_revision(list_rev)
+                        .decide_decode_without_lease_beside(
+                            &maker,
+                            &held,
+                            claimed,
+                            issued_micros,
+                            now,
+                            Some(&mut said),
+                        )
                 }
                 Taken::Emptied(stage) => {
                     let (seed, generation) = (frame.seed(), spec.generation());
@@ -1531,4 +1580,4 @@ pub(crate) type DecodeBooked = (Session, u32, [Option<Shadowed>; 2]);
 
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/frame_decision/tests/mod.rs"]
-mod tests;
+pub(super) mod tests;

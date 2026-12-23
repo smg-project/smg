@@ -540,6 +540,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(reopen["minimum"], 1);
     assert_eq!(reopen["maximum"], 100);
     assert_eq!(reopen["multipleOf"], 1);
+    assert_eq!(reopen["default"], 90);
     assert_eq!(
         field("BindingSpec", "admission")["type"],
         serde_json::json!(["string", "null"])

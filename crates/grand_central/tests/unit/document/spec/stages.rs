@@ -27,13 +27,13 @@ fn the_ring_preserves_both_overload_settings_and_omits_only_an_unset_one() {
     assert!(serde_json::from_str::<ScoreSpec>(null).is_err());
 }
 
-#[cfg(feature = "controller")]
+#[cfg(all(feature = "controller", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn an_audit_keeps_the_live_rings_overload_setting() {
     use serde_json::{json, Value};
 
     use crate::{
-        document::operator::{test_support::stock, DocumentManager, Format},
+        document::operator::{spec_store::SpecStore, test_support::stock, DocumentManager, Format},
         store::MemoryStore,
     };
 
@@ -57,12 +57,18 @@ fn an_audit_keeps_the_live_rings_overload_setting() {
             ring[key] = json!(value);
         }
         let live = policy(json!({"consistent-hash": ring}));
+        let dir = tempfile::tempdir().expect("tempdir");
         let manager = DocumentManager::new(Arc::new(MemoryStore::new()), stock(), Vec::new());
-        manager.apply(live, Format::Json).expect("the ring runs");
+        let opened = SpecStore::open(dir.path().to_owned()).expect("spec store opens");
+        manager.bind_store(opened, || false).expect("binds");
+        manager
+            .enforce("", live, Format::Json)
+            .expect("no guard")
+            .ran
+            .expect("the ring runs");
         let audit = manager
-            .audit_unwritten("", &shadow, Format::Json, || true, |_, _, _| {})
-            .expect("the live spec is held")
-            .expect("the controller leads");
+            .audit("", shadow.clone(), Format::Json)
+            .expect("the live spec is held");
         let (generation, digest) = audit.ran.expect("the audit runs");
         let document = manager.document(generation).expect("the audit document");
         assert!(document.audit);

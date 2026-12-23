@@ -2,11 +2,11 @@ use std::{
     fmt,
     sync::{
         atomic::{fence, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
@@ -320,12 +320,147 @@ impl InferencePoolCounts {
     }
 }
 
+/// Non-zero 64-bit FNV-1a fingerprint of `url` (mapping `0` to `1`).
+#[inline]
+#[must_use]
+pub fn url_fingerprint(url: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in url.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+#[inline]
+fn worker_address(worker: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(worker).cast::<()>().addr()
+}
+
+fn build_url_fingerprints(workers: &[Arc<dyn Worker>]) -> FxHashMap<u64, usize> {
+    let mut map = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+    for (place, worker) in workers.iter().enumerate() {
+        map.entry(url_fingerprint(worker.url())).or_insert(place);
+    }
+    map
+}
+
+/// Per-pool O(1) lookup indexes over one published worker list.
+pub struct PoolMemberIndex {
+    workers: Workers,
+    by_url_fingerprint: OnceLock<FxHashMap<u64, usize>>,
+    by_address: OnceLock<FxHashMap<usize, usize>>,
+}
+
+impl fmt::Debug for PoolMemberIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolMemberIndex")
+            .field("len", &self.workers.len())
+            .field(
+                "by_url_fingerprint",
+                &self.by_url_fingerprint.get().is_some(),
+            )
+            .field("by_address", &self.by_address.get().is_some())
+            .finish()
+    }
+}
+
+impl PoolMemberIndex {
+    /// Builds a pool index with both its URL-fingerprint and pointer maps populated up front.
+    #[must_use]
+    pub fn from_workers(workers: &Workers) -> Arc<Self> {
+        let mut by_url_fingerprint =
+            FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+        let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+        for (place, worker) in workers.iter().enumerate() {
+            by_url_fingerprint
+                .entry(url_fingerprint(worker.url()))
+                .or_insert(place);
+            by_address.entry(worker_address(worker)).or_insert(place);
+        }
+        Arc::new(Self {
+            workers: Arc::clone(workers),
+            by_url_fingerprint: OnceLock::from(by_url_fingerprint),
+            by_address: OnceLock::from(by_address),
+        })
+    }
+
+    /// Creates a pool index whose URL-fingerprint and pointer maps populate lazily on first use.
+    #[must_use]
+    pub fn lazy(workers: &Workers) -> Arc<Self> {
+        Arc::new(Self {
+            workers: Arc::clone(workers),
+            by_url_fingerprint: OnceLock::new(),
+            by_address: OnceLock::new(),
+        })
+    }
+
+    /// Whether this index covers the exact worker sequence of `workers`.
+    #[inline]
+    #[must_use]
+    pub fn covers(&self, workers: &Workers) -> bool {
+        Arc::ptr_eq(&self.workers, workers)
+            || (self.workers.len() == workers.len()
+                && self
+                    .workers
+                    .iter()
+                    .zip(workers.iter())
+                    .all(|(a, b)| Arc::ptr_eq(a, b)))
+    }
+
+    /// First position of `worker` in `workers` by object identity, or `None` if absent.
+    #[inline]
+    #[must_use]
+    pub fn position_of(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        worker: &Arc<dyn Worker>,
+    ) -> Option<usize> {
+        let &place = self.by_address().get(&worker_address(worker))?;
+        Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
+    }
+
+    /// First worker in `workers` matching `fingerprint`, or `None` if absent or mismatched.
+    #[inline]
+    #[must_use]
+    pub fn worker_by_url_fingerprint<'a>(
+        &self,
+        workers: &'a [Arc<dyn Worker>],
+        fingerprint: u64,
+    ) -> Option<&'a Arc<dyn Worker>> {
+        if self.workers.len() != workers.len() {
+            return None;
+        }
+        let &place = self
+            .by_url_fingerprint
+            .get_or_init(|| build_url_fingerprints(&self.workers))
+            .get(&fingerprint)?;
+        let found = workers.get(place)?;
+        Arc::ptr_eq(self.workers.get(place)?, found).then_some(found)
+    }
+
+    fn by_address(&self) -> &FxHashMap<usize, usize> {
+        self.by_address.get_or_init(|| {
+            let mut map = FxHashMap::with_capacity_and_hasher(self.workers.len(), FxBuildHasher);
+            for (place, worker) in self.workers.iter().enumerate() {
+                map.entry(worker_address(worker)).or_insert(place);
+            }
+            map
+        })
+    }
+}
+
 /// A generation's workers sorted into routing pools, with their counts, built whole before any
 /// request reads it.
 pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
+    pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
@@ -404,6 +539,8 @@ impl Generation for RoutingSnapshot {
         let pools = pools.map(|pool| part_of(pool, &members));
         let mut pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT] =
             Default::default();
+        let mut pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT] =
+            Default::default();
         for i in 0..RoutingPool::COUNT {
             if pools[i].is_empty() {
                 continue;
@@ -417,8 +554,10 @@ impl Generation for RoutingSnapshot {
                             .all(|(a, b)| Arc::ptr_eq(a, b)))
             }) {
                 pool_summaries[i] = pool_summaries[j].as_ref().map(Arc::clone);
+                pool_member_indexes[i] = pool_member_indexes[j].as_ref().map(Arc::clone);
             } else {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
+                pool_member_indexes[i] = Some(PoolMemberIndex::from_workers(&pools[i]));
             }
         }
         let grpc_decode_windows = build_grpc_decode_windows(
@@ -463,6 +602,7 @@ impl Generation for RoutingSnapshot {
             members,
             pools,
             pool_summaries,
+            pool_member_indexes,
             grpc_decode_windows,
             http_pd_paired,
             on_wire,
@@ -488,6 +628,11 @@ impl RoutingSnapshot {
     /// `None` when `pool` is empty or contains any non-[`BasicWorker`](crate::identity::basic::BasicWorker).
     pub fn pool_summary(&self, pool: RoutingPool) -> Option<&Arc<PoolRoutingSummary>> {
         self.pool_summaries[pool.index()].as_ref()
+    }
+
+    /// Pre-built O(1) member lookup index for `pool`, or `None` when `pool` is empty.
+    pub fn pool_member_index(&self, pool: RoutingPool) -> Option<&Arc<PoolMemberIndex>> {
+        self.pool_member_indexes[pool.index()].as_ref()
     }
 
     /// Whether any HTTP prefill and HTTP decode worker can pair under `mode`.
@@ -712,6 +857,11 @@ mod tests {
                 .pool_summary(RoutingPool::HttpRegular)
                 .expect("http regular summary"),
         );
+        let member_index = Arc::downgrade(
+            snapshot
+                .pool_member_index(RoutingPool::HttpRegular)
+                .expect("http regular member index"),
+        );
         let pools = [
             RoutingPool::HttpRegular,
             RoutingPool::GrpcPipelineRegular,
@@ -725,9 +875,80 @@ mod tests {
         .map(|pool| (pool, Arc::downgrade(snapshot.pool(pool))));
         drop(snapshot);
         assert_eq!(summary.strong_count(), 0, "pool summary");
+        assert_eq!(member_index.strong_count(), 0, "pool member index");
         for (pool, list) in pools {
             assert_eq!(list.strong_count(), 0, "{pool:?}");
         }
+    }
+
+    #[test]
+    fn routing_snapshot_builds_and_deduplicates_pool_member_indexes_off_request_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::test_support::counting_url_reads;
+
+        let ext: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://ext:8000")
+                .runtime_type(RuntimeType::External)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        );
+        let grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://g:8000")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let url_reads = Arc::new(AtomicUsize::new(0));
+        let counted_ext = counting_url_reads(Arc::clone(&ext), Arc::clone(&url_reads));
+        let counted_grpc = counting_url_reads(Arc::clone(&grpc), Arc::clone(&url_reads));
+        let snapshot = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&counted_ext),
+            Arc::clone(&counted_grpc),
+        ]));
+        url_reads.store(0, Ordering::Relaxed);
+
+        let http_idx = snapshot
+            .pool_member_index(RoutingPool::HttpRegular)
+            .expect("http index");
+        let ext_idx = snapshot
+            .pool_member_index(RoutingPool::External)
+            .expect("external index");
+        assert!(Arc::ptr_eq(http_idx, ext_idx));
+        assert!(http_idx.by_url_fingerprint.get().is_some());
+        assert!(http_idx.by_address.get().is_some());
+        assert!(snapshot.pool_summary(RoutingPool::HttpRegular).is_none());
+        assert!(snapshot
+            .pool_member_index(RoutingPool::GrpcPrefill)
+            .is_none());
+
+        let ext_fp = url_fingerprint("http://ext:8000");
+        assert_ne!(ext_fp, 0);
+        let found = ext_idx
+            .worker_by_url_fingerprint(snapshot.pool(RoutingPool::External), ext_fp)
+            .expect("external worker found");
+        assert!(Arc::ptr_eq(found, &counted_ext));
+        assert!(ext_idx.covers(snapshot.pool(RoutingPool::External)));
+        assert_eq!(url_reads.load(Ordering::Relaxed), 0);
+
+        let grpc_pool = snapshot.pool(RoutingPool::GrpcPipelineRegular);
+        let grpc_idx = snapshot
+            .pool_member_index(RoutingPool::GrpcPipelineRegular)
+            .expect("grpc index");
+        assert_eq!(grpc_idx.position_of(grpc_pool, &counted_grpc), Some(0));
+        assert!(grpc_idx.position_of(grpc_pool, &counted_ext).is_none());
+        assert_eq!(url_reads.load(Ordering::Relaxed), 0);
+
+        let list: Workers = Arc::from([Arc::clone(&counted_ext), Arc::clone(&counted_grpc)]);
+        let rotated: Workers = Arc::from([Arc::clone(&counted_grpc), Arc::clone(&counted_ext)]);
+        let lazy = PoolMemberIndex::lazy(&list);
+        assert!(lazy.by_url_fingerprint.get().is_none());
+        assert!(lazy.by_address.get().is_none());
+        assert_eq!(lazy.position_of(&list, &counted_grpc), Some(1));
+        assert_eq!(url_reads.load(Ordering::Relaxed), 0);
+        assert!(lazy.by_url_fingerprint.get().is_none());
+        assert!(lazy.worker_by_url_fingerprint(&rotated, ext_fp).is_none());
+        assert!(lazy.position_of(&rotated, &counted_ext).is_none());
     }
 
     #[test]

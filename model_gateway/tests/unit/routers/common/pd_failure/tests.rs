@@ -73,3 +73,29 @@ async fn the_answer_is_the_shared_envelope_under_the_failures_own_status() {
         "Decode worker failed to start: the engine is busy"
     );
 }
+
+#[tokio::test]
+async fn deregistered_decode_response_names_deregistration_or_replacement() {
+    use smg_worker::identity::basic::WorkerType;
+
+    use crate::routers::grpc::{
+        backend_client::BasicWorkerBuilder, utils::error_reason_for_response,
+    };
+
+    let worker = BasicWorkerBuilder::new("http://127.0.0.1:9001")
+        .worker_type(WorkerType::Decode)
+        .build();
+    let response = deregistered_decode_response(&worker);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let reason = error_reason_for_response(&response);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["error"]["code"], "decode_worker_failed_to_start");
+    assert_eq!(
+        body["error"]["message"],
+        "Decode worker failed to start: selected decode worker was deregistered or replaced"
+    );
+    assert_eq!(reason, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
+}

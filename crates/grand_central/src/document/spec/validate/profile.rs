@@ -914,7 +914,7 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
     u32::try_from(longest).unwrap_or(u32::MAX)
 }
 
-type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
+type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>, bool);
 
 /// The build reads only block size, boundaries and block-hash bound, no header;
 /// `AppliedSpec::keep_from` relies on that.
@@ -948,12 +948,21 @@ pub(super) fn check_profile(
     let mut sent = SentSlot {
         asked: None,
         shared: shared(settings),
+        touched: false,
     };
+    let mut sizes_sends = false;
     let mut filters = Vec::with_capacity(p.filter.len());
     for (index, entry) in p.filter.iter().enumerate() {
+        sent.touched = false;
         let filter = match filtered(entry, name, &at, index, from, settings, &mut sent)? {
-            Filtered::Built(filter) => filter,
+            Filtered::Built(filter) => {
+                sizes_sends |=
+                    filter.sizes_leases() || (sent.touched && filter.needs().prompt_size);
+                filter
+            }
             Filtered::Typed(stage) => {
+                sizes_sends |=
+                    matches!(stage, FilterStage::HasRoom(p) if p.used.contains_key("sent.tokens"));
                 let stage_at = At::new(format!("{}.filter[{index}].{}", at.0, stage.name()));
                 let count = || profile_sent(&mut sent, settings);
                 filter_of(stage, from, count, &stage_at)?
@@ -967,10 +976,13 @@ pub(super) fn check_profile(
     let mut by_key = false;
     let mut kv_gate = None;
     for (i, entry) in p.score.iter().enumerate() {
+        sent.touched = false;
         let entry_at = At::new(format!("{}.score[{i}]", at.0));
         let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
             Scored::Typed(stage) => stage,
             Scored::Built(weighted) => {
+                sizes_sends |= weighted.scorer.sizes_leases()
+                    || (sent.touched && weighted.scorer.needs().prompt_size);
                 depth.deepen(HashDepth::of(weighted.scorer.needs()), true);
                 scorers.push(weighted);
                 continue;
@@ -1019,6 +1031,7 @@ pub(super) fn check_profile(
             count,
             &stage_at,
         )?;
+        sizes_sends |= scorer.sizes_leases() || (sent.touched && scorer.needs().prompt_size);
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
         scorers.push(WeightedScorer {
@@ -1026,7 +1039,9 @@ pub(super) fn check_profile(
             weight: stage.weight(),
         });
     }
+    sent.touched = false;
     let picker = picker_of(&p.pick, name, &at, from, settings, &mut sent)?;
+    sizes_sends |= picker.sizes_leases() || (sent.touched && picker.needs().prompt_size);
     let sent_read = sent.asked.is_some() || sent_by_load_limit;
     if let Some(ms) = p.sent_ttl_ms.filter(|_| !sent_read) {
         return Err(at.bad(
@@ -1076,6 +1091,7 @@ pub(super) fn check_profile(
         },
         by_key,
         sent.asked,
+        sizes_sends,
     ))
 }
 

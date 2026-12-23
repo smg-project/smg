@@ -1454,6 +1454,11 @@ pub struct ChatCompletionRequest {
     /// Request ID forwarded to the backend for log correlation (an engine extension)
     pub rid: Option<String>,
 
+    /// Original values replaced by a provider at ingress. Never read from or written to JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub profile_rewrites: Option<crate::profile::ChatProfileRewrites>,
+
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1678,6 +1683,7 @@ macro_rules! chat_request_optional_fields {
                 messages: _,
                 model: _,
                 $( $field: _, )*
+                profile_rewrites: _,
                 other: _,
             } = req;
         };
@@ -1921,6 +1927,7 @@ fn wire_default_chat_request_with(
         return_prompt_text: false,
         sampling_seed: None,
         rid: None,
+        profile_rewrites: None,
         other,
     }
 }
@@ -2152,13 +2159,8 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
             model: String::new(),
             cold: std::task::Poll::Pending,
         };
-        let mut de = serde_json::Deserializer::from_str(text);
-        let guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
-        let parsed = de.deserialize_map(ChatPollVisitor(&mut slot));
-        drop(guard);
-        if let Ok(is_hot) = parsed {
-            if de.end().is_ok() {
-                drop(de);
+        if fast_json::has_object_bounds(text) {
+            if let Some(is_hot) = fast_json::parse(text, &mut slot, std::marker::PhantomData::<B>) {
                 drop(bytes);
                 if !is_hot {
                     if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) =
@@ -2216,6 +2218,659 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
         }
     }
     crate::validated::poll_stock_ready(bytes)
+}
+
+#[cfg(feature = "axum")]
+mod fast_json {
+    use std::{cell::Cell, marker::PhantomData as PD, mem::take, task::Poll};
+
+    use super::{ChatCompletionRequest as Req, ChatRequestField as F, *};
+    use crate::{kind_read::*, validated::*};
+
+    thread_local! { static TAIL: Cell<Vec<ChatMessage>> = const { Cell::new(Vec::new()) }; }
+
+    macro_rules! de_wrap {
+        ($($n:ident($t:ty, $f:expr);)*) => { $(struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { ($f)(d).map(Self) } })* };
+    }
+    de_wrap! { ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
+
+    fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
+        (*seen & field.bit() == 0).then(|| *seen |= field.bit())
+    }
+
+    fn parts(slot: &mut ChatPollSlot) -> (&mut Vec<ChatMessage>, &mut String) {
+        match &mut slot.cold {
+            Poll::Ready(Ok(ValidatedJson(r))) => (&mut r.messages, &mut r.model),
+            _ => (&mut slot.messages, &mut slot.model),
+        }
+    }
+
+    #[cold]
+    fn spill_cold(slot: &mut ChatPollSlot) -> Option<&mut Req> {
+        if matches!(slot.cold, Poll::Pending) {
+            let (m, s) = (take(&mut slot.messages), take(&mut slot.model));
+            let r = wire_default_chat_request_with(m, s, Map::new());
+            slot.cold = Poll::Ready(Ok(ValidatedJson(r)));
+        }
+        match &mut slot.cold {
+            Poll::Ready(Ok(ValidatedJson(r))) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    fn u_esc(s: &str) -> Option<(char, usize)> {
+        let h = |t: &str| u16::from_str_radix(t.get(..4).filter(|p| !p.starts_with('+'))?, 16).ok();
+        let u = h(s)?;
+        if !(0xD800..=0xDBFF).contains(&u) {
+            return Some((char::from_u32(u32::from(u))?, 6));
+        }
+        let lo = h(s.get(4..)?.strip_prefix("\\u")?)?.checked_sub(0xDC00)?;
+        let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(lo));
+        (lo <= 0x3FF).then_some((char::from_u32(cp)?, 12))
+    }
+
+    type Span<'a> = (&'a str, bool);
+    type ImgSpan<'a> = (Span<'a>, Option<Span<'a>>, Option<u32>);
+    type Msgs = Vec<ChatMessage>;
+    type ContentVal<'a> = Option<Result<Span<'a>, Vec<ContentPart>>>;
+    #[inline(always)]
+    fn dec((s, e): Span<'_>) -> Option<String> {
+        if e {
+            return unesc(s);
+        }
+        Some(s.into())
+    }
+    fn dec_opt(o: Option<Span<'_>>) -> Option<Option<String>> {
+        o.map_or(Some(None), |v| dec(v).map(Some))
+    }
+
+    struct StrictPart(ContentPart);
+    impl<'de> Deserialize<'de> for StrictPart {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let Value::Object(m) = de::DeserializeSeed::deserialize(StrictValue, d)? else {
+                return Err(de::Error::custom("part"));
+            };
+            ContentPart::from_fields(m)
+                .map(Self)
+                .map_err(de::Error::custom)
+        }
+    }
+
+    struct StrictToolCall(ToolCall);
+    impl<'de> Deserialize<'de> for StrictToolCall {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            ToolCall::deserialize(Strict(d)).map(Self)
+        }
+    }
+
+    #[inline(always)]
+    fn strip_plain_content(s: &str) -> Option<(u8, &str)> {
+        let a = s.strip_prefix(r#"{"role":""#)?;
+        match a.as_bytes().first() {
+            Some(b'u') => a.strip_prefix(r#"user","content":""#).map(|b| (0, b)),
+            Some(b's') => a.strip_prefix(r#"system","content":""#).map(|b| (1, b)),
+            Some(b'a') => a.strip_prefix(r#"assistant","content":""#).map(|b| (2, b)),
+            Some(b'd') => a.strip_prefix(r#"developer","content":""#).map(|b| (3, b)),
+            _ => None,
+        }
+    }
+
+    macro_rules! msg_ctors {
+        ($($idx:literal => $v:ident;)*) => { #[inline(always)] fn push_msg(msgs: &mut Vec<ChatMessage>, role: u8, c: Option<MessageContent>, name: Option<String>, text: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Option<()> { let (refusal, audio, function_call, ext) = Default::default(); Some(msgs.push(match role { $($idx => ChatMessage::$v { content: c?, name, ext: Default::default() },)* 4 => ChatMessage::Tool { content: c?, tool_call_id: name? }, _ => ChatMessage::Assistant { content: c, refusal, name, audio, tool_calls, function_call, reasoning: AssistantReasoning { text }, ext } })) } };
+    }
+    msg_ctors! { 0 => User; 1 => System; 3 => Developer; }
+
+    #[inline(never)]
+    fn unesc(mut rest: &str) -> Option<String> {
+        let mut out = String::with_capacity(rest.len());
+        let ok = |&&x: &&u8| x != b'\\' && x >= 0x20;
+        while !rest.is_empty() {
+            let rb = rest.as_bytes();
+            let k = swar_skip::<true>(rb);
+            let k = k + rb.get(k..)?.iter().take_while(ok).count();
+            out.push_str(rest.get(..k)?);
+            let Some(&c) = rb.get(k) else { break };
+            let &e = (c == b'\\').then(|| rb.get(k + 1))??;
+            let (ch, adv) = if e == b'u' {
+                u_esc(rest.get(k + 2..)?)?
+            } else {
+                let i = b"n\"\\tr/bf".iter().position(|&x| x == e)?;
+                (*b"\n\"\\\t\r/\x08\x0c".get(i)? as char, 2)
+            };
+            out.push(ch);
+            rest = rest.get(k + adv..)?;
+        }
+        Some(out)
+    }
+
+    fn swar_skip<const CTRL: bool>(bytes: &[u8]) -> usize {
+        for (idx, c) in bytes.as_chunks::<16>().0.iter().enumerate() {
+            let mut m = 0u16;
+            for (i, &b) in c.iter().enumerate() {
+                m |= u16::from((CTRL && b < 0x20) || b == b'"' || b == b'\\') << i;
+            }
+            if m != 0 {
+                return idx * 16 + m.trailing_zeros() as usize;
+            }
+        }
+        bytes.len() & !15
+    }
+
+    struct Cursor<'a, B>(&'a str, usize, bool, PD<B>);
+
+    impl<'a, B> Cursor<'a, B> {
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.skip_ws_slow();
+            }
+        }
+
+        #[cold]
+        fn skip_ws_slow(&mut self) {
+            while let Some(r) = self.0.strip_prefix(' ') {
+                self.0 = r;
+            }
+            if self.0.as_bytes().first().is_none_or(|&b| b >= b' ') {
+                return;
+            }
+            let (s, p) = (self.0, |b: &u8| b" \n\r\t".contains(b));
+            self.0 = s.get(s.bytes().take_while(p).count()..).unwrap_or("");
+        }
+
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(r) = self.0.strip_prefix(',') {
+                return Some((self.0 = r, self.skip_ws(), true).2);
+            }
+            Some((self.0 = self.0.strip_prefix(close as char)?, false).1)
+        }
+
+        #[inline(always)]
+        fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+            for (i, &b) in rest.as_bytes().iter().take(8).enumerate() {
+                if b == b'"' {
+                    return Some((self.0 = rest.get(i + 1..)?, rest.get(..i)?).1);
+                }
+                (b != b'\\' && b >= 0x20).then_some(())?;
+            }
+            (rest.len() > 8).then(|| self.read_str_long(rest, 8))?
+        }
+
+        #[inline(never)]
+        fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
+            off += swar_skip::<true>(rest.as_bytes().get(off..)?);
+            let t = rest.as_bytes().get(off..)?;
+            let ok = |&&b: &&u8| b != b'"' && b != b'\\' && b >= 0x20;
+            let k = t.iter().take_while(ok).count();
+            (*t.get(k)? == b'"').then_some(())?;
+            Some((self.0 = rest.get(off + k + 1..)?, rest.get(..off + k)?).1)
+        }
+
+        #[inline(never)]
+        fn scan_escaped(&mut self, inner: &'a str) -> Option<Span<'a>> {
+            let (bytes, mut i) = (inner.as_bytes(), 0);
+            while i < bytes.len() {
+                i += swar_skip::<false>(bytes.get(i..)?);
+                while let Some(&b) = bytes.get(i) {
+                    if b == b'"' {
+                        return Some((self.0 = inner.get(i + 1..)?, (inner.get(..i)?, true)).1);
+                    }
+                    i += 1 + usize::from(b == b'\\');
+                    if b == b'\\' {
+                        break;
+                    }
+                }
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn scan_str(&mut self, body: &'a str) -> Option<Span<'a>> {
+            let inner = body.strip_prefix('"')?;
+            self.read_str_body(inner)
+                .map(|s| (s, false))
+                .or_else(|| self.scan_escaped(inner))
+        }
+
+        #[inline(always)]
+        fn read_key(&mut self) -> Option<&'a str> {
+            let r = self.0.strip_prefix('"')?;
+            for (i, &b) in r.as_bytes().iter().take(20).enumerate() {
+                if b == b'"' {
+                    return (self.0 = r.get(i + 1..)?, self.sep(b':')?, r.get(..i)).2;
+                }
+                (b != b'\\' && b >= 0x20).then_some(())?;
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn opt_str(&mut self) -> Option<Option<Span<'a>>> {
+            match self.0.strip_prefix("null") {
+                Some(r) => Some((self.0 = r, None).1),
+                None => self.scan_str(self.0).map(Some),
+            }
+        }
+
+        fn read_image_url(&mut self, res: &mut bool) -> Option<ImgSpan<'a>> {
+            self.sep(b'{')?;
+            let (mut url, mut detail, mut max_px, mut more) = (None, None, None, true);
+            while more {
+                let k = self.read_key().or_else(|| (*res = true, None).1)?;
+                match k {
+                    "url" if url.is_none() => url = Some(self.scan_str(self.0)?),
+                    "detail" if detail.is_none() => detail = Some(self.opt_str()?),
+                    "max_long_side_pixel" if max_px.is_none() => {
+                        max_px = Some(if let Some(r) = self.0.strip_prefix("null") {
+                            (self.0 = r, None).1
+                        } else {
+                            let s = self.0;
+                            let n = s.bytes().take_while(u8::is_ascii_digit).count();
+                            let d = s.get(..n).filter(|x| n == 1 || !x.starts_with('0'))?;
+                            (self.0 = s.get(n..)?, Some(d.parse().ok()?)).1
+                        });
+                    }
+                    "url" | "detail" | "max_long_side_pixel" => return None,
+                    _ => return (*res = true, None).1,
+                }
+                more = self.next_or_end(b'}')?;
+            }
+            Some((url?, detail.flatten(), max_px.flatten()))
+        }
+
+        fn arr<T>(&mut self, read: fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+            self.sep(b'[')?;
+            if let Some(r) = self.0.strip_prefix(']') {
+                return Some((self.0 = r, Vec::new()).1);
+            }
+            let first = read(self)?;
+            if !self.next_or_end(b']')? {
+                return Some(vec![first]);
+            }
+            let (mut buf, mut len, mut out) = ([const { None }; 8], 1, Vec::new());
+            buf[0] = Some(first);
+            let drain = |o: &mut Vec<T>, b: &mut [Option<T>], n, cap| {
+                if o.is_empty() {
+                    o.reserve_exact(cap);
+                    o.extend(b.iter_mut().take(n).filter_map(Option::take));
+                }
+            };
+            while {
+                let item = read(self)?;
+                if out.is_empty() && len < 8 {
+                    (buf[len], len) = (Some(item), len + 1);
+                } else {
+                    drain(&mut out, &mut buf, len, 16);
+                    out.push(item);
+                }
+                self.next_or_end(b']')?
+            } {}
+            drain(&mut out, &mut buf, len, len);
+            out.shrink_to_fit();
+            Some(out)
+        }
+
+        fn part(&mut self) -> Option<ContentPart> {
+            let (start, mut res) = (self.0, false);
+            let fast = (|| {
+                self.sep(b'{')?;
+                let (mut kind, mut text, mut img, mut more) = (0u8, None, None, true);
+                while more {
+                    match self.read_key().or_else(|| (res = true, None).1)? {
+                        "type" if kind == 0 => {
+                            let b = self.0.strip_prefix('"')?;
+                            let t = self.read_str_body(b).or_else(|| (res = true, None).1)?;
+                            let p = ["text", "image_url"].iter().position(|&x| x == t);
+                            kind = p.or_else(|| (res = true, None).1)? as u8 + 1;
+                        }
+                        "text" if text.is_none() => text = Some(self.scan_str(self.0)?),
+                        "image_url" if img.is_none() => img = Some(self.read_image_url(&mut res)?),
+                        "type" | "text" | "image_url" => return None,
+                        _ => return (res = true, None).1,
+                    }
+                    more = self.next_or_end(b'}')?;
+                }
+                match (kind, text, img) {
+                    (1, Some(t), None) => Some(ContentPart::Text { text: dec(t)? }),
+                    (2, None, Some((u, d, max_long_side_pixel))) => {
+                        let image_url = crate::common::ImageUrl {
+                            url: Arc::new(dec(u)?),
+                            detail: dec_opt(d)?,
+                            max_long_side_pixel,
+                        };
+                        Some(ContentPart::ImageUrl { image_url })
+                    }
+                    _ => None,
+                }
+            })();
+            if fast.is_some() || !res {
+                return fast;
+            }
+            self.0 = start;
+            self.resume::<124, StrictPart>().map(|p| p.0)
+        }
+
+        #[inline(always)]
+        fn key(&mut self, s: u8, k: &str) -> Option<()> {
+            (self.sep(s).is_some() && self.read_key() == Some(k)).then_some(())
+        }
+
+        fn tool_call(&mut self) -> Option<ToolCall> {
+            let start = self.0;
+            let span = if let Some(x) = start.strip_prefix(r#"{"id":""#) {
+                let fp = r#","type":"function","function":{"name":""#;
+                self.read_str_body(x).and_then(|id| {
+                    let n = self.read_str_body(self.0.strip_prefix(fp)?)?;
+                    let a = self.scan_str(self.0.strip_prefix(r#","arguments":"#)?)?;
+                    self.0 = self.0.strip_prefix("}}")?;
+                    Some(((id, false), ("function", false), (n, false), Some(a)))
+                })
+            } else {
+                self.key(b'{', "id").and_then(|()| {
+                    let id = self.scan_str(self.0)?;
+                    let ty = (self.key(b',', "type")?, self.scan_str(self.0)?).1;
+                    self.key(b',', "function")?;
+                    let n = (self.key(b'{', "name")?, self.scan_str(self.0)?).1;
+                    let a = (self.key(b',', "arguments")?, self.opt_str()?).1;
+                    (self.sep(b'}')?, self.sep(b'}')?, Some((id, ty, n, a))).2
+                })
+            };
+            let Some((id, ty, n, a)) = span else {
+                self.0 = start;
+                return self.resume::<124, StrictToolCall>().map(|t| t.0);
+            };
+            let (id, tool_type, name, arguments) = (dec(id)?, dec(ty)?, dec(n)?, dec_opt(a)?);
+            let function = FunctionCallResponse { name, arguments };
+            Some(ToolCall {
+                id,
+                tool_type,
+                function,
+            })
+        }
+
+        #[inline(never)]
+        fn try_rich(&mut self, elem: &'a str, sc: Option<&'a str>, msgs: &mut Msgs) -> Option<()> {
+            let (mut role, mut content, mut more, mut seen) = (u8::MAX, None, true, 0u8);
+            let (mut name, mut tid, mut tc, mut rc, mut ra) = (None, None, None, None, None);
+            if let Some((r, b)) = strip_plain_content(elem) {
+                let s = sc.map_or_else(|| self.scan_escaped(b), |s| Some((s, false)))?;
+                (role, content, more) = (r, Some(Some(Ok(s))), self.next_or_end(b'}')?);
+            } else if let Some(x) = elem.strip_prefix(r#"{"role":"tool","tool_call_id":""#) {
+                if let Some((id, c, a)) = self.read_str_body(x).and_then(|id| {
+                    let c = self.scan_str(self.0.strip_prefix(r#","content":"#)?)?;
+                    Some((id, c, self.0.strip_prefix('}')?))
+                }) {
+                    self.0 = a;
+                    let c = Some(MessageContent::Text(dec(c)?));
+                    return push_msg(msgs, 4, c, Some(id.into()), None, None);
+                }
+            } else if let Some(x) =
+                elem.strip_prefix(r#"{"role":"assistant","content":null,"tool_calls":"#)
+            {
+                self.0 = x;
+                if let Some(calls) = self.arr(Self::tool_call) {
+                    (role, content, seen, tc) = (2, Some(None), 4, Some(calls));
+                    more = self.next_or_end(b'}')?;
+                }
+            }
+            if role == u8::MAX {
+                self.0 = elem;
+                self.sep(b'{')?;
+            }
+            const ROLES: [&str; 5] = ["user", "system", "assistant", "developer", "tool"];
+            while more {
+                match self.read_key()? {
+                    "role" if role == u8::MAX => {
+                        let k = self.read_str_body(self.0.strip_prefix('"')?)?;
+                        role = ROLES.iter().position(|&r| r == k)? as u8;
+                    }
+                    "content" if content.is_none() => {
+                        content = Some(match self.0.strip_prefix("null") {
+                            Some(r) => (self.0 = r, None).1,
+                            None if self.0.starts_with('[') => Some(Err(self.arr(Self::part)?)),
+                            None => Some(Ok(self.scan_str(self.0)?)),
+                        });
+                    }
+                    "name" if seen & 1 == 0 => (seen |= 1, name = self.opt_str()?).1,
+                    "tool_call_id" if tid.is_none() => tid = Some(self.scan_str(self.0)?),
+                    "tool_calls" if seen & 4 == 0 => {
+                        seen |= 4;
+                        tc = match self.0.strip_prefix("null") {
+                            Some(r) => (self.0 = r, None).1,
+                            None => Some(self.arr(Self::tool_call)?),
+                        };
+                    }
+                    "reasoning_content" if seen & 8 == 0 => (seen |= 8, rc = self.opt_str()?).1,
+                    "reasoning" if seen & 16 == 0 => (seen |= 16, ra = self.opt_str()?).1,
+                    _ => return None,
+                }
+                more = self.next_or_end(b'}')?;
+            }
+            let dec_c = |c: ContentVal<'a>| match c? {
+                Ok(s) => Some(MessageContent::Text(dec(s)?)),
+                Err(p) => Some(MessageContent::Parts(p)),
+            };
+            let ok = tid.is_some() == (role == 4) && (seen == 0 || (role != 4 && seen == 1));
+            match role {
+                0 | 1 | 3 | 4 if ok => {
+                    let c = match (role, content) {
+                        (1, None) => MessageContent::Text(String::new()),
+                        (_, Some(c)) => dec_c(c)?,
+                        _ => return None,
+                    };
+                    let n = dec_opt(if role == 4 { tid } else { name })?;
+                    push_msg(msgs, role, Some(c), n, None, None)
+                }
+                2 if tid.is_none() => {
+                    let c = content
+                        .flatten()
+                        .map_or(Some(None), |v| dec_c(Some(v)).map(Some))?;
+                    let text = match (dec_opt(rc)?, dec_opt(ra)?) {
+                        (Some(c), Some(a)) if c.is_empty() => Some(a),
+                        (Some(c), Some(a)) if a.is_empty() || c == a => Some(c),
+                        (Some(_), Some(_)) => return None,
+                        (a, b) => a.or(b),
+                    };
+                    push_msg(msgs, 2, c, dec_opt(name)?, text, tc)
+                }
+                _ => None,
+            }
+        }
+
+        #[inline(always)]
+        fn try_plain_message(&mut self, elem: &'a str, msgs: &mut Msgs) -> Option<()> {
+            let mut scanned = None;
+            if let Some((role, b)) = strip_plain_content(self.0) {
+                if let Some(s) = self.read_str_body(b) {
+                    if let Some(a) = self.0.strip_prefix('}') {
+                        self.0 = a;
+                        let c = Some(MessageContent::Text(s.into()));
+                        return push_msg(msgs, role, c, None, None, None);
+                    }
+                    scanned = Some(s);
+                }
+            }
+            self.try_rich(elem, scanned, msgs)
+        }
+
+        #[inline(never)]
+        fn resume<const D: usize, R: Deserialize<'a>>(&mut self) -> Option<R> {
+            let (s, _g) = (self.0, (D > 0).then(enter_direct::<Req>));
+            let mut st = serde_json::Deserializer::from_str(s).into_iter::<R>();
+            let (val, n) = (st.next()?.ok()?, st.byte_offset());
+            (D == 0 || n < D * 2 || !exceeds_depth(s.as_bytes().get(..n)?, D)).then_some(())?;
+            Some((self.0 = s.get(n..)?, val).1)
+        }
+
+        #[expect(deprecated, reason = "deprecated ChatCompletionRequest wire fields")]
+        #[inline(never)]
+        fn read_opt(
+            &mut self,
+            key: Cow<'a, str>,
+            s: &mut ChatPollSlot,
+            seen: &mut u64,
+        ) -> Option<()> {
+            let l = self.0.len();
+            self.2 = key != "tools"
+                && l >= 2048
+                && (self.1 - l) * 4 < l
+                && self.0.starts_with(['[', '{']);
+            let req = (!self.2).then(|| spill_cold(s))??;
+            let Some(field) = F::from_str(&key) else {
+                req.other.insert(key.into_owned(), self.resume::<127, _>()?);
+                return Some(());
+            };
+            mark(seen, field)?;
+            macro_rules! opt_fields {
+                (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
+                    F::Tools => { let (v, r) = crate::common::parse_arc_tools_str(self.0)?; write_fresh_field(&mut req.tools, (self.0 = r, v).1); }
+                    F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
+                    F::ToolChoice => write_fresh_field(&mut req.tool_choice, match [("\"auto\"", ToolChoiceValue::Auto), ("\"none\"", ToolChoiceValue::None), ("\"required\"", ToolChoiceValue::Required)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, Some(ToolChoice::Value(v))).1)) { Some(v) => v, None => self.resume::<127, _>()? }),
+                    $(F::$b => req.$fb = [("true", true), ("false", false), ("null", $d)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, v).1))?,)*
+                    $(F::$u => write_fresh_field(&mut req.$fu, self.resume::<0, _>()?),)*
+                    $(F::$s => write_fresh_field(&mut req.$fs, self.resume::<127, _>()?),)*
+                    _ => return None,
+                } };
+            }
+            opt_fields! { b: [Stream => stream: false, Logprobs => logprobs: false, NoStopTrim => no_stop_trim: false, IgnoreEos => ignore_eos: false, ContinueFinalMessage => continue_final_message: false, ReturnHiddenStates => return_hidden_states: false, ReturnPromptText => return_prompt_text: false, SkipSpecialTokens => skip_special_tokens: true, SeparateReasoning => separate_reasoning: true, StreamReasoning => stream_reasoning: true], u: [ParallelToolCalls => parallel_tool_calls, AddGenerationPrompt => add_generation_prompt, ReturnAudio => return_audio, MaxTokens => max_tokens, MaxCompletionTokens => max_completion_tokens, N => n, TopLogprobs => top_logprobs, MinTokens => min_tokens, Temperature => temperature, TopP => top_p, PresencePenalty => presence_penalty, FrequencyPenalty => frequency_penalty, MinP => min_p, RepetitionPenalty => repetition_penalty, Seed => seed, TopK => top_k, SamplingSeed => sampling_seed, PromptCacheKey => prompt_cache_key, SafetyIdentifier => safety_identifier, ServiceTier => service_tier, Verbosity => verbosity, LoraPath => lora_path, Rid => rid, Regex => regex, Ebnf => ebnf], s: [ChatTemplateKwargs => chat_template_kwargs, SessionParams => session_params, Stop => stop, StreamOptions => stream_options, ResponseFormat => response_format, Thinking => thinking, Metadata => metadata, Modalities => modalities, LogitBias => logit_bias, StopTokenIds => stop_token_ids, Functions => functions, FunctionCall => function_call] }
+            Some(())
+        }
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (c, r) = slice.as_chunks::<224>();
+        let n: usize = c.iter().map(|x| opens(x)).sum();
+        if n + r.len() < limit || n + opens(r) < limit {
+            return false;
+        }
+        let (mut i, mut d, mut q) = (0, 0, false);
+        while let (true, Some(&b)) = (d < limit, slice.get(i)) {
+            if q {
+                i += swar_skip::<false>(slice.get(i..).unwrap_or(&[]));
+                let Some(&b) = slice.get(i) else { return false };
+                (i, q) = (i + 1 + usize::from(b == b'\\'), b != b'"');
+            } else {
+                let k = b | 0x20;
+                let d2 = d.saturating_sub(usize::from(k == b'}')) + usize::from(k == b'{');
+                (q, d, i) = (b == b'"', d2, i + 1);
+            }
+        }
+        d >= limit
+    }
+
+    pub(super) fn has_object_bounds(t: &str) -> bool {
+        let b = t.as_bytes().trim_ascii();
+        b.first() == Some(&b'{') && b.last() == Some(&b'}')
+    }
+
+    #[inline(never)]
+    fn parse_inner<B>(cur: &mut Cursor<'_, B>, slot: &mut ChatPollSlot) -> Option<bool> {
+        let (mut seen, mut model_slice, mut more_top) = (0u64, None, true);
+        cur.sep(b'{')?;
+        while more_top {
+            let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
+                (cur.0 = a, Cow::Borrowed("model")).1
+            } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
+                (cur.0 = a, Cow::Borrowed("messages")).1
+            } else {
+                let b = cur.0.strip_prefix('"')?;
+                let k = cur.read_str_body(b).map(Cow::Borrowed);
+                let k = k.or_else(|| cur.resume::<0, String>().map(Cow::Owned))?;
+                (cur.sep(b':')?, k).1
+            };
+            cur.skip_ws();
+            match &*key {
+                "model" => match (mark(&mut seen, F::Model)?, cur.scan_str(cur.0)?) {
+                    ((), (s, false)) => model_slice = Some(s),
+                    ((), (s, true)) => write_fresh_field(parts(slot).1, unesc(s)?),
+                },
+                "messages" => {
+                    mark(&mut seen, F::Messages)?;
+                    let (msgs, start, mut used_one) = (parts(slot).0, cur.0, false);
+                    cur.sep(b'[')?;
+                    let mut more = cur.0.strip_prefix(']').inspect(|&r| cur.0 = r).is_none();
+                    while more {
+                        let elem = cur.0;
+                        if cur.try_plain_message(elem, msgs).is_none() {
+                            let big = elem.len() >= 512 && start.len() / 3 < elem.len();
+                            if msgs.is_empty() || used_one || big {
+                                cur.0 = start;
+                                let r = if msgs.is_empty() {
+                                    cur.resume::<127, ChatMessages>()?.0
+                                } else {
+                                    TAIL.with(|c| c.set(take(msgs)));
+                                    let t = cur.resume::<127, TailMsgs>();
+                                    (t, TAIL.with(|c| drop(c.take()))).0?.0
+                                };
+                                write_fresh_field(msgs, r);
+                                break;
+                            }
+                            (used_one, cur.0) = (true, elem);
+                            msgs.push(cur.resume::<126, OneMsg>()?.0);
+                        }
+                        more = cur.next_or_end(b']')?;
+                    }
+                }
+                _ => cur.read_opt(key, slot, &mut seen)?,
+            }
+            more_top = cur.next_or_end(b'}')?;
+        }
+        cur.skip_ws();
+        let req_mask = F::Messages.bit() | F::Model.bit();
+        (cur.0.is_empty() && (seen & req_mask) == req_mask).then_some(())?;
+        if let Some(m) = model_slice {
+            write_fresh_field(parts(slot).1, m.to_owned());
+        }
+        Some(matches!(slot.cold, Poll::Pending))
+    }
+
+    #[inline(always)]
+    pub(super) fn parse<B>(t: &str, slot: &mut ChatPollSlot, tag: PD<B>) -> Option<bool> {
+        if t.len() < 32_768 {
+            let mut cur = Cursor(t, t.len(), false, tag);
+            if let Some(is_hot) = parse_inner(&mut cur, slot) {
+                return Some(is_hot);
+            }
+            cur.2.then_some(())?;
+            (slot.messages, slot.model, slot.cold) = (Vec::new(), String::new(), Poll::Pending);
+        }
+        let (mut de, _g) = (serde_json::Deserializer::from_str(t), enter_direct::<Req>());
+        let r = de.deserialize_map(ChatPollVisitor(slot)).ok();
+        r.filter(|_| de.end().is_ok())
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_inner_direct(t: &str) -> Option<(ChatCompletionRequest, bool)> {
+        let mut cur = Cursor(t, t.len(), false, PD::<()>);
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: Poll::Pending,
+        };
+        let is_hot = parse_inner(&mut cur, &mut slot)?;
+        let req = if is_hot {
+            let mut req = wire_default_chat_request();
+            (req.messages, req.model) = (slot.messages, slot.model);
+            req
+        } else {
+            match slot.cold {
+                Poll::Ready(Ok(ValidatedJson(req))) => req,
+                _ => return None,
+            }
+        };
+        Some((req, cur.2))
+    }
 }
 
 /// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
@@ -2598,7 +3253,7 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
 #[inline]
-fn validate_tool_choice(
+pub(crate) fn validate_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
     tool_choice: &ToolChoice,
@@ -2941,6 +3596,11 @@ fn is_valid_non_trivial_tool_choice(
 }
 
 #[inline]
+pub(crate) fn is_valid_temperature(value: f32) -> bool {
+    value.validate_range(Some(0.0), Some(2.0), None, None)
+}
+
+#[inline]
 fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
     if req.messages.is_empty() {
         return false;
@@ -2982,7 +3642,7 @@ fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
         }
     }
     if let Some(v) = req.temperature {
-        if !v.validate_range(Some(0.0), Some(2.0), None, None) {
+        if !is_valid_temperature(v) {
             return false;
         }
     }
@@ -5739,6 +6399,22 @@ mod content_tests {
                     calls.len(),
                     "tool_calls not fitted on {msg}"
                 );
+                #[cfg(feature = "axum")]
+                if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) =
+                    super::typed_poll_chat(wrap(msg).into_bytes())
+                {
+                    if let ChatMessage::Assistant {
+                        tool_calls: Some(fast_calls),
+                        ..
+                    } = &req.messages[0]
+                    {
+                        assert_eq!(
+                            fast_calls.capacity(),
+                            fast_calls.len(),
+                            "ValidatedJson tool_calls not fitted on {msg}"
+                        );
+                    }
+                }
             }
         }
 
@@ -5845,6 +6521,326 @@ mod content_tests {
                     "expected `{needle}` in `{err}` (derived: `{derived_err}`) for {msg}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn chat_fast_json_structured_parts_tool_calls_and_parity() {
+        use axum::{
+            body::{Body, Bytes},
+            extract::{FromRequest, Request},
+            http::header::CONTENT_TYPE,
+        };
+
+        use crate::{common::ContentPart, validated::ValidatedJson};
+
+        async fn extract(body: &[u8]) -> Result<ChatCompletionRequest, (u16, Vec<u8>)> {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(body)))
+                .expect("request");
+            match ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await {
+                Ok(ValidatedJson(v)) => Ok(v),
+                Err(r) => {
+                    let s = r.status().as_u16();
+                    let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default()
+                        .to_vec();
+                    Err((s, b))
+                }
+            }
+        }
+
+        async fn extract_stock(body: &[u8]) -> Result<ChatCompletionRequest, (u16, Vec<u8>)> {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/vnd.api+json")
+                .body(Body::from(Bytes::copy_from_slice(body)))
+                .expect("request");
+            match ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await {
+                Ok(ValidatedJson(v)) => Ok(v),
+                Err(r) => {
+                    let s = r.status().as_u16();
+                    let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default()
+                        .to_vec();
+                    Err((s, b))
+                }
+            }
+        }
+
+        let many_parts = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{}]}}],"max_tokens":8}}"#,
+            (0..10)
+                .map(|i| format!(
+                    r#"{{"type":"image_url","image_url":{{"detail":"low","url":"https://e/{i}.png"}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let parallel_tc = r#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"function":{"arguments":"{\"a\":1}","name":"f1"},"type":"function","id":"c1"},{"id":"c2","type":"function","function":{"name":"f2","arguments":null}},{"id":"c3","type":"custom","function":{"name":"f3"}}]}]}"#;
+        let many_tc = format!(
+            r#"{{"model":"m","messages":[{{"role":"assistant","content":null,"tool_calls":[{}]}}]}}"#,
+            (0..10)
+                .map(|i| format!(
+                    r#"{{"id":"c{i}","type":"function","function":{{"name":"f{i}","arguments":"{{\"i\":{i}}}"}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let depth_127 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"text","text":"a"}}]}}],"ext":{}{}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let depth_128 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"text","text":"a"}}]}}],"ext":{}{}}}"#,
+            "[".repeat(127),
+            "]".repeat(127)
+        );
+        let depth_129 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"text","text":"a"}}]}}],"ext":{}{}}}"#,
+            "[".repeat(128),
+            "]".repeat(128)
+        );
+        // Nests inside a resumed tool call (object `arguments`): depth 127 is read, 128 refused.
+        let tc_depth = |k: usize| {
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"c","type":"function","function":{{"name":"f","arguments":{{"a":{}{}}}}}}}]}}]}}"#,
+                "[".repeat(k),
+                "]".repeat(k)
+            )
+        };
+        let (tc_127, tc_128) = (tc_depth(120), tc_depth(121));
+
+        let cases: &[&[u8]] = &[
+            // Pretty JSON with whitespace, reversed keys, multi-part text+image, tool_calls, tool.
+            b"{\n  \"model\" : \"m\" ,\n  \"messages\" : [\n    {\n      \"content\" : [\n        { \"text\" : \"hi\\nline\" , \"type\" : \"text\" } ,\n        { \"type\" : \"image_url\" , \"image_url\" : { \"detail\" : null , \"url\" : \"https://e/a.jpg\" } }\n      ] ,\n      \"role\" : \"user\"\n    } ,\n    {\n      \"role\" : \"assistant\" ,\n      \"content\" : null ,\n      \"reasoning_content\" : \"\" ,\n      \"reasoning\" : \"step1\" ,\n      \"tool_calls\" : [ { \"id\" : \"c1\" , \"type\" : \"function\" , \"function\" : { \"name\" : \"fn\" , \"arguments\" : \"{\\\"k\\\":1}\" } } ]\n    } ,\n    { \"content\" : [ { \"type\" : \"text\" , \"text\" : \"ok\" } ] , \"tool_call_id\" : \"c\\u0031\" , \"role\" : \"tool\" }\n  ]\n}",
+            parallel_tc.as_bytes(),
+            many_parts.as_bytes(),
+            many_tc.as_bytes(),
+            // Empty parts, empty/null tool_calls, System omitted content, Developer parts, name null.
+            br#"{"model":"m","messages":[{"role":"system"},{"role":"developer","content":[],"name":null},{"role":"assistant","tool_calls":[]},{"role":"assistant","tool_calls":null,"content":"ok"}]}"#,
+            // Object-form arguments, unsupported audio_url / unknown part / empty part / max_long_side_pixel (valid, null, 0, leading-zero, overflow) after direct prefix.
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"https://e/a.jpg","max_long_side_pixel":2016}},{"type":"image_url","image_url":{"url":"https://e/z.jpg","max_long_side_pixel":0}},{"type":"image_url","image_url":{"url":"https://e/n.jpg","max_long_side_pixel":null}}]},{"role":"assistant","content":"plain content with trailing","reasoning_content":"step","tool_calls":[{"id":"c0","type":"function","function":{"name":"f0","arguments":"{\"a\":1}"}},{"id":"c1","type":"function","function":{"name":"f","arguments":{"x":1}}}]},{"role":"user","content":[{"type":"text","text":"b"},{"type":"audio_url","audio_url":{"url":"https://e/a.wav"}},{"type":"custom_part","foo":1},{}]},{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://e/b.jpg","max_long_side_pixel":512}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://e/a.jpg","max_long_side_pixel":01}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://e/a.jpg","max_long_side_pixel":4294967296}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"escaped\ncontent with trailing","name":"alice"}]}"#,
+            // Escaped keys inside part / tool_call / message -> seamless fallback parity.
+            br#"{"model":"m","messages":[{"role":"user","content":[{"t\u0079pe":"text","text":"ok"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"\u0069d":"c1","type":"function","function":{"name":"f"}}]}]}"#,
+            br#"{"model":"m","messages":[{"r\u006fle":"user","content":"ok"}]}"#,
+            // Sentinels ($serde_json::private::RawValue / Number) inside part & tool_call & ext.
+            br#"{"model":"m","messages":[{"role":"user","content":[{"$serde_json::private::RawValue":"1"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"$serde_json::private::RawValue":"1"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}],"ext":{"$serde_json::private::RawValue":"123"}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}],"ext":{"$serde_json::private::Number":"123"}}"#,
+            // Depth 127, 128, 129 (top-level `ext` and resumed tool-call object `arguments`).
+            depth_127.as_bytes(),
+            depth_128.as_bytes(),
+            depth_129.as_bytes(),
+            tc_127.as_bytes(),
+            tc_128.as_bytes(),
+            // Refusals: duplicates at every nesting level, invalid escapes, lone surrogate in ignored tool_call field, control bytes, missing fields, null system content.
+            br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"a","url":"b"}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c1","id":"c2","type":"function","function":{"name":"f"}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","name":"g"}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"detail":"low"}}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"system","content":null}]}"#,
+            br#"{"model":"m","messages":[{"role":"assistant","reasoning_content":"a","reasoning":"b"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"\u+041"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"\u-041"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"\uD800\u0041"}]}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"\uDC00"}]}]}"#,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\\u{00e9}\"}]}]}".as_bytes(),
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\\u{1f680}\"}]}]}".as_bytes(),
+            b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"raw\x01ctrl\"}]}]}",
+        ];
+
+        for body in cases {
+            let direct = extract(body).await;
+            let stock = extract_stock(body).await;
+            match (direct, stock) {
+                (Ok(d), Ok(s)) => {
+                    assert_eq!(
+                        serde_json::to_value(&d).expect("ser direct"),
+                        serde_json::to_value(&s).expect("ser stock"),
+                        "accepted mismatch for {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+                (Err((ds, db)), Err((ss, sb))) => {
+                    assert_eq!(
+                        ds,
+                        ss,
+                        "status mismatch for {}",
+                        String::from_utf8_lossy(body)
+                    );
+                    assert_eq!(
+                        db,
+                        sb,
+                        "error body mismatch for {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+                (d, s) => panic!(
+                    "outcome mismatch (direct={}, stock={}) for {}",
+                    d.is_ok(),
+                    s.is_ok(),
+                    String::from_utf8_lossy(body)
+                ),
+            }
+        }
+
+        // Exact-fit capacity check for 3 parallel tool calls and spilled 10-call array, typed AudioUrl/Unknown classification, and strict 400 checks.
+        let mixed_parts = extract(cases[5]).await.expect("mixed parts accepted");
+        if let ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } = &mixed_parts.messages[2]
+        {
+            assert!(matches!(
+                parts.as_slice(),
+                [
+                    ContentPart::Text { .. },
+                    ContentPart::AudioUrl { .. },
+                    ContentPart::Unknown(_),
+                    ContentPart::Unknown(_),
+                ]
+            ));
+        } else {
+            panic!("expected user parts with AudioUrl and Unknown variants");
+        }
+        assert!(extract(tc_127.as_bytes()).await.is_ok());
+        assert_eq!(extract(tc_128.as_bytes()).await.unwrap_err().0, 400);
+        let strict_surrogate = br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#;
+        let (status, _) = extract(strict_surrogate)
+            .await
+            .expect_err("lone surrogate in ignored tool_call field must return 400");
+        assert_eq!(status, 400);
+        let parsed = extract(parallel_tc.as_bytes())
+            .await
+            .expect("parallel tool calls accepted");
+        if let ChatMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } = &parsed.messages[0]
+        {
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls.capacity(), calls.len());
+        } else {
+            panic!("expected assistant tool_calls");
+        }
+        let parsed_many_tc = extract(many_tc.as_bytes())
+            .await
+            .expect("ten tool calls accepted");
+        if let ChatMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } = &parsed_many_tc.messages[0]
+        {
+            assert_eq!(calls.len(), 10);
+            assert_eq!(calls.capacity(), calls.len());
+        } else {
+            panic!("expected ten assistant tool_calls");
+        }
+
+        // Pending multi-frame structured body + >= 32 KiB `fast_json::parse` bypass parity.
+        struct PendingChunks(std::collections::VecDeque<Option<Bytes>>);
+        impl http_body::Body for PendingChunks {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(Some(b)) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(b)))),
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+        let split = parallel_tc.len() / 2;
+        let frames = std::collections::VecDeque::from([
+            Some(Bytes::copy_from_slice(&parallel_tc.as_bytes()[..split])),
+            None,
+            Some(Bytes::copy_from_slice(&parallel_tc.as_bytes()[split..])),
+        ]);
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(PendingChunks(frames)))
+            .expect("request");
+        let pending_direct = ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+            .await
+            .expect("pending structured accepted")
+            .0;
+        assert_eq!(
+            serde_json::to_value(&pending_direct).expect("ser pending"),
+            serde_json::to_value(&parsed).expect("ser single"),
+        );
+
+        let large_bypass = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/jpeg;base64,{}","detail":"auto"}}}}]}}]}}"#,
+            "A".repeat(132_000)
+        );
+        let ld = extract(large_bypass.as_bytes())
+            .await
+            .expect("bypass direct");
+        let ls = extract_stock(large_bypass.as_bytes())
+            .await
+            .expect("bypass stock");
+        assert_eq!(
+            serde_json::to_value(&ld).expect("ser bypass direct"),
+            serde_json::to_value(&ls).expect("ser bypass stock"),
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn fast_json_parse_inner_handles_large_tools_and_non_leading_sentinel_directly() {
+        use super::fast_json;
+        use crate::validated::Normalizable;
+        let ten_tools = {
+            let items = (0..10)
+                .map(|i| {
+                    format!(
+                        r#"{{"type":"function","function":{{"name":"t{i}","description":"d{i}","parameters":{{"type":"object","properties":{{"a":{{"type":"integer","minimum":0,"maximum":10}},"b":{{"type":"number","default":-0.5}},"c":{{"type":"boolean"}},"d":{{"type":"string","enum":["x","y","z","w"]}}}},"required":["a","b"]}},"strict":true}}}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{items}]}}"#
+            )
+        };
+        let non_leading_sentinel_over_248 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
+            "x".repeat(260)
+        );
+        for body in [&ten_tools, &non_leading_sentinel_over_248] {
+            let (mut direct, spilled) = fast_json::parse_inner_direct(body)
+                .unwrap_or_else(|| panic!("parse_inner bailed before visitor fallback: {body}"));
+            assert!(!spilled, "parse_inner unexpectedly set spill flag");
+            direct.normalize();
+            let mut stock: ChatCompletionRequest =
+                serde_json::from_str(body).expect("stock deserialize");
+            stock.normalize();
+            assert_eq!(
+                serde_json::to_string(&direct).ok(),
+                serde_json::to_string(&stock).ok()
+            );
         }
     }
 }

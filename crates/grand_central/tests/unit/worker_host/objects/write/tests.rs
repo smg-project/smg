@@ -1228,3 +1228,121 @@ fn a_bare_address_and_its_scheme_form_are_two_rows_in_either_order() {
         assert_eq!(objects.len(), 2, "{order:?}");
     }
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn unrelated_property_rebuilds_do_not_repeat_skipped_class_label_warnings() {
+    use crate::{engine::framework::admission::edges::tests::logged, store::Overload};
+
+    let replica = Replica::new();
+    let mut initial = facts(1, "gold");
+    initial
+        .labels
+        .insert("id2label_json".to_owned(), "not json".to_owned());
+    initial
+        .labels
+        .insert("num_labels".to_owned(), "3".to_owned());
+
+    let registered = logged(|| {
+        replica
+            .upsert(initial.clone())
+            .expect("the initial row registers");
+    });
+    assert_eq!(
+        registered.matches("label=id2label_json").count(),
+        1,
+        "{registered}"
+    );
+
+    let row = replica.one_row(A);
+    let priority_only = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    priority: Some(10),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("priority patch succeeds");
+    });
+    assert_eq!(
+        priority_only.matches("label=id2label_json").count(),
+        0,
+        "{priority_only}"
+    );
+
+    let row = replica.one_row(A);
+    let overload_only = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    overload: Some(Overload {
+                        waiting_requests: Some(16),
+                        kv_usage_permille: Some(850),
+                    }),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("overload patch succeeds");
+    });
+    assert_eq!(
+        overload_only.matches("label=id2label_json").count(),
+        0,
+        "{overload_only}"
+    );
+
+    let row = replica.one_row(A);
+    let mut tier_labels = row.facts.labels.clone();
+    tier_labels.insert("tier".to_owned(), "iron".to_owned());
+    let unrelated_label = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    labels: Some(tier_labels),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("unrelated label patch succeeds");
+    });
+    assert_eq!(
+        unrelated_label.matches("label=id2label_json").count(),
+        0,
+        "{unrelated_label}"
+    );
+
+    let row = replica.one_row(A);
+    let mut changed_labels = row.facts.labels.clone();
+    changed_labels.insert("id2label_json".to_owned(), "still bad".to_owned());
+    let relabelled = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    labels: Some(changed_labels),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("changed class label patch succeeds");
+    });
+    assert_eq!(
+        relabelled.matches("label=id2label_json").count(),
+        1,
+        "{relabelled}"
+    );
+    assert!(relabelled.contains("value=still bad"), "{relabelled}");
+}
