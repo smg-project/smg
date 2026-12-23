@@ -174,6 +174,25 @@ fn time_scale_kept(time_scale: u32) -> bool {
     i32::try_from(time_scale).is_ok_and(|time_scale| time_scale > 0)
 }
 
+fn sole_non_video_handler(trak: &[u8]) -> bool {
+    let Some(trak) = boxes(trak) else {
+        return false;
+    };
+    if trak.iter().any(|(kind, _)| kind == b"trak") {
+        return false;
+    }
+    let Some(Some(mdia)) = sole_child(&trak, *b"mdia") else {
+        return false;
+    };
+    let Some(mdia) = boxes(mdia) else {
+        return false;
+    };
+    let Some(Some(hdlr)) = sole_child(&mdia, *b"hdlr") else {
+        return false;
+    };
+    hdlr.get(8..12).is_some_and(|handler| handler != b"vide")
+}
+
 fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     let top = boxes(moov)?;
     let (movie_timescale, movie_duration_ts) = header_timescale_duration(child(&top, *b"mvhd")?)?;
@@ -226,17 +245,14 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if sample_count != count {
             return None;
         }
-        let has_other_video_track = top[index + 1..].iter().any(|(kind, trak)| {
-            if kind != b"trak" {
-                return false;
-            }
-            boxes(trak)
-                .and_then(|trak| child(&trak, *b"mdia"))
-                .and_then(boxes)
-                .and_then(|mdia| child(&mdia, *b"hdlr"))
-                .and_then(|hdlr| hdlr.get(8..12))
-                .is_none_or(|handler| handler == b"vide")
-        });
+        let chosen_unambiguous = !trak.iter().any(|(kind, _)| kind == b"trak")
+            && sole_child(&trak, *b"mdia").is_some_and(|m| m.is_some())
+            && sole_child(&mdia, *b"hdlr").is_some_and(|h| h.is_some());
+        let other_tracks_non_video = top
+            .iter()
+            .enumerate()
+            .filter(|&(i, (kind, _))| i != index && kind == b"trak")
+            .all(|(_, (_, other))| sole_non_video_handler(other));
         let num = u64::from(timescale).checked_mul(count)?;
         let g = gcd(num, duration_ts);
         return Some(ContainerVideoInfo {
@@ -248,7 +264,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
             frame_count: count,
             movie_duration_ts,
             movie_timescale,
-            single_h264_track: is_h264 && !has_other_video_track,
+            single_h264_track: is_h264 && chosen_unambiguous && other_tracks_non_video,
         });
     }
     None
