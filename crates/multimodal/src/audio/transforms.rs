@@ -1193,7 +1193,7 @@ fn pack_exact_kernel_limbs(
         for &c in raw_taps {
             packed.push(pack_tap_limbs(c));
         }
-        // Keep 4-tap zero padding for the stride-1/general AVX2 kernels and the 1..=3 remainder.
+        // Keep 4-tap zero padding for the general AVX2 kernel and the 1..=3 remainder.
         packed.resize(packed.len() + (padded_len - len), 0);
     }
     kernel.taps = packed;
