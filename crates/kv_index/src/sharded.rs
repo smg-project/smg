@@ -5,8 +5,8 @@
 //! words and child table, the arena's bump pointer and free lists, and the run slab written from
 //! both sockets; the replay's duplicated corpus turns that into true sharing, and the lane CPU
 //! per event doubles to triples against one socket. One shard per socket, written only by that
-//! socket's lanes, removes every such line: no run state is shared between shards, and the
-//! lookup, which writes nothing, reads them all.
+//! socket's lanes, removes every such line except the shared non-empty root count (updated only
+//! on root 0<->1 flips); the lookup, which writes nothing, reads them all.
 //!
 //! Exactness does not depend on the assignment: a shard is exact for its own workers whatever
 //! the caller's affinity, and the shards' worker sets are disjoint, so the union of their

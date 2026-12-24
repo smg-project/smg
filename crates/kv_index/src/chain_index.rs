@@ -235,6 +235,7 @@ pub struct ChainIndex {
     ids_reused: AtomicU64,
     /// Stripes of 32 root shards: low 32 bits are occupancy, high 32 bits count 0->1 transitions.
     root_nonempty: Box<[CachePadded<AtomicU64>; ROOT_NONEMPTY_WORDS]>,
+    /// Shared across a `ShardedChainIndex` (`None` standalone): counts non-empty root shards.
     shared_nonempty: Option<Arc<SharedNonempty>>,
     registry: CachePadded<Mutex<WorkerRegistry>>,
     engine_conflicts: AtomicUsize,
@@ -876,6 +877,10 @@ impl ChainIndex {
         }
     }
 
+    fn clear_stripe_bit(stripe: &AtomicU64, mask: u64) -> bool {
+        (stripe.fetch_and(!mask, Ordering::SeqCst) & mask) != 0
+    }
+
     fn unlink_child(&self, run_id: u32, run: &Run, writer: &RunWriter, child: u32) {
         let table = run.children.load(Ordering::Relaxed);
         if table == NONE {
@@ -886,11 +891,14 @@ impl ChainIndex {
                     run.begin_update();
                     root.single_key.store(0, Ordering::Relaxed);
                     root.single_val.store(0, Ordering::Relaxed);
-                    stripe.fetch_and(!mask, Ordering::SeqCst);
+                    let was_set = Self::clear_stripe_bit(stripe, mask);
+                    debug_assert!(was_set, "root stripe bit already clear");
                     run.end_update();
-                    if let Some(shared) = &self.shared_nonempty {
-                        // After `end_update`: Release pairs with `is_empty` Acquire on weak memory.
-                        shared.fetch_sub(1, Ordering::Release);
+                    if was_set {
+                        if let Some(shared) = &self.shared_nonempty {
+                            // After `end_update`: Release pairs with `is_empty` Acquire on weak memory.
+                            shared.fetch_sub(1, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -908,12 +916,16 @@ impl ChainIndex {
             writer.wait_inflight();
             if self.arena.word(table + 1).load(Ordering::Relaxed) == 0 {
                 run.children.store(NONE, Ordering::Relaxed);
-                if let Some((stripe, mask)) = root_bit {
-                    stripe.fetch_and(!mask, Ordering::SeqCst);
-                }
+                let was_set = root_bit.is_some_and(|(stripe, mask)| {
+                    let set = Self::clear_stripe_bit(stripe, mask);
+                    debug_assert!(set, "root stripe bit already clear");
+                    set
+                });
                 run.end_update();
-                if let Some(shared) = root_bit.and(self.shared_nonempty.as_deref()) {
-                    shared.fetch_sub(1, Ordering::Release);
+                if was_set {
+                    if let Some(shared) = &self.shared_nonempty {
+                        shared.fetch_sub(1, Ordering::Release);
+                    }
                 }
                 self.arena.free_table(table);
             } else {

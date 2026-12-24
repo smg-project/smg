@@ -406,17 +406,18 @@ fn sharded_block_counts_table_emptying_and_is_empty_match_debug_blocks() {
     assert_eq!(idx.nonempty_roots.load(Ordering::Acquire), 0);
     assert!(idx.is_empty());
 
-    // Out-of-range un-interned worker panicking in `credit` after `link_child` still leaves
-    // `is_empty() == false` because the root shard count moved inside `link_child`.
+    // A store that unwinds part way leaves the count in step with the root shards it linked.
     let oob_idx = ShardedChainIndex::new(1, 4);
     let mut oob_map = ChainBlockMap::new();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = oob_idx.apply_stored(10, &[b1], None, &mut oob_map);
     }));
     assert!(panicked.is_err());
-    assert!(!oob_idx.debug_blocks().is_empty());
-    assert!(!oob_idx.is_empty());
-    assert_eq!(oob_idx.nonempty_roots.load(Ordering::Acquire), 1);
+    assert_eq!(oob_idx.is_empty(), oob_idx.debug_blocks().is_empty());
+    assert_eq!(
+        oob_idx.nonempty_roots.load(Ordering::Acquire),
+        full_nonempty_root_scan(&oob_idx)
+    );
 }
 
 #[test]
@@ -435,7 +436,7 @@ fn sharded_cross_shard_handoff_never_reports_empty() {
 
     let wait_val = |slot: &AtomicUsize, done: &AtomicBool, want: usize| -> bool {
         while !done.load(Ordering::Acquire) && slot.load(Ordering::Acquire) != want {
-            std::hint::spin_loop();
+            std::thread::yield_now();
         }
         !done.load(Ordering::Acquire)
     };
@@ -461,7 +462,7 @@ fn sharded_cross_shard_handoff_never_reports_empty() {
     let sync = [const { AtomicUsize::new(0) }; 6];
     let clear_after = |w_wait: u32, w_drop: u32, round: usize, map: &mut ChainBlockMap| {
         while !done.load(Ordering::Acquire) && index.worker_block_count(w_wait) == 0 {
-            std::hint::spin_loop();
+            std::thread::yield_now();
         }
         if done.load(Ordering::Acquire) {
             return;
@@ -469,7 +470,7 @@ fn sharded_cross_shard_handoff_never_reports_empty() {
         if round < 4 {
             let seen = sync[1].load(Ordering::Acquire);
             while !done.load(Ordering::Acquire) && sync[1].load(Ordering::Acquire) < seen + 2 {
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
         }
         if round % 4 < 2 {
@@ -572,6 +573,13 @@ fn sharded_cross_shard_handoff_never_reports_empty() {
 fn is_empty_never_false_empty_while_block_visible_in_find_matches() {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let idx = ShardedChainIndex::new(1, 16);
     let w0 = idx.intern_worker_in(0, "w0").expect("w0");
     let (h1, h2) = find_colliding_root_hashes(&idx, w0);
@@ -581,7 +589,10 @@ fn is_empty_never_false_empty_while_block_visible_in_find_matches() {
     let checks = AtomicUsize::new(0);
     let violations = AtomicUsize::new(0);
 
+    // Illegal iff the exact same `(run_id, generation)` is visible in `head_entry` before and
+    // after an `is_empty() == true` read (a re-insert after an empty gap advances `generation`).
     std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
         let idx_ref = &idx;
         let cur_ref = &current;
         let stop_ref = &stop;
@@ -590,19 +601,21 @@ fn is_empty_never_false_empty_while_block_visible_in_find_matches() {
 
         for _ in 0..4 {
             scope.spawn(move || {
+                let _reader_stop = Stop(stop_ref);
                 while !stop_ref.load(Ordering::Acquire) {
                     let h = cur_ref.load(Ordering::Acquire);
                     if h == 0 {
                         continue;
                     }
-                    if idx_ref.shards_holding_head(h) == 0 {
+                    let Some(before) = idx_ref.shard(0).head_entry(h) else {
                         continue;
-                    }
+                    };
                     let empty = idx_ref.is_empty();
-                    let after = idx_ref.shards_holding_head(h) > 0;
+                    let after = idx_ref.shard(0).head_entry(h);
                     checks_ref.fetch_add(1, Ordering::Relaxed);
-                    if empty && after {
+                    if empty && after == Some(before) {
                         viol_ref.fetch_add(1, Ordering::Relaxed);
+                        stop_ref.store(true, Ordering::Release);
                     }
                 }
             });
@@ -610,6 +623,9 @@ fn is_empty_never_false_empty_while_block_visible_in_find_matches() {
 
         // Phase 1: inline single-slot `link_child` (`0 -> 1`) and `unlink_child` (`1 -> 0`).
         for i in 1u64..=60_000 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             current.store(i, Ordering::Release);
             let blk = StoredBlock {
                 seq_hash: SequenceHash(i),
@@ -630,6 +646,9 @@ fn is_empty_never_false_empty_while_block_visible_in_find_matches() {
         };
         current.store(h2, Ordering::Release);
         for _ in 0..8_000 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             idx.apply_stored(w0, &[b1], None, &mut m0).expect("b1");
             idx.apply_stored(w0, &[b2], None, &mut m0).expect("b2");
             idx.apply_removed(w0, &[b1.seq_hash], &mut m0);
@@ -712,6 +731,7 @@ fn sharded_nonempty_count_never_drifts_under_concurrent_random_ops() {
         for phase in 0..phases {
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
+                let _stop = StopOnPanic(&stop);
                 let idx = &index;
                 let stop_ref = &stop;
                 let reader = scope.spawn(move || {
@@ -789,7 +809,9 @@ fn sharded_nonempty_count_never_drifts_under_concurrent_random_ops() {
                     }
                 });
                 stop.store(true, Ordering::Release);
-                let _ = reader.join();
+                if let Err(panic) = reader.join() {
+                    std::panic::resume_unwind(panic);
+                }
             });
             verify_count_matches_full_scan(&index, &format!("shards={shards} phase={phase}"));
         }
