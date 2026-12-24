@@ -993,13 +993,17 @@ impl InProcess {
                     ..Target::default()
                 };
                 let now = Instant::now();
-                door.word_caught(|| {
-                    let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
-                    door.note_upkeep(faults);
-                    if reopened {
-                        door.tickets.reported(&*document, now);
-                    }
-                });
+                let reopened = door
+                    .word_caught(|| {
+                        let (reopened, faults) =
+                            admitted.restated_of_added(&target, &door.clock, now);
+                        door.note_upkeep(faults);
+                        reopened
+                    })
+                    .unwrap_or_else(|| admitted.takes_owed());
+                if reopened {
+                    door.word_caught(|| door.tickets.reported(&*document, now));
+                }
             }
         }
         let lease = lease?;
@@ -2845,8 +2849,15 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
-        let _deferred = self.admitted_swept(now);
-        self.tickets.sweep(&*self.in_force(), now);
+        let deferred = self.held(|| self.admitted_swept(now));
+        let document = self.in_force();
+        if deferred.is_none() {
+            // The ticket sweep below wakes every order, settling what the failed pass owed.
+            if let Some(admitted) = document.spec.engine().admitted() {
+                let _ = admitted.takes_owed();
+            }
+        }
+        self.tickets.sweep(&*document, now);
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);

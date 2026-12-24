@@ -970,6 +970,10 @@ thread_local! {
     static BETWEEN_POOLS_STEP: std::cell::RefCell<Option<BetweenPoolsStep>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(super) fn on_rebind_step(step: impl FnOnce(&Arc<dyn Worker>) + 'static) {
+    REBIND_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
 pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
     if let Some(step) = REBIND_STEP.with(|slot| slot.borrow_mut().take()) {
         step(worker);
@@ -1022,10 +1026,8 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     REBIND_STEP.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
     });
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
-        admitted.swept(&clock, now + Duration::from_secs(1));
-    }));
-    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+    let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(faults, 1, "sweep must record fault on panicking rebind");
 
     // A subsequent sweep after `other` also clears cannot see the already-drained `plain` member.
     drop(list_b_new);

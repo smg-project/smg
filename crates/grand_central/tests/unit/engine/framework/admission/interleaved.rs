@@ -57,7 +57,15 @@ pub(crate) fn run_the_wait_step(held: bool) {
     }
 }
 
-fn at_the_second_rule(step: impl FnOnce() + 'static) {
+pub(super) fn at_the_wait(step: impl FnOnce() + 'static) {
+    AT_THE_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn clear_the_wait() {
+    AT_THE_WAIT.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub(super) fn at_the_second_rule(step: impl FnOnce() + 'static) {
     let mut step = Some(step);
     let mut second: Option<Box<dyn FnMut()>> = Some(Box::new(move || {
         if let Some(step) = step.take() {
@@ -68,10 +76,10 @@ fn at_the_second_rule(step: impl FnOnce() + 'static) {
     AT_THE_CROSSING.with(|at| *at.borrow_mut() = Some(Box::new(first)));
 }
 
-type Other = (bool, thread::JoinHandle<()>);
+pub(super) type Other = (bool, thread::JoinHandle<()>);
 
 /// Runs `other` on a second thread; returns once it ends or blocks on the lock.
-fn beside(other: impl FnOnce() + Send + 'static) -> Other {
+pub(super) fn beside(other: impl FnOnce() + Send + 'static) -> Other {
     let (said, heard) = mpsc::channel();
     let waits = said.clone();
     let other = thread::spawn(move || {
@@ -192,7 +200,7 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark and kept it, and a clear ran before its exchange.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, &mut false);
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -213,7 +221,7 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, &mut false);
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,

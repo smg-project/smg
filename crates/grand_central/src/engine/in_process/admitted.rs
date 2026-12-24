@@ -1026,8 +1026,13 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            self.note_upkeep(admitted.reported(loads, &self.clock, now));
-            self.tickets.reported(&*document, now);
+            let faults = self.held(|| admitted.reported(loads, &self.clock, now));
+            if let Some(faults) = faults {
+                self.note_upkeep(faults);
+            }
+            if faults.is_some() || admitted.takes_owed() {
+                let _woke = self.held(|| self.tickets.reported(&*document, now));
+            }
         }
     }
 

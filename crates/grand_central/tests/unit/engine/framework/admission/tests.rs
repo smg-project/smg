@@ -24,7 +24,8 @@ use smg_worker::{
 
 use super::{
     booked::Key, percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST, SHARE_ISOLATED,
+    UNREPORTED,
 };
 use crate::{
     engine::{
@@ -51,6 +52,7 @@ pub(super) mod look;
 mod measure;
 mod own_ceiling;
 mod ranks;
+mod readiness_panics;
 mod restate_panics;
 mod shared;
 mod signals;
@@ -1253,8 +1255,12 @@ pub(crate) fn clear_set_step() {
     BETWEEN.with(|between| *between.borrow_mut() = None);
 }
 
+type TakesStep = Box<dyn FnMut(WorkerId)>;
+
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_TAKES: RefCell<Option<TakesStep>> = const { RefCell::new(None) };
+    static AT_THE_FORGET: RefCell<Option<TakesStep>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -1262,6 +1268,46 @@ pub(super) fn run_the_rejudge_step() {
     if let Some(step) = AT_THE_REJUDGE.try_with(RefCell::take).ok().flatten() {
         step();
     }
+}
+
+pub(super) fn run_the_takes_step(worker: WorkerId) {
+    if let Some(mut step) = AT_THE_TAKES.with(RefCell::take) {
+        step(worker);
+        AT_THE_TAKES.with(|at| *at.borrow_mut() = Some(step));
+    }
+}
+
+pub(super) fn run_the_forget_step(worker: WorkerId) {
+    if let Some(mut step) = AT_THE_FORGET.with(RefCell::take) {
+        step(worker);
+        AT_THE_FORGET.with(|at| *at.borrow_mut() = Some(step));
+    }
+}
+
+struct TakesHookGuard;
+
+impl Drop for TakesHookGuard {
+    fn drop(&mut self) {
+        AT_THE_TAKES.with(|at| *at.borrow_mut() = None);
+    }
+}
+
+fn on_takes_step(step: impl FnMut(WorkerId) + 'static) -> TakesHookGuard {
+    AT_THE_TAKES.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    TakesHookGuard
+}
+
+struct ForgetHookGuard;
+
+impl Drop for ForgetHookGuard {
+    fn drop(&mut self) {
+        AT_THE_FORGET.with(|at| *at.borrow_mut() = None);
+    }
+}
+
+fn on_forget_step(step: impl FnMut(WorkerId) + 'static) -> ForgetHookGuard {
+    AT_THE_FORGET.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    ForgetHookGuard
 }
 
 pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
@@ -3726,6 +3772,7 @@ type JoinStep = Box<dyn Fn(&dyn Worker)>;
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REBIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -3740,6 +3787,10 @@ pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
 
 pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn count_rebind_scan() {
+    REBIND_SCANS.with(|count| count.set(count.get() + 1));
 }
 
 struct JoinHookGuard;
@@ -3759,6 +3810,12 @@ fn sender_probes(f: impl FnOnce()) -> usize {
     SENDER_PROBES.with(|count| count.set(0));
     f();
     SENDER_PROBES.with(std::cell::Cell::get)
+}
+
+fn rebind_scans(f: impl FnOnce()) -> usize {
+    REBIND_SCANS.with(|count| count.set(0));
+    f();
+    REBIND_SCANS.with(std::cell::Cell::get)
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     panic::panic_any,
     sync::{
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -849,6 +849,8 @@ struct UnobservableWorker {
     reads: Option<Arc<AtomicUsize>>,
     overload_reads: Option<Arc<AtomicUsize>>,
     noop_overload_setter: bool,
+    panic_routing_state: Option<Arc<AtomicBool>>,
+    panic_status: Option<Arc<AtomicBool>>,
     panic_on: Option<Arc<AtomicU8>>,
     on_panic_drop: Option<PanicDropHook>,
 }
@@ -881,6 +883,8 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         reads: None,
         overload_reads: None,
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: None,
         on_panic_drop: None,
     })
@@ -896,6 +900,8 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         reads: None,
         overload_reads: None,
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: None,
         on_panic_drop: None,
     })
@@ -915,6 +921,8 @@ pub fn counting_url_and_metadata_reads(
         reads: None,
         overload_reads: None,
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: None,
         on_panic_drop: None,
     })
@@ -930,6 +938,28 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         reads: Some(reads),
         overload_reads: None,
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
+        panic_on: None,
+        on_panic_drop: None,
+    })
+}
+
+pub fn panicking_readiness(
+    worker: Arc<dyn Worker>,
+    panic_routing_state: Option<Arc<AtomicBool>>,
+    panic_status: Option<Arc<AtomicBool>>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        metadata_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_routing_state,
+        panic_status,
         panic_on: None,
         on_panic_drop: None,
     })
@@ -948,6 +978,8 @@ pub fn counting_overload_reads(
         reads: None,
         overload_reads: Some(reads),
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: None,
         on_panic_drop: None,
     })
@@ -963,6 +995,8 @@ pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         reads: None,
         overload_reads: None,
         noop_overload_setter: true,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: None,
         on_panic_drop: None,
     })
@@ -978,6 +1012,8 @@ pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn 
         reads: None,
         overload_reads: None,
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: Some(mask),
         on_panic_drop: None,
     })
@@ -997,6 +1033,8 @@ pub fn panicking_reads_with(
         reads: None,
         overload_reads: None,
         noop_overload_setter: false,
+        panic_routing_state: None,
+        panic_status: None,
         panic_on: Some(mask),
         on_panic_drop: Some(PanicDropHook(on_drop)),
     })
@@ -1028,8 +1066,19 @@ impl Worker for UnobservableWorker {
         self.inner.connection_mode()
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "test fault injection for readiness panic recovery"
+    )]
     fn status(&self) -> WorkerStatus {
         self.check_panic(PANIC_STATUS, "custom worker status() panicked");
+        if self
+            .panic_status
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            panic!("custom worker status() panicked");
+        }
         self.inner.status()
     }
 
@@ -1065,11 +1114,22 @@ impl Worker for UnobservableWorker {
         }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "test fault injection for readiness panic recovery"
+    )]
     fn routing_state(&self) -> RoutingState {
         self.check_panic(
             PANIC_ROUTING_STATE,
             "custom worker routing_state() panicked",
         );
+        if self
+            .panic_routing_state
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            panic!("custom worker routing_state() panicked");
+        }
         if let Some(reads) = &self.reads {
             reads.fetch_add(1, Ordering::Relaxed);
             return self.inner.routing_state();

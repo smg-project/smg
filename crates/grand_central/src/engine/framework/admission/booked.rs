@@ -350,15 +350,18 @@ impl LoadLimits {
         rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
+        let caps = load.caps.load(SeqCst);
         if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
         if turn & 1 != 0 {
             return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
         }
+        #[cfg(test)]
+        super::tests::run_the_takes_step(load.worker.0);
         let takes = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
-        if next == turn {
+        if next == turn && load.caps.load(SeqCst) == caps {
             return takes;
         }
         rejudge && self.takes_after_restate(load, pool, (level, part), next)
@@ -413,6 +416,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
+            let caps = load.caps.load(SeqCst);
             if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
                 return false;
             }
@@ -425,7 +429,7 @@ impl LoadLimits {
             }
             let takes = self.takes_rules(load, pool, (level, part), turn);
             let next = load.restating.load(SeqCst);
-            if next == turn {
+            if next == turn && load.caps.load(SeqCst) == caps {
                 return takes;
             }
             turn = next;
@@ -453,13 +457,19 @@ impl LoadLimits {
             }));
         };
         for member in members.iter() {
+            let caps = member.caps.load(SeqCst);
+            let turn = member.restating.load(SeqCst);
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
-            let turn = member.restating.load(SeqCst);
             let stated = member.stated.get(at)?;
             let (held, cap) = stated.read();
             if cap.is_infinite() {
+                if (member.caps.load(SeqCst) != caps || member.restating.load(SeqCst) != turn)
+                    && !has_room(member.over.load(SeqCst) & self.queue_rules, level)
+                {
+                    continue;
+                }
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
@@ -1104,6 +1114,7 @@ impl Admitted {
     ) -> bool {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _wakes = self.reads_in_flight.then(super::defer_in_flight_wakes);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1395,6 +1406,7 @@ impl Admitted {
     ) -> (bool, bool) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _wakes = self.reads_in_flight.then(super::defer_in_flight_wakes);
         self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
     }
 
