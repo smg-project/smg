@@ -1514,6 +1514,7 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         }),
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
     let live_batch = KvEventBatch {
         sequence_number: 2,
@@ -1523,6 +1524,7 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
 
     metrics::with_local_recorder(&recorder, || {
@@ -1565,6 +1567,114 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
             Some(1.0),
             "only the live batch should observe smg_kv_event_lag_seconds"
         );
+    });
+}
+
+#[test]
+fn a_replayed_batch_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+    const WORKER_URL: &str = "grpc://replay-lag:9000";
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let count = |name: &str, extra: &[&str]| -> Option<f64> {
+        let worker = format!("worker=\"{WORKER_URL}\"");
+        handle
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with(name)
+                    && line.contains(&worker)
+                    && extra.iter().all(|label| line.contains(label))
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker(WORKER_URL).unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let replayed_measured = KvEventBatch {
+        sequence_number: 1,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(1, &TOKENS))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: true,
+    };
+    let replayed_counted = KvEventBatch {
+        sequence_number: 2,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(2, &[5, 6, 7, 8]))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: true,
+    };
+    let live_batch = KvEventBatch {
+        sequence_number: 3,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(3, &[9, 10, 11, 12]))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: false,
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let measured = apply_batch_measured(&replayed_measured, WORKER_URL, w1, &indexer, &mut wb);
+        assert!(
+            measured.lag.is_none(),
+            "a replayed batch must report no delivery lag"
+        );
+        assert_eq!(measured.stored_blocks, 1);
+
+        let _ = apply_counted(
+            &replayed_counted,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            None,
+            "replayed batches must not observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(
+            count("smg_kv_event_batches_total{", &["disposition=\"applied\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            count("smg_kv_event_blocks_total{", &["op=\"stored\""]),
+            Some(1.0)
+        );
+        assert_eq!(indexer.chain.worker_block_count(w1), 2);
+
+        let _ = apply_counted(
+            &live_batch,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            Some(1.0),
+            "live batches must observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(indexer.chain.worker_block_count(w1), 3);
     });
 }
 

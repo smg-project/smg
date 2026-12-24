@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
@@ -265,6 +265,10 @@ async fn serve_on(
         tracing::error!("grpc worker {addr:?} cannot load script: {e}");
         return;
     }
+    let kv_zmq = match addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port)) {
+        Some(i) => cfg.try_kv_zmq_for(u32::from(i), 0),
+        None => cfg.check_kv_zmq_ports(1).map(|_| None),
+    };
     // Bound before the worker joins the fleet and serves, as an engine's bootstrap server is up
     // when its health answers.
     let bootstrap_port = addr
@@ -282,16 +286,19 @@ async fn serve_on(
             return;
         }
     };
+    let kv_bound = match kv_zmq::bind_checked(&cfg.engine, kv_zmq).await {
+        Ok(kv) => kv,
+        Err(e) => return tracing::error!("grpc worker {addr:?}: {e}"),
+    };
     let name = format!("grpc:{}", addr.map(|a| a.port()).unwrap_or(0));
     let ops = AdminOps::register(&name);
     let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
-    let publisher = ranks.first().and_then(|rank| {
-        let port = addr.map(|a| a.port())?;
-        let index = port.checked_sub(cfg.grpc_base_port)?;
-        cfg.kv_zmq_for(index, 0)
-            .map(|kv| kv_zmq::serve(rank.engine.clone(), kv))
+    let (kv_stop, kv_stop_rx) = oneshot::channel();
+    let kv_task = ranks.first().zip(kv_bound).map(|(r, kv)| {
+        #[expect(clippy::disallowed_methods, reason = "joined before serve_on returns")]
+        tokio::spawn(kv_zmq::run_logged(r.engine.clone(), kv, kv_stop_rx))
     });
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
@@ -412,23 +419,21 @@ async fn serve_on(
     };
     let mut server = pin!(server);
     let sides = async {
-        let publisher = async {
-            match publisher {
-                Some(publisher) => publisher.await,
-                None => pending().await,
-            }
-        };
         let bootstrap = async {
             match bootstrap {
                 Some(bootstrap) => bootstrap.await,
                 None => pending().await,
             }
         };
-        tokio::join!(publisher, bootstrap);
+        bootstrap.await;
     };
     tokio::select! {
         () = &mut server => {}
         () = sides => server.await,
+    }
+    if let Some(task) = kv_task {
+        let _ = kv_stop.send(());
+        let _ = task.await;
     }
 }
 
@@ -2454,7 +2459,6 @@ fn profile_response(result: Result<String, String>) -> common::ProfileResponse {
 #[cfg(test)]
 mod tests {
     use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
-    use tokio::sync::oneshot;
     use tonic::{transport::Channel, Code};
     use tonic_health::pb::health_client::HealthClient;
     use ts::{
@@ -2686,6 +2690,167 @@ mod tests {
         .expect("the recorder returns at once");
         let dialled = TcpStream::connect(addr).await;
         assert!(dialled.is_err(), "the recorder's listener still stands");
+    }
+
+    #[tokio::test]
+    async fn serve_on_refuses_overflowing_kv_zmq_ports_before_registering() {
+        for grpc_count in [2u16, 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let cfg = Config {
+                realistic: true,
+                grpc_base_port: addr.port() - 1,
+                grpc_count,
+                kv_events_zmq_base_port: Some(19_100),
+                kv_events_zmq_replay_base_port: Some(u16::MAX),
+                ..Config::default()
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                serve_with_listener_until(Arc::new(cfg), listener, pending()),
+            )
+            .await
+            .expect("overflowing KV ZMQ port config returns immediately");
+            assert!(
+                TcpStream::connect(addr).await.is_err(),
+                "worker listener must close without serving"
+            );
+            let name = format!("grpc:{}", addr.port());
+            assert!(
+                !engine::fleet_engines().iter().any(|e| e.name() == name),
+                "worker must not register before KV ZMQ port validation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_on_refuses_colliding_kv_port_and_multi_group_sglang_before_registering() {
+        use crate::{
+            engine::{EngineParams, KvCacheGroup},
+            kv_zmq::Wire,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(1);
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(addr.port()),
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("colliding KV replay port returns immediately");
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port released immediately on replay bind collision");
+        assert!(TcpStream::connect(addr).await.is_err());
+        let name = format!("grpc:{}", addr.port());
+        assert!(!engine::fleet_engines().iter().any(|e| e.name() == name));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(replay_port),
+            kv_events_wire: Wire::Sglang,
+            engine: EngineParams {
+                kv_cache_groups: vec![
+                    KvCacheGroup::full_attention(),
+                    KvCacheGroup {
+                        kind: "mamba".to_string(),
+                        sliding_window: 0,
+                    },
+                ],
+                ..EngineParams::default()
+            },
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("2-group SGLang engine returns immediately");
+        assert!(TcpStream::connect(addr).await.is_err());
+        let name = format!("grpc:{}", addr.port());
+        assert!(!engine::fleet_engines().iter().any(|e| e.name() == name));
+    }
+
+    #[tokio::test]
+    async fn serve_on_prebinds_and_serves_kv_replay_on_valid_ports() {
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            DealerSocket, ZmqMessage,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(replay_port),
+            ..Config::default()
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stops and joins the worker task"
+        )]
+        let worker = tokio::spawn(async move {
+            serve_with_listener_until(Arc::new(cfg), listener, async move {
+                let _ = stopped.await;
+            })
+            .await;
+            (
+                std::net::TcpListener::bind(("127.0.0.1", pub_port)).is_ok(),
+                std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
+            )
+        });
+
+        let endpoint = format!("tcp://127.0.0.1:{replay_port}");
+        let mut dealer = DealerSocket::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dealer.connect(&endpoint).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dealer connects to prebound replay port");
+        let mut req = ZmqMessage::from(Vec::new());
+        req.push_back(0u64.to_be_bytes().to_vec().into());
+        dealer.send(req).await.expect("send replay probe");
+        let reply = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("replay reply before timeout")
+            .expect("replay reply ok");
+        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+
+        let _ = stop.send(());
+        let (pub_free, replay_free) = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker stops before timeout")
+            .expect("worker task ok");
+        assert!(pub_free, "PUB port must unbind before serve_on returns");
+        assert!(
+            replay_free,
+            "ROUTER port must unbind before serve_on returns"
+        );
+        drop(dealer);
     }
 
     #[tokio::test]

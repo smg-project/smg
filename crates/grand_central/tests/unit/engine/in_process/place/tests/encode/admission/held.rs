@@ -23,7 +23,6 @@ fn holding(mut document: PolicySpec, lines: Value) -> &'static InProcess {
     let written = json!({
         "load_limits": lines,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

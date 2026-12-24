@@ -3114,7 +3114,6 @@ impl<'a> ChatStream<'a> {
             Some(reader) => reader,
             None => reader.insert(
                 Reader::new(assignment, tools.clone().unwrap_or_default(), &mut events)?
-                    .with_stop_tokenizer(self.tokenizer.as_ref(), self.spec.marked_by_the_model)
                     .first_call_only(self.spec.first_tool_call_only)
                     .starts_calls_at_name(),
             ),
@@ -3263,14 +3262,10 @@ impl<'a> ChatStream<'a> {
                     self.spec.tools.clone().unwrap_or_default(),
                     &mut events,
                 )?
-                .with_stop_tokenizer(self.tokenizer.as_ref(), self.spec.marked_by_the_model)
                 .first_call_only(self.spec.first_tool_call_only)
                 .starts_calls_at_name(),
             ),
         };
-        if let Some(decoder) = stop_decoder.as_mut() {
-            reader.note_stop_ranges(decoder.drain_resolved_stop_ranges());
-        }
         if let Some(text) = flushed {
             reader.tail(text, &mut delta, &mut events)?;
         }

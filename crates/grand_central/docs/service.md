@@ -1322,8 +1322,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A patch sets and removes labels and can replace overload thresholds.
 
-- A deregistration can mark draining, or remove.
-  A drain needs a later remove.
+- A deregistration with `drain` marks the row draining, or removes it at once when `drain_settle_secs` is zero.
+  With counted leases it leaves when the last ends or the drain window (`drain_settle_secs`, default 5 s) elapses; otherwise it waits the window.
+
+- A leader re-arms control-owned draining rows under its new term after a leadership change.
+  Re-registering the URL cancels pending removal, and a call without `drain` removes the row immediately.
 
 - A patch or a deregistration of a row that another maker holds is refused with `PERMISSION_DENIED`, whatever revision it names.
   A row that discovery wrote is one such.
@@ -1892,7 +1895,7 @@ let placement = asked.place(&request)?;
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
-- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+- One more request waits: a first ask with no answer, of a band the host's own spec holds.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits its band's longest wait at most.
 
 - That first frame states the band's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.

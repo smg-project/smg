@@ -78,7 +78,9 @@ async fn a_controller_refuses_audit_apply_and_keeps_the_file_spec() {
     };
     use tokio::sync::oneshot;
 
-    use crate::app_context::worker_follower_tests::{controller_config, PUSHED};
+    use crate::app_context::worker_follower_tests::{
+        controller_config, controller_shutdown, PUSHED,
+    };
 
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     std::fs::write(file.path(), PUSHED[1]).expect("the file's spec is written");
@@ -100,9 +102,7 @@ async fn a_controller_refuses_audit_apply_and_keeps_the_file_spec() {
         .expect("the control scope is mounted");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
