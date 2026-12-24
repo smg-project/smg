@@ -6145,6 +6145,12 @@ async fn suppressed_worker_needing_recovery_gets_primary_load_poll() {
         Some(4),
         "non-empty recovery load poll must deliver its fresh load reading"
     );
+    let totals = monitor.poll_totals();
+    assert_eq!(
+        (totals.polls, totals.fallbacks, totals.suppressed),
+        (0, 1, 1),
+        "healthy tick counts as suppressed and recovery poll counts as fallback"
+    );
 
     rt.note_transport_failure();
     assert_eq!(worker.stall_reason(), None);
@@ -6852,6 +6858,228 @@ async fn recovery_poll_completion_preserves_open_ordinary_engine_fetch() {
         interval,
         tokio::time::Instant::now().into_std(),
         &mut open_b,
+        None,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_zmq_worker_needing_recovery_is_not_polled() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let load = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 2,
+            ..Default::default()
+        }],
+        dp_rank_count: 1,
+        ..Default::default()
+    };
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("tcp://zmq-suppressed-recovery.invalid:31000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(Arc::clone(&polls), load))
+            .build(),
+    ) as Arc<dyn Worker>;
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = tokio::time::Instant::now().into_std();
+    let interval = Duration::from_secs(10);
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Zmq,
+    };
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), t0);
+    monitor.flush_pushed_for_test();
+    let rt = worker.runtime_state().expect("runtime");
+    rt.note_transport_failure();
+    worker.set_stall(Some(StallReason::Unreachable));
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Suppressed
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(1)).await;
+
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "suppressed direct ZMQ worker must not receive a recovery load poll"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "suppressed direct ZMQ worker must keep its Unreachable stall"
+    );
+    assert!(rt.transport_failure_pending());
+    let totals = monitor.poll_totals();
+    assert_eq!(
+        (totals.polls, totals.fallbacks, totals.suppressed),
+        (0, 0, 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_recovery_retry_runs_while_sibling_ordinary_fetch_is_open() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let interval = Duration::from_secs(10);
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r0_started = Arc::new(Notify::new());
+    let r0_release = Arc::new(Notify::new());
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r1_started = Arc::new(Notify::new());
+    let r1_release = Arc::new(Notify::new());
+
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-open-ordinary-retry.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r0_polls),
+                started: Arc::clone(&r0_started),
+                release: Some(Arc::clone(&r0_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-open-ordinary-retry.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r1_polls),
+                started: Arc::clone(&r1_started),
+                release: Some(Arc::clone(&r1_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    let t0_tokio = tokio::time::Instant::now();
+    let t0 = t0_tokio.into_std();
+    monitor.apply_pushed_load(&r0, 0, &pushed(1), t0);
+    monitor.apply_pushed_load(&r1, 1, &pushed(1), t0);
+    r1.set_stall(Some(StallReason::Unreachable));
+
+    let mut open = OpenFetches::new(&monitor);
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t0,
+        &mut open,
+        Some(t0_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 0);
+    assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
+    assert!(open.asked.is_empty());
+
+    tokio::time::advance(interval).await;
+    let t1_tokio = tokio::time::Instant::now();
+    let t1 = t1_tokio.into_std();
+    monitor.apply_pushed_load(&r1, 1, &pushed(2), t1);
+    assert_eq!(monitor.poll_mode_for(&r0, t1, interval), PollMode::Fallback);
+    assert_eq!(
+        monitor.poll_mode_for(&r1, t1, interval),
+        PollMode::Suppressed
+    );
+
+    let r0_entered = r0_started.notified();
+    let releaser = async {
+        r0_entered.await;
+        r1_release.notify_one();
+    };
+    tokio::join!(
+        poll_group(
+            &monitor,
+            &group,
+            interval,
+            t1,
+            &mut open,
+            Some(t1_tokio + Duration::from_secs(1)),
+            None,
+        ),
+        releaser,
+    );
+
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        2,
+        "late rank 1 recovery poll must retry in the same tick while rank 0 ordinary fetch is open"
+    );
+    assert_eq!(open.asked.len(), 1);
+    assert!(Arc::ptr_eq(&open.asked[0], &r0));
+
+    let t2_tokio = tokio::time::Instant::now();
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t2_tokio.into_std(),
+        &mut open,
+        Some(t2_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        3,
+        "rank 1 recovery poll must run on a later tick while rank 0 ordinary fetch is still open"
+    );
+    assert_eq!(open.asked.len(), 1);
+    assert!(Arc::ptr_eq(&open.asked[0], &r0));
+
+    r0_release.notify_one();
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        tokio::time::Instant::now().into_std(),
+        &mut open,
         None,
         None,
     )

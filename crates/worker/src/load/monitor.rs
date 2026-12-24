@@ -3959,18 +3959,14 @@ fn engine_of(worker: &dyn Worker) -> (bool, &str) {
     }
 }
 
-fn of_engines(
-    workers: &[Arc<dyn Worker>],
-    engines: &[Arc<dyn Worker>],
-    among: bool,
-) -> Vec<Arc<dyn Worker>> {
+fn of_engines(workers: &[Arc<dyn Worker>], engines: &[Arc<dyn Worker>]) -> Vec<Arc<dyn Worker>> {
     let engines: FxHashSet<(bool, &str)> = engines
         .iter()
         .map(|worker| engine_of(worker.as_ref()))
         .collect();
     workers
         .iter()
-        .filter(|worker| engines.contains(&engine_of(worker.as_ref())) == among)
+        .filter(|worker| engines.contains(&engine_of(worker.as_ref())))
         .cloned()
         .collect()
 }
@@ -4022,38 +4018,63 @@ impl OpenFetches {
         workers: &[Arc<dyn Worker>],
     ) {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
+        let grpc = group_key.connection_mode == ConnectionMode::Grpc;
         let version = monitor.classic.as_ref().and_then(|sink| sink.version());
-        for engine in polled_engines(workers) {
+        let open_engines: FxHashSet<(bool, &str)> = self
+            .asked
+            .iter()
+            .map(|worker| engine_of(worker.as_ref()))
+            .collect();
+        let mut newly_asked = Vec::new();
+        for mut engine in polled_engines(workers) {
+            let engine_open = !open_engines.is_empty()
+                && engine
+                    .first()
+                    .is_some_and(|worker| open_engines.contains(&engine_of(worker.as_ref())));
+            if engine_open {
+                if !grpc {
+                    continue;
+                }
+                engine.retain(liveness::needs_recovery);
+                if engine.is_empty() {
+                    continue;
+                }
+            }
             let mut members = self.claims.claim(engine);
-            let mut recovery_only = Vec::new();
+            let mut to_recover = Vec::new();
             members.retain(|worker| {
                 let mode = monitor.poll_mode_for(worker, now, interval);
+                let recovering =
+                    grpc && mode == PollMode::Suppressed && liveness::needs_recovery(worker);
+                if engine_open && !recovering {
+                    self.claims.release([Arc::as_ptr(worker).addr()]);
+                    return false;
+                }
+                let counted = if recovering { PollMode::Fallback } else { mode };
                 monitor
                     .poll_counts
-                    .decided(worker.url(), mode, on_connection);
-                if mode == PollMode::Suppressed {
-                    if liveness::needs_recovery(worker) {
-                        recovery_only.push(Arc::clone(worker));
-                    } else {
-                        self.claims.release([Arc::as_ptr(worker).addr()]);
-                    }
+                    .decided(worker.url(), counted, on_connection);
+                if recovering {
+                    to_recover.push(Arc::clone(worker));
+                } else if mode == PollMode::Suppressed {
+                    self.claims.release([Arc::as_ptr(worker).addr()]);
                 }
                 mode != PollMode::Suppressed
             });
             if let Some(first) = members.first() {
-                self.asked.push(Arc::clone(first));
+                newly_asked.push(Arc::clone(first));
             }
             let fetches = (!members.is_empty())
                 .then_some((members, false))
                 .into_iter()
-                .chain(recovery_only.into_iter().map(|worker| (vec![worker], true)));
-            for (members, recovery_only) in fetches {
+                .chain(to_recover.into_iter().map(|worker| (vec![worker], true)));
+            for (batch, recovery_only) in fetches {
                 let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
                 let counts = Arc::clone(&monitor.poll_counts);
                 let connection_mode = group_key.connection_mode;
                 self.answers.push(Box::pin(async move {
                     let answer = WorkerMonitor::<G>::fetch_engine_loads(
-                        members,
+                        batch,
                         connection_mode,
                         &native_loads_memo,
                         &counts,
@@ -4065,6 +4086,7 @@ impl OpenFetches {
                 }));
             }
         }
+        self.asked.extend(newly_asked);
     }
 }
 
@@ -4137,18 +4159,13 @@ async fn poll_group<G: Generation>(
                 .filter(|worker| joined.iter().any(|joined| Arc::ptr_eq(worker, joined)))
                 .cloned()
                 .collect();
-            of_engines(&workers, &members, true)
+            of_engines(&workers, &members)
         });
         let to_ask = joiners.as_deref().unwrap_or(&workers);
         for worker in to_ask {
             worker.enable_load_timeline();
         }
-        if open.asked.is_empty() {
-            open.ask(monitor, group_key, interval, now, started, to_ask);
-        } else {
-            let free = of_engines(to_ask, &open.asked, false);
-            open.ask(monitor, group_key, interval, now, started, &free);
-        }
+        open.ask(monitor, group_key, interval, now, started, to_ask);
         if open.answers.is_empty() {
             if joined.is_some() {
                 return;
@@ -4220,7 +4237,7 @@ async fn poll_group<G: Generation>(
                     .iter()
                     .map(|worker| engine_of(worker.as_ref()))
                     .collect();
-                let mut again: Vec<Arc<dyn Worker>> = workers
+                let again: Vec<Arc<dyn Worker>> = workers
                     .iter()
                     .filter(|worker| {
                         late_keys.contains(&engine_of(worker.as_ref()))
@@ -4228,9 +4245,6 @@ async fn poll_group<G: Generation>(
                     })
                     .cloned()
                     .collect();
-                if !open.asked.is_empty() {
-                    again = of_engines(&again, &open.asked, false);
-                }
                 open.ask(
                     monitor,
                     group_key,
