@@ -540,10 +540,16 @@ pub struct NewRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SchedEvent {
-    Queued(tokio::time::Instant),
-    Scheduled(tokio::time::Instant),
-    Preempted(tokio::time::Instant),
+pub enum SchedKind {
+    Queued,
+    Scheduled,
+    Preempted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedEvent {
+    pub kind: SchedKind,
+    pub at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -567,9 +573,7 @@ impl GenEvent {
     fn shift_scheduling(&mut self, offset: Duration) {
         let (Self::Token { scheduling, .. } | Self::Done { scheduling, .. }) = self;
         for event in scheduling {
-            let (SchedEvent::Queued(at) | SchedEvent::Scheduled(at) | SchedEvent::Preempted(at)) =
-                event;
-            *at += offset;
+            event.at += offset;
         }
     }
 }
@@ -2373,13 +2377,7 @@ impl SchedulerState {
             }
             let r = self.running.remove(index);
             self.release(&r, p);
-            gone.push((
-                r.events,
-                r.prompt_tokens,
-                r.generated,
-                r.cached_tokens,
-                r.scheduling,
-            ));
+            gone.push((r.events, r.prompt_tokens, r.generated, r.cached_tokens));
         }
         let (mut start, mut at) = (0, 0);
         while gone.len() < held && start < self.waiting.len() {
@@ -2398,13 +2396,7 @@ impl SchedulerState {
                 for w in self.waiting.drain(start..at) {
                     let (generated, cached) =
                         w.resume.map_or((0, 0), |r| (r.generated, r.cached_tokens));
-                    gone.push((
-                        w.req.events,
-                        w.prompt_tokens,
-                        generated,
-                        cached,
-                        w.scheduling,
-                    ));
+                    gone.push((w.req.events, w.prompt_tokens, generated, cached));
                 }
             }
             start += 1;
@@ -2415,7 +2407,7 @@ impl SchedulerState {
         }
         gone.into_iter()
             .map(
-                |(events, prompt_tokens, completion_tokens, cached_tokens, scheduling)| {
+                |(events, prompt_tokens, completion_tokens, cached_tokens)| {
                     (
                         events,
                         GenEvent::Done {
@@ -2423,7 +2415,7 @@ impl SchedulerState {
                             prompt_tokens,
                             completion_tokens,
                             cached_tokens,
-                            scheduling,
+                            scheduling: Vec::new(),
                         },
                     )
                 },
@@ -2490,7 +2482,10 @@ impl SchedulerState {
             enqueued_at,
             arrival_seq,
             resume: None,
-            scheduling: vec![SchedEvent::Queued(enqueued_at)],
+            scheduling: vec![SchedEvent {
+                kind: SchedKind::Queued,
+                at: enqueued_at,
+            }],
         });
     }
 
@@ -2755,7 +2750,10 @@ impl SchedulerState {
                 self.longest_run = self.longest_run.max(w.prompt_tokens);
             }
             let mut scheduling = w.scheduling;
-            scheduling.push(SchedEvent::Scheduled(at));
+            scheduling.push(SchedEvent {
+                kind: SchedKind::Scheduled,
+                at,
+            });
             self.running.push(RunningReq {
                 request_id,
                 events,
@@ -2975,7 +2973,10 @@ impl SchedulerState {
         debug_assert!(!r.finished(), "a finished request is never preempted");
         self.release(&r, p);
         self.preemptions += 1;
-        r.scheduling.push(SchedEvent::Preempted(at));
+        r.scheduling.push(SchedEvent {
+            kind: SchedKind::Preempted,
+            at,
+        });
         let output = &r.output_ids[r.resumed_output as usize..];
         let mut seq = r.seq_prompt;
         seq.extend_from_slice(output);
@@ -7346,18 +7347,29 @@ mod tests {
 
     #[test]
     fn scheduling_events_record_admission_preemption_and_waiting_abort_in_order() {
-        let tag = |e: &SchedEvent| match e {
-            SchedEvent::Queued(at) => ('Q', *at),
-            SchedEvent::Scheduled(at) => ('S', *at),
-            SchedEvent::Preempted(at) => ('P', *at),
+        let tag = |kind: SchedKind| match kind {
+            SchedKind::Queued => 'Q',
+            SchedKind::Scheduled => 'S',
+            SchedKind::Preempted => 'P',
         };
         let check = |events: &[SchedEvent], want: &str| -> Vec<Instant> {
-            let pairs: Vec<_> = events.iter().map(tag).collect();
-            let got: String = pairs.iter().map(|(c, _)| c).collect();
+            let got: String = events.iter().map(|e| tag(e.kind)).collect();
             assert_eq!(got, want);
-            let times: Vec<_> = pairs.into_iter().map(|(_, t)| t).collect();
+            let times: Vec<_> = events.iter().map(|e| e.at).collect();
             assert!(times.windows(2).all(|w| w[0] <= w[1]));
             times
+        };
+        let assert_abort_empty = |aborted: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>| {
+            assert_eq!(aborted.len(), 1);
+            let GenEvent::Done {
+                finish_reason: "abort",
+                scheduling,
+                ..
+            } = &aborted[0].1
+            else {
+                panic!("expected abort Done, got {:?}", aborted[0].1);
+            };
+            assert!(scheduling.is_empty(), "abort carried {scheduling:?}");
         };
         let run_idle = |st: &mut SchedulerState, p: &EngineParams| {
             for _ in 0..500 {
@@ -7438,17 +7450,31 @@ mod tests {
 
         let (waiter, _rx_wait) = req("waiter", (1..=8).collect(), 2);
         st.enqueue(waiter, &p);
-        let aborted = st.abort("waiter", &p);
-        assert_eq!(aborted.len(), 1);
-        let GenEvent::Done {
-            finish_reason: "abort",
-            scheduling,
-            ..
-        } = &aborted[0].1
-        else {
-            panic!("expected abort Done, got {:?}", aborted[0].1);
+        assert_abort_empty(st.abort("waiter", &p));
+
+        let (preempted_waiter, mut rx_pw) = req("preempted-waiter", (1..=16).collect(), 4);
+        st.enqueue(preempted_waiter, &p);
+        for (tx, ev) in st.step(&p).sends {
+            let _ = tx.send(ev);
+        }
+        let pw_first = drain(&mut rx_pw);
+        assert_eq!(pw_first.len(), 1);
+        check(&pw_first[0], "QS");
+        st.preempt_last(&p);
+        assert_abort_empty(st.abort("preempted-waiter", &p));
+
+        let chunked = EngineParams {
+            max_batched_tokens: 8,
+            prefix_cache: false,
+            ..p.clone()
         };
-        check(scheduling, "Q");
+        let (running_pre, mut rx_rp) = req("running-pre", (1..=24).collect(), 2);
+        st.enqueue(running_pre, &chunked);
+        for (tx, ev) in st.step(&chunked).sends {
+            let _ = tx.send(ev);
+        }
+        assert!(drain(&mut rx_rp).is_empty());
+        assert_abort_empty(st.abort("running-pre", &chunked));
     }
 
     #[tokio::test(start_paused = true)]
@@ -7472,12 +7498,13 @@ mod tests {
             let GenEvent::Token { scheduling, .. } = ev else {
                 panic!("expected Token, got {ev:?}");
             };
-            let [SchedEvent::Queued(q), SchedEvent::Scheduled(s)] = scheduling.as_slice() else {
+            let [q, s] = scheduling.as_slice() else {
                 panic!("expected [Queued, Scheduled], got {scheduling:?}");
             };
-            assert!(q <= s && *s <= delivered);
+            assert_eq!((q.kind, s.kind), (SchedKind::Queued, SchedKind::Scheduled));
+            assert!(q.at <= s.at && s.at <= delivered);
             let secs = |at: Instant| at.saturating_duration_since(engine.clock()).as_secs_f64();
-            let span = secs(delivered) - secs(*s);
+            let span = secs(delivered) - secs(s.at);
             assert!(
                 (span - 0.050).abs() < 1e-6,
                 "overhead={overhead_ms}: expected 0.050s modeled interval, got {span}"

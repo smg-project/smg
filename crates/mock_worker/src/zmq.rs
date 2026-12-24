@@ -41,7 +41,7 @@ use crate::{
     bootstrap::{accept_and_close, bind},
     config::{Config, Role},
     drain::InFlight,
-    engine::{Engine, GenEvent, LoadSnapshot, NewRequest, SchedEvent},
+    engine::{Engine, GenEvent, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
     kv_zmq,
     script::{self, Answer, MatchedStop},
     stated_load,
@@ -1346,16 +1346,13 @@ fn wire_events(events: Vec<SchedEvent>, clock: Instant) -> Option<Vec<EngineCore
     (!events.is_empty()).then(|| {
         events
             .into_iter()
-            .map(|event| {
-                let (r#type, at) = match event {
-                    SchedEvent::Queued(at) => (EngineCoreEventType::Queued, at),
-                    SchedEvent::Scheduled(at) => (EngineCoreEventType::Scheduled, at),
-                    SchedEvent::Preempted(at) => (EngineCoreEventType::Preempted, at),
-                };
-                EngineCoreEvent {
-                    r#type,
-                    timestamp: since(clock, at),
-                }
+            .map(|event| EngineCoreEvent {
+                r#type: match event.kind {
+                    SchedKind::Queued => EngineCoreEventType::Queued,
+                    SchedKind::Scheduled => EngineCoreEventType::Scheduled,
+                    SchedKind::Preempted => EngineCoreEventType::Preempted,
+                },
+                timestamp: since(clock, event.at),
             })
             .collect()
     })
@@ -1407,6 +1404,7 @@ fn map_finish(reason: &str) -> EngineCoreFinishReason {
 mod tests {
     use std::collections::BTreeMap;
 
+    use engine_servicer::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
     use engine_zmq_client::{
         connect_handshake,
         connector::EngineCoreStream,
@@ -1423,7 +1421,9 @@ mod tests {
         EngineCoreClient,
     };
     use futures::StreamExt;
+    use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient};
     use tokio::io::AsyncReadExt;
+    use tonic::transport::Channel;
 
     use super::*;
     use crate::{
@@ -1431,6 +1431,8 @@ mod tests {
         engine::{fleet_engines, EngineParams, TimingModel},
         grpc,
     };
+
+    type VllmClient = VllmEngineClient<Channel>;
 
     fn test_config() -> Config {
         Config {
@@ -1632,10 +1634,12 @@ mod tests {
     #[tokio::test]
     async fn stepped_rank_batches_carry_monotonic_positive_timestamps() {
         let mut queue = StepQueue::default();
-        let mut stamped = batch("a", vec![1], None, None);
-        stamped.timestamp = 12.5;
-        queue.push(stamped);
-        queue.push(batch("a", vec![2], None, None));
+        let mut first = batch("a", vec![1], None, None);
+        first.timestamp = 12.5;
+        let mut second = batch("a", vec![2], None, None);
+        second.timestamp = 25.0;
+        queue.push(first);
+        queue.push(second);
         assert_eq!(step_of(&mut queue).timestamp, 0.0);
         assert_eq!(step_of(&mut queue).timestamp, 0.0);
 
@@ -1927,13 +1931,7 @@ mod tests {
 
     #[tokio::test]
     async fn realistic_zmq_prefill_stats_match_engine_events_and_grpc_wire() {
-        use engine_servicer::{
-            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
-        };
-        use smg_grpc_client::vllm_proto::{
-            self as vllm, generate_response::Response as GenResp,
-            vllm_engine_client::VllmEngineClient,
-        };
+        use vllm::generate_response::Response as GenResp;
 
         async fn grpc_pair(uri: String, tag: &str, prompt: &[u32]) -> Vec<(u32, u32)> {
             let mut client = VllmEngineClient::connect(uri).await.expect("connect");
@@ -2023,32 +2021,9 @@ mod tests {
         }
         assert_eq!(engine_counts, vec![(40, 0), (40, 32)]);
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ipc = format!("ipc://{}", dir.path().join("engine").display());
-        let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
-        let server = VllmServicerServer::start(VllmServicerConfig {
-            servicer: ServicerConfig::new("127.0.0.1:0", &ipc, &hs),
-            model: VllmModelInfo {
-                model_path: "mock-model".into(),
-                is_generation: true,
-                max_context_length: 32_768,
-                vocab_size: 32_000,
-                ..Default::default()
-            },
-            parallel_config: Default::default(),
-            media_processor: None,
-        })
-        .expect("vllm servicer starts");
-        let (stop, tasks) = spawn_ranks(Arc::new(cfg.clone()), &hs, &[4_305]);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !server.engine_ready() {
-            assert!(Instant::now() < deadline, "{:?}", server.last_error());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let zmq_counts = grpc_pair(format!("http://{}", server.address()), "z", &prompt).await;
-        let _ = stop.send(true);
-        tasks.iter().for_each(tokio::task::JoinHandle::abort);
-        server.stop(Duration::from_secs(5)).expect("clean stop");
+        let servicer = ServicerRank::start(cfg.clone(), 4_305).await;
+        let zmq_counts = grpc_pair(format!("http://{}", servicer.address()), "z", &prompt).await;
+        servicer.shutdown().await;
         assert_eq!(zmq_counts, engine_counts);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2063,12 +2038,6 @@ mod tests {
         grpc_task.abort();
         assert_eq!(grpc_counts, engine_counts);
     }
-
-    use engine_servicer::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
-    use smg_grpc_client::vllm_proto as vllm;
-    use tonic::transport::Channel;
-
-    type VllmClient = vllm::vllm_engine_client::VllmEngineClient<Channel>;
 
     fn assert_positive_monotonic_stamps(outputs: &[EngineCoreOutput], tag: &str) -> Vec<f64> {
         let stamps: Vec<f64> = outputs
@@ -2137,56 +2106,83 @@ mod tests {
 
     struct ServicerRank {
         _dir: tempfile::TempDir,
-        server: Option<VllmServicerServer>,
+        server: VllmServicerServer,
         stop: watch::Sender<bool>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
         client: VllmClient,
     }
 
-    impl Drop for ServicerRank {
-        fn drop(&mut self) {
-            let _ = self.stop.send(true);
-            self.tasks.iter().for_each(tokio::task::JoinHandle::abort);
-            if let Some(server) = self.server.take() {
-                let _ = server.stop(Duration::from_secs(5));
-            }
-        }
-    }
-
     impl ServicerRank {
         async fn start(cfg: Config, index: u32) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let ipc = format!("ipc://{}", dir.path().join("engine").display());
-            let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
-            let server = VllmServicerServer::start(VllmServicerConfig {
-                servicer: ServicerConfig::new("127.0.0.1:0", &ipc, &hs),
-                model: VllmModelInfo {
+            Self::start_ranks(
+                cfg,
+                &[index],
+                VllmModelInfo {
                     model_path: "mock-model".into(),
                     is_generation: true,
                     max_context_length: 32_768,
                     vocab_size: 32_000,
                     ..Default::default()
                 },
+            )
+            .await
+        }
+
+        async fn start_ranks(cfg: Config, indices: &[u32], model: VllmModelInfo) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ipc = format!("ipc://{}", dir.path().join("engine").display());
+            let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
+            let mut servicer = ServicerConfig::new("127.0.0.1:0", &ipc, &hs);
+            servicer.engine_count = indices.len();
+            let server = VllmServicerServer::start(VllmServicerConfig {
+                servicer,
+                model,
                 parallel_config: Default::default(),
                 media_processor: None,
             })
             .expect("vllm servicer starts");
-            let (stop, tasks) = spawn_ranks(Arc::new(cfg), &hs, &[index]);
+            let (stop, tasks) = spawn_ranks(Arc::new(cfg), &hs, indices);
             let deadline = Instant::now() + Duration::from_secs(10);
             while !server.engine_ready() {
                 assert!(Instant::now() < deadline, "{:?}", server.last_error());
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let client = VllmClient::connect(format!("http://{}", server.address()))
+            let channel = Channel::from_shared(format!("http://{}", server.address()))
+                .expect("grpc uri")
+                .timeout(Duration::from_secs(10))
+                .connect()
                 .await
                 .expect("grpc connect");
+            let client = VllmClient::new(channel);
             Self {
                 _dir: dir,
-                server: Some(server),
+                server,
                 stop,
                 tasks,
                 client,
             }
+        }
+
+        fn address(&self) -> String {
+            self.server.address()
+        }
+
+        async fn shutdown(self) {
+            let Self {
+                _dir,
+                server,
+                stop,
+                tasks,
+                client,
+            } = self;
+            drop(client);
+            let _ = stop.send(true);
+            tasks.iter().for_each(tokio::task::JoinHandle::abort);
+            tokio::task::spawn_blocking(move || server.stop(Duration::from_secs(5)))
+                .await
+                .expect("servicer stop task")
+                .expect("clean stop");
+            drop(_dir);
         }
 
         async fn send(client: &mut VllmClient, id: &str, prompt: &[u32], max_tokens: u32) {
@@ -2293,11 +2289,11 @@ mod tests {
             run_pair(decode_cfg, 4_312, ("dec-1", &p1, 40), ("dec-2", &p2, 40)).await;
         assert_eq!((out1.len(), out2.len()), (41, 41));
         assert_positive_monotonic_stamps(&out2, "dec-2");
-        assert_events(&out2[0], &[E::Queued, E::Scheduled], "dec-2");
+        let first_times = assert_events(&out2[0], &[E::Queued, E::Scheduled], "dec-2");
         let resumed: Vec<_> = out2[1..].iter().filter(|o| o.events.is_some()).collect();
         assert_eq!(resumed.len(), 1);
         let resumed_times = assert_events(resumed[0], &[E::Preempted, E::Scheduled], "dec-2-res");
-        assert!(out2[0].batch_timestamp.unwrap() <= resumed_times[0]);
+        assert!(first_times[1] <= resumed_times[0]);
 
         let mut pre_cfg = test_config();
         pre_cfg.engine = EngineParams {
@@ -2348,6 +2344,7 @@ mod tests {
         let f3: Vec<u32> = (201..=212).collect();
         servicer.generate("sf-3", &f3, 2).await;
         assert!(servicer.prefill_throughput().await.is_some());
+        servicer.shutdown().await;
     }
 
     #[tokio::test]
@@ -2381,6 +2378,7 @@ mod tests {
                 .prefill_throughput()
                 .await
                 .unwrap_or_else(|| panic!("overhead={overhead_ms}: expected prefill_throughput"));
+            servicer.shutdown().await;
             assert!(
                 (4_000.0..=12_000.0).contains(&rate),
                 "overhead={overhead_ms}: rate {rate} outside [4000, 12000] around modeled 8000"
@@ -2415,16 +2413,7 @@ mod tests {
             decode_per_req_ms: 0.0,
         };
         let rank = RunningRank::start(cfg, 4_307).await;
-        let engine = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(e) = fleet_engines().into_iter().find(|e| e.name() == "zmq:4307") {
-                    return e;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("zmq:4307 started");
+        let engine = find_rank_engine("zmq:4307").await;
         let prompt: Vec<u32> = (301..=340).collect();
 
         engine.pause();
@@ -2444,6 +2433,7 @@ mod tests {
             Some(EngineCoreFinishReason::Abort)
         );
         assert_eq!(aborted[0].prefill_stats, Some(want_prefill(40, 0, 0)));
+        assert!(aborted[0].events.is_none());
 
         let _ = drain_outputs(&mut rank.submit("warm", &prompt, 1).await).await;
         let mut running = rank.submit("abort-decode", &prompt, 50).await;
@@ -2459,6 +2449,7 @@ mod tests {
         let last_finish = rest.last().and_then(|o| o.finish_reason);
         assert_eq!(last_finish, Some(EngineCoreFinishReason::Abort));
         assert!(rest.iter().all(|o| o.prefill_stats.is_none()), "{rest:?}");
+        assert!(rest.last().unwrap().events.is_none());
     }
 
     fn scripted_answer(
@@ -2546,6 +2537,7 @@ mod tests {
                 .await;
         }
         assert_eq!(canned_srv.prefill_throughput().await, None);
+        canned_srv.shutdown().await;
 
         let mut scripted_srv = ServicerRank::start(test_config(), 4_318).await;
         let stalled = || {
@@ -2562,6 +2554,7 @@ mod tests {
                 .await;
         }
         assert_eq!(scripted_srv.prefill_throughput().await, None);
+        scripted_srv.shutdown().await;
 
         let canned = RunningRank::start(canned_cfg, 4_319).await;
         let canned_out = drain_outputs(&mut canned.submit("can-w", &prompt, 2).await).await;
@@ -3375,30 +3368,7 @@ mod tests {
     #[tokio::test]
     async fn a_vllm_servicer_derives_running_window_block_size_and_per_rank_kv_capacity_from_mock_ranks(
     ) {
-        use engine_servicer::{
-            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
-        };
-        use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient};
-        use tonic::transport::Channel;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ipc_base = format!("ipc://{}", dir.path().join("engine").display());
-        let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
-        let mut servicer = ServicerConfig::new("127.0.0.1:0", &ipc_base, &handshake);
-        servicer.engine_count = 2;
-        let server = VllmServicerServer::start(VllmServicerConfig {
-            servicer,
-            model: VllmModelInfo {
-                model_path: "mock-model".to_string(),
-                data_parallel_size: 2,
-                ..Default::default()
-            },
-            parallel_config: Default::default(),
-            media_processor: None,
-        })
-        .expect("vllm servicer starts");
-
-        let cfg = Arc::new(Config {
+        let cfg = Config {
             context_length: 8_192,
             engine: EngineParams {
                 max_running: 160,
@@ -3408,40 +3378,34 @@ mod tests {
             },
             worker_kv_tokens: [("zmq:4228".to_string(), 65_536)].into(),
             ..test_config()
-        });
-        let (stop_tx, tasks) = spawn_ranks(cfg, &handshake, &[4_228, 4_229]);
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !server.engine_ready() {
-            assert!(
-                Instant::now() < deadline,
-                "servicer did not complete handshake: {:?}",
-                server.last_error()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        let channel = Channel::from_shared(format!("http://{}", server.address()))
-            .expect("grpc uri")
-            .timeout(Duration::from_secs(10))
-            .connect()
-            .await
-            .expect("grpc connect");
-        let mut client = VllmEngineClient::new(channel);
-        let model = client
+        };
+        let mut servicer = ServicerRank::start_ranks(
+            cfg,
+            &[4_228, 4_229],
+            VllmModelInfo {
+                model_path: "mock-model".to_string(),
+                data_parallel_size: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        let model = servicer
+            .client
             .get_model_info(vllm::GetModelInfoRequest::default())
             .await
             .expect("get_model_info")
             .into_inner();
         assert_eq!(model.max_context_length, 8_192);
-        let info = client
+        let info = servicer
+            .client
             .get_server_info(vllm::GetServerInfoRequest::default())
             .await
             .expect("get_server_info")
             .into_inner();
         assert_eq!((info.max_num_seqs, info.block_size), (160, 64));
 
-        let loads = client
+        let loads = servicer
+            .client
             .get_loads(vllm::GetLoadsRequest::default())
             .await
             .expect("get_loads")
@@ -3456,11 +3420,7 @@ mod tests {
             [(4_228, (160, 65_536)), (4_229, (160, 131_072))].into()
         );
 
-        let _ = stop_tx.send(true);
-        for task in tasks {
-            task.abort();
-        }
-        server.stop(Duration::from_secs(5)).expect("clean stop");
+        servicer.shutdown().await;
     }
 
     #[tokio::test]

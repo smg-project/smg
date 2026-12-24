@@ -335,18 +335,19 @@ then gives up.
 In realistic mode, each request served by the engine also carries per-request
 scheduling events (`EngineCoreOutput.events`): `Queued` at arrival and
 `Scheduled` at the start of its admitting pass ride on its first output (its
-first token, or its terminal output when it produced no token), and after a
-preemption `Preempted` and the re-admitting `Scheduled` ride on the next output
-(all four on the first output when preempted before its first token); other
-outputs omit `events`. Every `RequestBatchOutputs` a rank sends carries its
-outgoing time (`timestamp`) in non-negative seconds on one monotonic clock per
-rank shared with those events (shifted by `--request-overhead-ms` on engine
-deliveries so `timestamp - Scheduled` reflects the modeled pass time; under
-`--zmq-step-ms` it includes the wait for the step). Scripted answers, canned
-answers and the prefill role's short-circuit answer emit no scheduling events
-(their batches still carry `timestamp`). Only a gRPC servicer in front of the
-rank reads these fields to report `prefill_throughput`; a gateway connected
-directly over ZMQ ignores them.
+first token, or its terminal output when it produced no token), and each
+preemption adds its `Preempted` and the re-admitting `Scheduled` to the next
+output (to the first one when preempted before its first token); other outputs
+and an aborted request's terminal output omit `events`. Every
+`RequestBatchOutputs` a rank sends carries its outgoing time (`timestamp`) in
+non-negative seconds on one monotonic clock per rank shared with those events
+(shifted by `--request-overhead-ms` on engine deliveries so `timestamp -
+Scheduled` reflects the modeled pass time; under `--zmq-step-ms` it includes
+the wait for the step). Scripted answers, canned answers and the prefill role's
+short-circuit answer emit no scheduling events (their batches still carry
+`timestamp`). Only a gRPC servicer in front of the rank reads these fields to
+report `prefill_throughput`; a gateway connected directly over ZMQ ignores
+them.
 
 A worker that stops on its own (a port already in use, a rank whose frontend
 never bound) is logged and the others keep serving; when the last one stops
