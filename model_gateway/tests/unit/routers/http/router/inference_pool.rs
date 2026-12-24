@@ -175,6 +175,41 @@ async fn body_text(resp: Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+#[test]
+fn issue_9777_selection_scoped_get_and_cancel_use_the_original_fleet_position() {
+    use smg_worker::{inference_pool::inference_pool_key_of, test_support::tracked_http_gate};
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024,
+        vec![
+            pool_worker("http://a:8000", Some("ml/pool-a")),
+            pool_worker("http://b:8000", Some("ml/pool-b")),
+        ],
+    );
+    let fleet = router.worker_registry.global_generation();
+    let regular = fleet.pool(RoutingPool::HttpRegular);
+    let second = &regular[1];
+    let scope = InferencePoolScope::new(inference_pool_key_of(second.as_ref()).unwrap(), None);
+    let get = router.select_first_worker(Some(&scope)).unwrap();
+    let targets = cancellation_targets(&fleet, Some(&scope)).unwrap();
+    let [CancelTarget::Regular(cancel)] = targets.as_slice() else {
+        panic!("only the scoped regular worker should receive cancellation");
+    };
+    for selected in [&get, cancel] {
+        let gate = selection::gate(selected);
+        assert!(Arc::ptr_eq(&selected.target, second));
+        assert!(Arc::ptr_eq(
+            gate,
+            tracked_http_gate(fleet.routing(), second)
+        ));
+        assert!(!Arc::ptr_eq(
+            gate,
+            tracked_http_gate(fleet.routing(), &regular[0])
+        ));
+    }
+}
+
 #[tokio::test]
 async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_simple_and_get() {
     let (url_a, hits_a) = tagged_upstream("a").await;
@@ -1061,14 +1096,12 @@ async fn a_scoped_handback_to_another_model_uses_indexed_pool_counts_without_sca
         InferencePoolKey::new("ml", "pool-a").unwrap(),
         None,
     ));
-    let placed = placement::OwnPlacer(router.policy_registry.engine())
-        .select_single(
-            &router.worker_registry,
-            &router.policy_registry,
+    let placed = router
+        .select_worker_for_model(
+            placement::OwnPlacer(router.policy_registry.engine()),
             "m",
-            RoutingPool::HttpRegular,
-            None,
             PlacementInputs::default(),
+            None,
             placement::Stated::nothing,
         )
         .expect("placed on m");

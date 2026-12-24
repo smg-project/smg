@@ -3,6 +3,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -13,10 +14,10 @@ use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::{
     engine::{Role, WorkerId},
     service::controller::{Controller, Scope, State},
-    store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+    store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerPatch},
     worker_host::{Members, Objects},
 };
-use smg_worker::test_support::no_health_check;
+use smg_worker::test_support::{no_health_check, tracked_http_gate};
 use tokio::sync::Notify;
 
 use super::*;
@@ -259,6 +260,136 @@ fn dispatched(served: &Served, row: WorkerId) -> usize {
     let later = Instant::now() + Duration::from_secs(60);
     drop(served.store.expire(later));
     booked(served, row)
+}
+
+#[tokio::test]
+async fn issue_9777_selection_binds_the_controller_winner_in_the_snapshot_lent_after_the_ask() {
+    let case = |served: Served| async move {
+        let row = tell(&served, PLAIN, false);
+        let (_app, router) = gateway(served.address, 1).await;
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+        let own = placement::OwnPlacer(policies.engine());
+        let placement::Decider::Controller(asking) = own.decider(policies) else {
+            panic!("a gateway under a controller asks it");
+        };
+        let inputs = PlacementInputs::default();
+        let stated = placement::Stated::nothing;
+        let ask = || router.ask_worker(&asking, MODEL, &inputs, None, stated());
+        let resolve = |answer| {
+            router.select_asked_worker_for_model(&asking, answer, MODEL, inputs, None, stated)
+        };
+        let released = || booked(&served, row) == 0;
+        let ready = async {
+            loop {
+                let (selected, by_controller) =
+                    traced(&recorder, async { resolve(ask().await) }).await;
+                drop(selected.expect("the regular worker"));
+                if by_controller {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(WITHIN, ready)
+            .await
+            .expect("the controller answers a regular HTTP placement");
+        until(
+            "the warm-up booking to leave the controller's file",
+            released,
+        )
+        .await;
+
+        let pool = RoutingPool::HttpRegular;
+        let before = workers.get_routing_snapshot(MODEL);
+        let old = &before.pool(pool)[0];
+        let old_gate = tracked_http_gate(before.routing(), old);
+        let answer = ask().await;
+        assert_eq!(booked(&served, row), 1, "the answer holds a booking");
+        let revision = served
+            .holder
+            .read_row(row)
+            .expect("the row stands")
+            .revision;
+        served
+            .holder
+            .patch(
+                &served.store,
+                row,
+                WorkerPatch {
+                    labels: Some(BTreeMap::from([("tier".to_owned(), "silver".to_owned())])),
+                    ..WorkerPatch::default()
+                },
+                revision,
+            )
+            .expect("relabel the booked row in place");
+        until("the follower to publish the relabelled worker", || {
+            let snapshot = workers.get_routing_snapshot(MODEL);
+            snapshot.pool(pool).first().is_some_and(|worker| {
+                !Arc::ptr_eq(worker, old)
+                    && worker.status() == WorkerStatus::Ready
+                    && worker
+                        .metadata()
+                        .spec
+                        .labels
+                        .get("tier")
+                        .is_some_and(|tier| tier == "silver")
+            })
+        })
+        .await;
+
+        let after = workers.get_routing_snapshot(MODEL);
+        let new = &after.pool(pool)[0];
+        let new_gate = tracked_http_gate(after.routing(), new);
+        assert!(!Arc::ptr_eq(old_gate, new_gate));
+        let (selected, by_controller) = traced(&recorder, async { resolve(answer) }).await;
+        assert!(
+            by_controller,
+            "the pre-relabel answer decides the placement"
+        );
+        let selected = selected.expect("the relabelled worker");
+        assert!(Arc::ptr_eq(selected.target.worker(), new));
+        let HttpDispatch::Tracked(gate) = &selected.dispatch else {
+            panic!("the relabelled worker is tracked");
+        };
+        assert!(Arc::ptr_eq(gate, new_gate));
+        assert!(Arc::clone(gate).try_reserve().is_some());
+        drop(selected);
+        until("the relabelled worker's booking to be released", released).await;
+
+        // A reader can still lend the compatible predecessor after the new object is published.
+        let answer = ask().await;
+        let (placed, by_controller) = traced(&recorder, async {
+            asking.placer().select_single_of(
+                workers,
+                policies,
+                MODEL,
+                &before,
+                pool,
+                None,
+                inputs,
+                stated,
+                Some(answer),
+            )
+        })
+        .await;
+        assert!(
+            by_controller,
+            "the controller resolves the lent predecessor"
+        );
+        let placed = placed.expect("the compatible predecessor");
+        let selected = bind_placement(&before, placed).expect("the predecessor's binding");
+        assert!(Arc::ptr_eq(selected.target.worker(), old));
+        let HttpDispatch::Tracked(gate) = &selected.dispatch else {
+            panic!("the predecessor is tracked");
+        };
+        assert!(Arc::ptr_eq(gate, old_gate));
+        assert!(Arc::clone(gate).try_reserve().is_none());
+        assert_eq!(booked(&served, row), 1, "the placement is still unsent");
+        drop(selected);
+        until("the predecessor's booking to be released", released).await;
+    };
+    placement::controller_answers_within(WITHIN, under_a_controller(TURNS, case)).await;
 }
 
 #[tokio::test]
