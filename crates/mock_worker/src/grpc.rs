@@ -232,7 +232,9 @@ async fn bind_kv_ranks(
     worker_index: Option<u16>,
 ) -> Result<Vec<kv_zmq::Bound>, String> {
     let Some(worker_index) = worker_index else {
-        cfg.check_kv_zmq_ports(1)?;
+        if cfg.check_kv_zmq_ports(1)?.is_some() && cfg.realistic {
+            return Err("kv-events ZMQ requires listener port >= --grpc-base-port".into());
+        }
         return Ok(Vec::new());
     };
     let dp_size = cfg.grpc_dp_size.max(1);
@@ -2877,11 +2879,102 @@ mod tests {
         .expect("invalid KV flags without worker_index return immediately");
         assert!(TcpStream::connect(addr).await.is_err());
         assert_unregistered(addr.port());
+
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let (listener, addr) = bind_unregistered_listener().await;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: u16::MAX,
+            grpc_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(replay_port),
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("realistic worker with KV config and port < grpc_base_port rejects immediately");
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_unregistered(addr.port());
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port stays unbound when listener port < grpc_base_port");
+        std::net::TcpListener::bind(("127.0.0.1", replay_port))
+            .expect("ROUTER port stays unbound when listener port < grpc_base_port");
+
+        for realistic in [true, false] {
+            let (listener, addr) = bind_unregistered_listener().await;
+            let cfg = Config {
+                realistic,
+                grpc_base_port: u16::MAX,
+                grpc_count: 1,
+                kv_events_zmq_replay_base_port: Some(19_110),
+                ..Config::default()
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                serve_with_listener_until(Arc::new(cfg), listener, pending()),
+            )
+            .await
+            .expect("replay-only KV flag without worker_index returns immediately");
+            assert!(TcpStream::connect(addr).await.is_err());
+            assert_unregistered(addr.port());
+        }
+
+        for (realistic, base_port) in [(false, Some(pub_port)), (true, None)] {
+            let (listener, addr) = bind_unregistered_listener().await;
+            let cfg = Config {
+                realistic,
+                grpc_base_port: u16::MAX,
+                grpc_count: 1,
+                kv_events_zmq_base_port: base_port,
+                ..Config::default()
+            };
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the worker task"
+            )]
+            let worker = tokio::spawn(serve_with_listener_until(
+                Arc::new(cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let connected = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if Channel::from_shared(format!("http://{addr}"))
+                        .expect("uri")
+                        .connect()
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(
+                connected.is_ok(),
+                "realistic={realistic}, base_port={base_port:?} should serve when port < grpc_base_port"
+            );
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .expect("worker stops cleanly")
+                .expect("worker ok");
+            std::net::TcpListener::bind(("127.0.0.1", pub_port))
+                .expect("canned worker leaves KV PUB port unbound");
+        }
     }
 
     #[tokio::test]
     async fn multi_rank_grpc_worker_publishes_and_unbinds_all_ranks() {
-        use engine_servicer::kv_wire::WireBatch;
+        use engine_servicer::kv_wire::{WireBatch, WireEvent, WireTokens};
         use zeromq::{
             prelude::{Socket, SocketRecv, SocketSend},
             DealerSocket, ZmqMessage,
@@ -2952,7 +3045,7 @@ mod tests {
             while stream.message().await.expect("chunk").is_some() {}
         }
 
-        for rank in 0..2u16 {
+        for (rank, base_tok) in [(0u16, 10_000u32), (1, 20_000)] {
             let mut dealer = DealerSocket::new();
             dealer
                 .connect(&format!("tcp://127.0.0.1:{}", replay_base + rank))
@@ -2976,7 +3069,24 @@ mod tests {
             let wire: WireBatch =
                 rmp_serde::from_slice(first.get(3).expect("payload")).expect("decodes");
             assert_eq!(wire.dp_rank, Some(i32::from(rank)));
-            assert!(!wire.events.is_empty());
+            let stored_tokens: Vec<u32> = wire
+                .events
+                .iter()
+                .filter_map(|ev| match ev {
+                    WireEvent::BlockStored(stored) => match &stored.token_ids {
+                        WireTokens::Ids(ids) => Some(ids.as_slice()),
+                        WireTokens::Bigrams(_) => None,
+                    },
+                    _ => None,
+                })
+                .flatten()
+                .copied()
+                .collect();
+            let expected: Vec<u32> = (base_tok..base_tok + 32).collect();
+            assert_eq!(
+                stored_tokens, expected,
+                "rank {rank} BlockStored token_ids must match rank {rank}'s prompt"
+            );
             let end = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
                 .await
                 .expect("end marker before timeout")

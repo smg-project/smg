@@ -888,6 +888,25 @@ struct InputFrame {
     ack: Option<InputAck>,
 }
 
+enum AbortWork {
+    Abort(EngineId, String, u64),
+    #[cfg(any(test, feature = "test-util"))]
+    Flush(oneshot::Sender<()>),
+}
+
+#[cfg_attr(
+    any(test, feature = "test-util"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "test-only flush barrier is rare and avoids boxing hot-path frames"
+    )
+)]
+enum InputWork {
+    Frame(InputFrame),
+    #[cfg(any(test, feature = "test-util"))]
+    Flush(oneshot::Sender<()>),
+}
+
 struct RetainedInput {
     total: Arc<AtomicUsize>,
     bytes: usize,
@@ -967,7 +986,7 @@ impl InputCredit {
 }
 
 struct ClientInner<P: EngineProtocol> {
-    input_tx: mpsc::UnboundedSender<InputFrame>,
+    input_tx: mpsc::UnboundedSender<InputWork>,
     send_timeout: Mutex<Duration>,
     input_death_timeout: Mutex<Duration>,
     input_queue_limit: Mutex<InputQueueLimit>,
@@ -987,7 +1006,7 @@ struct ClientInner<P: EngineProtocol> {
     closed_tx: watch::Sender<bool>,
     scan_start: AtomicUsize,
     wave: Option<Mutex<u64>>,
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
+    abort_tx: mpsc::UnboundedSender<AbortWork>,
     /// Positive only: vLLM reserves negative ids for notices it sends unprompted.
     next_call_id: AtomicI64,
     output_clock: Instant,
@@ -1593,7 +1612,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             waiting_since.push_back(Instant::now());
         }
         self.input_tx
-            .send(InputFrame {
+            .send(InputWork::Frame(InputFrame {
                 retained,
                 engine_id: engine_id.clone(),
                 request_type,
@@ -1602,7 +1621,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                 done,
                 counted,
                 ack,
-            })
+            }))
             .map_err(|_writer_gone| {
                 if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
                     self.waiting_adds.fetch_sub(1, Ordering::AcqRel);
@@ -2443,6 +2462,20 @@ impl<P: EngineProtocol> Client<P> {
         Ok(())
     }
 
+    /// Wait until queued stream-drop aborts are handed to the input socket or the client stops.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn flush_aborts(&self) {
+        let mut closed = self.closed();
+        let (tx, rx) = oneshot::channel();
+        if self.inner.abort_tx.send(AbortWork::Flush(tx)).is_err() {
+            return;
+        }
+        tokio::select! {
+            _ = rx => {}
+            _ = closed.wait_for(|&stopped| stopped) => {}
+        }
+    }
+
     /// Send one engine a message under the protocol's add frame that the engine consumes itself:
     /// nothing answers it, and no stream or in-flight slot is taken.
     pub async fn notify(&self, engine_id: &EngineId, payload: Vec<u8>) -> Result<()> {
@@ -2872,7 +2905,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
 
 async fn run_dispatcher<P: EngineProtocol>(
     mut out_rx: mpsc::Receiver<(Instant, Result<EngineBatch<P::Output>>)>,
-    mut abort_rx: mpsc::UnboundedReceiver<(EngineId, String, u64)>,
+    mut abort_rx: mpsc::UnboundedReceiver<AbortWork>,
     inner: Arc<ClientInner<P>>,
 ) {
     // Positive-liveness watchdog: only output from the engine, or a sign of
@@ -2914,8 +2947,16 @@ async fn run_dispatcher<P: EngineProtocol>(
                 }
             }
             abort = abort_rx.recv() => {
-                if let Some((engine_id, request_id, attempt)) = abort {
-                    dispatcher.forward_abort(engine_id, request_id, attempt);
+                if let Some(work) = abort {
+                    match work {
+                        AbortWork::Abort(engine_id, request_id, attempt) => {
+                            dispatcher.forward_abort(engine_id, request_id, attempt);
+                        }
+                        #[cfg(any(test, feature = "test-util"))]
+                        AbortWork::Flush(tx) => {
+                            let _ = dispatcher.inner.input_tx.send(InputWork::Flush(tx));
+                        }
+                    }
                 }
             }
             () = &mut watchdog => {
@@ -2931,10 +2972,20 @@ async fn run_dispatcher<P: EngineProtocol>(
 
 async fn run_input_writer<P: EngineProtocol>(
     mut input_send: RouterSendHalf,
-    mut frames: mpsc::UnboundedReceiver<InputFrame>,
+    mut frames: mpsc::UnboundedReceiver<InputWork>,
     inner: Arc<ClientInner<P>>,
 ) {
-    while let Some(frame) = frames.recv().await {
+    while let Some(work) = frames.recv().await {
+        #[cfg(any(test, feature = "test-util"))]
+        let frame = match work {
+            InputWork::Frame(frame) => frame,
+            InputWork::Flush(tx) => {
+                let _ = tx.send(());
+                continue;
+            }
+        };
+        #[cfg(not(any(test, feature = "test-util")))]
+        let InputWork::Frame(frame) = work;
         if let Some(bytes) = frame.counted {
             inner.waiting_adds.fetch_sub(1, Ordering::AcqRel);
             inner.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
@@ -3074,7 +3125,7 @@ pub struct RequestStream<P: EngineProtocol> {
     engine_id: EngineId,
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
+    abort_tx: mpsc::UnboundedSender<AbortWork>,
     finished: bool,
 }
 
@@ -3135,7 +3186,7 @@ impl<P: EngineProtocol> Drop for RequestStream<P> {
     fn drop(&mut self) {
         if !self.finished {
             self.receiver.close();
-            let _ = self.abort_tx.send((
+            let _ = self.abort_tx.send(AbortWork::Abort(
                 self.engine_id.clone(),
                 self.request_id.clone(),
                 self.attempt,

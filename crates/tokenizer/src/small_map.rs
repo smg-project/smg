@@ -12,6 +12,19 @@ thread_local! {
     pub(crate) static HASHED_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Resets the per-thread lookup counters, runs `f`, and returns `(result, linear, hashed)`.
+#[cfg(test)]
+pub(crate) fn count_lookups<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    LINEAR_LOOKUPS.with(|n| n.set(0));
+    HASHED_LOOKUPS.with(|n| n.set(0));
+    let out = f();
+    (
+        out,
+        LINEAR_LOOKUPS.with(std::cell::Cell::get),
+        HASHED_LOOKUPS.with(std::cell::Cell::get),
+    )
+}
+
 /// Looks up `key` linearly when `map.len() <= max_linear`, else delegates to `Map::get`.
 #[inline(always)]
 pub(crate) fn get<'a>(

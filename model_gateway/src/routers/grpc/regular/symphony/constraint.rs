@@ -567,7 +567,7 @@ impl<'a> Asks<'a> {
 
     /// The engine keeps sampling past end-of-turn and the stop decoder does not stop on it, so the
     /// output carries an unconstrained tail after the answer.
-    pub(super) fn past_the_end(self) -> bool {
+    pub(crate) fn past_the_end(self) -> bool {
         match self {
             Self::Chat(request) => request.ignore_eos,
             Self::Messages { .. } => false,

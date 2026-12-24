@@ -94,6 +94,8 @@ impl<G: Generation> Objects<G> {
                 } else if landed {
                     self.copy_status(store, row.id);
                 }
+                #[cfg(feature = "controller")]
+                self.idle.ask_rescan(landed, row.status);
                 landed
             }
             // A status journals model ids without a row. If no object is
@@ -112,6 +114,8 @@ impl<G: Generation> Objects<G> {
                 if landed && !self.resume_followed_overload_locked(store) {
                     self.copy_status(store, id);
                 }
+                #[cfg(feature = "controller")]
+                self.idle.ask_rescan(landed, to);
                 landed
             }
             (change, None) => {

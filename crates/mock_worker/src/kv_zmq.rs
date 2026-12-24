@@ -130,31 +130,24 @@ type OptCfg = Result<Option<KvZmqConfig>, String>;
 
 pub(crate) async fn bind_checked(p: &EngineParams, cfg: OptCfg) -> Result<Option<Bound>, String> {
     let Some(c) = cfg? else { return Ok(None) };
-    check_compat(
-        p.prefix_cache,
-        Some(p.block_size),
-        &p.kv_cache_groups,
-        c.wire,
-    )
-    .map_err(|e| e.to_string())?;
+    check_compat(p.prefix_cache, p.block_size, &p.kv_cache_groups, c.wire)
+        .map_err(|e| e.to_string())?;
     bind(&c).await.map(|b| Some((c, b)))
 }
 
 pub(crate) fn check_compat(
     prefix_cache: bool,
-    block_size: Option<u32>,
+    block_size: u32,
     groups: &[KvCacheGroup],
     wire: Wire,
 ) -> io::Result<()> {
-    let sglang_bad = wire == Wire::Sglang
-        && !matches!(groups, [g] if KvCacheGroup::MAIN_KINDS.contains(&g.kind.as_str()));
     let msg = if !prefix_cache {
         "KV-event publishing requires prefix caching".into()
-    } else if block_size == Some(0) {
+    } else if block_size == 0 {
         "--block-size must be at least 1".into()
     } else if let Err(msg) = KvCacheGroup::validate(groups) {
         msg
-    } else if sglang_bad {
+    } else if wire == Wire::Sglang && !KvCacheGroup::is_single_main(groups) {
         "SGLang KV-event wire supports a single main-attention cache group".into()
     } else {
         return Ok(());
@@ -188,7 +181,12 @@ pub async fn run_until(
     mut bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Err(e) = check_compat(engine.kv_enabled(), None, engine.kv_groups(), cfg.wire) {
+    if let Err(e) = check_compat(
+        engine.kv_enabled(),
+        engine.block_size(),
+        engine.kv_groups(),
+        cfg.wire,
+    ) {
         bound.close().await;
         return Err(e);
     }
@@ -457,6 +455,7 @@ fn startup_cleared() -> common::KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -808,6 +807,7 @@ mod tests {
             snapshot: None,
             load: None,
             publisher_incarnation: 0,
+            replayed: false,
         }
     }
 

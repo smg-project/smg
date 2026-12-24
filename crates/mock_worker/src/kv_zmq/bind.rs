@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use engine_zmq_client::protocol::handshake::KvEventsConfig;
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::JoinSet};
 use zeromq::{prelude::Socket, PubSocket, RouterSocket};
 
 use super::KvZmqConfig;
@@ -96,42 +96,31 @@ pub(crate) async fn close_all(bounds: Vec<super::Bound>) {
     }
 }
 
+#[must_use = "dropping the guard aborts every publisher task"]
 pub(crate) struct KvPublisherGuard {
     stop: Arc<Semaphore>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: JoinSet<()>,
 }
 
 impl KvPublisherGuard {
     pub(crate) fn spawn(pairs: impl IntoIterator<Item = (Engine, super::Bound)>) -> Self {
         let stop = Arc::new(Semaphore::new(0));
-        let tasks = pairs
-            .into_iter()
-            .map(|(engine, kv)| {
-                let stop = Arc::clone(&stop);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "stopped via KvPublisherGuard::stop or aborted on Drop"
-                )]
-                tokio::spawn(super::run_logged(engine, kv, async move {
-                    let _ = stop.acquire().await;
-                }))
-            })
-            .collect();
+        let mut tasks = JoinSet::new();
+        for (engine, kv) in pairs {
+            let stop = Arc::clone(&stop);
+            tasks.spawn(super::run_logged(engine, kv, async move {
+                let _ = stop.acquire().await;
+            }));
+        }
         Self { stop, tasks }
     }
 
     pub(crate) async fn stop(mut self) {
         self.stop.close();
-        while let Some(task) = self.tasks.pop() {
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for KvPublisherGuard {
-    fn drop(&mut self) {
-        for task in self.tasks.drain(..) {
-            task.abort();
+        while let Some(joined) = self.tasks.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!("kv-events publisher task failed: {e}");
+            }
         }
     }
 }
@@ -1105,11 +1094,11 @@ mod tests {
     #[tokio::test]
     async fn check_compat_and_bind_checked_reject_zero_block_size() {
         let groups = vec![KvCacheGroup::full_attention()];
-        let err = crate::kv_zmq::check_compat(true, Some(0), &groups, Wire::Vllm)
+        let err = crate::kv_zmq::check_compat(true, 0, &groups, Wire::Vllm)
             .expect_err("block_size == 0 must fail check_compat");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("--block-size"), "{err}");
-        crate::kv_zmq::check_compat(true, Some(16), &groups, Wire::Vllm)
+        crate::kv_zmq::check_compat(true, 16, &groups, Wire::Vllm)
             .expect("positive block_size passes check_compat");
 
         let pub_port = alloc_non_ephemeral_port(2);
@@ -1123,7 +1112,7 @@ mod tests {
             replay_port: Some(replay_port),
             ..KvZmqConfig::default()
         };
-        let err = crate::kv_zmq::bind_checked(&params, Ok(Some(cfg)))
+        let err = crate::kv_zmq::bind_checked(&params, Ok(Some(cfg.clone())))
             .await
             .err()
             .expect("bind_checked must reject block_size == 0");
@@ -1132,6 +1121,19 @@ mod tests {
             .expect("PUB port stays unbound on block_size == 0");
         std::net::TcpListener::bind(("127.0.0.1", replay_port))
             .expect("ROUTER port stays unbound on block_size == 0");
+
+        let engine = Engine::spawn(params);
+        let bound = bind(&cfg).await.expect("bind fixed ports");
+        let err = tokio::time::timeout(Duration::from_secs(2), run_on(engine, cfg, bound))
+            .await
+            .expect("run_on block_size == 0 returns before timeout")
+            .expect_err("run_on must reject block_size == 0");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--block-size"), "{err}");
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port released immediately on run_on block_size == 0");
+        std::net::TcpListener::bind(("127.0.0.1", replay_port))
+            .expect("ROUTER port released immediately on run_on block_size == 0");
     }
 
     #[tokio::test]
