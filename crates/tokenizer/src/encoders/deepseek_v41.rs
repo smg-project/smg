@@ -4204,4 +4204,237 @@ pub(crate) mod tests {
             "expected >= 90 slow cases, got {slow_count}"
         );
     }
+
+    #[test]
+    fn push_reasoning_effort_matches_template_replace_for_all_named_and_u8_budgets() {
+        assert_eq!(
+            format!("{REASONING_EFFORT_PREFIX}{{budget}}{REASONING_EFFORT_SUFFIX}"),
+            REASONING_EFFORT_TEMPLATE
+        );
+
+        let reference =
+            |budget: u8| REASONING_EFFORT_TEMPLATE.replace("{budget}", &budget.to_string());
+
+        for budget in 0u8..=u8::MAX {
+            let want = reference(budget);
+            let mut marked = String::new();
+            push_reasoning_effort(&mut marked, budget);
+            assert_eq!(marked, want, "marked sink mismatch for budget={budget}");
+
+            let mut spans = SpanPrompt::with_capacity(want.len(), 0);
+            push_reasoning_effort(&mut spans, budget);
+            assert_eq!(spans.text(), want, "span sink mismatch for budget={budget}");
+            assert!(
+                spans.controls().is_empty(),
+                "effort text must emit no control spans for budget={budget}"
+            );
+        }
+
+        let single_turn = [json!({"role": "user", "content": "hi"})];
+        let two_turns = [
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "assistant", "content": "second"}),
+        ];
+        for table in [EffortTable::Original, EffortTable::Rescaled] {
+            for effort in [
+                None,
+                Some(ReasoningEffort::Low),
+                Some(ReasoningEffort::Medium),
+                Some(ReasoningEffort::High),
+                Some(ReasoningEffort::XHigh),
+                Some(ReasoningEffort::Max),
+                Some(ReasoningEffort::Budget(0)),
+                Some(ReasoningEffort::Budget(1)),
+                Some(ReasoningEffort::Budget(9)),
+                Some(ReasoningEffort::Budget(10)),
+                Some(ReasoningEffort::Budget(42)),
+                Some(ReasoningEffort::Budget(99)),
+                Some(ReasoningEffort::Budget(100)),
+                Some(ReasoningEffort::Budget(101)),
+                Some(ReasoningEffort::Budget(255)),
+            ] {
+                let budget = table.budget(effort.unwrap_or(DEFAULT_REASONING_EFFORT));
+                let want_effort = reference(budget);
+                let ep = EncodeParams {
+                    reasoning_effort: effort,
+                    effort_table: table,
+                    ..EncodeParams::default()
+                };
+                let V41Render::Direct { spans, .. } = render_v41(
+                    Cow::Borrowed(&single_turn),
+                    None,
+                    None,
+                    ThinkingMode::Thinking,
+                    ep,
+                    false,
+                    0,
+                )
+                .unwrap() else {
+                    panic!("expected Direct");
+                };
+                let expected_prefix =
+                    format!("<｜begin▁of▁sentence｜><｜System｜>{want_effort}<｜User｜>hi");
+                assert!(
+                    spans.text().starts_with(&expected_prefix),
+                    "table={table:?} effort={effort:?}: got {:?}",
+                    spans.text()
+                );
+
+                // Thinking mode only prefixes index 0, never index 1.
+                let V41Render::Direct { spans: two, .. } = render_v41(
+                    Cow::Borrowed(&two_turns),
+                    None,
+                    None,
+                    ThinkingMode::Thinking,
+                    ep,
+                    false,
+                    0,
+                )
+                .unwrap() else {
+                    panic!("expected Direct");
+                };
+                assert_eq!(
+                    two.text().matches("Reasoning Effort:").count(),
+                    1,
+                    "table={table:?} effort={effort:?}: effort prefix must appear only at index 0"
+                );
+
+                // Chat mode emits no reasoning effort prefix.
+                let V41Render::Direct { spans: chat, .. } = render_v41(
+                    Cow::Borrowed(&single_turn),
+                    None,
+                    None,
+                    ThinkingMode::Chat,
+                    ep,
+                    false,
+                    0,
+                )
+                .unwrap() else {
+                    panic!("expected Direct");
+                };
+                assert!(
+                    !chat.text().contains("Reasoning Effort:"),
+                    "chat mode must not emit effort prefix for table={table:?} effort={effort:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn process_image_messages_inplace_flatten_precedence_key_order_and_small_object_cutoff() {
+        let keys_of =
+            |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+
+        // 1. Existing string content (non-empty or empty) must NOT be overwritten by content_blocks.
+        for existing in ["keep-me", ""] {
+            let (out, marked) = process_image_messages(vec![json!({
+                "content": existing,
+                "role": "user",
+                "content_blocks": [{"type": "text", "text": "from-blocks"}]
+            })])
+            .unwrap();
+            assert!(marked);
+            assert_eq!(out[0]["content"], json!(existing));
+            assert_eq!(keys_of(&out[0]), vec!["content", "role", "content_blocks"]);
+        }
+
+        // 2. Non-string content (array, empty array, null) overwritten by non-empty content_blocks, keeping key order.
+        for raw_content in [
+            json!([{"type": "text", "text": "from-parts"}]),
+            json!([]),
+            json!(null),
+        ] {
+            let (out, marked) = process_image_messages(vec![json!({
+                "content": raw_content,
+                "role": "user",
+                "content_blocks": [{"type": "text", "text": "from-blocks"}]
+            })])
+            .unwrap();
+            assert!(marked);
+            assert_eq!(out[0]["content"], json!("from-blocks"));
+            assert_eq!(keys_of(&out[0]), vec!["content", "role", "content_blocks"]);
+        }
+
+        // 3. Array content with empty content_blocks keeps flattened text and marks needs_marked.
+        let (out, marked) = process_image_messages(vec![json!({
+            "content": [{"type": "text", "text": "from-parts"}],
+            "role": "user",
+            "content_blocks": []
+        })])
+        .unwrap();
+        assert!(marked);
+        assert_eq!(out[0]["content"], json!("from-parts"));
+        assert_eq!(keys_of(&out[0]), vec!["content", "role", "content_blocks"]);
+
+        // 4. Absent content key with non-empty content_blocks appends "content" at the end.
+        let (out, marked) = process_image_messages(vec![json!({
+            "role": "user",
+            "content_blocks": [{"type": "text", "text": "from-blocks"}]
+        })])
+        .unwrap();
+        assert!(marked);
+        assert_eq!(out[0]["content"], json!("from-blocks"));
+        assert_eq!(keys_of(&out[0]), vec!["role", "content_blocks", "content"]);
+
+        // 5. In-place text-array flatten preserves key order (content stays at index 0).
+        let (out, marked) = process_image_messages(vec![json!({
+            "content": [{"type": "text", "text": "hello"}],
+            "role": "user",
+            "extra": 1
+        })])
+        .unwrap();
+        assert!(!marked);
+        assert_eq!(out[0]["content"], json!("hello"));
+        assert_eq!(keys_of(&out[0]), vec!["content", "role", "extra"]);
+
+        // 6. Error precedence: content parts error fires before content_blocks error.
+        let err = process_image_messages(vec![json!({
+            "role": "user",
+            "content": [{"type": "text", "text": IMAGE_PLACEHOLDER}],
+            "content_blocks": [{"type": "image"}]
+        })])
+        .unwrap_err();
+        assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+
+        // 7. Small-object cutoff at SMALL_OBJECT_MAX (6) vs SMALL_OBJECT_MAX + 1 (7) on outer msg & part.
+        let make_padded = |outer_len: usize, part_len: usize| -> Value {
+            let mut part = serde_json::Map::with_capacity(part_len);
+            part.insert("type".to_string(), json!("text"));
+            part.insert("text".to_string(), json!("ok"));
+            for i in 0..(part_len - 2) {
+                part.insert(format!("pp{i}"), json!(i));
+            }
+            let mut msg = serde_json::Map::with_capacity(outer_len);
+            msg.insert(
+                "content".to_string(),
+                Value::Array(vec![Value::Object(part)]),
+            );
+            msg.insert("role".to_string(), json!("user"));
+            for i in 0..(outer_len - 2) {
+                msg.insert(format!("mp{i}"), json!(i));
+            }
+            Value::Object(msg)
+        };
+        for (outer_len, part_len, want_scan, want_lin, want_hash) in [
+            (SMALL_OBJECT_MAX, SMALL_OBJECT_MAX, 1usize, 3usize, 0usize),
+            (SMALL_OBJECT_MAX + 1, SMALL_OBJECT_MAX, 0, 2, 1),
+            (SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1, 1, 1, 2),
+            (SMALL_OBJECT_MAX + 1, SMALL_OBJECT_MAX + 1, 0, 0, 3),
+        ] {
+            let msg = make_padded(outer_len, part_len);
+            let want_keys = keys_of(&msg);
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+            let ((out, marked), lin, hash) =
+                crate::small_map::count_lookups(|| process_image_messages(vec![msg]).unwrap());
+            let scan = super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get);
+            assert!(!marked);
+            assert_eq!(out[0]["content"], json!("ok"));
+            assert_eq!(keys_of(&out[0]), want_keys);
+            assert_eq!(
+                (scan, lin, hash),
+                (want_scan, want_lin, want_hash),
+                "outer_len={outer_len} part_len={part_len}"
+            );
+        }
+    }
 }

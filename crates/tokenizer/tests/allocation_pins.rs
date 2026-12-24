@@ -2332,7 +2332,7 @@ fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
 }
 
 /// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()` and
-/// preserve `wo_eos` parity. Today: 6 calls borrowed (string) and 7 owned (single text part).
+/// preserve `wo_eos` parity. Today: 2 calls borrowed (string) and 2 owned (single text part).
 #[test]
 fn deepseek_v41_tokenizer_entry_skips_message_clone() {
     use serde_json::json;
@@ -2423,7 +2423,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
 
         assert_eq!(
             (calls_bor, calls_own),
-            (6, 7),
+            (2, 2),
             "warm 100 KB V4.1 gateway entry borrowed str vs owned single-part allocs"
         );
     })
