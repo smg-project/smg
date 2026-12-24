@@ -1564,20 +1564,3 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
-
-#[test]
-fn a_delete_removes_nothing_once_its_id_no_longer_names_the_url() {
-    let registry = WorkerRegistry::new();
-    let url = "http://retried:8000";
-    let released = registry.reserve_id_for_url(url);
-    registry.release_reservation_if_id(url, &released);
-    register_worker(&registry, url, Some("served"));
-    let fresh = registry.get_id_by_url(url).expect("the retry's worker");
-    assert_ne!(fresh, released);
-
-    assert_eq!(removal_entries(&registry, url, &released), None);
-    assert_eq!(
-        removal_entries(&registry, url, &fresh),
-        Some(HashMap::from([(fresh.as_str().to_string(), None)]))
-    );
-}

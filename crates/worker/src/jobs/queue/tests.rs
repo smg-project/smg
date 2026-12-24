@@ -617,7 +617,6 @@ async fn a_take_back_tells_whether_its_mark_still_stood() {
     assert!(queue.take_back_cancel_mark(&id), "the mark stood");
     assert!(marks.is_empty() && queue.mark_holders.is_empty());
 
-    // Two holders: the first leaves the mark to the second, and the job's end takes it.
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
     assert!(queue.take_back_cancel_mark(&id));

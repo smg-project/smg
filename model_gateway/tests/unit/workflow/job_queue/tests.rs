@@ -1163,6 +1163,16 @@ async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released
         "an id released with the mark still set was not ended by this DELETE"
     );
     assert!(!marks.contains(&left), "the mark is taken back");
+
+    // A job that ends in success keeps its id, and its end takes a mark that was set late.
+    let kept = registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&kept);
+    marks.remove(&kept);
+    assert_eq!(
+        cancel_registration_marked(queue, &context, url, &kept).await,
+        Ok(Some(0)),
+        "a mark that a successful job's end took ended nothing: the removal goes on"
+    );
 }
 
 #[tokio::test]
@@ -1175,7 +1185,6 @@ async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() 
     let released = registry.reserve_id_for_url(url);
     registry.release_reservation_if_id(url, &released);
     let standing = registry.reserve_id_for_url(url);
-    // The standing id's job is in flight and has saved no state yet.
     QueueTest::hold_url_for_tests(queue, url, Job::REGISTRATION_TYPE);
 
     let marks = QueueTest::state(queue).cancelled_before_start;

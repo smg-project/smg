@@ -296,14 +296,12 @@ async fn cancel_registration_marked(
     if matches!(found, Ok(Some((0, false)))) && add_worker_in_flight(queue, worker_url) {
         return Ok(Some(1));
     }
-    // A mark that is gone was taken by the job or by its end: this `DELETE` ended that
-    // registration, also when the job has released the id by now.
+    // A mark that is gone was taken by the job or by its end. With the id released as well, that
+    // job ended without a worker: this `DELETE` ended the registration.
     let taken = !queue.take_back_cancel_mark(worker_id);
-    let ended = found?.map(|(cancelled, _)| cancelled);
-    Ok(if taken {
-        Some(ended.unwrap_or(0).max(1))
-    } else {
-        ended
+    Ok(match found? {
+        None if taken => Some(1),
+        found => found.map(|(cancelled, _)| cancelled),
     })
 }
 
