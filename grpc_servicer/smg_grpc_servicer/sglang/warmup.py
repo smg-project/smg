@@ -50,6 +50,7 @@ servicer.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -64,6 +65,7 @@ from smg_grpc_servicer.warmup import (
     OFF_VALUES,
     WarmupInputs,
     WarmupRequest,
+    normalize_repetition_penalty,
     refused,
     unserved,
 )
@@ -145,6 +147,20 @@ def resolve_prefill_step(setting: str | bool) -> bool:
         reason,
     )
     return enabled
+
+
+def _default_repetition_penalty(facts: Mapping[str, Any]) -> float | None:
+    """Return a non-neutral default repetition penalty from model facts, if any."""
+    raw = facts.get("default_sampling_params_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    return normalize_repetition_penalty(parsed.get("repetition_penalty"))
 
 
 def warmup_inputs(
@@ -231,6 +247,7 @@ def warmup_inputs(
         prefill_only_step=prefill_only and resolve_prefill_step(prefill_step),
         prefill_batch_warmup=True,
         logprob_warmup=True,
+        repetition_penalty=_default_repetition_penalty(facts),
     )
 
 
@@ -353,7 +370,7 @@ class GrpcWire:
                 temperature=0.0,
                 top_p=1.0,
                 top_k=1,
-                repetition_penalty=1.0,
+                repetition_penalty=request.repetition_penalty,
                 n=1,
                 max_new_tokens=request.max_tokens,
                 ignore_eos=True,

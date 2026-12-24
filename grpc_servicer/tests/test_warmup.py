@@ -922,12 +922,21 @@ class _Seen:
         self.ranks: list[int | None] = []
         self.bootstraps: list[tuple[str, int] | None] = []
         self.logprobs: list[tuple[bool, int]] = []
+        self.repetition_penalties: list[float] = []
         self.flushes = 0
         self.inflight = 0
         self.max_inflight = 0
         self.lock = threading.Lock()
 
-    def enter(self, prompt_len, max_tokens, rank=None, bootstrap=None, logprob=(False, 0)):
+    def enter(
+        self,
+        prompt_len,
+        max_tokens,
+        rank=None,
+        bootstrap=None,
+        logprob=(False, 0),
+        repetition_penalty=1.0,
+    ):
         with self.lock:
             self.inflight += 1
             self.max_inflight = max(self.max_inflight, self.inflight)
@@ -935,6 +944,7 @@ class _Seen:
             self.ranks.append(rank)
             self.bootstraps.append(bootstrap)
             self.logprobs.append(logprob)
+            self.repetition_penalties.append(repetition_penalty)
 
     def leave(self):
         with self.lock:
@@ -1007,6 +1017,7 @@ class _SglangEngine(sgl_grpc.SglangSchedulerServicer):
             rank,
             bootstrap=bootstrap,
             logprob=(bool(request.return_logprob), int(request.logprob_start_len)),
+            repetition_penalty=float(params.repetition_penalty),
         )
         time.sleep(0.01)
         self.seen.leave()
@@ -1154,6 +1165,40 @@ def test_the_sglang_wire_forwards_return_logprob_with_start_len_zero():
     assert report.covered == len(plan.steps) and report.errors == 0
     assert seen.logprobs.count((True, 0)) == 1
     assert all(entry in ((False, 0), (True, 0)) for entry in seen.logprobs)
+
+
+def test_the_sglang_wire_forwards_repetition_penalty():
+    """Penalty warm-up requests carry the configured repetition_penalty on the
+    SGLang proto wire while ordinary requests keep neutral 1.0."""
+    seen = _Seen()
+    server, target = _serve(sgl_grpc.add_SglangSchedulerServicer_to_server, _SglangEngine(seen))
+    try:
+        wire = sglang_warmup.warmup_wire(target)
+        try:
+            plan = plan_warmup(
+                dataclasses.replace(
+                    SMALL,
+                    lone_leg_bootstrap="2.2.2.2",
+                    prefill_only=False,
+                    prefill_batch_warmup=True,
+                    repetition_penalty=1.05,
+                ),
+                "fast",
+            )
+            report = run_warmup(plan, wire, budget_secs=30, request_timeout_secs=10)
+        finally:
+            wire.close()
+    finally:
+        server.stop(0)
+    assert report.covered == len(plan.steps) and report.errors == 0
+    penalized = [
+        (shape, pen)
+        for shape, pen in zip(seen.requests, seen.repetition_penalties)
+        if pen != pytest.approx(1.0)
+    ]
+    assert len(penalized) == 3  # B=1 plus B=2 (2 concurrent requests)
+    assert all(pen == pytest.approx(1.05, rel=1e-5) for _, pen in penalized)
+    assert all(max_tok == 2 for (_, max_tok), _ in penalized)
 
 
 @pytest.mark.parametrize(
@@ -1941,6 +1986,158 @@ def test_auto_checks_empty_final_chunk_support(monkeypatch, caplog):
             prefill_step="on",
         )
         assert other.prefill_only is False and other.prefill_only_step is False
+
+
+def test_repetition_penalty_warmup_parses_defaults_and_plans_steps(monkeypatch):
+    """Non-neutral default repetition_penalty adds B=1 and B=2 penalty warmup steps."""
+    from smg_grpc_servicer.sglang import compat
+
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: True)
+    monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
+    base_facts = {"is_generation": True, "max_context_length": 8192, "vocab_size": 151936}
+    plain_args = SimpleNamespace(
+        max_running_requests=64, chunked_prefill_size=8192, context_length=8192
+    )
+
+    for raw in (
+        None,
+        "",
+        "   ",
+        "not-json",
+        "[1.05]",
+        "{}",
+        '{"repetition_penalty": null}',
+        '{"repetition_penalty": true}',
+        '{"repetition_penalty": false}',
+        '{"repetition_penalty": "1.05"}',
+        '{"repetition_penalty": 1.0}',
+        '{"repetition_penalty": 0.0}',
+        '{"repetition_penalty": -1.0}',
+        '{"repetition_penalty": 2.5}',
+    ):
+        facts = {**base_facts, "default_sampling_params_json": raw}
+        inputs = sglang_warmup.warmup_inputs(plain_args, facts)
+        assert inputs.repetition_penalty is None, raw
+        assert len(plan_warmup(inputs).steps) == 112
+
+    for bad in (True, False, float("nan"), float("inf"), 0.0, -0.5, 1.0, 2.01, "1.05"):
+        assert warmup.normalize_repetition_penalty(bad) is None, bad
+    assert warmup.normalize_repetition_penalty(0.95) == 0.95
+    assert warmup.normalize_repetition_penalty(2) == 2.0
+
+    # Regular/decode engine: adds B=1 and B=2 steps with max_tokens=2.
+    penalized_facts = {
+        **base_facts,
+        "default_sampling_params_json": '{"repetition_penalty":1.05,"temperature":1e-6}',
+    }
+    regular_inputs = sglang_warmup.warmup_inputs(plain_args, penalized_facts)
+    assert regular_inputs.repetition_penalty == 1.05
+    regular_plan = plan_warmup(regular_inputs)
+    assert len(regular_plan.steps) == 114
+    pen_steps = [
+        s for s in regular_plan.steps if any(r.repetition_penalty != 1.0 for r in s.requests)
+    ]
+    assert [s.name for s in pen_steps] == [
+        "prefill 8 tokens (repetition penalty)",
+        "prefill batch 2x8 tokens (repetition penalty)",
+    ]
+    assert [len(s.requests) for s in pen_steps] == [1, 2]
+    assert all(
+        r.max_tokens == 2 and r.repetition_penalty == 1.05 for s in pen_steps for r in s.requests
+    )
+
+    # Tight context (context - reserve < small + 2) clamps max_tokens back to 1.
+    tight = plan_warmup(
+        dataclasses.replace(
+            SMALL,
+            max_num_seqs=4,
+            max_num_batched_tokens=16,
+            max_model_len=15,
+            context_reserve_tokens=6,
+            prefill_batch_warmup=True,
+            repetition_penalty=1.05,
+        ),
+        "fast",
+    )
+    tight_pen = [s for s in tight.steps if any(r.repetition_penalty != 1.0 for r in s.requests)]
+    assert [s.name for s in tight_pen] == [
+        "prefill 8 tokens (repetition penalty)",
+        "prefill batch 2x4 tokens (repetition penalty)",
+    ]
+    assert [r.max_tokens for r in tight_pen[0].requests] == [1]
+    assert [r.max_tokens for r in tight_pen[1].requests] == [2, 2]
+
+    # Narrow window=1 skips the B=2 step cleanly.
+    narrow_win = plan_warmup(
+        dataclasses.replace(
+            SMALL, max_num_seqs=1, prefill_batch_warmup=True, repetition_penalty=1.05
+        ),
+        "fast",
+    )
+    assert [
+        s.name for s in narrow_win.steps if any(r.repetition_penalty != 1.0 for r in s.requests)
+    ] == ["prefill 8 tokens (repetition penalty)"]
+
+    # Prefill-only full ladder: B=1 and B=2 steps use max_tokens=1 on every rank.
+    prefill_args = SimpleNamespace(
+        disaggregation_mode="prefill",
+        max_running_requests=64,
+        chunked_prefill_size=4096,
+        context_length=8192,
+        dp_size=2,
+    )
+    prefill_full = plan_warmup(sglang_warmup.warmup_inputs(prefill_args, penalized_facts), "fast")
+    prefill_pen = [
+        s for s in prefill_full.steps if any(r.repetition_penalty != 1.0 for r in s.requests)
+    ]
+    assert [s.name for s in prefill_pen] == [
+        "prefill 8 tokens (repetition penalty)",
+        "prefill batch 2x8 tokens (repetition penalty)",
+    ]
+    assert [len(s.requests) for s in prefill_pen] == [2, 4]
+    assert all(
+        r.max_tokens == 1 and r.repetition_penalty == 1.05 for s in prefill_pen for r in s.requests
+    )
+
+    # Minimal prefill-only stand-in reuses the single request per rank (0 extra stand-in KV).
+    prefill_min = plan_warmup(
+        sglang_warmup.warmup_inputs(prefill_args, penalized_facts, prefill_step="off"),
+        "fast",
+    )
+    assert [s.name for s in prefill_min.steps] == ["prefill 8 tokens (repetition penalty)"]
+    assert len(prefill_min.steps[0].requests) == 2
+    assert all(
+        r.max_tokens == 1 and r.repetition_penalty == 1.05 for r in prefill_min.steps[0].requests
+    )
+
+
+def test_repetition_penalty_warmup_triggers_installed_sglang_penalty_path():
+    """Verify the warmed repetition_penalty activates SGLang's scaling-penalty path."""
+    pytest.importorskip("sglang")
+    from sglang.srt.sampling.sampling_params import SamplingParams as SGLSamplingParams
+
+    penalized = SGLSamplingParams(
+        temperature=0.0, top_p=1.0, top_k=1, repetition_penalty=1.05, max_new_tokens=1
+    )
+    neutral = SGLSamplingParams(
+        temperature=0.0, top_p=1.0, top_k=1, repetition_penalty=1.0, max_new_tokens=1
+    )
+    try:
+        from sglang.srt.sampling.penalties import uses_penalty
+    except ImportError:
+        from sglang.srt.sampling.penaltylib.repetition_penalty import BatchedRepetitionPenalizer
+
+        def _is_active(params) -> bool:
+            fake = SimpleNamespace(
+                orchestrator=SimpleNamespace(reqs=lambda: [SimpleNamespace(sampling_params=params)])
+            )
+            return bool(BatchedRepetitionPenalizer._is_required(fake))
+
+        assert _is_active(penalized) is True
+        assert _is_active(neutral) is False
+    else:
+        assert uses_penalty(penalized) is True
+        assert uses_penalty(neutral) is False
 
 
 @pytest.mark.parametrize(

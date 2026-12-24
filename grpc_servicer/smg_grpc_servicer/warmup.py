@@ -75,6 +75,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import logging
+import math
 import random
 import secrets
 import time
@@ -260,6 +261,9 @@ class WarmupInputs:
     #: tail (omitted on a minimal :attr:`prefill_only` plan when
     #: :attr:`prefill_only_step` is off).
     logprob_warmup: bool = False
+    #: Non-neutral repetition penalty in ``(0, 2]`` to warm the engine's
+    #: compiled scaling-penalty path before SERVING (``None`` skips it).
+    repetition_penalty: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,6 +292,8 @@ class WarmupRequest:
     #: Whether the request asks for input/output logprobs so the engine warms
     #: its logprob path (for example its row logsumexp kernel) before SERVING.
     return_logprob: bool = False
+    #: Repetition penalty carried on this request (``1.0`` = neutral).
+    repetition_penalty: float = 1.0
 
     @property
     def token_ids(self) -> tuple[int, ...]:
@@ -430,6 +436,16 @@ def draw_nonce() -> str:
     return secrets.token_hex(4)
 
 
+def normalize_repetition_penalty(value: Any) -> float | None:
+    """Return a finite non-neutral repetition penalty in ``(0, 2]``, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    penalty = float(value)
+    if not math.isfinite(penalty) or not (0.0 < penalty <= 2.0) or penalty == 1.0:
+        return None
+    return penalty
+
+
 class _Requests:
     """The requests of one plan, numbered: the ordinal seeds the token ids,
     and ``nonce`` marks the ids as this process's own."""
@@ -452,6 +468,7 @@ class _Requests:
         rank: int | None = None,
         media: bool = False,
         return_logprob: bool = False,
+        repetition_penalty: float = 1.0,
     ) -> WarmupRequest:
         ordinal = self._next
         self._next += 1
@@ -471,6 +488,7 @@ class _Requests:
             lone_leg_bootstrap=self._lone_leg_bootstrap,
             media=media,
             return_logprob=return_logprob,
+            repetition_penalty=repetition_penalty,
         )
 
 
@@ -480,15 +498,29 @@ def _prefill_step(
     length: int,
     *,
     count: int = 1,
+    max_tokens: int = 1,
     logprob: bool = False,
+    repetition_penalty: float = 1.0,
 ) -> WarmupStep:
-    """Submit a batch of one-token requests on each rank."""
+    """Submit a batch of short prefill requests on each rank."""
     shape = f"batch {count}x{length}" if count > 1 else str(length)
+    tags = []
+    if logprob:
+        tags.append("logprob")
+    if repetition_penalty != 1.0:
+        tags.append("repetition penalty")
+    suffix = f" ({', '.join(tags)})" if tags else ""
     return WarmupStep(
-        name=f"prefill {shape} tokens" + (" (logprob)" if logprob else ""),
+        name=f"prefill {shape} tokens{suffix}",
         kind="prefill",
         requests=tuple(
-            requests.one(length, 1, rank, return_logprob=logprob)
+            requests.one(
+                length,
+                max_tokens,
+                rank,
+                return_logprob=logprob,
+                repetition_penalty=repetition_penalty,
+            )
             for rank in ranks
             for _ in range(count)
         ),
@@ -577,8 +609,9 @@ def plan_warmup(
     )
 
     small = min(STAIRCASE_PROMPT_TOKENS, limit)
+    penalty = normalize_repetition_penalty(inputs.repetition_penalty)
     if inputs.prefill_only and not inputs.prefill_only_step:
-        steps.append(_prefill_step(requests, ranks, small))
+        steps.append(_prefill_step(requests, ranks, small, repetition_penalty=penalty or 1.0))
         if inputs.media_leg:
             steps.append(_media_step(requests, ranks))
         return WarmupPlan(level, inputs, tuple(steps))
@@ -617,6 +650,35 @@ def plan_warmup(
             steps.append(_prefill_step(requests, ranks, batch_length, count=batch_count))
     if inputs.logprob_warmup:
         steps.append(_prefill_step(requests, ranks, small, logprob=True))
+    if penalty is not None:
+        # Regular and decode workers ask for 2 output tokens when context
+        # allows so the decode-step penalty accumulation path warms too.
+        def _penalty_max_tokens(prompt_len: int) -> int:
+            if inputs.prefill_only:
+                return 1
+            return 2 if prompt_len + 2 <= context - reserve else 1
+
+        steps.append(
+            _prefill_step(
+                requests,
+                ranks,
+                small,
+                max_tokens=_penalty_max_tokens(small),
+                repetition_penalty=penalty,
+            )
+        )
+        if inputs.prefill_batch_warmup and window >= 2 and limit >= 2:
+            batch_len = min(small, limit // 2)
+            steps.append(
+                _prefill_step(
+                    requests,
+                    ranks,
+                    batch_len,
+                    count=2,
+                    max_tokens=_penalty_max_tokens(batch_len),
+                    repetition_penalty=penalty,
+                )
+            )
     for length in grid:
         steps.append(
             WarmupStep(
