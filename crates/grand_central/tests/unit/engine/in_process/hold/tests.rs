@@ -2418,3 +2418,62 @@ async fn stale_banded_returning_turn_rechecks_band_level_and_wakes_higher_band()
     let placed_high = place(-10, Some(high)).expect("high band places at 2/4");
     drop((placed_high, b1, b3));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn aged_returning_turn_passes_while_its_lowered_band_level_is_closed() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 4,
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 60_000,
+            "starvation_threshold_ms": 1_000,
+            "limit_percent": 50,
+        },
+        { "priority": -10, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 8),
+        queues,
+    ));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut b1 = place(0, None).expect("1/4");
+    b1.sent(Side::Single);
+    let mut b2 = place(0, None).expect("2/4 closes 50% band level");
+    b2.sent(Side::Single);
+    let Err(Unplaced::Held(low)) = place(-100, None) else {
+        panic!("low band must hold at 2/4");
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut low_wait = pin!(engine.turn(low));
+    assert!(low_wait.as_mut().poll(&mut cx).is_pending());
+
+    engine.sweep(Instant::now() + Duration::from_secs(2));
+    assert_eq!(low_wait.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+
+    let placed = place(-100, Some(low))
+        .expect("aged returning turn must pass while its lowered 50% band level is closed");
+    drop((placed, b1, b2));
+}

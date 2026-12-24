@@ -276,12 +276,10 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    fn turn_stands(&self, part: Part, _: u8, band: Option<i32>) -> bool {
+    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
         let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
-        !self.unbooking.get()
-            && f64::from(self.booked.get()) <= ceiling
-            && (band.is_none_or(|b| !self.entries.sizes(b)) || part.tokens <= self.largest.get())
+        !self.unbooking.get() && f64::from(self.booked.get()) <= ceiling
     }
 
     /// An arrival that passes puts its part on its worker at its pick; the room's one load limit

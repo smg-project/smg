@@ -83,7 +83,7 @@ pub(crate) trait Room {
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Whether a returning booked turn still sees an open worker beyond the other turns out.
-    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
@@ -148,8 +148,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-        (**self).turn_stands(part, pools, band)
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        (**self).turn_stands(pools, band)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -259,8 +259,8 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
-    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-        Room::turn_stands(self.room, part, pools, band)
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        Room::turn_stands(self.room, pools, band)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -2684,7 +2684,7 @@ impl Tickets {
         self.admit_with_aged_inner(asked, room, rooms, now, uncharged)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn admit_with_aged_inner(
         &self,
         asked: &Asked<'_>,
@@ -2759,7 +2759,7 @@ impl Tickets {
                             && !file.closed
                             && asked.holds
                             && !room.unstaffed()
-                            && !room.turn_stands(ticket.part, ticket.pools, check_band)
+                            && !room.turn_stands(ticket.pools, check_band)
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
                             let max_wait_micros =

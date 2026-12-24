@@ -10312,7 +10312,7 @@ async fn returning_turn_waits_again_while_unbooking_hold_is_active() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn returning_sized_turn_defers_reentrant_load_panic_destructor_past_file_lock() {
+async fn requeue_wake_defers_reentrant_load_panic_destructor_past_file_lock() {
     struct GiveUpOnDrop {
         engine: &'static InProcess,
         other: Ticket,
@@ -10331,45 +10331,61 @@ async fn returning_sized_turn_defers_reentrant_load_panic_destructor_past_file_l
     }
 
     let load_limits = json!({ "single": [{
-        "limit": 2,
+        "limit": 4,
         "metrics": [{ "name": "candidate.in_flight" }],
         "reopen_at_percent": 100,
     }] });
-    let queues = json!([{
-        "priority": -100,
-        "size": 4,
-        "timeout_ms": 60_000,
-        "starvation_threshold_ms": 59_000,
-        "order": "first-fit",
-    }]);
-    let doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 60_000,
+            "limit_percent": 50,
+            "order": "fifo",
+        },
+        {
+            "priority": -10,
+            "size": 4,
+            "timeout_ms": 60_000,
+            "starvation_threshold_ms": 59_000,
+            "limit_percent": 100,
+            "order": "first-fit",
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
     let engine = counting_hosted(&doc);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
-    let place = |ticket: Option<Ticket>| {
+    let place = |priority: i32, ticket: Option<Ticket>| {
         engine.place(&request(
-            -100,
+            priority,
             0,
             ticket,
             WorkerLists::Single(members.lent()),
         ))
     };
 
-    drop(place(None).expect("staffs observable worker"));
+    drop(place(0, None).expect("staffs observable worker"));
     let g1 = Placed::from(Arc::clone(&list[0])).guard(None);
     let g2 = Placed::from(Arc::clone(&list[0])).guard(None);
-    let Err(Unplaced::Held(t1)) = place(None) else {
-        panic!("t1 must hold at 2/2");
+    let Err(Unplaced::Held(t_low)) = place(-100, None) else {
+        panic!("t_low must hold at 2/4 (50% band closed)");
     };
-    let Err(Unplaced::Held(t2)) = place(None) else {
-        panic!("t2 must hold behind t1");
-    };
-    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn_low = pin!(engine.turn(t_low));
     let mut noop_cx = Context::from_waker(Waker::noop());
-    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn_low.as_mut().poll(&mut noop_cx).is_pending());
 
-    drop(g1);
-    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    drop(g2);
+    assert_eq!(turn_low.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    // Close level 1 (2/4) while level 0 stays open behind t_low's turn.
+    let g3 = Placed::from(Arc::clone(&list[0])).guard(None);
+    let Err(Unplaced::Held(t_high)) = place(-10, None) else {
+        panic!("t_high must wait behind t_low's turn");
+    };
+    let Err(Unplaced::Held(t_other)) = place(-100, None) else {
+        panic!("t_other must wait behind t_high");
+    };
 
     let dropped_unlocked = Arc::new(AtomicBool::new(false));
     let saw_locked = Arc::new(AtomicBool::new(false));
@@ -10381,13 +10397,13 @@ async fn returning_sized_turn_defers_reentrant_load_panic_destructor_past_file_l
         if armed_cb.swap(false, Ordering::SeqCst) {
             panic_any(GiveUpOnDrop {
                 engine,
-                other: t2,
+                other: t_other,
                 dropped_unlocked: Arc::clone(&dropped_cb),
                 saw_locked: Arc::clone(&saw_locked_cb),
             });
         }
     });
-    let res = place(Some(t1)).map(|_| ());
+    let res = place(-100, Some(t_low)).map(|_| ());
     drop(_hook);
 
     assert!(
@@ -10398,14 +10414,15 @@ async fn returning_sized_turn_defers_reentrant_load_panic_destructor_past_file_l
         dropped_unlocked.load(Ordering::SeqCst),
         "reentrant GiveUpOnDrop destructor must have run after unlock"
     );
-    let Err(Unplaced::Held(t1_again)) = res else {
-        panic!("panicking sized turn_stands must fail closed and requeue t1: {res:?}");
+    let Err(Unplaced::Held(t_low_again)) = res else {
+        panic!("stale low-band turn must requeue when 50% band level is closed: {res:?}");
     };
-    assert_eq!(t1_again.id, t1.id);
+    assert_eq!(t_low_again.id, t_low.id);
     assert!(
-        engine.tickets.waiter(t2.id).is_none(),
-        "reentrant give_up must have removed t2"
+        engine.tickets.waiter(t_other.id).is_none(),
+        "reentrant give_up must have removed t_other"
     );
-    engine.give_up(t1_again, ReleaseReason::ClientGone);
-    drop(g2);
+    engine.give_up(t_low_again, ReleaseReason::ClientGone);
+    engine.give_up(t_high, ReleaseReason::ClientGone);
+    drop((g1, g3));
 }
