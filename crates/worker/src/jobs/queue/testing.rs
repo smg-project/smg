@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use dashmap::{DashMap, DashSet};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, Semaphore},
+};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::{JobHost, JobQueue, Queued};
@@ -32,7 +35,9 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         let queue = Arc::new(JobQueue {
             tx,
             host: Arc::downgrade(host),
+            runtime: Handle::try_current().ok(),
             status_map: Arc::default(),
+            status_claims: Arc::default(),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
             outcomes: Arc::default(),
             next_waiter_id: 1.into(),
@@ -44,9 +49,11 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
     }
 
     pub fn hold_url_for_tests(queue: &JobQueue<H>, url: &str, job_type: &'static str) {
-        queue
+        let _guard = queue
             .status_map
-            .insert(url.to_string(), JobStatus::processing(job_type, url));
+            .entry(url.to_string())
+            .insert(JobStatus::processing(job_type, url));
+        queue.status_claims.slots.remove(url);
     }
 
     pub fn kept_for(queue: &JobQueue<H>, url: &str) -> bool {
@@ -66,7 +73,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim(status_map, url, job_type)
+        JobQueue::<H>::claim(status_map, None, url, job_type, false, false).is_some()
     }
 
     pub fn claim_unless_in_flight(
@@ -74,7 +81,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_unless_in_flight(status_map, url, job_type)
+        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type, false, false)
+            .is_some()
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -100,7 +108,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, kept, marks).await;
+        JobQueue::<H>::run_kept(url, host, status_map, &Arc::default(), kept, marks).await;
     }
 
     pub fn deliver_outcome(
@@ -115,11 +123,11 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
     pub fn record_job_completion(
         job_type: &'static str,
         url: &str,
-        duration: Duration,
+        _duration: Duration,
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
     ) {
-        JobQueue::<H>::record_job_completion(job_type, url, duration, result, status_map);
+        JobQueue::<H>::record_job_completion(job_type, url, result, status_map, None, None);
     }
 
     pub fn write_pending(
@@ -128,7 +136,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         own_only: bool,
     ) {
-        JobQueue::<H>::write_pending(status_map, url, job_type, own_only);
+        let id = own_only.then_some(0);
+        JobQueue::<H>::write_pending(status_map, None, url, job_type, id, false, None);
     }
 
     pub fn record_own_status(
@@ -137,7 +146,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         status: Option<JobStatus>,
     ) {
-        JobQueue::<H>::record_own_status(status_map, url, job_type, status);
+        JobQueue::<H>::record_own_status(status_map, url, job_type, None, status, None);
     }
 
     pub fn status_expired(status: &JobStatus, now: u64, ttl: u64) -> bool {

@@ -256,6 +256,13 @@ enum CleanupRemoval {
     Behind,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RegistrationStates {
+    cancelled: usize,
+    upsert_running: bool,
+    completed: bool,
+}
+
 /// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
 /// state yet counts as one.
 pub(crate) async fn cancel_registration(
@@ -269,36 +276,42 @@ pub(crate) async fn cancel_registration(
             AppContext::NAME
         ));
     };
-    let (cancelled, upsert_running) = cancel_registration_states(&context, worker_url).await?;
-    if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
-        return Ok(cancelled);
+    let first = cancel_registration_states_detail(&context, worker_url).await?;
+    #[cfg(test)]
+    tests::honour_cancel_hold(worker_url).await;
+    if first.cancelled > 0
+        || first.upsert_running
+        || first.completed
+        || queue.is_registration_completed(worker_id)
+        || !add_worker_in_flight(queue, worker_url)
+    {
+        return Ok(first.cancelled);
     }
     // The job may have saved its state since the listing above: a second listing catches that, and
     // the job's own read after its save catches the rest.
     queue.set_cancel_mark(worker_id);
-    let (cancelled, upsert_running) = match cancel_registration_states(&context, worker_url).await {
+    let second = match cancel_registration_states_detail(&context, worker_url).await {
         Ok(found) => found,
         Err(message) => {
             queue.clear_cancel_mark(worker_id);
             return Err(message);
         }
     };
-    if cancelled > 0
-        || upsert_running
+    if second.cancelled > 0
+        || second.upsert_running
+        || second.completed
+        || queue.is_registration_completed(worker_id)
         || !add_worker_in_flight(queue, worker_url)
         || context.worker_registry.get_url_by_id(worker_id).as_deref() != Some(worker_url)
     {
         queue.clear_cancel_mark(worker_id);
-        return Ok(cancelled);
+        return Ok(second.cancelled);
     }
     Ok(1)
 }
 
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
-    queue.get_status(url).is_some_and(|status| {
-        status.job_type == Job::REGISTRATION_TYPE
-            && matches!(status.status.as_str(), "pending" | "processing")
-    })
+    queue.has_registration_in_flight(url)
 }
 
 fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
@@ -308,18 +321,17 @@ fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
         .ok_or_else(|| "Workflow engines not initialized".to_string())
 }
 
-async fn cancel_registration_states(
+async fn cancel_registration_states_detail(
     context: &AppContext,
     worker_url: &str,
-) -> Result<(usize, bool), String> {
+) -> Result<RegistrationStates, String> {
     let engine = &workflow_engines(context)?.worker_registration;
     let states = engine
         .state_store()
         .list_all()
         .await
         .map_err(|e| format!("Failed to list registration workflows: {e:?}"))?;
-    let mut cancelled = 0;
-    let mut upsert_running = false;
+    let mut found = RegistrationStates::default();
     for state in states {
         if state.context.data.config.url != worker_url {
             continue;
@@ -330,7 +342,7 @@ async fn cancel_registration_states(
         ) {
             // A `PUT`'s registration (`ReplaceById`) owns no id without a
             // worker behind it, so it blocks no mark.
-            upsert_running |= matches!(
+            found.upsert_running |= matches!(
                 state.context.data.registration_mode,
                 WorkerRegistrationMode::Upsert
             ) && matches!(
@@ -341,8 +353,25 @@ async fn cancel_registration_states(
         }
         match state.status {
             WorkflowStatus::Pending | WorkflowStatus::Running => {
-                match engine.cancel_workflow(state.instance_id).await {
-                    Ok(()) => cancelled += 1,
+                match engine.cancel_workflow_if_active(state.instance_id).await {
+                    Ok(true) => found.cancelled += 1,
+                    Ok(false) => match engine.get_status(state.instance_id).await {
+                        Ok(current) => match current.status {
+                            WorkflowStatus::Completed => found.completed = true,
+                            WorkflowStatus::Cancelled => found.cancelled += 1,
+                            WorkflowStatus::Pending
+                            | WorkflowStatus::Running
+                            | WorkflowStatus::Paused
+                            | WorkflowStatus::Failed => {}
+                        },
+                        Err(WorkflowError::NotFound(_)) => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed to inspect registration workflow {}: {e:?}",
+                                state.instance_id
+                            ));
+                        }
+                    },
                     Err(WorkflowError::NotFound(_)) => {}
                     Err(e) => {
                         return Err(format!(
@@ -353,11 +382,21 @@ async fn cancel_registration_states(
                 }
             }
             // Cancelled by an earlier DELETE; its job has not ended yet.
-            WorkflowStatus::Cancelled => cancelled += 1,
-            WorkflowStatus::Paused | WorkflowStatus::Completed | WorkflowStatus::Failed => {}
+            WorkflowStatus::Cancelled => found.cancelled += 1,
+            WorkflowStatus::Completed => found.completed = true,
+            WorkflowStatus::Paused | WorkflowStatus::Failed => {}
         }
     }
-    Ok((cancelled, upsert_running))
+    Ok(found)
+}
+
+#[cfg(test)]
+async fn cancel_registration_states(
+    context: &AppContext,
+    worker_url: &str,
+) -> Result<(usize, bool), String> {
+    let found = cancel_registration_states_detail(context, worker_url).await?;
+    Ok((found.cancelled, found.upsert_running))
 }
 
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
@@ -394,13 +433,11 @@ async fn queue_removal(
         ),
         asker,
     };
-    if queue.claim_if_idle(&job) {
-        return queue
-            .submit_claimed(job)
-            .await
-            .map(|()| CleanupRemoval::Queued);
-    }
-    let submitted = queue.submit_or_defer(job).await?;
+    let submitted = if let Some(claim) = queue.claim_status_if_idle(&job) {
+        queue.submit_with_claim(job, claim).await?
+    } else {
+        queue.submit_or_defer(job).await?
+    };
     Ok(if submitted {
         CleanupRemoval::Queued
     } else {
@@ -598,12 +635,24 @@ impl JobHost for AppContext {
                 let label = Job::workflow_label(&config.url);
                 let engine = &engines.worker_registration;
                 let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
-                // A POST's wait ends at the job's own deadline: the engine's timeout reclaims a
-                // state that has just ended, and the cancel below needs it.
+                let mark_completed = |_: &_| {
+                    // Record completion before removing state so a concurrent DELETE never observes
+                    // an empty store while the registration is still in flight.
+                    if let (Some(queue), Some(id)) = (context.worker_job_queue.get(), run.own_id) {
+                        queue.mark_registration_completed(id);
+                    }
+                };
+                // A POST's wait ends at the job's own deadline, told apart from an error of the
+                // engine's wait: only the deadline cancels the run below.
                 let waited = if create_only {
                     tokio::time::timeout(
                         timeout_duration,
-                        engine.wait_for_terminal_state(instance_id, &label, Duration::MAX),
+                        engine.wait_for_terminal_state_with(
+                            instance_id,
+                            &label,
+                            Duration::MAX,
+                            mark_completed,
+                        ),
                     )
                     .await
                 } else {
@@ -630,7 +679,12 @@ impl JobHost for AppContext {
                             .is_ok_and(|state| state.status == WorkflowStatus::Completed);
                         if completed {
                             let state = engine
-                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .wait_for_terminal_state_with(
+                                    instance_id,
+                                    &label,
+                                    Duration::MAX,
+                                    mark_completed,
+                                )
                                 .await?;
                             let outcome = wfaas::completion_outcome(&state, &label);
                             (state, outcome)

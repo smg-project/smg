@@ -298,7 +298,9 @@ async fn a_post_under_a_posts_registration_in_flight_is_told_to_poll_its_id_and_
     let url = "grpc://10.0.0.5:8000";
     let queue = JobQueue::new(JobQueueConfig::default(), std::sync::Weak::new());
     // The first POST's claim, then its reservation: create_worker's order.
-    assert!(queue.claim_if_idle(&registration(url)));
+    let _claim = queue
+        .claim_status_if_idle(&registration(url))
+        .expect("claim");
     let reserved = registry.reserve_id_for_url(url);
     let held = Arc::new(std::sync::OnceLock::new());
     held.set(queue).ok();
@@ -327,7 +329,9 @@ async fn a_post_refused_for_a_registration_of_another_kind_leaves_no_reservation
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
     let queue = JobQueue::new(JobQueueConfig::default(), std::sync::Weak::new());
-    assert!(queue.claim_if_idle(&registration(url)));
+    let _claim = queue
+        .claim_status_if_idle(&registration(url))
+        .expect("claim");
     let held = Arc::new(std::sync::OnceLock::new());
     held.set(queue).ok();
     let service = WorkerService::new(Arc::clone(&registry), held, RouterConfig::default());
@@ -509,7 +513,9 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
         expected_revisions: Some(HashMap::from([(id.as_str().to_string(), Some(1))])),
         asker: WorkerJobAsker::Api,
     };
-    assert!(queue.claim_if_idle(&cleanup), "the cleanup holds the URL");
+    let _claim = queue
+        .claim_status_if_idle(&cleanup)
+        .expect("the cleanup holds the URL");
     let deleted = service
         .delete_worker(id.as_str())
         .await
@@ -796,10 +802,11 @@ async fn create_worker_refuses_the_address_of_a_registered_data_parallel_group()
         "a group whose every rank is leaving is being removed, for its longest drain: {err}"
     );
 
-    assert!(service
+    let _claim = service
         .get_job_queue()
         .expect("the queue is set")
-        .claim_if_idle(&registration(url)));
+        .claim_status_if_idle(&registration(url))
+        .expect("claim");
     let err = service
         .create_worker(worker_spec(url))
         .await
@@ -1512,7 +1519,9 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
     let live = "http://name:made-up@10.0.0.5:8000";
     register_worker(&registry, live, None);
     let queue = JobQueue::new(JobQueueConfig::default(), std::sync::Weak::new());
-    assert!(queue.claim_if_idle(&registration(live)));
+    let _claim = queue
+        .claim_status_if_idle(&registration(live))
+        .expect("claim");
     let held = Arc::new(std::sync::OnceLock::new());
     held.set(queue).ok();
     let service = WorkerService::new(Arc::clone(&registry), held, RouterConfig::default());
