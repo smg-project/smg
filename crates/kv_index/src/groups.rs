@@ -183,24 +183,58 @@ impl Memberships {
         true
     }
 
-    fn pend_mask(&mut self, hash: SequenceHash, mask: u16) {
-        if self.pending.len() < PENDING_CAP || self.pending.contains_key(&hash) {
-            let held = self.pending.entry(hash).or_insert(0);
-            let again = *held & mask;
-            *held |= mask;
-            for group in bits(mask) {
-                let more = self.extra_copies.remove(&(hash, group as u8)).unwrap_or(0)
-                    + u8::from(again & (1 << group) != 0);
-                if more > 0 {
-                    add_copies(&mut self.pending_extra, hash, group, more);
-                }
-            }
-        } else {
-            self.dropped += 1;
+    #[inline(always)]
+    fn pend_bits(&mut self, hash: SequenceHash, mask: u16) -> bool {
+        pend_bits(
+            &mut self.pending,
+            &mut self.pending_extra,
+            &mut self.dropped,
+            hash,
+            mask,
+        )
+    }
+}
+
+#[inline(always)]
+fn pend_bits(
+    pending: &mut KeyedMap<SequenceHash, u16>,
+    pending_extra: &mut KeyedMap<(SequenceHash, u8), u8>,
+    dropped: &mut u64,
+    hash: SequenceHash,
+    mask: u16,
+) -> bool {
+    if pending.len() >= PENDING_CAP && !pending.contains_key(&hash) {
+        *dropped += 1;
+        return false;
+    }
+    let held = pending.entry(hash).or_insert(0);
+    let again = *held & mask;
+    *held |= mask;
+    if again != 0 {
+        for group in bits(again) {
+            add_copies(pending_extra, hash, group, 1);
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn transfer_extra(
+    from: &mut KeyedMap<(SequenceHash, u8), u8>,
+    to: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    mask: u16,
+) {
+    for group in bits(mask) {
+        if let Some(more) = from.remove(&(hash, group as u8)) {
+            add_copies(to, hash, group, more);
         }
     }
 }
 
+#[cold]
+#[inline(never)]
 fn add_copies(
     extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
     hash: SequenceHash,
@@ -304,10 +338,15 @@ impl WorkerGroups {
             inner.by_engine.insert(hash, Named { prefix, mask });
             if let Some(pending) = inner.pending.remove(&hash) {
                 inner.place_mask(hash, pending);
+                if !inner.pending_extra.is_empty() {
+                    transfer_extra(
+                        &mut inner.pending_extra,
+                        &mut inner.extra_copies,
+                        hash,
+                        pending,
+                    );
+                }
                 for group in bits(pending) {
-                    if let Some(more) = inner.pending_extra.remove(&(hash, group as u8)) {
-                        add_copies(&mut inner.extra_copies, hash, group, more);
-                    }
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
                 }
@@ -353,7 +392,7 @@ impl WorkerGroups {
                 placed += 1;
             } else {
                 unplaced += 1;
-                inner.pend_mask(hash, mask);
+                inner.pend_bits(hash, mask);
             }
         }
         for group in bits(mask) {
@@ -370,6 +409,7 @@ impl WorkerGroups {
             return;
         }
         let inner = &mut *self.inner.write();
+        let has_pending_extra = !inner.pending_extra.is_empty();
         for &hash in hashes {
             let (prefix, gone) = if let Some(named) = inner.by_engine.get_mut(&hash) {
                 let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
@@ -385,8 +425,12 @@ impl WorkerGroups {
                 (prefix, gone)
             } else {
                 if let Some(waiting) = inner.pending.get_mut(&hash) {
-                    let gone = take_copies(&mut inner.pending_extra, hash, *waiting & mask);
-                    *waiting &= !gone;
+                    if has_pending_extra {
+                        let gone = take_copies(&mut inner.pending_extra, hash, *waiting & mask);
+                        *waiting &= !gone;
+                    } else {
+                        *waiting &= !mask;
+                    }
                     if *waiting == 0 {
                         inner.pending.remove(&hash);
                     }
@@ -414,12 +458,45 @@ impl WorkerGroups {
     /// them.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
-        let mut moving: Vec<_> = inner.by_engine.drain().collect();
-        moving.extend(inner.lingering.drain());
-        moving.sort_unstable_by_key(|(hash, _)| *hash);
-        for (hash, named) in moving {
-            if named.mask != 0 {
-                inner.pend_mask(hash, named.mask);
+        let Memberships {
+            by_engine,
+            lingering,
+            pending,
+            pending_extra,
+            extra_copies,
+            dropped,
+            ..
+        } = inner;
+        let has_extra = !extra_copies.is_empty();
+        let pending_len = pending.len();
+        let over = |count: usize| count.saturating_sub(PENDING_CAP) != 0;
+        let may_overflow = over(
+            pending_len
+                .saturating_add(by_engine.len())
+                .saturating_add(lingering.len()),
+        );
+        let mut pend = |hash: SequenceHash, mask: u16| {
+            if pend_bits(pending, pending_extra, dropped, hash, mask) && has_extra {
+                transfer_extra(extra_copies, pending_extra, hash, mask);
+            }
+        };
+        if may_overflow {
+            let mut moving: Vec<(SequenceHash, u16)> = by_engine
+                .drain()
+                .chain(lingering.drain())
+                .filter_map(|(hash, named)| (named.mask != 0).then_some((hash, named.mask)))
+                .collect();
+            if over(pending_len.saturating_add(moving.len())) {
+                moving.sort_unstable_by_key(|(hash, _)| *hash);
+            }
+            for (hash, mask) in moving {
+                pend(hash, mask);
+            }
+        } else {
+            for (hash, named) in by_engine.drain().chain(lingering.drain()) {
+                if named.mask != 0 {
+                    pend(hash, named.mask);
+                }
             }
         }
         inner.retained.clear();
@@ -436,11 +513,8 @@ impl WorkerGroups {
         let inner = &mut *self.inner.write();
         let mut waiting = 0;
         for &hash in hashes {
-            if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                *inner.pending.entry(hash).or_insert(0) |= mask;
+            if inner.pend_bits(hash, mask) {
                 waiting += 1;
-            } else {
-                inner.dropped += 1;
             }
         }
         waiting
@@ -567,8 +641,16 @@ fn mask_of(index: u32) -> u16 {
     bit_of(index).unwrap_or(0)
 }
 
-fn bits(mask: u16) -> impl Iterator<Item = u32> {
-    (0..MAX_GROUPS).filter(move |group| mask & (1 << group) != 0)
+#[inline]
+fn bits(mut mask: u16) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let group = mask.trailing_zeros();
+        mask = mask.wrapping_sub(1u16.wrapping_shl(group));
+        Some(group)
+    })
 }
 
 /// One model's views by interned worker ID.

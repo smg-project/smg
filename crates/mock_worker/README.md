@@ -22,11 +22,28 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
-  `stream_options.include_usage: true`, chat and text completion streams (and
-  realistic or scripted `/generate`, but not canned `/generate`'s native
-  `meta_info` frame or a prefill worker's prompt-side answer) append a final
-  chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic and scripted
+  `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
+  of `text` (falling back to `text` for any other non-batch `input_ids`; a
+  batch of ID lists is never answered from a script: a realistic worker refuses
+  it with 412 ahead of any script, a worker without an engine refuses it with
+  412 taking nothing whenever an answer could be taken for it now from its own
+  or `all` queue, its own or `all` marked answers, or keyed answers a request
+  without an ask can take (a recorder's ask-named lines do not count), and
+  answers canned otherwise, counting a miss if scripting was activated) and
+  answer in the native shape (`text`, `output_ids`, `meta_info` — one object,
+  or a JSON array for several scripted choices; streamed: one frame per token
+  or `chunk_tokens` pieces with the cumulative `text` so far, `finish_reason:
+  null`, and running `completion_tokens` capped at the final count, then a
+  final frame carrying `output_ids: []` when the text frames carried the ids or
+  all of the answer's `output_ids` otherwise, `finish_reason`, final counts,
+  `e2e_latency` and any `matched_stop`, then `[DONE]`, with no separate usage
+  chunk; several streamed choices carry top-level `index` and `meta_info.id`
+  `<id>-<index>`); with
+  `stream_options.include_usage: true`, chat and text completion streams (not
+  realistic or scripted `/generate`, canned `/generate`'s native `meta_info`
+  frame, or a prefill worker's prompt-side answer) append a final chunk with
+  empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
   by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
@@ -34,7 +51,10 @@ Two modes:
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
   `sampling_params.max_new_tokens` that holds a non-negative integer that fits
-  in 32 bits (canned answers keep `--output-tokens`)
+  in 32 bits (canned answers keep `--output-tokens`), and scripted answers read
+  the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
+  and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
+  realistic answers always return one choice)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
@@ -304,7 +324,12 @@ in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
 `num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
 when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and a canned rank sends none outside a scripted answer.
+outputs omit it, and a canned rank sends none outside a scripted answer. A
+scripted answer reports `prefill_stats` on its first output by the same rule:
+`num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
+`num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
+saturating difference (or `0` when it has no output tokens and finishes with
+`abort` or `error`).
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -316,6 +341,23 @@ bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
 then gives up.
+
+In realistic mode, each request served by the engine also carries per-request
+scheduling events (`EngineCoreOutput.events`): `Queued` at arrival and
+`Scheduled` at the start of its admitting pass ride on its first output (its
+first token, or its terminal output when it produced no token), and each
+preemption adds its `Preempted` and the re-admitting `Scheduled` to the next
+output (to the first one when preempted before its first token); other outputs
+and an aborted request's terminal output omit `events`. Every
+`RequestBatchOutputs` a rank sends carries its outgoing time (`timestamp`) in
+non-negative seconds on one monotonic clock per rank shared with those events
+(shifted by `--request-overhead-ms` on engine deliveries so `timestamp -
+Scheduled` reflects the modeled pass time; under `--zmq-step-ms` it includes
+the wait for the step). Scripted answers, canned answers and a prefill rank's
+default short-circuit answer (without `--prefill-engine true`) emit no
+scheduling events (their batches still carry `timestamp`). Only a gRPC servicer
+in front of the rank reads these fields to report `prefill_throughput`; a
+gateway connected directly over ZMQ ignores them.
 
 A worker that stops on its own (a port already in use, a rank whose frontend
 never bound) is logged and the others keep serving; when the last one stops
@@ -395,7 +437,8 @@ experiments against it transfer to engines:
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
   prefill and reports `cached_tokens` (gRPC chunks, HTTP
-  `usage.prompt_tokens_details.cached_tokens`, ZMQ
+  `usage.prompt_tokens_details.cached_tokens` on chat and completions and
+  `meta_info.cached_tokens` on `/generate`, ZMQ
   `prefill_stats.num_cached_tokens`).
 - **shared KV tier** — `--global-l3-blocks <n>` gives the process one LRU
   store of `n` blocks that every engine writes its completed blocks to, as
@@ -409,8 +452,8 @@ experiments against it transfer to engines:
   leaves it as it is: a restarted engine does not empty a shared store. A
   queued request's `num_waiting_uncached_tokens` leaves out what the tier
   would restore. The tier needs generating workers (a prefill or encode worker
-  runs no passes, but a gRPC prefill worker under `--prefill-engine true`
-  does), `--prefix-cache true` and one main-attention KV cache group
+  runs no passes, but a gRPC prefill worker or ZMQ prefill rank under
+  `--prefill-engine true` does), `--prefix-cache true` and one main-attention KV cache group
   (`full_attention`, `mla_attention` or `sink_full_attention`): the tier holds
   whole blocks of one group.
 - **repeatable output** — `--output-seed prompt` derives synthetic output from
@@ -429,8 +472,9 @@ experiments against it transfer to engines:
   local tokenizer: a benchmark must then separately verify those IDs against
   its pinned tokenizer and special IDs. The worker logs a warning when local
   tokenizer files give no such table (they do not load, or decode no ID of
-  the range); a `--tokenizer` that is no local path stays quiet. An HTTP
-  worker sends text and no IDs, so it loads no tokenizer for this.
+  the range); a `--tokenizer` that is no local path stays quiet. A realistic
+  `/generate` states `output_ids`, so an HTTP worker's engine takes the same
+  table.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -445,7 +489,7 @@ experiments against it transfer to engines:
 | `--max-batched-tokens` | 8192 | token budget per pass |
 | `--max-running` | 256 | sequences per pass |
 | `--kv-tokens` / `--kv-blocks` | 524288 tokens | KV pool capacity |
-| `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear` or a calibration with `decode_table_vs_batch_ms`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker under `--prefill-engine true` takes it |
+| `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear` or a calibration with `decode_table_vs_batch_ms`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker or ZMQ prefill rank under `--prefill-engine true` takes it |
 | `--worker-pass-time-scale` | none | `worker=factor,...`: every pass of the named workers takes `factor` times the timing model's duration (0.001 to 1000; above 1 a slower engine, below 1 a faster one); the rates the worker reports follow, as a servicer measures them. Named and limited as `--worker-kv-tokens` |
 | `--global-l3-blocks` | 0 (off) | capacity of the process-wide shared KV tier, in blocks (above) |
 | `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier |
@@ -463,7 +507,7 @@ experiments against it transfer to engines:
 | `--supports-vision` | unset | what the gRPC workers' model info says of vision input from their start: the `supports_vision` entry of the info the admin API patches (`/admin/info/{port}`), seeded; unset, an encode worker on the vLLM wire says `true` and every other worker `false` |
 | `--admin-port` | off | process-wide admin API (below) |
 | `--drain-timeout-secs` | 5 | on SIGTERM or SIGINT: stop accepting, let the requests in flight finish for this long, then exit 0 either way |
-| `--prefill-engine` | false | a gRPC worker in the prefill role runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled; such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
+| `--prefill-engine` | false | a gRPC prefill worker or ZMQ prefill rank runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled (on ZMQ, one terminal output carrying `prefill_stats` and scheduling events); such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
 | `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire; requires `--prefix-cache true`; alone uses stride-2 (`base+2i` PUB, `base+2i+1` ROUTER) (below) |
 | `--kv-events-zmq-replay-base-port` | off | paired with `--kv-events-zmq-base-port`, switches to contiguous DP layout (`pub_base+i` PUB, `replay_base+i` ROUTER) matching `engine_servicer` (below) |
 | `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores only the window tail ending at the prompt's aligned replay boundary and a Mamba group the one state block there (vLLM 0.31.0's default retention), a sparse store's `token_ids` on the vLLM wire spanning the whole step as the engine writes it, and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
@@ -797,19 +841,24 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   (`grpc::serve_with_listeners_until`), so the number is never free between
   the pick and the bind; a listener on another port than the worker numbers
   stops the worker.
-  With `--prefill-engine true` a realistic gRPC prefill worker first runs
-  the prompt on its engine as a request of no output, as a regular worker
-  prefills it: the prefix cache holds the prompt, `/admin/requests` records
-  it with its cached and oracle tokens, the KV events name its blocks and
-  the load record counts it as pending prefill until its answer stream is
-  read to the engine's end or dropped, as a regular worker's request. The
-  answer is the same completion, sent once the engine has prefilled the
-  prompt (the engine's prefill time in place of `--gen-ms`), with the
-  engine's `cached_tokens`. An armed `finish=error` ends it with `error`
-  whatever the engine's end; with none armed, a prompt the engine aborts
-  ends with `abort`. The flag needs `--engine realistic` and gRPC workers
-  with no ZMQ rank: an HTTP worker and a ZMQ rank in the prefill role
-  answer without the engine.
+  With `--prefill-engine true` a realistic gRPC prefill worker or ZMQ
+  prefill rank first runs the prompt on its engine as a request of no
+  output, as a regular worker prefills it: the prefix cache holds the
+  prompt, `/admin/requests` records it with its cached and oracle tokens,
+  the KV events name its blocks and the load record sees the pass (on gRPC
+  it also counts pending prefill until its answer stream is read to the
+  engine's end or dropped). On gRPC the answer is the same completion, sent
+  once the engine has prefilled the prompt (the engine's prefill time in
+  place of `--gen-ms`), with the engine's `cached_tokens`; an armed
+  `finish=error` ends it with `error` whatever the engine's end, and with
+  none armed a prompt the engine aborts ends with `abort`. On ZMQ the rank
+  skips any queued script and ends the request with one terminal output
+  carrying no tokens, `Stop` where the engine reached its zero-token limit
+  (`Abort` or `Error` unchanged), `prefill_stats`, the scheduling events,
+  and `scheduler_stats`; without the flag it short-circuits without the
+  engine. The flag needs `--engine realistic` and `--worker-type
+  prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the prefill role
+  answers without the engine.
 - A **decode** worker generates as a regular worker (canned, realistic or
   scripted: the answers a test states go to the decode side) and advertises
   `disaggregation_mode: decode`.
@@ -851,9 +900,10 @@ as its status at once, and `finish=error` ends the prompt side with `error`
 whatever the status (a 500 on `/v1/messages`, which has no `error` stop
 reason); both count under `cut_total`, as on any worker. The
 engine itself never runs the prompt: nothing is admitted and no record is
-left. A gRPC worker under `--prefill-engine true` is the exception: after
-these hooks its engine admits and records the prompt and prefills it in
-its passes, so `pause` holds the prompt side's completion until `resume`.
+left. A gRPC worker or ZMQ rank under `--prefill-engine true` is the
+exception: its engine admits and records the prompt and prefills it in its
+passes (on gRPC, after these hooks), so `pause` holds the prompt side's
+completion until `resume`.
 
 ## Long prompts
 
@@ -956,25 +1006,53 @@ answer that states one; a ZMQ rank
 pushes one `EngineCoreOutputs` batch per frame, the prompt's prefill stats
 on the first, the finish reason and `stop_reason` on the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
-`output_text` pieces (one SSE frame per `chunk_tokens` pieces, the finish
-frame with `matched_stop`, under `stream_options.include_usage` a usage
-chunk of its own, then `[DONE]`; or one JSON body; on `/v1/messages` the pieces are
+`output_text` pieces (on chat and text completions: one SSE frame per
+`chunk_tokens` pieces, the finish frame with `matched_stop`, under
+`stream_options.include_usage` a usage chunk of its own, then `[DONE]`, or one
+JSON body; on `/generate`: the native shape — `text`, `output_ids`,
+`meta_info`, one object or a JSON array for several choices, streamed as one
+SSE frame per `chunk_tokens` pieces carrying the cumulative `text` so far, the
+frame's `output_ids` when the answer holds one id per piece, `finish_reason:
+null` and running `completion_tokens` (never exceeding the final count), then a
+last frame with `output_ids: []` when the text frames carried the ids or all of
+the answer's `output_ids` otherwise (so a streamed client gets every id the
+buffered body returns, once), `finish_reason`, final counts, `e2e_latency` and
+any `matched_stop`, then `[DONE]`, with no usage chunk and no logprob keys, and
+top-level `index` plus `meta_info.id` `<id>-<index>` when streaming several
+choices; on `/v1/messages`
+the pieces are
 `content_block_delta` events between `message_start` and `message_stop`, the
 `message_delta` carrying the stop reason, a text stop as `stop_sequence` (a
 token-id stop is none) and the output usage, with no usage chunk and no
 `[DONE]`; a scripted or armed `error` finish answers a 500 there, as the
 Messages shape has no `error` stop reason, and the gateway retries a 500 on
 another worker, so a scripted error on this route takes the next queued
-answer with it, while the completion routes pass a scripted `error` through
-as a 200 with its finish reason) and keys its prompt on its synthetic ids, one
-per whitespace word of the prompt text (`http::synth_token_ids`) and
-`--media-tokens-per-item` for each media part where it stands. An answer
+answer with it, while the completion routes and `/generate` pass a scripted
+`error` through as a 200 with its finish reason) and keys its prompt on its
+synthetic ids, one per whitespace word of the prompt text
+(`http::synth_token_ids`) and `--media-tokens-per-item` for each media part
+where it stands (on `/generate`, a flat `input_ids` list of 32-bit IDs stands
+ahead of `text`; a batch of lists is never answered from a script — refused
+with 412 taking nothing whenever an answer could be taken for that worker now
+without an ask, excluding a recorder's ask-named lines, or the worker runs the
+realistic engine, and answered canned otherwise). An answer
 without `output_ids` is encoded on the token wires with the worker's
 `--tokenizer`, which must then name local tokenizer files (a directory with
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
-canned answer; one without `output_text` has no frames on the HTTP wire.
+canned answer; a text that encodes to no ids is played on a token wire as an
+empty text is (no tokens, and a count of 0 unless the answer states one); an
+answer without `output_text` has no frames on the HTTP wire. When
+a request's token limit cuts a scripted answer, the cut keeps the first `limit`
+output tokens (the ids, or the pieces of an answer without ids); `output_text`
+and `logprobs` are cut with them when they hold one entry per token and dropped
+otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
+cuts an answer with `output_ids` whose non-empty `output_text` is not one piece
+per id is refused
+on the HTTP wire with 412 and the reason (the answers taken for the refused
+request are spent; give one piece per id to have the text cut); a limit of 0
+answers no text.
 
 A worker that stalls is scripted with the same fields:
 
@@ -989,7 +1067,8 @@ A `stall_ms` longer than the caller waits is a worker that never answers.
 A prefill worker answers ahead of the script, so its line's `stall_ms` is not
 read: hold a gRPC or HTTP prefill side with the `fail` hook's `stall_ms`
 (realistic mode) or `--gen-ms` (canned mode); a ZMQ prefill rank takes
-neither and answers at once.
+neither: it answers at once, or under `--prefill-engine true` once its engine
+has prefilled the prompt (`pause` holds it).
 
 ```bash
 cargo run --release -p mock-worker -- \
@@ -1334,10 +1413,45 @@ Output: `summary.json` (mean/p50/p90/p99 TTFT, per-request mean ITL (TPOT)
 distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
-hit-over-oracle, per-worker request and uncached-token counts, balance) and
+hit-over-oracle, per-worker request and uncached-token counts, balance,
+`unstated_completion_token_requests`) and
 `requests.csv` with one row per request (ending with `trace_row`, the 0-based
 index in the trace file including `--skip`, while `row` stays the 0-based index
 inside the replayed window used by `--warmup`).
+
+In `requests.csv`, `tokens_seen` counts chunks with non-empty `delta.content`,
+`reasoning_tokens` counts chunks with non-empty `delta.reasoning_content` or
+`delta.reasoning` and no content, and `invisible_tokens` holds a positive stated
+completion count when a stream finished with neither. `completion_tokens` holds
+the last integer `usage.completion_tokens` the stream stated when no content or
+reasoning chunk followed it (a `usage` block without the field states nothing;
+a stated `0` beside shown output is written as `0` and the row stays `ok`), and
+falls back to `tokens_seen + reasoning_tokens` otherwise. `summary.json` counts
+the scored `ok` rows that used the fallback as
+`unstated_completion_token_requests` (the `--warmup` rows are left out, as in
+`invisible_token_requests`), and `replay` prints one notice on stderr with the
+count over every `ok` row of `requests.csv` when that is above `0`.
+`prompt_tokens` reads `usage.prompt_tokens` (positive 32-bit unsigned integers
+only) and `cached_tokens` reads the first of
+`usage.prompt_tokens_details.cached_tokens` and `usage.cached_tokens` that holds
+a 32-bit unsigned integer (an explicit `0` replaces an earlier count, except
+that a `usage` block stating `prompt_tokens: 0` changes neither count); a later
+`usage` block that leaves a field out, or states something that is not such a
+count, keeps the earlier value, and a stream that never stated such a count
+gives `0`. With `--admin`, a `cached_tokens` of `0` takes the fleet record's
+count when that is above `0`.
+
+The `status` column takes, in precedence order, `send-error: ...`,
+`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `no-tokens`, or `ok`.
+A `data:` JSON frame with a non-null top-level `error` is an error frame: the
+first one in a stream marks the row `sse-error` (with `: <code>` or `: <type>`
+when the error object states a non-empty string), keeps the columns seen before
+it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
+`t4.md`, and `unstated_completion_token_requests`.
+The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
+frame's `data:` lines with a line feed (falling back to parsing each `data:`
+line individually when the joined payload is not one JSON value), and ignores
+non-`data:` lines. A final frame that no empty line closes is dropped.
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \
@@ -1359,7 +1473,11 @@ tier (the gateway's index sees the workers' own caches), while the table's
 carries `engine_truth_per_worker`, each engine's own account of the prompt,
 cached and oracle tokens it served, and `fleet.csv` samples every worker's
 load, cached blocks, preemptions and KV batches once a second for the whole
-run.
+run. Both CSV files (`requests.csv` and `fleet.csv`) are plain comma-separated
+rows without quoting: in a text cell, `,` is written as `;`, `\r` and `\n` as
+a space, and `"` as `'`; in `t4.md`, `|` is written as `\|` (doubling any
+preceding `\`) and line breaks as a space. When any cell of a file was altered,
+`replay` prints the count for that file once on stderr.
 
 The mock fleet it is meant for is `mock-worker --engine realistic --admin-port`
 (the [Realistic engine](#realistic-engine) above; note the caveat that its timing
