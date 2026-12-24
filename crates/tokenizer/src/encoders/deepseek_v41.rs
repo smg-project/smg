@@ -391,13 +391,11 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
     Ok(rewrite)
 }
 
-/// Mirrors the engine's `_normalize_messages` flattening plus the HF
-/// `_validate_no_image_sp_tokens` check (see the header comment above): list
-/// content collapses to the text V4.1 encodes, and no text may carry the image
-/// placeholder. A message's own content blocks go through the reference's
-/// image pass, and when they are its only content (no string content), their
-/// text blocks joined by a blank line become its content, as the reference
-/// fills it for every role.
+/// Mirrors `_normalize_messages` / `_validate_no_image_sp_tokens`: flattens
+/// list content, rejects placeholder text, runs the `content_blocks` image
+/// pass, and fills missing string content from text blocks. The returned flag
+/// is set when any message carries `content_blocks` or an image became `IMAGE`;
+/// `render_v41` takes direct spans only when `false`, so every `IMAGE` write must set it.
 fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool), DsEncodingError> {
     let mut needs_marked = false;
     for msg in &mut messages {
@@ -1004,9 +1002,9 @@ fn prepare_messages<'a>(
             .is_some_and(|m| text(m, "role") == "assistant");
     let (need_rewrite, mut needs_marked) = image_messages_need_rewrite(&full_messages)?;
     if need_rewrite {
-        let (rewritten, marked_imgs) = process_image_messages(full_messages.into_owned())?;
+        let (rewritten, needs_marked_after) = process_image_messages(full_messages.into_owned())?;
         full_messages = Cow::Owned(rewritten);
-        needs_marked |= marked_imgs;
+        needs_marked |= needs_marked_after;
     }
     if merge_tool_messages_would_change(&full_messages, IncomingBlocks::Kept) {
         full_messages = Cow::Owned(merge_tool_messages(
