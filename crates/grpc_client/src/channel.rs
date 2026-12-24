@@ -33,12 +33,13 @@ mod tests;
 #[cfg(feature = "test-util")]
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
+    collections::VecDeque,
     fmt,
     future::{poll_fn, Future},
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex, PoisonError, TryLockError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -93,6 +94,12 @@ pub struct Channel {
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
+#[derive(Debug)]
+struct ConfirmToken {
+    shared: Weak<Shared>,
+    epoch: u64,
+}
+
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
@@ -100,7 +107,7 @@ pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
-    confirm: Option<Weak<Shared>>,
+    confirm: Option<ConfirmToken>,
     framing: GrpcFraming,
 }
 
@@ -193,6 +200,10 @@ impl Service<Request<tonic::body::Body>> for Channel {
                     status
                 })?;
             }
+            let confirm = confirm.and_then(|shared| {
+                let epoch = connection.end.unconfirmed_epoch()?;
+                Some(ConfirmToken { shared, epoch })
+            });
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
@@ -455,6 +466,16 @@ type CustomDial = Arc<
         + Sync,
 >;
 
+enum TransportNotice<'a> {
+    ConnectionFailed(&'a Arc<End>),
+    ConnectionConfirmed { end: &'a Arc<End>, epoch: u64 },
+    DialFailed,
+}
+
+fn unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -477,7 +498,10 @@ pub(crate) struct Shared {
     /// it waited.
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
+    /// Turn lock for draining `events`; acquired only via `try_lock` with no other lock held.
     notify_lock: Mutex<()>,
+    /// Decided transport states waiting in FIFO order for delivery to `transport_hook`.
+    events: Mutex<VecDeque<TransportState>>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
 }
@@ -511,6 +535,7 @@ impl Channel {
             dials: AtomicU64::new(0),
             transport_hook: None,
             notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             custom_dial: Some(custom_dial),
         });
         Self {
@@ -692,31 +717,60 @@ impl Shared {
             dials: AtomicU64::new(0),
             transport_hook,
             notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             #[cfg(feature = "test-util")]
             custom_dial: None,
         }))
     }
 
-    fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
-        if let Some(hook) = &self.transport_hook {
-            let _g = self.notify_lock.lock();
-            match end {
-                Some(e) if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match state {
-                    TransportState::Failed if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
-                    TransportState::Connected
-                        if !e.closed.load(Ordering::Acquire)
-                            && !e.failed_reported.load(Ordering::Acquire)
-                            && !e.confirmed.swap(true, Ordering::AcqRel) => {}
-                    _ => return,
-                },
-                Some(_) => return,
-                None => {
-                    if let (TransportState::Failed, Some(l)) = (state, self.live()) {
-                        l.end.confirmed.store(true, Ordering::Release);
-                    }
+    /// Decides one transport state under `events`, queues it, releases `events`, and drains
+    /// the FIFO queue under `notify_lock.try_lock()` alone so a reentrant hook cannot deadlock.
+    fn notify(&self, notice: TransportNotice<'_>) {
+        let Some(hook) = &self.transport_hook else {
+            return;
+        };
+        let mut queue = unpoison(&self.events);
+        let state = match notice {
+            TransportNotice::ConnectionFailed(end) => {
+                let is_live = self.live().is_some_and(|live| Arc::ptr_eq(&live.end, end));
+                if !is_live || end.failed_reported.swap(true, Ordering::AcqRel) {
+                    return;
                 }
+                TransportState::Failed
             }
-            hook(state);
+            TransportNotice::ConnectionConfirmed { end, epoch } => {
+                let is_live = self.live().is_some_and(|live| Arc::ptr_eq(&live.end, end));
+                if !is_live
+                    || end.closed.load(Ordering::Acquire)
+                    || end.failed_reported.load(Ordering::Acquire)
+                    || !end.try_confirm(epoch)
+                {
+                    return;
+                }
+                TransportState::Connected
+            }
+            TransportNotice::DialFailed => {
+                if let Some(live) = unpoison(&self.live).as_ref() {
+                    live.end.advance_unconfirmed_epoch();
+                }
+                TransportState::Failed
+            }
+        };
+        queue.push_back(state);
+        drop(queue);
+        self.drain_events(hook);
+    }
+
+    fn drain_events(&self, hook: &TransportStateHook) {
+        let pop_event = || unpoison(&self.events).pop_front();
+        while !unpoison(&self.events).is_empty() {
+            let turn = self.notify_lock.try_lock();
+            if matches!(turn, Err(TryLockError::WouldBlock)) {
+                return;
+            }
+            while let Some(next) = pop_event() {
+                hook(next);
+            }
         }
     }
 
@@ -783,7 +837,7 @@ impl Shared {
         #[cfg(not(feature = "test-util"))]
         let dialled =
             connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), owner).await;
-        let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
+        let connection = dialled.inspect_err(|_| self.notify(TransportNotice::DialFailed))?;
         let previous = self
             .live
             .lock()
@@ -791,7 +845,7 @@ impl Shared {
             .replace(connection.clone());
         fence(Ordering::SeqCst);
         if connection.end.closed.load(Ordering::Acquire) {
-            self.notify(Some(&connection.end), TransportState::Failed);
+            self.notify(TransportNotice::ConnectionFailed(&connection.end));
         }
         if previous.is_some() {
             info!(
@@ -810,7 +864,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
-    confirm: Option<Weak<Shared>>,
+    confirm: Option<ConfirmToken>,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -829,8 +883,8 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
-    let confirm = confirm.filter(|_| {
-        !end.confirmed.load(Ordering::Acquire)
+    let confirm = confirm.filter(|token| {
+        end.is_at_epoch(token.epoch)
             && parts.status == 200
             && !stream.is_end_stream()
             && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
@@ -1021,8 +1075,13 @@ impl http_body::Body for RecvBody {
                         .get(&GRPC_STATUS)
                         .is_some_and(|s| Code::from_bytes(s.as_bytes()) == Code::Ok)
                 {
-                    if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
-                        shared.notify(Some(&this.end), TransportState::Connected);
+                    if let Some(token) = this.confirm.take() {
+                        if let Some(shared) = token.shared.upgrade() {
+                            shared.notify(TransportNotice::ConnectionConfirmed {
+                                end: &this.end,
+                                epoch: token.epoch,
+                            });
+                        }
                     }
                 }
                 redact_grpc_status(&mut trailers);

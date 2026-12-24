@@ -1,4 +1,5 @@
 mod credentials;
+mod event_queue;
 #[cfg(feature = "engine-port")]
 mod policy;
 
@@ -2681,7 +2682,11 @@ async fn transport_hook_does_not_report_connected_after_failed_for_dead_connecti
     }
     assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
 
-    ch.shared.notify(Some(&dead_end), TransportState::Connected);
+    ch.shared
+        .notify(super::TransportNotice::ConnectionConfirmed {
+            end: &dead_end,
+            epoch: 0,
+        });
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
