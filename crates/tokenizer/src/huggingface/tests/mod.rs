@@ -2,7 +2,19 @@ mod built;
 mod segment;
 mod structural;
 
-use std::{collections::HashMap, fs};
+use std::{cell::Cell, collections::HashMap, fs};
+
+thread_local! {
+    static V41_RESOLVE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn count_v41_resolve() {
+    V41_RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn take_v41_resolve_calls() -> usize {
+    V41_RESOLVE_CALLS.with(|c| c.replace(0))
+}
 
 use serde_json::json;
 use tempfile::TempDir;

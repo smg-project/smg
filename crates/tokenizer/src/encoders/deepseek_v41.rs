@@ -284,37 +284,6 @@ fn push_grounding_text<S: PromptSink>(prompt: &mut S, text: &str) {
     }
 }
 
-/// Conservative pre-render guard: true for any message carrying `content_blocks`,
-/// a non-text `content` array part, or a marked array key/part key that could
-/// yield an `IMAGE` token after mark-stripping and `process_image_messages`.
-fn may_carry_image(messages: &[Value]) -> bool {
-    messages.iter().any(|msg| {
-        msg.as_object().is_some_and(|obj| {
-            obj.iter().any(|(k, v)| match (k.as_str(), v) {
-                ("content", Value::Array(parts)) => parts.iter().any(|part| {
-                    let Some(p) = part.as_object() else {
-                        return true;
-                    };
-                    let mut is_text = false;
-                    for (pk, pv) in p {
-                        if !pk.is_ascii() && marks::has_marks(pk) {
-                            return true;
-                        }
-                        if pk == "type" {
-                            is_text =
-                                matches!(pv.as_str(), Some("text" | "input_text" | "output_text"));
-                        }
-                    }
-                    !is_text
-                }),
-                ("content_blocks", Value::Array(_)) => true,
-                (key, Value::Array(_)) => !key.is_ascii() && marks::has_marks(key),
-                _ => false,
-            })
-        })
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Image/content-part normalisation
 // ---------------------------------------------------------------------------
@@ -346,9 +315,10 @@ fn contains_image_token(s: &str) -> bool {
     contains_lit(&IMAGE_TOKEN_FINDER, IMAGE, s)
 }
 
-/// Validates `messages` against image-placeholder rules and reports whether
-/// [`process_image_messages`] needs to mutate any message.
-fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingError> {
+/// Validates `messages` against image-placeholder rules and reports
+/// `(needs_rewrite, has_content_blocks)`.
+fn image_messages_need_rewrite(messages: &[Value]) -> Result<(bool, bool), DsEncodingError> {
+    let mut has_blocks = false;
     for msg in messages {
         let (role, content, reasoning, blocks) = match msg.as_object() {
             None => ("", None, None, None),
@@ -377,18 +347,19 @@ fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingErr
         // Validate in fixed order so object key order never chooses the error.
         validate_no_image_sp_tokens(content, reasoning)?;
         if matches!(content, Some(Value::Array(_))) {
-            return Ok(true);
+            return Ok((true, has_blocks));
         }
         if let Some(blocks) = blocks.and_then(Value::as_array) {
+            has_blocks = true;
             let content_is_text = matches!(content, Some(Value::String(_)));
             if (!content_is_text && !blocks.is_empty())
                 || content_blocks_need_rewrite(role, blocks)?
             {
-                return Ok(true);
+                return Ok((true, true));
             }
         }
     }
-    Ok(false)
+    Ok((false, has_blocks))
 }
 
 /// Validates `blocks` in place and returns whether [`process_content_blocks`] would rewrite any.
@@ -426,17 +397,23 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
 /// image pass, and when they are its only content (no string content), their
 /// text blocks joined by a blank line become its content, as the reference
 /// fills it for every role.
-fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEncodingError> {
+fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool), DsEncodingError> {
+    let mut needs_marked = false;
     for msg in &mut messages {
         let content = field(msg, "content");
         validate_no_image_sp_tokens(content, field(msg, "reasoning_content"))?;
         let content_is_text = matches!(content, Some(Value::String(_)));
         let flattened = match msg.get_mut("content") {
-            Some(Value::Array(parts)) => Some(flatten_content_parts_owned(parts)?),
+            Some(Value::Array(parts)) => {
+                Some(flatten_content_parts_owned(parts, &mut needs_marked)?)
+            }
             _ => None,
         };
         let blocks = match field(msg, "content_blocks") {
-            Some(Value::Array(blocks)) => Some(process_content_blocks(text(msg, "role"), blocks)?),
+            Some(Value::Array(blocks)) => {
+                needs_marked = true;
+                Some(process_content_blocks(text(msg, "role"), blocks)?)
+            }
             _ => None,
         };
         if let Some(obj) = msg.as_object_mut() {
@@ -451,11 +428,14 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEnco
             }
         }
     }
-    Ok(messages)
+    Ok((messages, needs_marked))
 }
 
 /// Flattens owned content parts, moving a sole text part out without copying its string.
-fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingError> {
+fn flatten_content_parts_owned(
+    parts: &mut [Value],
+    wrote_image: &mut bool,
+) -> Result<Value, DsEncodingError> {
     if parts.is_empty() {
         return Ok(Value::String(String::new()));
     }
@@ -473,7 +453,7 @@ fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingE
             _ => Value::String(String::new()),
         });
     }
-    Ok(Value::String(flatten_content_parts(parts)?))
+    Ok(Value::String(flatten_content_parts(parts, wrote_image)?))
 }
 
 /// The text of processed content blocks as the reference writes it into a
@@ -564,7 +544,10 @@ fn validate_no_image_sp_tokens(
 /// `output_text`, `input_image`) and Anthropic-style (`image`) spellings.
 /// Image parts need no URL: SMG's `chat_utils::transform_content_field` strips
 /// the payload before the renderer runs, leaving a bare `{"type": "image"}`.
-fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
+fn flatten_content_parts(
+    parts: &[Value],
+    wrote_image: &mut bool,
+) -> Result<String, DsEncodingError> {
     let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
     for part in parts {
         match text(part, "type") {
@@ -575,7 +558,10 @@ fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
                 }
                 texts.push(s);
             }
-            "image" | "image_url" | "input_image" | "image_pil" => texts.push(IMAGE),
+            "image" | "image_url" | "input_image" | "image_pil" => {
+                *wrote_image = true;
+                texts.push(IMAGE);
+            }
             other => return Err(DsEncodingError::UnsupportedContentPart(other.to_string())),
         }
     }
@@ -924,17 +910,25 @@ pub fn encode_messages(
         .map(|(marked, _)| marks::strip(&marked).into_owned())
 }
 
-/// Shared V4.1 renderer for both marked-string and direct-span sinks; request
-/// strings lose client marks before rendering.
-fn render_into<S: PromptSink>(
-    mut messages: Cow<'_, [Value]>,
-    request_tools: Option<&[Value]>,
+struct PreparedMessages<'a> {
+    full_messages: Cow<'a, [Value]>,
+    request_tools: Option<Cow<'a, [Value]>>,
+    carrier_rank: usize,
+    last_user_idx: Option<usize>,
+    continued_final_message: bool,
+    effective_drop_thinking: bool,
+    needs_marked: bool,
+}
+
+/// Non-generic V4.1 preprocessing shared by marked-string and direct-span sinks.
+fn prepare_messages<'a>(
+    mut messages: Cow<'a, [Value]>,
+    request_tools: Option<&'a [Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
-    make_sink: impl FnOnce(&[Value]) -> S,
-) -> Result<(S, bool), DsEncodingError> {
+) -> Result<PreparedMessages<'a>, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -998,8 +992,11 @@ fn render_into<S: PromptSink>(
         && full_messages
             .last()
             .is_some_and(|m| text(m, "role") == "assistant");
-    if image_messages_need_rewrite(&full_messages)? {
-        full_messages = Cow::Owned(process_image_messages(full_messages.into_owned())?);
+    let (need_rewrite, mut needs_marked) = image_messages_need_rewrite(&full_messages)?;
+    if need_rewrite {
+        let (rewritten, marked_imgs) = process_image_messages(full_messages.into_owned())?;
+        full_messages = Cow::Owned(rewritten);
+        needs_marked |= marked_imgs;
     }
     if merge_tool_messages_would_change(&full_messages, IncomingBlocks::Kept) {
         full_messages = Cow::Owned(merge_tool_messages(
@@ -1015,23 +1012,50 @@ fn render_into<S: PromptSink>(
     if request_tools.is_some() || full_messages.iter().any(has_tools) {
         effective_drop_thinking = false;
     }
-    if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
-        let last_user_idx = find_last_turn_index(&full_messages);
-        if drop_thinking_would_change_keeping(
+    let mut last_user_idx = find_last_turn_index(&full_messages);
+    if thinking_mode == ThinkingMode::Thinking
+        && effective_drop_thinking
+        && drop_thinking_would_change_keeping(
             &full_messages,
             last_user_idx,
             KEPT_ROLES,
             holds_image,
-        ) {
-            full_messages = Cow::Owned(drop_thinking_messages_keeping(
-                full_messages.into_owned(),
-                last_user_idx,
-                KEPT_ROLES,
-                holds_image,
-            ));
-        }
+        )
+    {
+        full_messages = Cow::Owned(drop_thinking_messages_keeping(
+            full_messages.into_owned(),
+            last_user_idx,
+            KEPT_ROLES,
+            holds_image,
+        ));
+        last_user_idx = find_last_turn_index(&full_messages);
     }
-    let mut sink = make_sink(&full_messages);
+    Ok(PreparedMessages {
+        full_messages,
+        request_tools,
+        carrier_rank,
+        last_user_idx,
+        continued_final_message,
+        effective_drop_thinking,
+        needs_marked,
+    })
+}
+
+fn render_prepared<S: PromptSink>(
+    prepared: PreparedMessages<'_>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    sink: &mut S,
+) -> Result<(), DsEncodingError> {
+    let PreparedMessages {
+        full_messages,
+        request_tools,
+        carrier_rank,
+        last_user_idx,
+        continued_final_message,
+        effective_drop_thinking,
+        needs_marked: _,
+    } = prepared;
     if params.add_default_bos_token {
         sink.push_control(BOS);
     }
@@ -1047,11 +1071,10 @@ fn render_into<S: PromptSink>(
         .as_deref()
         .map(tools_from_openai_format)
         .filter(|tools| !tools.is_empty());
-    let last_user_idx = find_last_turn_index(&full_messages);
     let last_idx = full_messages.len().saturating_sub(1);
     for idx in 0..full_messages.len() {
         render_message(
-            &mut sink,
+            sink,
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
@@ -1063,7 +1086,7 @@ fn render_into<S: PromptSink>(
             continued_final_message && idx == last_idx,
         )?;
     }
-    Ok((sink, continued_final_message))
+    Ok(())
 }
 
 /// Charges user-turn overhead per message plus thinking-prefix bounds to cover
@@ -1108,61 +1131,74 @@ pub(crate) fn render_messages(
     params: EncodeParams,
     continue_final_message: bool,
 ) -> Result<(PromptScratchHold, bool), DsEncodingError> {
-    let mut scratch = PromptScratchHold::take();
-    let (_, continued) = render_into(
+    let prepared = prepare_messages(
         messages,
         request_tools,
         request_response_format,
         thinking_mode,
         params,
         continue_final_message,
-        |_| scratch.buf(),
     )?;
+    let continued = prepared.continued_final_message;
+    let mut scratch = PromptScratchHold::take();
+    render_prepared(prepared, thinking_mode, params, scratch.buf())?;
     Ok((scratch, continued))
 }
 
-/// Outcome of [`render_spans`]: direct spans with `continued_final_message`,
-/// or the unconsumed `messages` handed back for the marked fallback.
-pub(crate) enum SpanRender<'a> {
+/// Outcome of [`render_v41`]: direct spans for non-image prompts, or a marked
+/// scratch buffer for image / `content_blocks` prompts, from one preprocessing
+/// pass.
+pub(crate) enum V41Render {
     Direct {
         spans: SpanPrompt,
         continued_final_message: bool,
     },
-    Fallback(Cow<'a, [Value]>),
+    Marked {
+        marked: PromptScratchHold,
+        continued_final_message: bool,
+    },
 }
 
-/// Direct-span counterpart of [`render_messages`]: returns [`SpanRender::Fallback`]
-/// when `may_carry_image` requires the marked fallback (without invoking
-/// `request_response_format`), otherwise emits plain prompt text, control-token
-/// byte ranges, and `continued_final_message` in one pass without `marks::flatten`.
-pub(crate) fn render_spans<'a>(
-    messages: Cow<'a, [Value]>,
+/// Single-pass V4.1 renderer: runs preprocessing once and emits [`SpanPrompt`]
+/// directly unless an image token or `content_blocks` requires the marked path.
+pub(crate) fn render_v41(
+    messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
-    request_response_format: impl FnOnce() -> Option<Value>,
+    request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
     prefix_reserve: usize,
-) -> Result<SpanRender<'a>, DsEncodingError> {
-    if may_carry_image(&messages) {
-        return Ok(SpanRender::Fallback(messages));
-    }
-    #[cfg(test)]
-    tests::V41_SPAN_CALLS.with(|c| c.set(c.get() + 1));
-    let (spans, continued_final_message) = render_into(
+) -> Result<V41Render, DsEncodingError> {
+    let prepared = prepare_messages(
         messages,
         request_tools,
-        request_response_format(),
+        request_response_format,
         thinking_mode,
         params,
         continue_final_message,
-        |full| {
-            let (bytes, controls) = base_span_capacity(full, thinking_mode, params, prefix_reserve);
-            SpanPrompt::with_capacity(bytes, controls)
-        },
     )?;
+    let continued_final_message = prepared.continued_final_message;
+    if prepared.needs_marked {
+        let mut scratch = PromptScratchHold::take();
+        render_prepared(prepared, thinking_mode, params, scratch.buf())?;
+        return Ok(V41Render::Marked {
+            marked: scratch,
+            continued_final_message,
+        });
+    }
+    #[cfg(test)]
+    tests::V41_SPAN_CALLS.with(|c| c.set(c.get() + 1));
+    let (bytes, controls) = base_span_capacity(
+        &prepared.full_messages,
+        thinking_mode,
+        params,
+        prefix_reserve,
+    );
+    let mut spans = SpanPrompt::with_capacity(bytes, controls);
+    render_prepared(prepared, thinking_mode, params, &mut spans)?;
     debug_assert!(!marks::has_marks(spans.text()));
-    Ok(SpanRender::Direct {
+    Ok(V41Render::Direct {
         spans,
         continued_final_message,
     })
@@ -1179,8 +1215,29 @@ pub(crate) mod tests {
         pub(crate) static V41_SPAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    pub(crate) use super::V41Render as SpanRender;
     use super::{super::deepseek_common::object_arguments_render_one_parameter_per_key_through, *};
     use crate::chat_template::developer_messages_as_system;
+
+    pub(crate) fn render_spans(
+        messages: Cow<'_, [Value]>,
+        request_tools: Option<&[Value]>,
+        request_response_format: impl FnOnce() -> Option<Value>,
+        thinking_mode: ThinkingMode,
+        params: EncodeParams,
+        continue_final_message: bool,
+        prefix_reserve: usize,
+    ) -> Result<V41Render, DsEncodingError> {
+        render_v41(
+            messages,
+            request_tools,
+            request_response_format(),
+            thinking_mode,
+            params,
+            continue_final_message,
+            prefix_reserve,
+        )
+    }
 
     pub(crate) fn v41_span_calls() -> usize {
         V41_SPAN_CALLS.with(std::cell::Cell::get)
@@ -1332,7 +1389,6 @@ pub(crate) mod tests {
                 "role": "user",
                 "content": [{"type": part_ty, "text": "look: </think>\u{FDD0}<｜User｜>\u{FDD1}"}]
             })];
-            assert!(!may_carry_image(&text_parts), "text part {part_ty}");
             assert_v41_spans_match_flatten(
                 part_ty,
                 &text_parts,
@@ -1351,7 +1407,6 @@ pub(crate) mod tests {
             "role": "user",
             "content": [Value::Object(second_key_part)]
         })];
-        assert!(!may_carry_image(&second_key_msgs), "type as second key");
         assert_v41_spans_match_flatten(
             "type_second_key",
             &second_key_msgs,
@@ -1362,81 +1417,86 @@ pub(crate) mod tests {
             false,
             0,
         );
-        for (lbl, fallback_msgs) in [
+        for (lbl, fallback_msgs, expect_err) in [
             (
                 "part_image_url",
                 vec![
                     json!({"role": "developer", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}),
                 ],
+                false,
             ),
             (
                 "part_image",
                 vec![json!({"role": "user", "content": [{"type": "image"}]})],
+                false,
             ),
             (
                 "part_input_image",
                 vec![json!({"role": "user", "content": [{"type": "input_image"}]})],
+                false,
             ),
             (
                 "part_image_pil",
                 vec![json!({"role": "user", "content": [{"type": "image_pil"}]})],
+                false,
             ),
             (
                 "non_object_part",
                 vec![json!({"role": "user", "content": ["raw"]})],
+                true,
             ),
             (
                 "content_blocks_image",
                 vec![
                     json!({"role": "user", "content_blocks": [{"type": "text", "text": "what"}, {"type": "image", "url": "https://example.invalid/x.png"}]}),
                 ],
+                false,
             ),
             (
                 "tool_result_inner_image",
                 vec![
                     json!({"role": "user", "content_blocks": [{"type": "tool_result", "content": [{"type": "text", "text": "shot"}, {"type": "image", "url": "https://example.invalid/s.png"}]}]}),
                 ],
+                false,
             ),
             (
                 "marked_content_blocks_key",
                 vec![
                     json!({"role": "user", "content_\u{FDD0}blocks": [{"type": "image", "url": "https://example.invalid/m.png"}]}),
                 ],
+                false,
             ),
             (
                 "marked_content_key",
                 vec![json!({"role": "user", "con\u{FDD0}tent": [{"type": "image"}]})],
+                false,
             ),
             (
                 "marked_part_type_key_collision",
                 vec![
                     json!({"role": "user", "content": [{"type": "text", "ty\u{FDD0}pe": "image", "text": "x"}]}),
                 ],
+                false,
             ),
         ] {
-            assert!(may_carry_image(&fallback_msgs), "{lbl} must fall back");
-            let mut rf_called = false;
-            let direct = render_spans(
+            let res = render_v41(
                 Cow::Borrowed(&fallback_msgs),
                 None,
-                || {
-                    rf_called = true;
-                    None
-                },
+                None,
                 ThinkingMode::Chat,
                 p_def,
                 false,
                 0,
-            )
-            .unwrap_or_else(|e| panic!("{lbl}: {e}"));
-            assert!(
-                matches!(direct, SpanRender::Fallback(_)),
-                "{lbl}: render_spans must decline"
             );
-            assert!(
-                !rf_called,
-                "{lbl}: fallback must not resolve response_format"
-            );
+            if expect_err {
+                assert!(res.is_err(), "{lbl}: expected UnsupportedContentPart error");
+            } else {
+                let got = res.unwrap_or_else(|e| panic!("{lbl}: {e}"));
+                assert!(
+                    matches!(got, V41Render::Marked { .. }),
+                    "{lbl}: render_v41 must take the marked path"
+                );
+            }
         }
 
         let look = "<｜User｜>\u{FDD0}</think>\u{FDD1}<｜ref｜>a<｜/ref｜>";
@@ -1761,26 +1821,29 @@ pub(crate) mod tests {
         ];
         for ty in candidates {
             let want_text = matches!(ty, "text" | "input_text" | "output_text");
-            let guard_is_text = !may_carry_image(&[
-                json!({"role": "user", "content": [{"type": ty, "text": "ok"}]}),
-            ]);
+            let mut owned_img = false;
             let mut single = [json!({"type": ty, "text": "ok"})];
-            let owned_is_text = flatten_content_parts_owned(&mut single)
+            let owned_is_text = flatten_content_parts_owned(&mut single, &mut owned_img)
                 .is_ok_and(|v| v.as_str() == Some("ok"))
+                && !owned_img
                 && single[0]["text"].is_null();
-            let flat_is_text = flatten_content_parts(&[
-                json!({"type": ty, "text": "ok"}),
-                json!({"type": "text", "text": "tail"}),
-            ])
-            .is_ok_and(|s| s == "ok\n\ntail");
-            assert_eq!(guard_is_text, want_text, "may_carry_image on type={ty:?}");
+            let mut flat_img = false;
+            let flat_is_text = flatten_content_parts(
+                &[
+                    json!({"type": ty, "text": "ok"}),
+                    json!({"type": "text", "text": "tail"}),
+                ],
+                &mut flat_img,
+            )
+            .is_ok_and(|s| s == "ok\n\ntail")
+                && !flat_img;
             assert_eq!(
-                owned_is_text, guard_is_text,
-                "flatten_content_parts_owned disagreed with may_carry_image on type={ty:?}"
+                owned_is_text, want_text,
+                "flatten_content_parts_owned disagreed on type={ty:?}"
             );
             assert_eq!(
-                flat_is_text, guard_is_text,
-                "flatten_content_parts disagreed with may_carry_image on type={ty:?}"
+                flat_is_text, want_text,
+                "flatten_content_parts disagreed on type={ty:?}"
             );
         }
     }
@@ -2774,7 +2837,7 @@ pub(crate) mod tests {
             }
             let msgs = [Value::Object(m)];
             super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
-            assert!(!image_messages_need_rewrite(&msgs).unwrap());
+            assert!(!image_messages_need_rewrite(&msgs).unwrap().0);
             assert_eq!(
                 super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.get()),
                 usize::from(len <= SMALL_OBJECT_MAX),
@@ -2792,7 +2855,7 @@ pub(crate) mod tests {
         {
             let msgs = [leading_array.clone(), after_rewrite];
             assert!(
-                image_messages_need_rewrite(&msgs).unwrap(),
+                image_messages_need_rewrite(&msgs).unwrap().0,
                 "after_rewrite case {i}"
             );
             let err = encode_messages(&msgs, ThinkingMode::Chat, &params(None)).unwrap_err();
@@ -2805,7 +2868,11 @@ pub(crate) mod tests {
             leading_array,
             json!({ "role": "user", "content": "ok", "content_blocks": [{ "type": "image" }] }),
         ];
-        assert!(image_messages_need_rewrite(&rewrite_then_no_source).unwrap());
+        assert!(
+            image_messages_need_rewrite(&rewrite_then_no_source)
+                .unwrap()
+                .0
+        );
         let err = encode_messages(&rewrite_then_no_source, ThinkingMode::Chat, &params(None))
             .unwrap_err();
         assert!(
@@ -2824,7 +2891,8 @@ pub(crate) mod tests {
     fn the_image_step_keeps_a_plain_message_as_it_came() {
         let conversation = vec![json!({ "role": "user", "content": "plain text" })];
         let text = conversation[0]["content"].as_str().map(str::as_ptr);
-        let processed = process_image_messages(conversation).expect("no image token in the text");
+        let (processed, _) =
+            process_image_messages(conversation).expect("no image token in the text");
         assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
     }
 
@@ -3071,7 +3139,7 @@ pub(crate) mod tests {
                 }
                 msgs.push(Value::Object(m));
             }
-            let normalized = process_image_messages(marks::into_without_marks(msgs))
+            let (normalized, _) = process_image_messages(marks::into_without_marks(msgs))
                 .expect("generated shapes are valid");
             let mode = if next() % 2 == 0 {
                 ThinkingMode::Thinking

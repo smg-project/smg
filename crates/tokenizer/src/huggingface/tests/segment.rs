@@ -13,7 +13,18 @@ use tokenizers::{
 };
 
 use super::super::*;
-use crate::chat_template::developer_messages_as_system;
+use crate::{
+    chat_template::developer_messages_as_system, encoders::deepseek_v41::V41Render as SpanRender,
+};
+
+fn apply_deepseek_v41_spans(
+    messages: Cow<'_, [Value]>,
+    params: &ChatTemplateParams,
+    effort_table: deepseek_v41::EffortTable,
+    prefix_reserve: usize,
+) -> Result<SpanRender> {
+    apply_deepseek_v41_rendered(messages, params, effort_table, prefix_reserve)
+}
 
 /// The V4.1 control tokens a small vocabulary needs for the renderer's
 /// prompts: the special ones and the added ones matched after
@@ -499,11 +510,7 @@ fn segment_ids(tok: &HuggingFaceTokenizer, messages: &[Value]) -> Vec<u32> {
                 SpanRender::Direct { spans, .. } => {
                     marks::segments_from_spans(spans.text(), spans.controls())
                 }
-                SpanRender::Fallback(msgs) => {
-                    let marked = tok
-                        .render_marked(msgs, chat_params())
-                        .map(|(marked, _)| marked)
-                        .expect("the marked rendering");
+                SpanRender::Marked { marked, .. } => {
                     marks::segments(&marked).expect("paired marks")
                 }
             }
@@ -1543,8 +1550,8 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
         )
         .unwrap_or_else(|e| panic!("{label} direct spans err: {e}"));
         assert!(
-            matches!(direct_spans, SpanRender::Fallback(_)),
-            "{label}: apply_deepseek_v41_spans must decline"
+            matches!(direct_spans, SpanRender::Marked { .. }),
+            "{label}: apply_deepseek_v41_spans must take the marked road"
         );
         let direct_wrapper = v41
             .apply_deepseek_v41_with_encoding(
@@ -1660,6 +1667,121 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
     assert_eq!(
         marks::FLATTEN_CALLS.with(std::cell::Cell::get),
         f_direct_only
+    );
+}
+
+#[test]
+fn deepseek_v41_image_fallback_resolves_request_flags_once() {
+    let mut added_v41: Vec<&str> = ADDED.to_vec();
+    added_v41.extend([
+        "<｜deepseek_image｜>",
+        "<｜ref｜>",
+        "<｜/ref｜>",
+        "<｜action｜>",
+    ]);
+    let v41 = v41_like(&added_v41);
+    let image_msgs = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+        ]
+    })];
+    let blocks_msgs = vec![json!({
+        "role": "user",
+        "content": "q",
+        "content_blocks": [{"type": "text", "text": "part"}]
+    })];
+    let plain_msgs = vec![json!({"role": "user", "content": "plain"})];
+
+    let mut kwargs = HashMap::new();
+    kwargs.insert("reasoning_effort".to_owned(), json!("medium"));
+    kwargs.insert("drop_thinking".to_owned(), json!(false));
+    let mk_params = || ChatTemplateParams {
+        add_generation_prompt: true,
+        thinking: Some(true),
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+
+    for (label, msgs, expect_fallback) in [
+        ("image_url", &image_msgs, true),
+        ("content_blocks", &blocks_msgs, true),
+        ("plain_direct", &plain_msgs, false),
+    ] {
+        let _ = super::take_v41_resolve_calls();
+        let f0 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+        let s0 = deepseek_v41::tests::v41_span_calls();
+        let out_b = v41
+            .apply_chat_template_with_encoding(msgs, mk_params(), Some("pfx"))
+            .unwrap_or_else(|e| panic!("{label} borrowed: {e}"));
+        assert_eq!(
+            super::take_v41_resolve_calls(),
+            1,
+            "{label} borrowed must resolve V4.1 request flags once"
+        );
+        assert_eq!(
+            marks::FLATTEN_CALLS.with(std::cell::Cell::get) - f0,
+            usize::from(expect_fallback),
+            "{label} borrowed flatten road mismatch"
+        );
+        assert_eq!(
+            deepseek_v41::tests::v41_span_calls() - s0,
+            usize::from(!expect_fallback),
+            "{label} borrowed direct road mismatch"
+        );
+
+        let _ = super::take_v41_resolve_calls();
+        let out_o = v41
+            .apply_chat_template_with_encoding_owned(msgs.clone(), mk_params(), Some("pfx"))
+            .unwrap_or_else(|e| panic!("{label} owned: {e}"));
+        assert_eq!(
+            super::take_v41_resolve_calls(),
+            1,
+            "{label} owned must resolve V4.1 request flags once"
+        );
+        assert_eq!(out_b.text, out_o.text, "{label} owned text parity");
+        assert_eq!(
+            ids_of(&v41, out_b),
+            ids_of(&v41, out_o),
+            "{label} owned ids parity"
+        );
+
+        let _ = super::take_v41_resolve_calls();
+        let text = v41
+            .apply_chat_template(msgs, mk_params())
+            .unwrap_or_else(|e| panic!("{label} apply_chat_template: {e}"));
+        assert_eq!(
+            super::take_v41_resolve_calls(),
+            1,
+            "{label} apply_chat_template must resolve V4.1 request flags once"
+        );
+        assert!(
+            !marks::has_marks(&text),
+            "{label} apply_chat_template leaked marks"
+        );
+    }
+
+    let mut bad_kwargs = HashMap::new();
+    bad_kwargs.insert("reasoning_effort".to_owned(), json!("bogus"));
+    let bad_params = ChatTemplateParams {
+        add_generation_prompt: true,
+        template_kwargs: Some(&bad_kwargs),
+        ..Default::default()
+    };
+    let _ = super::take_v41_resolve_calls();
+    let err = v41
+        .apply_chat_template_with_encoding(&image_msgs, bad_params, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("reasoning_effort invalid"),
+        "unexpected invalid effort error: {err}"
+    );
+    assert_eq!(
+        super::take_v41_resolve_calls(),
+        1,
+        "invalid effort on fallback must resolve once"
     );
 }
 
@@ -2657,11 +2779,7 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
                     let controls = spans.controls().to_vec();
                     (spans.into_text(), controls, segments)
                 }
-                SpanRender::Fallback(msgs) => {
-                    let marked = tok
-                        .render_marked(msgs, params)
-                        .map(|(marked, _)| marked)
-                        .unwrap_or_else(|e| panic!("case {}: {e}", case.name));
+                SpanRender::Marked { marked, .. } => {
                     let segments = marks::segments(&marked).expect("paired marks");
                     let (text, controls) = marks::flatten(&marked).expect("paired marks");
                     (text, controls, segments)
