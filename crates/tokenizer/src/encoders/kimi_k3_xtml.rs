@@ -429,10 +429,14 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 
 /// Upper bound on pre-reserved `PromptSegment` slots in `render_xtml_cow` so a
 /// hostile request with many ignored or empty turns cannot force unbounded
-/// memory. Covers a 20-turn tool-call conversation (534 served segments) with
-/// headroom (`640 * size_of::<PromptSegment>() = 20 KiB` on 64-bit).
-const MAX_INITIAL_SEGMENTS: usize = 640;
+/// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
+const MAX_INITIAL_SEGMENTS: usize = 1024;
 
+/// Expected `render_xtml_cow` segment count, rounded up to a power of two (at
+/// least 4, capped at `MAX_INITIAL_SEGMENTS`): 16 per internal system message
+/// (tool-declare, thinking-effort), 10 for the generation opener, 1 for a
+/// prefill, 12 for a first turn, then the mean of a user (12) and an assistant
+/// turn (24 thinking, 18 chat), or 25 per turn when tools are declared.
 fn initial_segment_capacity(
     messages: &[Value],
     has_tools: bool,
@@ -455,7 +459,12 @@ fn initial_segment_capacity(
         }
         _ => 0,
     };
-    fixed.saturating_add(msg_segs).min(MAX_INITIAL_SEGMENTS)
+    let raw = fixed.saturating_add(msg_segs).min(MAX_INITIAL_SEGMENTS);
+    if raw == 0 {
+        0
+    } else {
+        raw.max(4).next_power_of_two()
+    }
 }
 
 fn render_xtml(
