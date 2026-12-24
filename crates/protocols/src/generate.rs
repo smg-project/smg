@@ -538,17 +538,30 @@ impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor<'_> {
     }
 }
 
+type SpNums = (Option<f32>, Option<u32>);
+
 #[inline(always)]
 fn empty_generate_request() -> GenerateRequest {
+    gen_with::<false>(String::new(), None, (None, None))
+}
+
+#[inline(always)]
+fn gen_with<const SP: bool>(model: String, text: Option<String>, n: SpNums) -> GenerateRequest {
+    let other = Map::new();
+    let sampling_params = SP.then(|| {
+        let mut p = SamplingParams::default();
+        (p.temperature, p.max_new_tokens) = n;
+        p
+    });
     GenerateRequest {
-        text: None,
-        model: String::new(),
+        text,
+        model,
         input_ids: None,
         input_embeds: None,
         image_data: None,
         video_data: None,
         audio_data: None,
-        sampling_params: None,
+        sampling_params,
         return_logprob: None,
         logprob_start_len: None,
         top_logprobs_num: None,
@@ -577,7 +590,7 @@ fn empty_generate_request() -> GenerateRequest {
         return_bytes: false,
         return_entropy: false,
         rid: None,
-        other: Map::new(),
+        other,
     }
 }
 
@@ -874,12 +887,6 @@ impl<'de> de::Visitor<'de> for GenerateRequestVisitor<'_> {
 }
 
 impl GenerateRequest {
-    #[cfg(feature = "axum")]
-    #[inline(always)]
-    pub(crate) fn wire_default() -> Self {
-        empty_generate_request()
-    }
-
     #[inline(always)]
     pub(crate) fn deserialize_into<'de, D: Deserializer<'de>>(
         &mut self,
@@ -983,9 +990,9 @@ pub(crate) mod fast_json {
         #[cold]
         #[inline(never)]
         fn read_escaped_str(&mut self) -> Option<String> {
-            let (mut s, mut out) = (self.0.strip_prefix('"')?, String::with_capacity(16));
+            let (mut s, mut out) = (self.0.strip_prefix('"')?, String::with_capacity(64));
             loop {
-                let i = s.find(|c| c == '"' || c == '\\' || c < ' ')?;
+                let i = s.bytes().position(|c| matches!(c, b'"' | b'\\' | ..0x20))?;
                 out.push_str(&s[..i]);
                 if s.as_bytes()[i] == b'"' {
                     self.0 = &s[i + 1..];
@@ -1024,6 +1031,54 @@ pub(crate) mod fast_json {
             self.0 = self.0.strip_prefix(prefix)?;
             self.skip_ws();
             Some(Cow::Borrowed(name))
+        }
+
+        fn read_i32_vec(&mut self) -> Option<Vec<i32>> {
+            let mut ids = Vec::new();
+            if let Some(rest) = self.0.strip_prefix(']') {
+                self.0 = rest;
+                return Some(ids);
+            }
+            loop {
+                let id = if let Some(rest) = self.0.strip_prefix('-') {
+                    self.0 = rest;
+                    let (v, _) = self.read_opt_num(false)??;
+                    i32::try_from(v.checked_sub(1).map(|x| -1 - x as i64)?).ok()?
+                } else {
+                    i32::try_from(self.read_opt_num(false)??.0).ok()?
+                };
+                ids.push(id);
+                if !self.next_or_end(b']')? {
+                    return Some(ids);
+                }
+            }
+        }
+
+        fn read_opt_input_ids(&mut self) -> Option<Option<InputIds>> {
+            if let Some(rest) = self.0.strip_prefix("null") {
+                self.0 = rest;
+                return Some(None);
+            }
+            self.sep(b'[')?;
+            if !self.0.starts_with('[') {
+                return self.read_i32_vec().map(|ids| Some(InputIds::Single(ids)));
+            }
+            let mut batch = Vec::with_capacity(1);
+            loop {
+                self.sep(b'[')?;
+                batch.push(self.read_i32_vec()?);
+                if !self.next_or_end(b']')? {
+                    return Some(Some(InputIds::Batch(batch)));
+                }
+            }
+        }
+
+        fn read_val(&mut self) -> Option<Value> {
+            match self.0.as_bytes().first()? {
+                b'"' => Some(Value::String(self.read_cow_str()?.into_owned())),
+                b't' | b'f' | b'n' => Some(self.read_opt_bool()?.map_or(Value::Null, Value::Bool)),
+                _ => Some(self.res::<Val<127>>()?.0),
+            }
         }
 
         #[inline(always)]
@@ -1117,7 +1172,7 @@ pub(crate) mod fast_json {
         #[inline(never)]
         fn sp_seq(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
             macro_rules! seq {
-                ($($a:ident),*; $($b:ident),*) => {{ self.sep(b'[')?; let mut p = SamplingParams::default(); $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$a, self.res()?); } self.sep(b',')?;)* write_fresh_field(&mut p.stop, self.read_opt_stop()?); self.sep(b',')?; $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$b, self.res()?); } self.sep(b',')?;)* if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { matches!(self.0.as_bytes().first(), Some(b'{')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Object(m) => Some(m), _ => return None }); } self.sep(b']')?; write_fresh_field(slot, Some(p)); Some(()) }};
+                ($t:ident, $($a:ident),*; $($b:ident),*) => {{ self.sep(b'[')?; let mut p = SamplingParams::default(); p.$t = self.read_opt_f32()?; self.sep(b',')?; $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$a, self.res()?); } self.sep(b',')?;)* write_fresh_field(&mut p.stop, self.read_opt_stop()?); self.sep(b',')?; $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$b, self.res()?); } self.sep(b',')?;)* if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { matches!(self.0.as_bytes().first(), Some(b'{')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Object(m) => Some(m), _ => return None }); } self.sep(b']')?; write_fresh_field(slot, Some(p)); Some(()) }};
             }
             seq! { temperature, max_new_tokens, top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty; ignore_eos, skip_special_tokens, json_schema, regex, ebnf, min_p, min_new_tokens, stop_token_ids, no_stop_trim, n, sampling_seed }
         }
@@ -1188,7 +1243,7 @@ pub(crate) mod fast_json {
         fn opt(&mut self, k: Cow<'a, str>, r: &mut GenerateRequest, m: &mut u64) -> Option<()> {
             use GenerateRequestField as F;
             let Some(field) = F::from_str(&k) else {
-                r.other.insert(k.into_owned(), self.res::<Val<127>>()?.0);
+                r.other.insert(k.into_owned(), self.read_val()?);
                 return Some(());
             };
             (*m & field.bit() == 0).then(|| *m |= field.bit())?;
@@ -1196,8 +1251,13 @@ pub(crate) mod fast_json {
                 (nf: [$($nf:ident => $fnf:ident),*], b: [$($b:ident => $fb:ident),*], ob: [$($ob:ident => $fob:ident),*], v: [$($v:ident => $fv:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
                     $(F::$nf => r.$fnf = self.read_opt_bool()?.unwrap_or(false),)* $(F::$b => r.$fb = self.read_opt_bool()??,)* $(F::$ob => r.$fob = self.read_opt_bool()?,)*
                     $(F::$v => write_fresh_field(&mut r.$fv, match self.res::<Val<127>>()?.0 { Value::Null => None, v => Some(v) }),)*
-                    F::SessionParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }); }
-                    $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)* F::Model | F::Text | F::SamplingParams => return None,
+                    F::SessionParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut r.session_params, self.res::<SessionMap>()?.0); }
+                    F::InputIds => write_fresh_field(&mut r.input_ids, self.read_opt_input_ids()?),
+                    F::Rid => if self.0.strip_prefix("null").map(|x| self.0 = x).is_none() { write_fresh_field(&mut r.rid, Some(self.read_cow_str()?.into_owned())); },
+                    $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)*
+                    F::Model => write_fresh_field(&mut r.model, self.read_cow_str()?.into_owned()),
+                    F::Text => if self.0.strip_prefix("null").map(|x| self.0 = x).is_none() { write_fresh_field(&mut r.text, Some(self.read_cow_str()?.into_owned())); },
+                    F::SamplingParams => self.try_hot_sampling_params(&mut r.sampling_params)?,
                 } };
             }
             opt_fields! {
@@ -1205,7 +1265,7 @@ pub(crate) mod fast_json {
                 b: [ReturnTextInLogprobs => return_text_in_logprobs, LogMetrics => log_metrics, ReturnHiddenStates => return_hidden_states, Background => background, NoLogs => no_logs, ReturnBytes => return_bytes, ReturnEntropy => return_entropy],
                 ob: [ReturnLogprob => return_logprob],
                 v: [InputEmbeds => input_embeds, ImageData => image_data, VideoData => video_data, AudioData => audio_data],
-                s: [InputIds => input_ids, LogprobStartLen => logprob_start_len, TopLogprobsNum => top_logprobs_num, TokenIdsLogprob => token_ids_logprob, Modalities => modalities, LoraPath => lora_path, LoraId => lora_id, CustomLogitProcessor => custom_logit_processor, BootstrapHost => bootstrap_host, BootstrapPort => bootstrap_port, BootstrapRoom => bootstrap_room, BootstrapPairKey => bootstrap_pair_key, DataParallelRank => data_parallel_rank, ConversationId => conversation_id, Priority => priority, ExtraKey => extra_key, CustomLabels => custom_labels, Rid => rid]
+                s: [LogprobStartLen => logprob_start_len, TopLogprobsNum => top_logprobs_num, TokenIdsLogprob => token_ids_logprob, Modalities => modalities, LoraPath => lora_path, LoraId => lora_id, CustomLogitProcessor => custom_logit_processor, BootstrapHost => bootstrap_host, BootstrapPort => bootstrap_port, BootstrapRoom => bootstrap_room, BootstrapPairKey => bootstrap_pair_key, DataParallelRank => data_parallel_rank, ConversationId => conversation_id, Priority => priority, ExtraKey => extra_key, CustomLabels => custom_labels]
             }
             Some(())
         }
@@ -1252,55 +1312,248 @@ pub(crate) mod fast_json {
         }
     }
 
+    struct SessionMap(Option<HashMap<String, Value>>);
+    impl<'de> Deserialize<'de> for SessionMap {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            de::DeserializeSeed::deserialize(SessionSeed, d).map(Self)
+        }
+    }
+
+    struct SessionSeed;
+    seed_vis! {
+        SessionSeed => Option<HashMap<String, Value>>, deserialize_any { visit_unit() => None; }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Option<HashMap<String, Value>>, A::Error> {
+            let mut out = HashMap::new();
+            while let Some(k) = map.next_key_seed(Key)? { if k.starts_with("$serde_json::private::") { return Err(de::Error::custom("s")); } out.insert(k, map.next_value_seed(Depth(126))?); }
+            Ok(Some(out))
+        }
+    }
+
+    use std::task::Poll;
+
+    use crate::{
+        completion::fast_json::{scan_qstr, skip_ws_b},
+        validated::{check, poll_stock_ready, ValidatedJson},
+    };
+
+    type GeneratePoll = Poll<Result<ValidatedJson<GenerateRequest>, axum::response::Response>>;
+
+    const T_BIT: u64 = GenerateRequestField::Text.bit();
+    const M_BIT: u64 = GenerateRequestField::Model.bit();
+    const SP_BIT: u64 = GenerateRequestField::SamplingParams.bit();
+
     #[inline(always)]
-    pub(crate) fn has_object_bounds(s: &str) -> bool {
-        let b = s.as_bytes();
-        let ok = |x: &&u8| !matches!(x, b' ' | b'\t' | b'\n' | b'\r');
-        b.iter().find(ok) == Some(&b'{') && b.iter().rev().find(ok) == Some(&b'}')
+    fn strip_key_b<'a>(s: &'a [u8], kc: &[u8]) -> Option<&'a [u8]> {
+        s.strip_prefix(kc)
+            .or_else(|| skip_ws_b(s.strip_prefix(&kc[..kc.len() - 1])?).strip_prefix(b":"))
+            .map(skip_ws_b)
+    }
+
+    #[inline(always)]
+    fn next_b(s: &mut &[u8]) -> Option<bool> {
+        let t = skip_ws_b(s);
+        let a = t.strip_prefix(b",");
+        *s = a.map(skip_ws_b).or_else(|| t.strip_prefix(b"}"))?;
+        Some(a.is_some())
+    }
+
+    #[derive(Default)]
+    struct HotScan {
+        spans: [(usize, usize); 2],
+        nums: SpNums,
+        sp: (u8, u32),
+        cold_off: usize,
+        seen: u64,
+    }
+
+    #[inline(always)]
+    fn scan_sp_hot<'a>(t: &'a str, s: &mut &'a [u8], o: &mut HotScan) -> Option<bool> {
+        use SamplingField as S;
+        let (base, mut sp_seen) = (t.as_ptr() as usize, 0u32);
+        loop {
+            if let Some(u) = strip_key_b(s, b"\"max_new_tokens\":") {
+                (sp_seen & S::MaxNewTokens.bit() == 0).then(|| sp_seen |= S::MaxNewTokens.bit())?;
+                let mut c = Cursor(&t[u.as_ptr() as usize - base..]);
+                let v = c.read_opt_num(false)?.map(|(x, _)| x as u32);
+                (o.nums.1, *s) = (v, c.0.as_bytes());
+            } else if let Some(u) = strip_key_b(s, b"\"temperature\":") {
+                (sp_seen & S::Temperature.bit() == 0).then(|| sp_seen |= S::Temperature.bit())?;
+                let mut c = Cursor(&t[u.as_ptr() as usize - base..]);
+                (o.nums.0, *s) = (c.read_opt_f32()?, c.0.as_bytes());
+            } else {
+                o.sp = (2, sp_seen);
+                return Some(false);
+            }
+            if !next_b(s)? {
+                return Some(true);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static SCAN_HOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_scan_hot_calls() -> usize {
+        SCAN_HOT_CALLS.with(|calls| calls.replace(0))
     }
 
     #[inline(never)]
-    pub(crate) fn try_deserialize(s: &str, r: &mut GenerateRequest) -> Option<()> {
-        use GenerateRequestField as F;
-        let (mut cur, mut seen, mut m, mut t) = (Cursor(s), 0u64, None, None);
-        cur.sep(b'{')?;
-        if cur.0.strip_prefix('}').map(|x| cur.0 = x).is_none() {
-            loop {
-                let key = cur
-                    .strip_key(r#""model":"#, "model")
-                    .or_else(|| cur.strip_key(r#""text":"#, "text"))
-                    .or_else(|| cur.strip_key(r#""sampling_params":"#, "sampling_params"))
-                    .or_else(|| cur.read_key())?;
-                match &*key {
-                    "model" if seen & F::Model.bit() == 0 => {
-                        seen |= F::Model.bit();
-                        m = Some(cur.read_cow_str()?);
-                    }
-                    "text" if seen & F::Text.bit() == 0 => {
-                        seen |= F::Text.bit();
-                        if cur.0.strip_prefix("null").map(|x| cur.0 = x).is_none() {
-                            t = Some(cur.read_cow_str()?);
+    fn scan_hot(text: &str, out: &mut HotScan) -> Option<bool> {
+        #[cfg(test)]
+        SCAN_HOT_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let (base, mut seen) = (text.as_ptr() as usize, 0u64);
+        let bail = |o: &mut HotScan, s: &[u8], seen| {
+            (o.cold_off, o.seen) = (s.as_ptr() as usize - base, seen);
+            Some(false)
+        };
+        let mut s = skip_ws_b(skip_ws_b(text.as_bytes()).strip_prefix(b"{")?);
+        loop {
+            match *s.get(1)? {
+                b1 @ (b'm' | b't') => {
+                    let (bit, idx, Some(v)) = (if b1 == b'm' {
+                        (M_BIT, 0, strip_key_b(s, b"\"model\":"))
+                    } else {
+                        (T_BIT, 1, strip_key_b(s, b"\"text\":"))
+                    }) else {
+                        return bail(out, s, seen);
+                    };
+                    (seen & bit == 0).then_some(())?;
+                    match scan_qstr(v) {
+                        Some(Ok((val, a))) => {
+                            let o = val.as_ptr() as usize - base;
+                            (seen, out.spans[idx], s) = (seen | bit, (o, o + val.len()), a);
                         }
+                        Some(Err(true)) => return bail(out, s, seen),
+                        None if b1 == b't' && v.starts_with(b"null") => return bail(out, s, seen),
+                        None | Some(Err(false)) => return None,
                     }
-                    "sampling_params" if seen & F::SamplingParams.bit() == 0 => {
-                        seen |= F::SamplingParams.bit();
-                        cur.try_hot_sampling_params(&mut r.sampling_params)?;
+                }
+                b's' => {
+                    let Some(v) = strip_key_b(s, b"\"sampling_params\":") else {
+                        return bail(out, s, seen);
+                    };
+                    (seen & SP_BIT == 0).then_some(())?;
+                    if let Some(a) = v.strip_prefix(b"null") {
+                        (seen, out.sp.0, s) = (seen | SP_BIT, 0, a);
+                    } else if let Some(a) = v.strip_prefix(b"{") {
+                        (seen, out.sp.0, s) = (seen | SP_BIT, 1, skip_ws_b(a));
+                        if let Some(after) = s.strip_prefix(b"}") {
+                            s = after;
+                        } else if !scan_sp_hot(text, &mut s, out)? {
+                            return bail(out, s, seen);
+                        }
+                    } else {
+                        v.starts_with(b"[").then_some(())?;
+                        return bail(out, s, seen);
                     }
-                    "model" | "text" | "sampling_params" => return None,
-                    _ => cur.opt(key, r, &mut seen)?,
                 }
-                if !cur.next_or_end(b'}')? {
-                    break;
-                }
+                _ => return bail(out, s, seen),
+            }
+            if !next_b(&mut s)? {
+                break;
             }
         }
-        cur.skip_ws();
-        cur.0.is_empty().then_some(())?;
-        r.model = m.map_or_else(crate::common::default_unknown_model, Cow::into_owned);
-        let _ = t.map(|v| write_fresh_field(&mut r.text, Some(v.into_owned())));
-        Some(())
+        (out.cold_off, out.seen) = (usize::MAX, seen);
+        let valid = seen & T_BIT != 0
+            && out.spans[1].0 != out.spans[1].1
+            && !out.nums.0.is_some_and(|v| !(v.is_finite() && v >= 0.0));
+        skip_ws_b(s).is_empty().then_some(valid)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_cold(text: &str, o: &HotScan, slot: &mut GeneratePoll) -> bool {
+        *slot = Poll::Ready(Ok(ValidatedJson(empty_generate_request())));
+        if let Poll::Ready(Ok(ValidatedJson(req))) = slot {
+            if o.sp.0 != 0 {
+                write_hot_sp(&mut req.sampling_params, o.nums);
+            }
+            let mut seen = o.seen;
+            let tail = text.get(o.cold_off..).and_then(|s| {
+                let (mut cur, mut more) = (Cursor(s), true);
+                if o.sp.0 == 2 {
+                    let k = cur.read_key()?;
+                    cur.sp(k, req.sampling_params.as_mut()?, o.sp.1)?;
+                    more = cur.next_or_end(b'}')?;
+                }
+                while more {
+                    let k = cur.read_key()?;
+                    cur.opt(k, req, &mut seen)?;
+                    more = cur.next_or_end(b'}')?;
+                }
+                cur.skip_ws();
+                cur.0.is_empty().then_some(())
+            });
+            if o.cold_off == usize::MAX || tail.is_some() {
+                if seen & M_BIT == 0 {
+                    req.model = crate::common::default_unknown_model();
+                } else if o.seen & M_BIT != 0 {
+                    write_fresh_field(&mut req.model, text[o.spans[0].0..o.spans[0].1].to_owned());
+                }
+                if o.seen & T_BIT != 0 {
+                    req.text = Some(text[o.spans[1].0..o.spans[1].1].to_owned());
+                }
+                return true;
+            }
+        }
+        *slot = Poll::Pending;
+        false
+    }
+
+    #[inline(never)]
+    fn ready_hot_sp(m: String, p: String, sp: SpNums) -> GeneratePoll {
+        Poll::Ready(Ok(ValidatedJson(gen_with::<true>(m, Some(p), sp))))
+    }
+
+    /// Direct `Poll::Ready` fill path for [`GenerateRequest`], writing the hot
+    /// `model`/`text`/`sampling_params` request directly into the caller's
+    /// return slot and outlining cold optional parsing into `fill_cold` to
+    /// skip full [`GenerateRequest`] initialization on the hot path.
+    #[inline(always)]
+    pub(crate) fn typed_poll_generate(bytes: axum::body::Bytes) -> GeneratePoll {
+        let b: &[u8] = &bytes;
+        let ok = matches!(b, [b'{', .., b'}']) || matches!(b.trim_ascii(), [b'{', .., b'}']);
+        let Some(text) = ok.then(|| std::str::from_utf8(b).ok()).flatten() else {
+            return poll_stock_ready(bytes);
+        };
+        let mut out = HotScan::default();
+        let Some(is_hot) = scan_hot(text, &mut out) else {
+            return poll_stock_ready(bytes);
+        };
+        if !is_hot {
+            let mut slot = Poll::Pending;
+            if fill_cold(text, &out, &mut slot) {
+                drop(bytes);
+                if let Poll::Ready(Ok(ValidatedJson(req))) = &mut slot {
+                    if let Err(err) = check(req) {
+                        return Poll::Ready(Err(err));
+                    }
+                }
+                return slot;
+            }
+            return poll_stock_ready(bytes);
+        }
+        let m = match out.seen & M_BIT {
+            0 => crate::common::default_unknown_model(),
+            _ => text[out.spans[0].0..out.spans[0].1].to_owned(),
+        };
+        let p = text[out.spans[1].0..out.spans[1].1].to_owned();
+        drop(bytes);
+        let res = if out.sp.0 == 0 {
+            Poll::Ready(Ok(ValidatedJson(gen_with::<false>(m, Some(p), out.nums))))
+        } else {
+            ready_hot_sp(m, p, out.nums)
+        };
+        debug_assert!(!matches!(&res, Poll::Ready(Ok(ValidatedJson(r))) if r.validate().is_err()));
+        res
     }
 }
+
+#[cfg(feature = "axum")]
+pub(crate) use fast_json::typed_poll_generate;
 
 #[cold]
 #[inline(never)]
@@ -1375,7 +1628,7 @@ fn value_carries_media(value: &Value) -> bool {
 }
 
 impl Normalizable for GenerateRequest {
-    // Use default no-op implementation - no normalization needed for GenerateRequest
+    // No-op default; typed_poll_generate skips check() when fast_json::scan_hot returns Some(true).
 }
 
 /// Validation function for GenerateRequest: a body with no prompt at all is
@@ -1389,6 +1642,7 @@ impl Normalizable for GenerateRequest {
 /// prompts is refused as that route refuses it, and a negative id in
 /// `input_ids` is refused.
 fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationError> {
+    // Keep rules on `model`, `text`, `temperature`, or `max_new_tokens` aligned with `fast_json::scan_hot`.
     // `input_embeds` is a prompt on the paths that forward the body as-is.
     if req.text.is_none() && req.input_ids.is_none() && req.input_embeds.is_none() {
         return Err(invalid(
