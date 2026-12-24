@@ -1397,6 +1397,15 @@ the scored `ok` rows that used the fallback as
 `unstated_completion_token_requests` (the `--warmup` rows are left out, as in
 `invisible_token_requests`), and `replay` prints one notice on stderr with the
 count over every `ok` row of `requests.csv` when that is above `0`.
+`prompt_tokens` reads `usage.prompt_tokens` (positive 32-bit unsigned integers
+only) and `cached_tokens` reads the first of
+`usage.prompt_tokens_details.cached_tokens` and `usage.cached_tokens` that holds
+a 32-bit unsigned integer (an explicit `0` replaces an earlier count, except
+that a `usage` block stating `prompt_tokens: 0` changes neither count); a later
+`usage` block that leaves a field out, or states something that is not such a
+count, keeps the earlier value, and a stream that never stated such a count
+gives `0`. With `--admin`, a `cached_tokens` of `0` takes the fleet record's
+count when that is above `0`.
 
 The `status` column takes, in precedence order, `send-error: ...`,
 `http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `no-tokens`, or `ok`.

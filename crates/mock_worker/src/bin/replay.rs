@@ -756,23 +756,23 @@ impl StreamObserver {
             self.first_signal.get_or_insert(now);
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
-            self.prompt_tokens = usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            if let Some(n) = usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-            {
+            let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+            let prompt = usage.get("prompt_tokens").and_then(as_u32);
+            if let Some(n) = prompt.filter(|&n| n > 0) {
+                self.prompt_tokens = n;
+            }
+            if let Some(n) = usage.get("completion_tokens").and_then(as_u32) {
                 self.stated_completion_tokens = Some(n);
             }
-            self.cached_tokens = usage
+            if let Some(n) = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
-                .or_else(|| usage.get("cached_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+                .and_then(as_u32)
+                .or_else(|| usage.get("cached_tokens").and_then(as_u32))
+                .filter(|_| prompt != Some(0))
+            {
+                self.cached_tokens = n;
+            }
         }
     }
 
@@ -2023,6 +2023,18 @@ mod tests {
         json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": n}})
     }
 
+    fn usage_chunk(usage: Value) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [], "usage": usage})
+    }
+
+    fn usage_full(prompt: u32, cached: u32, completion: u32) -> Value {
+        usage_chunk(json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "prompt_tokens_details": {"cached_tokens": cached}
+        }))
+    }
+
     fn content_usage(text: &str, finish: Option<&str>, completion: u32) -> Value {
         json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}], "usage": {"prompt_tokens": 10, "completion_tokens": completion}})
     }
@@ -2080,6 +2092,268 @@ mod tests {
 
         let dropped = observe_ok(&[c("a"), usage_ct(1), c("b"), partial]);
         assert_eq!(token_summary(&dropped), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn partial_usage_with_only_completion_tokens_keeps_prompt_and_cached() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"completion_tokens": 5})),
+        ]);
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (32, 16));
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn partial_usage_with_prompt_tokens_updates_prompt_and_keeps_cached() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 40, "completion_tokens": 5})),
+        ]);
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (40, 16));
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn non_count_usage_fields_keep_earlier_counts() {
+        let c = |s| delta_chunk("content", s);
+        let cases = [
+            json!({"prompt_tokens": null, "prompt_tokens_details": {"cached_tokens": null}}),
+            json!({"prompt_tokens": "40", "cached_tokens": "8"}),
+            json!({"prompt_tokens": -1, "prompt_tokens_details": {"cached_tokens": 1.5}}),
+            json!({"prompt_tokens": true, "cached_tokens": false}),
+        ];
+        for bad in cases {
+            let r = observe_ok(&[c("a"), usage_full(32, 16, 1), usage_chunk(bad.clone())]);
+            assert_eq!((r.prompt_tokens, r.cached_tokens), (32, 16), "usage: {bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_details_cached_tokens_falls_back_to_top_level_cached_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let over = u64::from(u32::MAX) + 1;
+        let cases = [
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": null}, "cached_tokens": 8}),
+                8,
+            ),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": "bad"}, "cached_tokens": 4}),
+                4,
+            ),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": over}, "cached_tokens": 6}),
+                6,
+            ),
+        ];
+        for (later, expected_cached) in cases {
+            let r = observe_ok(&[c("a"), usage_full(32, 16, 1), usage_chunk(later.clone())]);
+            assert_eq!(
+                (r.prompt_tokens, r.cached_tokens),
+                (32, expected_cached),
+                "usage: {later}"
+            );
+        }
+    }
+
+    #[test]
+    fn details_cached_tokens_wins_over_top_level_cached_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let both = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({
+                "prompt_tokens": 32,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 16},
+                "cached_tokens": 8
+            })),
+        ]);
+        assert_eq!((both.prompt_tokens, both.cached_tokens), (32, 16));
+
+        let explicit_zero = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({
+                "prompt_tokens": 32,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "cached_tokens": 8
+            })),
+        ]);
+        assert_eq!(
+            (explicit_zero.prompt_tokens, explicit_zero.cached_tokens),
+            (32, 0)
+        );
+    }
+
+    #[test]
+    fn zero_prompt_tokens_changes_neither_count_while_explicit_zero_replaces_cached() {
+        let c = |s| delta_chunk("content", s);
+        let details_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}})),
+        ]);
+        assert_eq!(
+            (details_zero.prompt_tokens, details_zero.cached_tokens),
+            (32, 16)
+        );
+
+        let top_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 0})),
+        ]);
+        assert_eq!((top_zero.prompt_tokens, top_zero.cached_tokens), (32, 16));
+
+        let prompt_zero_cached_five = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 5}})),
+        ]);
+        assert_eq!(
+            (
+                prompt_zero_cached_five.prompt_tokens,
+                prompt_zero_cached_five.cached_tokens
+            ),
+            (32, 16)
+        );
+
+        let no_prompt_cached_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens_details": {"cached_tokens": 0}})),
+        ]);
+        assert_eq!(
+            (
+                no_prompt_cached_zero.prompt_tokens,
+                no_prompt_cached_zero.cached_tokens
+            ),
+            (32, 0)
+        );
+
+        let positive_prompt_cached_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(
+                json!({"prompt_tokens": 32, "prompt_tokens_details": {"cached_tokens": 0}}),
+            ),
+        ]);
+        assert_eq!(
+            (
+                positive_prompt_cached_zero.prompt_tokens,
+                positive_prompt_cached_zero.cached_tokens
+            ),
+            (32, 0)
+        );
+
+        let prompt_zero_only = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "completion_tokens": 5})),
+        ]);
+        assert_eq!(
+            (
+                prompt_zero_only.prompt_tokens,
+                prompt_zero_only.cached_tokens
+            ),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&prompt_zero_only), ("ok", 5, true, 1, 0, 0));
+
+        let single_zero_with_cached = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 5, "completion_tokens": 3})),
+        ]);
+        assert_eq!(
+            (
+                single_zero_with_cached.prompt_tokens,
+                single_zero_with_cached.cached_tokens
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            token_summary(&single_zero_with_cached),
+            ("ok", 3, true, 1, 0, 0)
+        );
+
+        let single_zero = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": 0, "completion_tokens": 3})),
+        ]);
+        assert_eq!(
+            (single_zero.prompt_tokens, single_zero.cached_tokens),
+            (0, 0)
+        );
+        assert_eq!(token_summary(&single_zero), ("ok", 3, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn output_between_usage_blocks_keeps_prompt_and_cached_and_updates_completion() {
+        let c = |s| delta_chunk("content", s);
+        let with_later = observe_ok(&[
+            usage_full(32, 16, 1),
+            c("a"),
+            finish_stop(),
+            usage_chunk(json!({"completion_tokens": 2})),
+        ]);
+        assert_eq!(
+            (with_later.prompt_tokens, with_later.cached_tokens),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&with_later), ("ok", 2, true, 1, 0, 0));
+
+        let without_later = observe_ok(&[usage_full(32, 16, 1), c("a"), c("b"), finish_stop()]);
+        assert_eq!(
+            (without_later.prompt_tokens, without_later.cached_tokens),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&without_later), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn usage_fields_above_u32_max_are_ignored() {
+        let c = |s| delta_chunk("content", s);
+        let over = u64::from(u32::MAX) + 1;
+        let kept = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({
+                "prompt_tokens": over + 7,
+                "prompt_tokens_details": {"cached_tokens": over + 3}
+            })),
+        ]);
+        assert_eq!((kept.prompt_tokens, kept.cached_tokens), (32, 16));
+
+        let first_over = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": over + 7, "cached_tokens": over + 3})),
+        ]);
+        assert_eq!((first_over.prompt_tokens, first_over.cached_tokens), (0, 0));
+
+        let max_valid = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({
+                "prompt_tokens": u32::MAX,
+                "prompt_tokens_details": {"cached_tokens": u32::MAX}
+            })),
+        ]);
+        assert_eq!(
+            (max_valid.prompt_tokens, max_valid.cached_tokens),
+            (u32::MAX, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn single_usage_block_without_prompt_or_cached_writes_zeros() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[c("a"), usage_chunk(json!({"completion_tokens": 3}))]);
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (0, 0));
+        assert_eq!(token_summary(&r), ("ok", 3, true, 1, 0, 0));
     }
 
     #[test]
@@ -2524,6 +2798,22 @@ mod tests {
         let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv")
             .expect("sanitized csv parses");
         assert_eq!(parsed[&4].ok, Some(false));
+    }
+
+    #[test]
+    fn requests_csv_preserves_prompt_tokens_across_partial_usage_for_fidelity() {
+        let mut row = observe_ok(&[
+            delta_chunk("content", "a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"completion_tokens": 5})),
+        ]);
+        row.row = 0;
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 0);
+        let parsed =
+            mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv").expect("csv parses");
+        assert_eq!(parsed[&0].ok, Some(true));
+        assert_eq!(parsed[&0].u32s, [Some(32), Some(5), Some(16)]);
     }
 
     /// A one-shot HTTP/1.1 listener that drains the request (headers + body)
