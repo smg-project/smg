@@ -15,7 +15,11 @@ use crate::{
 };
 
 mod deepseek_common;
-pub(crate) use deepseek_common::{InvalidToolMessagesDisplay, PromptScratchHold};
+#[cfg(test)]
+pub(crate) use deepseek_common::SMALL_OBJECT_MAX;
+pub(crate) use deepseek_common::{
+    field, has_tools, render_request_tools_schemas, InvalidToolMessagesDisplay,
+};
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
@@ -359,6 +363,34 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
     header(deepseek_common::THINKING_START) || header(deepseek_common::THINKING_END)
 }
 
+/// Span counterpart of [`ends_with_generation_header`]: checks that the last
+/// contiguous control spans at `text.len()` are `ASSISTANT` + think opener/closer
+/// (optionally followed by the `"action"` task token).
+pub(crate) fn ends_with_generation_header_spans(
+    text: &str,
+    controls: &[std::ops::Range<usize>],
+) -> bool {
+    let Some(last) = controls.last().filter(|span| span.end == text.len()) else {
+        return false;
+    };
+    let action = deepseek_common::task_sp_token("action").map(marks::unmark);
+    let (rest_end, rest) = if action.is_some_and(|a| &text[last.clone()] == a) {
+        (last.start, &controls[..controls.len() - 1])
+    } else {
+        (text.len(), controls)
+    };
+    let [.., prev, think] = rest else {
+        return false;
+    };
+    think.end == rest_end
+        && prev.end == think.start
+        && &text[prev.clone()] == deepseek_common::ASSISTANT_SP_TOKEN
+        && matches!(
+            &text[think.clone()],
+            deepseek_common::THINKING_START_TOKEN | deepseek_common::THINKING_END_TOKEN
+        )
+}
+
 /// Where the DeepSeek V4 and V4.1 renderers write the tool results of a
 /// request: [`crate::traits::Tokenizer::rendered_tool_result_order`] for
 /// both. The runs are those of `deepseek_common::merge_tool_messages` and the
@@ -398,4 +430,58 @@ pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
         }
     }
     moved.then_some(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ends_with_generation_header_spans_requires_contiguous_trailing_controls() {
+        let a = deepseek_common::ASSISTANT_SP_TOKEN;
+        let t = deepseek_common::THINKING_START_TOKEN;
+        let e = deepseek_common::THINKING_END_TOKEN;
+        let act = marks::unmark(deepseek_common::task_sp_token("action").expect("action"));
+
+        let valid = format!("{a}{t}");
+        assert!(ends_with_generation_header_spans(
+            &valid,
+            &[0..a.len(), a.len()..valid.len()]
+        ));
+        let valid_end = format!("{a}{e}");
+        assert!(ends_with_generation_header_spans(
+            &valid_end,
+            &[0..a.len(), a.len()..valid_end.len()]
+        ));
+        let valid_act = format!("{a}{t}{act}");
+        assert!(ends_with_generation_header_spans(
+            &valid_act,
+            &[
+                0..a.len(),
+                a.len()..a.len() + t.len(),
+                a.len() + t.len()..valid_act.len()
+            ]
+        ));
+
+        let gap_think = format!("{a}x{t}");
+        assert!(!ends_with_generation_header_spans(
+            &gap_think,
+            &[0..a.len(), a.len() + 1..gap_think.len()]
+        ));
+        let gap_act = format!("{a}{t}x{act}");
+        assert!(!ends_with_generation_header_spans(
+            &gap_act,
+            &[
+                0..a.len(),
+                a.len()..a.len() + t.len(),
+                a.len() + t.len() + 1..gap_act.len()
+            ]
+        ));
+        let trailing_text = format!("{a}{t}x");
+        assert!(!ends_with_generation_header_spans(
+            &trailing_text,
+            &[0..a.len(), a.len()..a.len() + t.len()]
+        ));
+        assert!(!ends_with_generation_header_spans(&valid, &[]));
+    }
 }

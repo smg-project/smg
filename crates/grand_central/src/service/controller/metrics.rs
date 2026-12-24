@@ -42,7 +42,7 @@ use crate::{
     document::operator::SerialTurn,
     engine::{
         explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
-        POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
+        CacheAwareBranch, SelectionOutcome, POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
     store::{MemoryStore, StoreStats},
     worker_host::{Members, Objects},
@@ -73,7 +73,6 @@ pub(crate) const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_value
 pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
-pub(crate) const SPEC_STORE_REFUSED: &str = "smg_grand_central_spec_store_refused";
 pub(crate) const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 pub(crate) const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 pub(crate) const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
@@ -86,6 +85,8 @@ pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
     "smg_grand_central_decide_budget_outlasted_total";
 pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
 pub(crate) const CACHE_AWARE_MATCH_RATIO: &str = "smg_cache_aware_match_ratio";
+pub(crate) const CACHE_AWARE_POLICY_BRANCH_TOTAL: &str = "smg_cache_aware_policy_branch_total";
+pub(crate) const SELECTION_DECISIONS_TOTAL: &str = "smg_selection_decisions_total";
 pub(crate) const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
 pub(crate) const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
 pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
@@ -314,7 +315,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_RESYNCS_TOTAL,
-                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot)",
+                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot, member_joined)",
             ),
             (
                 KV_EVENT_GAPS_TOTAL,
@@ -407,6 +408,18 @@ impl HeldKv {
                     );
                 }
             }
+            // Seeded for parity with `init_kv_event_counters`: nothing here resyncs in place (the
+            // controller's sink has no `take_resync`) and `KvEventTotals` has no slot to count it.
+            if seeded {
+                set_counter(
+                    KV_EVENT_RESYNCS_TOTAL,
+                    vec![
+                        address.clone(),
+                        Label::from_static_parts("reason", "member_joined"),
+                    ],
+                    0,
+                );
+            }
             for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {
                 if count > 0 || seeded {
                     set_counter(
@@ -484,7 +497,6 @@ struct SpecSeries {
     applied: Counter,
     rejected: Counter,
     file_differs: Gauge,
-    store_refused: Gauge,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -859,11 +871,6 @@ impl Metrics {
                 None,
                 "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
             );
-            self.recorder.describe_gauge(
-                KeyName::from_const_str(SPEC_STORE_REFUSED),
-                None,
-                "Generations on file above the one the controller runs: ones its start refused, until a write runs above them".into(),
-            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -879,9 +886,6 @@ impl Metrics {
                 file_differs: self
                     .recorder
                     .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
-                store_refused: self
-                    .recorder
-                    .register_gauge(&Key::from_name(SPEC_STORE_REFUSED), &metadata),
                 generations,
             }
         });
@@ -957,14 +961,13 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
             let differs = spec.generations.file_differs(sample.synced);
             spec.file_differs.set(if differs { 1.0 } else { 0.0 });
-            spec.store_refused
-                .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), sample.leads, &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
         write_match_ratio(decides, &mut page);
+        write_selection_series(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
             held.render(&mut page, sample.leads);
         }
@@ -1149,6 +1152,41 @@ fn write_match_ratio(counts: &DecideStats, page: &mut String) {
     let sum = scaled as f64 / MATCH_RATIO_SCALE as f64;
     let _ = writeln!(page, "{name}_sum{{selection=\"engine\"}} {sum}");
     let _ = writeln!(page, "{name}_count{{selection=\"engine\"}} {under}");
+}
+
+fn write_selection_series(counts: &DecideStats, page: &mut String) {
+    let branches = counts.selection_branches();
+    if branches.iter().any(|&count| count != 0) {
+        let name = CACHE_AWARE_POLICY_BRANCH_TOTAL;
+        let help =
+            "Cache-aware selection branch of the policy engine's picks under selection=\"engine\"";
+        let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} counter");
+        for (branch, count) in CacheAwareBranch::ALL.into_iter().zip(branches) {
+            if count != 0 {
+                let branch = branch.as_str();
+                let _ = writeln!(
+                    page,
+                    "{name}{{selection=\"engine\",branch=\"{branch}\"}} {count}"
+                );
+            }
+        }
+    }
+    let outcomes = counts.selection_outcomes();
+    if outcomes.iter().any(|&count| count != 0) {
+        let name = SELECTION_DECISIONS_TOTAL;
+        let help =
+            "Cache-aware picks of the policy engine by prefix outcome under selection=\"engine\"";
+        let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} counter");
+        for (outcome, count) in SelectionOutcome::ALL.into_iter().zip(outcomes) {
+            if count != 0 {
+                let outcome = outcome.as_str();
+                let _ = writeln!(
+                    page,
+                    "{name}{{selection=\"engine\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

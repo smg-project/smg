@@ -24,8 +24,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -52,8 +52,14 @@ impl FirstPass {
     }
 
     pub(crate) fn finish(&self, by: u64, taken: bool) {
-        let next = if taken { Self::USED } else { 0 };
-        let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        if self.0.load(SeqCst) == by {
+            let next = if taken { Self::USED } else { 0 };
+            let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        }
+    }
+
+    pub(super) fn reserved_by(&self, number: u64) -> bool {
+        self.0.load(SeqCst) == number
     }
 }
 
@@ -93,7 +99,7 @@ impl LoadLimits {
     }
 
     pub(crate) fn took_first_turn(&self) {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, true);
         }
     }
@@ -227,7 +233,7 @@ impl LoadLimits {
 
     /// [`Self::unbook`] without setting the shared `owes` flag. Returns whether a turn was released.
     pub(crate) fn unbook_quiet(&self, pools: u8) -> bool {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, false);
         }
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
@@ -818,6 +824,19 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
+
+#[cfg(feature = "controller")]
+impl Drop for KeptOffer {
+    fn drop(&mut self) {
+        if let Some(room) = self.0.upgrade() {
+            room.unremember_offer();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -967,6 +986,39 @@ impl Admitted {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn kept_offer(&self, lease: u64) -> Option<KeptOffer> {
+        let s = self.bookings.of(Key::Lease(lease)).lock();
+        let OfLease::Offered {
+            room,
+            part,
+            pools,
+            band,
+            ..
+        } = s.outs.get(&lease)?
+        else {
+            return None;
+        };
+        room.remember_offer();
+        Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
+        if let Some(room) = offer.0.upgrade() {
+            self.keep_out(
+                lease,
+                OfLease::Offered {
+                    room,
+                    part: offer.1,
+                    pools: offer.2,
+                    band: offer.3,
+                    ended,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         if standing.outs.is_empty() {
@@ -978,10 +1030,24 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn ended_side(&self, lease: u64, side: Side) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match standing.outs.get_mut(&lease) {
-            Some(OfLease::Listed { room, listed }) => room.sent_listed(listed, side, None),
-            Some(OfLease::Offered { ended, .. }) => *ended = Some(side),
-            None => {}
+        if standing.outs.is_empty() {
+            return;
+        }
+        let Entry::Occupied(mut entry) = standing.outs.entry(lease) else {
+            return;
+        };
+        match entry.get_mut() {
+            OfLease::Listed { room, listed } => {
+                room.sent_listed(listed, side, None);
+            }
+            OfLease::Offered { ended, .. } if matches!(side, Side::Prefill | Side::Decode) => {
+                if ended.is_some_and(|first| first != side) {
+                    entry.remove();
+                } else {
+                    *ended = Some(side);
+                }
+            }
+            OfLease::Offered { .. } => {}
         }
     }
 
@@ -1018,6 +1084,26 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
+        if self.reads_in_flight {
+            return self.record_deferred(key, load_limits, part, pools, picked);
+        }
+        let mut standing = self.bookings.of(key).lock();
+        standing.record(key, || self.put_on(load_limits, part, pools, picked))
+    }
+
+    /// Only admissions with `candidate.in_flight` rules can invoke `Worker::load()` inside `put_on`.
+    #[cold]
+    #[inline(never)]
+    fn record_deferred(
+        &self,
+        key: Key,
+        load_limits: &Arc<LoadLimits>,
+        part: Part,
+        pools: u8,
+        picked: &Target,
+    ) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1293,6 +1379,32 @@ impl Admitted {
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
     ) -> (bool, bool) {
+        if self.reads_in_flight {
+            return self.record_charged_deferred(key, (load_limits, part, pools, picked), charged);
+        }
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_charged_deferred(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[inline(always)]
+    fn record_charged_locked(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
         let mut kept = self.bookings.of(key).lock();
         let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
@@ -1430,14 +1542,19 @@ impl Admitted {
             out.or_else(|| kept.asked.remove(&key))
         };
         match taken {
-            Some(charged) if outcome.class == TransportClass::Ok => {
+            Some(charged)
+                if outcome.class == TransportClass::Ok
+                    || outcome.tokens_in != 0
+                    || outcome.tokens_out != 0 =>
+            {
                 let (limits, by_kind) = self.trued_at(charged.admission());
                 let counts = limits::EndCounts {
                     tokens_in: outcome.tokens_in,
                     tokens_out: outcome.tokens_out,
                     tokens_cached: outcome.tokens_cached,
                 };
-                limits::true_up(limits, by_kind, charged, counts, now);
+                let unclean = outcome.class != TransportClass::Ok;
+                limits::true_up(limits, by_kind, charged, counts, unclean, now);
             }
             Some(charged) => self.untrued(charged, now),
             None => {}

@@ -302,10 +302,20 @@ def test_launcher_complete_and_window_validation():
 )
 def test_plugin_register_hooks_by_role(monkeypatch, queue):
     """Attach the release hook to the completion queue exposed by this scheduler."""
+
+    class _MultimodalInputs:
+        def release_features(self):
+            pass
+
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.managers.scheduler",
         SimpleNamespace(Scheduler=SimpleNamespace(**({queue: lambda: []} if queue else {}))),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(MultimodalInputs=_MultimodalInputs),
     )
     registered = []
     monkeypatch.setitem(
@@ -330,8 +340,169 @@ def test_plugin_register_hooks_by_role(monkeypatch, queue):
         for target, hook, kind in registered
         if hook is epd_plugin.release_inflight_owners
     ] == [(f"sglang.srt.managers.scheduler.Scheduler.{queue}", "after")]
+    assert [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_mm_features_owner
+    ] == [("sglang.srt.managers.req_types.MultimodalInputs.release_features", "after")]
     assert any(t.endswith("._add_request_to_queue") for t in targets)
     assert any(t.endswith("._get_multimodal_inputs") for t in targets)
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected_target"),
+    [
+        ("req_types_only", "sglang.srt.managers.req_types.MultimodalInputs.release_features"),
+        ("reexport", "sglang.srt.managers.req_types.MultimodalInputs.release_features"),
+        (
+            "legacy_schedule_batch",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        (
+            "partial_req_types",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        (
+            "class_without_release_features",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        ("missing", None),
+        ("non_class", None),
+    ],
+)
+def test_plugin_resolves_mm_inputs_release_features_across_sglang_layouts(
+    monkeypatch, layout, expected_target
+):
+    """Resolve MultimodalInputs.release_features across req_types and legacy schedule_batch."""
+
+    class _MultimodalInputs:
+        def release_features(self):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(
+            Scheduler=SimpleNamespace(process_disagg_prefill_transfer_queue=lambda: [])
+        ),
+    )
+    if layout == "req_types_only":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+    elif layout == "reexport":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "legacy_schedule_batch":
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "partial_req_types":
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "class_without_release_features":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=type("MultimodalInputs", (), {})),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "non_class":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=SimpleNamespace(release_features=lambda: None)),
+        )
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+    else:
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+
+    registered = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(register=lambda *a: registered.append(a)),
+            HookType=SimpleNamespace(AROUND="around", AFTER="after"),
+        ),
+    )
+    monkeypatch.setattr(epd_plugin, "_registered_role", None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+
+    if expected_target is None:
+        with pytest.raises(ValueError, match="missing MultimodalInputs.release_features"):
+            epd_plugin.register()
+        assert not registered
+        assert epd_plugin._registered_role is None
+        return
+
+    epd_plugin.register()
+    mm_hooks = [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_mm_features_owner
+    ]
+    assert mm_hooks == [(expected_target, "after")]
+
+
+def test_plugin_mm_inputs_resolution_propagates_dependency_import_error(monkeypatch):
+    """Do not swallow transitive missing-dependency errors when resolving MultimodalInputs."""
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(
+            Scheduler=SimpleNamespace(process_disagg_prefill_transfer_queue=lambda: [])
+        ),
+    )
+    registered = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(register=lambda *a: registered.append(a)),
+            HookType=SimpleNamespace(AROUND="around", AFTER="after"),
+        ),
+    )
+    attempted = []
+    failure = ModuleNotFoundError("dependency missing", name="missing_dependency")
+
+    def fail_import(name):
+        attempted.append(name)
+        raise failure
+
+    monkeypatch.setattr(epd_plugin.importlib, "import_module", fail_import)
+    monkeypatch.setattr(epd_plugin, "_registered_role", None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+
+    with pytest.raises(ModuleNotFoundError) as raised:
+        epd_plugin.register()
+    assert raised.value is failure
+    assert attempted == ["sglang.srt.managers.req_types"]
+    assert not registered
+    assert epd_plugin._registered_role is None
 
 
 @pytest.mark.asyncio
@@ -3508,3 +3679,298 @@ async def test_native_encoder_finish_fails_release_when_hook_missing(monkeypatch
     assert receipt["released"] is False
     assert "release_request" in receipt["error"]
     assert entry.rid not in _IncompleteEncoder._smg_req_item_identities
+
+
+def test_compact_video_timestamps_materialize_hash_and_prompt_parity(monkeypatch):
+    """Compact video_timestamps survive materialization, affect video keys, and drive +8*grid_t expansion."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+
+    def _compact_video_request(
+        req_id,
+        grid_rows,
+        pixel_count,
+        placeholder_lengths,
+        *,
+        video_timestamps=None,
+        second_per_grid_ts=None,
+        item_hashes=None,
+    ):
+        batch = {
+            "pixel_dtype": "float32",
+            "pixel_shape": [pixel_count, 1],
+            "pixel_offset": 0,
+            "pixel_nbytes": pixel_count * 4,
+            "grid_thw": grid_rows,
+            "placeholder_lengths": placeholder_lengths,
+        }
+        if video_timestamps is not None:
+            batch["video_timestamps"] = video_timestamps
+        if second_per_grid_ts is not None:
+            batch["second_per_grid_ts"] = second_per_grid_ts
+            batch["second_per_grid_shape"] = [len(second_per_grid_ts)]
+        if item_hashes is not None:
+            batch["item_hashes"] = item_hashes
+        return {
+            "req_id": req_id,
+            "mm_items": [{} for _ in grid_rows],
+            epd_encoder.ARTIFACT_V2_KEY: {
+                "kind": "compact",
+                "shm_name": None,
+                "shm_nbytes": 0,
+                "inline_pixels": struct.pack(f"<{pixel_count}f", *range(pixel_count)),
+                "batches": [batch],
+            },
+        }
+
+    # Two videos with ragged temporal grid lengths (grid_t=2 and grid_t=3) and per-frame
+    # flattened placeholder lengths ([1, 1, 1, 1, 1], as Qwen3-VL emits), exercising
+    # get_num_tokens reconstruction -> [2, 3].
+    original = SimpleNamespace(
+        get_num_patches=lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2]),
+        get_num_tokens=lambda row, _mod: (int(row[0]) * int(row[1]) * int(row[2])) // 4,
+    )
+    identities = {}
+    bridge = epd_encoder.RustPreprocessorBridge(
+        original, 1024 * 1024, identity_sink=identities, item_cache_enabled=True
+    )
+    req_vts = _compact_video_request(
+        "vid-qwen3",
+        [[2, 2, 2], [3, 2, 2]],
+        20,
+        [1, 1, 1, 1, 1],
+        video_timestamps=[[0.25, 1.25], [0.5, 1.5, 2.5]],
+        item_hashes=["a" * 64, "b" * 64],
+    )
+    result, items_per_req = bridge._materialize_batch([req_vts], SimpleNamespace(name="VIDEO"))
+    assert items_per_req == [2]
+    assert result.token_counts == [2, 3]
+    assert result.mm_inputs["video_timestamps"] == [[0.25, 1.25], [0.5, 1.5, 2.5]]
+    assert "second_per_grid_ts" not in result.mm_inputs
+    assert torch.equal(result.mm_inputs["video_grid_thw"], torch.tensor([[2, 2, 2], [3, 2, 2]]))
+    keys_first = list(identities["vid-qwen3"])
+
+    # Different timestamps on identical pixel hashes must produce distinct video item keys.
+    req_vts_shifted = _compact_video_request(
+        "vid-qwen3-shifted",
+        [[2, 2, 2], [3, 2, 2]],
+        20,
+        [1, 1, 1, 1, 1],
+        video_timestamps=[[0.5, 1.5], [0.5, 1.5, 2.5]],
+        item_hashes=["a" * 64, "b" * 64],
+    )
+    bridge._materialize_batch([req_vts_shifted], SimpleNamespace(name="VIDEO"))
+    keys_shifted = list(identities["vid-qwen3-shifted"])
+    assert keys_shifted[0] != keys_first[0]
+    assert keys_shifted[1] == keys_first[1]
+
+    # MiniMax-M3 sampled + unsampled (None) requests fuse cleanly with distinct item keys.
+    req_m3_sampled = _compact_video_request(
+        "vid-m3-sampled",
+        [[2, 2, 2]],
+        8,
+        [1, 1],
+        video_timestamps=[[0.0, 1.0]],
+        item_hashes=["d" * 64],
+    )
+    req_m3_unsampled = _compact_video_request(
+        "vid-m3-unsampled",
+        [[2, 2, 2]],
+        8,
+        [1, 1],
+        video_timestamps=[None],
+        item_hashes=["d" * 64],
+    )
+    res_fused, fused_items = bridge._materialize_batch(
+        [req_m3_sampled, req_m3_unsampled], SimpleNamespace(name="VIDEO")
+    )
+    assert fused_items == [1, 1]
+    assert res_fused.token_counts == [2, 2]
+    assert res_fused.mm_inputs["video_timestamps"] == [[0.0, 1.0], None]
+    assert "second_per_grid_ts" not in res_fused.mm_inputs
+    assert identities["vid-m3-sampled"][0] != identities["vid-m3-unsampled"][0]
+
+    # Legacy Qwen2.5-VL path (second_per_grid_ts only, no video_timestamps) stays unchanged.
+    req_spg = _compact_video_request(
+        "vid-qwen25",
+        [[2, 2, 2]],
+        8,
+        [2],
+        second_per_grid_ts=[1.0],
+        item_hashes=["c" * 64],
+    )
+    res_spg, _ = bridge._materialize_batch([req_spg], SimpleNamespace(name="VIDEO"))
+    assert "video_timestamps" not in res_spg.mm_inputs
+    assert torch.equal(res_spg.mm_inputs["second_per_grid_ts"], torch.tensor([1.0]))
+    assert identities["vid-qwen25"] == [
+        epd_encoder._derive_item_key_from_rust_hash(
+            bridge.stable_identity_ns,
+            "VIDEO",
+            "c" * 64,
+            [2, 2, 2],
+            torch.tensor([1.0]),
+        ).hex()
+    ]
+
+
+def test_compact_video_timestamps_sglang_prefill_prompt_and_mrope_parity():
+    """Engine-gated check: materialized video_timestamps drive SGLang's timestamped expansion and M-RoPE."""
+    torch = pytest.importorskip("torch")
+    schedule_batch = pytest.importorskip("sglang.srt.managers.schedule_batch")
+    qwen_vl = pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    mrope = pytest.importorskip("sglang.srt.multimodal.mrope_rope_index")
+
+    raw_pixels = torch.ones((16, 12), dtype=torch.bfloat16)
+    raw_bytes = bytes(raw_pixels.view(torch.uint8).numpy().tobytes())
+    bridge = epd_encoder.RustPreprocessorBridge(
+        original=SimpleNamespace(
+            get_num_patches=lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2]),
+            get_num_tokens=lambda row, _mod: (int(row[0]) * int(row[1]) * int(row[2])) // 4,
+        ),
+        max_artifact_bytes=1024 * 1024,
+    )
+    req = {
+        "req_id": "sglang-parity",
+        "mm_items": [{}],
+        epd_encoder.ARTIFACT_V2_KEY: {
+            "kind": "compact",
+            "shm_name": None,
+            "shm_nbytes": 0,
+            "inline_pixels": raw_bytes,
+            "batches": [
+                {
+                    "pixel_dtype": "bfloat16",
+                    "pixel_shape": [16, 12],
+                    "pixel_offset": 0,
+                    "pixel_nbytes": len(raw_bytes),
+                    "grid_thw": [[4, 2, 2]],
+                    "placeholder_lengths": [1, 1, 1, 1],
+                    "video_timestamps": [[0.25, 1.25, 2.25, 3.25]],
+                    "item_hashes": ["a" * 64],
+                }
+            ],
+        },
+    }
+    res, items_per_req = bridge._materialize_batch([req], schedule_batch.Modality.VIDEO)
+    assert items_per_req == [1]
+    assert res.token_counts == [4]
+    assert res.mm_inputs["video_timestamps"] == [[0.25, 1.25, 2.25, 3.25]]
+    assert "second_per_grid_ts" not in res.mm_inputs
+
+    seen_stamps = []
+
+    class _StubTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            seen_stamps.append(text)
+            return [100 + i for i in range(6)]
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": self.encode(text, add_special_tokens=add_special_tokens)}
+
+    proc = object.__new__(qwen_vl.QwenVLImageProcessor)
+    proc.IM_TOKEN_ID = 151655
+    proc.VIDEO_TOKEN_ID = 151656
+    proc.vision_start_token_id = 151652
+    proc.vision_end_token_id = 151653
+    proc._spatial_merge_size = 2
+    proc._processor = SimpleNamespace(tokenizer=_StubTokenizer())
+
+    expanded, offsets, modality_list = proc.build_input_ids_with_timestamps(
+        prompt=[1, 151652, 151656, 151653, 2],
+        embeddings=[torch.zeros((4, 8), dtype=torch.bfloat16)],
+        img_grid_thw=None,
+        video_grid_thw=res.mm_inputs["video_grid_thw"],
+        video_timestamps=res.mm_inputs["video_timestamps"],
+    )
+    assert seen_stamps == ["<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>"]
+    assert len(expanded) == 40
+    assert len(offsets) == 4
+    assert modality_list == [schedule_batch.Modality.VIDEO] * 4
+
+    pos, delta = mrope.get_rope_index(
+        spatial_merge_size=2,
+        image_token_id=151655,
+        video_token_id=151656,
+        vision_start_token_id=151652,
+        model_type="qwen3_vl",
+        input_ids=torch.tensor([expanded], dtype=torch.long),
+        video_grid_thw=res.mm_inputs["video_grid_thw"],
+        second_per_grid_ts=res.mm_inputs.get("second_per_grid_ts"),
+    )
+    assert tuple(pos.shape) == (3, 1, len(expanded))
+    assert int(delta.item()) == 0
+
+    with pytest.raises(IndexError):
+        mrope.get_rope_index(
+            spatial_merge_size=2,
+            image_token_id=151655,
+            video_token_id=151656,
+            vision_start_token_id=151652,
+            model_type="qwen3_vl",
+            input_ids=torch.tensor([expanded], dtype=torch.long),
+            video_grid_thw=res.mm_inputs["video_grid_thw"],
+            second_per_grid_ts=torch.tensor([1.0], dtype=torch.float32),
+        )
+
+
+def test_compact_video_timestamps_validation_rejects_malformed_and_conflicting(monkeypatch):
+    """Malformed, conflicting, non-video, or mixed video_timestamps batches fail loudly."""
+    pytest.importorskip("torch")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+    bridge = epd_encoder.RustPreprocessorBridge(None, 1024 * 1024, item_cache_enabled=False)
+    base = {
+        "pixel_dtype": "float32",
+        "pixel_shape": [8, 1],
+        "pixel_offset": 0,
+        "pixel_nbytes": 32,
+        "grid_thw": [[2, 2, 2]],
+        "placeholder_lengths": [2],
+    }
+
+    def _req(batch):
+        return {
+            "req_id": "bad",
+            "mm_items": [{}],
+            epd_encoder.ARTIFACT_V2_KEY: {
+                "kind": "compact",
+                "shm_name": None,
+                "shm_nbytes": 0,
+                "inline_pixels": struct.pack("<8f", *range(8)),
+                "batches": [batch],
+            },
+        }
+
+    bad_video_cases = [
+        (
+            {"video_timestamps": [[0.25, 1.25]], "second_per_grid_ts": [1.0]},
+            "conflicting Rust video timing metadata",
+        ),
+        ({"video_timestamps": [[0.25, 1.25], [0.5, 1.5]]}, "invalid Rust video_timestamps layout"),
+        ({"video_timestamps": [[0.25]]}, "invalid Rust video_timestamps temporal length"),
+        ({"video_timestamps": [[0.25, float("nan")]]}, "invalid Rust video_timestamps value"),
+        ({"video_timestamps": [[0.25, float("inf")]]}, "invalid Rust video_timestamps value"),
+        ({"video_timestamps": [[0.25, True]]}, "invalid Rust video_timestamps value"),
+        ({"video_timestamps": [[0.25, "0.5"]]}, "invalid Rust video_timestamps value"),
+    ]
+    for extra, pattern in bad_video_cases:
+        with pytest.raises(ValueError, match=pattern):
+            bridge._materialize_batch([_req({**base, **extra})], SimpleNamespace(name="VIDEO"))
+
+    img_batch = {**base, "grid_thw": [[1, 2, 2]], "pixel_shape": [4, 1], "pixel_nbytes": 16}
+    with pytest.raises(ValueError, match="videos only"):
+        bridge._materialize_batch(
+            [_req({**img_batch, "video_timestamps": [[0.0]]})], SimpleNamespace(name="IMAGE")
+        )
+    with pytest.raises(ValueError, match="inconsistent Rust video timing metadata"):
+        bridge._materialize_batch(
+            [_req({**base, "video_timestamps": [[0.25, 1.25]]}), _req(base)],
+            SimpleNamespace(name="VIDEO"),
+        )

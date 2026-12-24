@@ -5,6 +5,7 @@ use kv_index::ChainIndexStats;
 use smg_worker::kv_events::{
     batch_rank,
     port::{BatchOutcome as SinkOutcome, KvCursor, KvEventSink},
+    MemberEnroll,
 };
 
 use super::*;
@@ -14,11 +15,10 @@ const CHAIN_LEN: usize = 8;
 const CYCLES: u64 = 6;
 const RUNS_PER_POPULATE: usize = 5;
 const BLOCKS_PER_POPULATE: usize = CHAIN_LEN * RUNS_PER_POPULATE;
-// Per-index `RandomState` root-shard placement can grow rank-0's root table from 2 to 4 slots.
-const ROOT_TABLE_2_SLOTS: usize = 48;
+// Per-index `RandomState` root-shard placement can promote rank-0's inline root to a 4-slot table.
 const ROOT_TABLE_4_SLOTS: usize = 80;
-const ROOT_TABLE_GROWTH_SLACK: usize = ROOT_TABLE_2_SLOTS + 2 * ROOT_TABLE_4_SLOTS;
-const ROOT_TABLE_STEP_SLACK: usize = ROOT_TABLE_4_SLOTS - ROOT_TABLE_2_SLOTS;
+const ROOT_TABLE_GROWTH_SLACK: usize = 2 * ROOT_TABLE_4_SLOTS;
+const ROOT_TABLE_STEP_SLACK: usize = ROOT_TABLE_4_SLOTS;
 
 fn open_standalone() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32) {
     let index = Arc::new(KvIndex::chain());
@@ -41,7 +41,10 @@ fn open_shared_two_ranks() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32, u32) {
     let row = sink
         .open(Arc::clone(&index), "m", rank0_url, Some(0), Some(pending))
         .expect("intern rank 0");
-    assert!(!sink.enroll_member(engine, rank1_url, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, rank1_url, Some(1)),
+        MemberEnroll::Attached
+    );
     let rank0_id = index.worker_id(rank0_url).expect("rank 0 id");
     let rank1_id = index.worker_id(rank1_url).expect("rank 1 id");
     let (feed, id) = row.into_feed();
@@ -193,6 +196,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 applied: last,
                 replay_pending: true,
                 degraded: false,
+                publisher_incarnation: 0,
             }),
             "cycle {cycle}: reconnect before unrecovered gap must keep replay pending"
         );
@@ -261,6 +265,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 applied: gap_seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -364,6 +369,7 @@ fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
                 applied: 1,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -443,6 +449,7 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
             applied: 11,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 

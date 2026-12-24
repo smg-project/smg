@@ -67,7 +67,7 @@ pub fn gpt_oss() -> Format {
         .framing("aside")
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
-        .stop_tokens(["<|return|>", "<|call|>"])
+        .stop_tokens(["<|return|>", "<|endoftext|>", "<|call|>"])
         .stops_the_engine_at([("<|call|>", 200_012), ("<|return|>", 200_002)])
         .with_layout(layout())
         .close_ends_every_message()
@@ -156,6 +156,27 @@ mod tests {
         testing::{drive, tool},
         Declared,
     };
+
+    #[test]
+    fn past_the_end_each_stop_of_the_generation_config_ends_the_turn() {
+        // `<|call|>` is a terminal of the table; the other two are found in the text.
+        for stop in ["<|return|>", "<|endoftext|>", "<|call|>"] {
+            let answer = "<|channel|>final<|message|>OK<|end|>";
+            let output = format!("{answer}{stop}tail");
+            // Whole, and cut at every place inside the stop.
+            for cut in answer.len()..=answer.len() + stop.len() {
+                let mut engine = Engine::new(gpt_oss(), Declared::default()).past_the_end();
+                let pieces = [&output[..cut], &output[cut..]];
+                let events = drive(&mut engine, "<|start|>assistant", &pieces);
+                let message = adapt::chat::message(0, &events).message;
+                assert_eq!(
+                    message.content.as_deref(),
+                    Some("OKtail"),
+                    "{stop} cut at {cut}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_turn_reads_as_the_harmony_parser_reads_it() {

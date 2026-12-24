@@ -49,8 +49,9 @@ use crate::{
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
     encoders::{
-        deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
+        deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header,
+        ends_with_generation_header_spans, glm53, inkling2, marks, tool_results_in_call_order,
+        truthy, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -2842,11 +2843,11 @@ impl HuggingFaceTokenizer {
             .apply_messages(messages, params, WideOwnedMessage::Lazy)
     }
 
-    /// Plain Jinja and GLM renderers encode from their flat text. Inkling2
-    /// emits typed segments and DeepSeek V3.2 emits flat text with control
-    /// spans directly; marked Jinja, DeepSeek V4, and DeepSeek V4.1 render
-    /// marked control tokens (`encoders::marks`) and select `FromText` or
-    /// `Deferred` segment encoding so request text cannot forge a control.
+    /// Plain Jinja and GLM encode from flat text; Inkling2 emits typed segments;
+    /// DeepSeek V3.2 and non-image V4.1 emit flat text with control spans directly;
+    /// marked Jinja, DeepSeek V4, and image/`content_blocks` V4.1 render marked
+    /// controls (`encoders::marks`) and select `FromText` or `Deferred` encoding
+    /// so request text cannot forge a control.
     fn apply_with_encoding(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -2869,6 +2870,14 @@ impl HuggingFaceTokenizer {
             }
             Renderer::DeepseekV32 => {
                 return self.apply_deepseek_v32_with_encoding(&messages, &params, assistant_prefix)
+            }
+            Renderer::DeepseekV41(table) => {
+                return self.apply_deepseek_v41_with_encoding(
+                    messages,
+                    params,
+                    assistant_prefix,
+                    table,
+                )
             }
             _ => return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[]),
         };
@@ -3445,20 +3454,6 @@ thread_local! {
     /// The skip tests of this thread (`skipped_in_window`): what a unit test
     /// counts to tell which tokens a step asks.
     static SKIP_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Total owner bytes constructed by `decode_window_owners` on this thread.
-    static TRACKED_OWNER_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts `bytes` of tracked window ownership built on this thread.
-#[cfg(test)]
-fn count_tracked_owner_bytes(bytes: usize) {
-    TRACKED_OWNER_BYTES.with(|count| count.set(count.get() + bytes as u64));
-}
-
-/// Total owner bytes built by `decode_window_owners` on this thread so far.
-#[cfg(test)]
-pub(crate) fn tracked_owner_bytes() -> u64 {
-    TRACKED_OWNER_BYTES.with(std::cell::Cell::get)
 }
 
 /// Counts one skip test on this thread.
@@ -4108,147 +4103,6 @@ impl Decoder for HuggingFaceTokenizer {
         (self.sequence_stream)(self, skip_special_tokens)
     }
 
-    fn decode_window_owners(
-        &self,
-        query: &crate::traits::WindowOwnersQuery<'_>,
-    ) -> Option<crate::traits::WindowOwners> {
-        let ids = query.ids;
-        let held = query.prefix_index.min(ids.len());
-        let skip_special_tokens = query.skip_special_tokens;
-        let finish = query.finish;
-        let emitted = query.emitted;
-        let active_ids = match finish {
-            Some(unseeded) if self.has_byte_fallback => {
-                let pending = &ids[held..];
-                let through_stages = (unseeded && self.end_reads_through_stages)
-                    .then(|| {
-                        self.cut_tail_through_stages(pending, &ids[..held], skip_special_tokens)
-                    })
-                    .flatten();
-                let cut =
-                    through_stages.unwrap_or_else(|| self.cut_tail(pending, skip_special_tokens));
-                &ids[..ids.len() - cut]
-            }
-            _ => ids,
-        };
-        let seeded_prefix;
-        let prefix = if query.prefix.is_empty() && held > 0 {
-            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
-            seeded_prefix.as_str()
-        } else {
-            query.prefix
-        };
-        let full_pending_boundaries = ids.len().saturating_sub(held) + 1;
-        let (full_text, full_owners, mut pending_dense, base_dense) =
-            if let Some(table) = &self.pieces {
-                table.render_tracked(active_ids, held, skip_special_tokens)
-            } else {
-                let added = self.core.tokenizer.get_added_vocabulary();
-                let mut pieces = Vec::with_capacity(active_ids.len());
-                let mut pending_dense = Vec::with_capacity(full_pending_boundaries);
-                let mut dense = 0u32;
-                let mut base_dense = 0u32;
-                for (tok_idx, &id) in active_ids.iter().enumerate() {
-                    if tok_idx == held {
-                        base_dense = dense;
-                        pending_dense.push(0);
-                    }
-                    let Some(token) = self.core.pipeline().id_to_token(id) else {
-                        if tok_idx >= held {
-                            pending_dense.push(dense - base_dense);
-                        }
-                        continue;
-                    };
-                    if skip_special_tokens && added.is_special_token(&token) {
-                        if tok_idx >= held {
-                            pending_dense.push(dense - base_dense);
-                        }
-                        continue;
-                    }
-                    let own = (dense, dense + 1);
-                    dense += 1;
-                    if tok_idx >= held {
-                        pending_dense.push(dense - base_dense);
-                    }
-                    pieces.push(crate::tracked_decode::TrackedPiece::new(token, own));
-                }
-                if pending_dense.is_empty() {
-                    base_dense = dense;
-                    pending_dense.push(0);
-                }
-                let abs_cuts: Option<Vec<u32>> = query.query_boundaries.map(|bounds| {
-                    let tail = pending_dense.last().copied().unwrap_or(0);
-                    let mut cuts = Vec::with_capacity(bounds.len() + 1);
-                    cuts.push(base_dense);
-                    for &k in bounds {
-                        let rel = pending_dense.get(k).copied().unwrap_or(tail);
-                        cuts.push(base_dense + rel);
-                    }
-                    cuts.sort_unstable();
-                    cuts.dedup();
-                    cuts
-                });
-                let (text, owners) = crate::tracked_decode::decode_chain_tracked(
-                    self.core.tokenizer.get_decoder(),
-                    pieces,
-                    finish.is_some(),
-                    abs_cuts.as_deref(),
-                )?;
-                (text, owners, pending_dense, base_dense)
-            };
-        let tail_dense = pending_dense.last().copied().unwrap_or(0);
-        pending_dense.resize(full_pending_boundaries, tail_dense);
-        let skip_bytes = if full_text.starts_with(prefix) {
-            prefix.len()
-        } else {
-            let run_start = self
-                .streamed_run_start(active_ids, held, skip_special_tokens, prefix)
-                .ok()?;
-            let (rest, _) = remainder_after_rewrite(&full_text, prefix, run_start);
-            full_text.len() - rest.len()
-        };
-        if &full_text[skip_bytes..] == emitted {
-            let byte_owners: Vec<(u32, u32)> = full_owners[skip_bytes..]
-                .iter()
-                .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
-                .collect();
-            #[cfg(test)]
-            count_tracked_owner_bytes(byte_owners.len());
-            return Some(crate::traits::WindowOwners {
-                byte_owners,
-                pending_dense,
-            });
-        }
-        if self.has_byte_fallback && emitted.len().is_multiple_of(3) {
-            let (chunks, _) = emitted.as_bytes().as_chunks::<3>();
-            if chunks.iter().all(|c| *c == [0xEF, 0xBF, 0xBD]) {
-                let mut byte_owners = Vec::with_capacity(emitted.len());
-                let mut lost_dense = Vec::with_capacity(full_pending_boundaries);
-                let mut dense = 0u32;
-                lost_dense.push(0);
-                for &id in &active_ids[held..] {
-                    if !self.skipped_in_window(id, skip_special_tokens)
-                        && self.byte_fallback_value(id).is_some()
-                    {
-                        byte_owners.extend(std::iter::repeat_n((dense, dense + 1), 3));
-                        dense += 1;
-                    }
-                    lost_dense.push(dense);
-                }
-                lost_dense.resize(full_pending_boundaries, dense);
-                if byte_owners.len() == emitted.len() {
-                    #[cfg(test)]
-                    count_tracked_owner_bytes(byte_owners.len());
-                    return Some(crate::traits::WindowOwners {
-                        byte_owners,
-                        pending_dense: lost_dense,
-                    });
-                }
-            }
-        }
-        None
-    }
-
     fn finish_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
@@ -4270,40 +4124,14 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
-/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V4.1.
-enum MarkedPrompt {
-    Owned(String),
-    Scratch(crate::encoders::PromptScratchHold),
-}
-
-impl std::ops::Deref for MarkedPrompt {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        match self {
-            Self::Owned(text) => text,
-            Self::Scratch(hold) => hold,
-        }
-    }
-}
-
-impl MarkedPrompt {
-    fn push_str(&mut self, suffix: &str) {
-        match self {
-            Self::Owned(text) => text.push_str(suffix),
-            Self::Scratch(hold) => hold.buf().push_str(suffix),
-        }
-    }
-}
-
 impl HuggingFaceTokenizer {
-    /// Marked prompt for marked Jinja, DeepSeek V4, and DeepSeek V4.1
-    /// (DeepSeek V3.2 emits control spans directly).
+    /// Marked prompt for marked Jinja and DeepSeek V4 (DeepSeek V3.2 and V4.1
+    /// render through their own span-first entries).
     fn render_marked(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
-    ) -> Result<(MarkedPrompt, bool)> {
+    ) -> Result<(String, bool)> {
         self.render_marked_with_controls(messages, params, &[])
     }
 
@@ -4312,23 +4140,21 @@ impl HuggingFaceTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         control_spans: &[ControlSpan],
-    ) -> Result<(MarkedPrompt, bool)> {
+    ) -> Result<(String, bool)> {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
-            Renderer::Jinja if self.chat_template.marked() => self
-                .apply_jinja_with_controls(messages, params, control_spans)
-                .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
+            Renderer::Jinja if self.chat_template.marked() => {
+                self.apply_jinja_with_controls(messages, params, control_spans)
+            }
             Renderer::Jinja
             | Renderer::Glm53(_)
             | Renderer::Inkling2
-            | Renderer::DeepseekV32 => Err(Error::msg(
-                "the Jinja, GLM, Inkling2 and DeepSeek V3.2 renderers render no marked prompt here",
+            | Renderer::DeepseekV32
+            | Renderer::DeepseekV41(_) => Err(Error::msg(
+                "the Jinja, GLM, Inkling2, DeepSeek V3.2 and V4.1 renderers render no marked prompt here",
             )),
-            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
-                .map(|marked| (MarkedPrompt::Owned(marked), false)),
-            Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
-                .map(|hold| (MarkedPrompt::Scratch(hold), false)),
+            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params).map(|m| (m, false)),
         }
     }
 
@@ -4371,6 +4197,85 @@ impl HuggingFaceTokenizer {
         })
     }
 
+    #[inline]
+    fn v41_prompt_encoding(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+        make_segments: impl FnOnce() -> Result<Vec<PromptSegment>>,
+    ) -> Result<PromptEncoding> {
+        if self.core.can_encode_from_text(text, controls, false, None) {
+            Ok(PromptEncoding::FromText)
+        } else {
+            let segments = make_segments()?;
+            let core = Arc::clone(&self.core);
+            Ok(PromptEncoding::Deferred(EncodeJob::new(move || {
+                core.encode_segments(&segments).map(Encoding::Plain)
+            })))
+        }
+    }
+
+    /// Direct-span path for DeepSeek V4.1 with single-pass marked fallback when
+    /// `render_v41` encounters an image or `content_blocks`; kept out of line
+    /// so `apply_with_encoding`'s prologue stays small for other renderers.
+    #[inline(never)]
+    fn apply_deepseek_v41_with_encoding(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        effort_table: deepseek_v41::EffortTable,
+    ) -> Result<ChatTemplateOutput> {
+        let (text, encoding, continued_final_message, generation_prompt) =
+            match apply_deepseek_v41_rendered(
+                messages,
+                &params,
+                effort_table,
+                assistant_prefix.map_or(0, str::len),
+            )? {
+                deepseek_v41::V41Render::Direct {
+                    mut spans,
+                    continued_final_message,
+                } => {
+                    let generation_prompt =
+                        ends_with_generation_header_spans(spans.text(), spans.controls());
+                    if let Some(prefix) = assistant_prefix {
+                        spans.push_str(&marks::strip(prefix));
+                    }
+                    let encoding =
+                        self.v41_prompt_encoding(spans.text(), spans.controls(), || {
+                            Ok(marks::segments_from_spans(spans.text(), spans.controls()))
+                        })?;
+                    (
+                        spans.into_text(),
+                        encoding,
+                        continued_final_message,
+                        generation_prompt,
+                    )
+                }
+                deepseek_v41::V41Render::Marked {
+                    mut marked,
+                    continued_final_message,
+                } => {
+                    let generation_prompt = ends_with_generation_header(&marked);
+                    if let Some(prefix) = assistant_prefix {
+                        marked.buf().push_str(&marks::strip(prefix));
+                    }
+                    let (text, controls) = marks::flatten(&marked)?;
+                    let encoding =
+                        self.v41_prompt_encoding(&text, &controls, || marks::segments(&marked))?;
+                    (text, encoding, continued_final_message, generation_prompt)
+                }
+            };
+        Ok(ChatTemplateOutput {
+            text,
+            encoding,
+            unbilled_prompt_tokens: 0,
+            continued_final_message,
+            generation_prompt,
+        })
+    }
+
     /// The prompt of a renderer with an encoder of its own, encoded by
     /// segments (see `apply_chat_template_with_encoding`).
     fn apply_marked_with_encoding(
@@ -4380,25 +4285,21 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        // The native encoders read neither flag, as the engines' own encoders
-        // do, and the flags report what the renderer wrote: a continuation by
-        // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`wo_eos`; V4 closes it with EOS); the header read from
-        // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing).
+        // DeepSeek V4 closes a trailing assistant with EOS and reports the
+        // header read from the marked render after preprocessing.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
-        let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
-            && continues_final_assistant_message(&messages, &params);
-        let (mut marked, continued_by_template) =
+        let (mut marked, continued_final_message) =
             self.render_marked_with_controls(messages, params, control_spans)?;
-        let continued_final_message = continued_by_encoder || continued_by_template;
         let generation_prompt = match self.renderer {
-            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
+            Renderer::DeepseekV4 => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
             Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
             // No marked prompt: `render_marked` refused above.
-            Renderer::DeepseekV32 | Renderer::Glm53(_) | Renderer::Inkling2 => false,
+            Renderer::DeepseekV32
+            | Renderer::DeepseekV41(_)
+            | Renderer::Glm53(_)
+            | Renderer::Inkling2 => false,
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
@@ -4601,6 +4502,14 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .collect()),
             Renderer::DeepseekV32 => {
                 apply_deepseek_v32_spans(messages, &params, 0).map(|(spans, _)| spans.into_text())
+            }
+            Renderer::DeepseekV41(table) => {
+                match apply_deepseek_v41_rendered(Cow::Borrowed(messages), &params, table, 0)? {
+                    deepseek_v41::V41Render::Direct { spans, .. } => Ok(spans.into_text()),
+                    deepseek_v41::V41Render::Marked { marked, .. } => {
+                        Ok(marks::strip(&marked).into_owned())
+                    }
+                }
             }
             _ => self
                 .render_marked(Cow::Borrowed(messages), params)
@@ -4913,10 +4822,8 @@ fn resolve_drop_thinking(
 ) -> bool {
     request_tools.is_none_or(<[_]>::is_empty)
         && !messages.iter().any(|m| {
-            m.get("role").and_then(|r| r.as_str()) == Some("system")
-                && m.get("tools")
-                    .and_then(|t| t.as_array())
-                    .is_some_and(|arr| !arr.is_empty())
+            crate::encoders::field(m, "role").and_then(serde_json::Value::as_str) == Some("system")
+                && crate::encoders::has_tools(m)
         })
 }
 /// The request's `response_format` (the gateway's `template_kwargs` entry) as
@@ -4988,6 +4895,7 @@ fn apply_deepseek_v32_spans(
     deepseek_v32::render_spans(
         messages,
         request_tools,
+        params.prepared_tools,
         thinking_mode,
         &encode_params,
         prefix_reserve,
@@ -5157,36 +5065,12 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// Whether the conversation ends on an assistant message: the one shape the
-/// native encoders write no generation header for (closed with EOS, or
-/// continued).
-fn final_message_is_assistant(messages: &[serde_json::Value]) -> bool {
-    messages
-        .last()
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str())
-        == Some("assistant")
-}
-
-/// Whether a render continues its final message natively: asked to, and the
-/// final message is an assistant one (the only shape the V4.1 encoder
-/// continues, as `wo_eos` on that message).
-fn continues_final_assistant_message(
-    messages: &[serde_json::Value],
-    params: &ChatTemplateParams,
-) -> bool {
-    params.continue_final_message && final_message_is_assistant(messages)
-}
-
-/// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->
-/// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
-/// trailing assistant message when `continue_final_message` asks -> encode,
-/// the encoder rendering the request's tools on the first system message (the
-/// engine's rule) and the request's response format after them, or, without
-/// tools, on a system message at the very start (DeepSeek's API's rule).
+/// Resolves DeepSeek V4.1 request parameters (`reasoning_effort`, thinking
+/// mode, and `drop_thinking`) once before `apply_deepseek_v41_rendered`
+/// chooses the direct-span or marked render path.
 ///
-/// `continue_final_message` with a trailing assistant message is the
-/// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
+/// `continue_final_message` on a trailing mark-stripped assistant omits EOS
+/// (`suppress_eos`, the reference's `wo_eos` route). The gateway sends
 /// it for a trailing assistant turn because
 /// `renderer_capabilities().native_assistant_continuation` is declared, and
 /// does not arm the reasoning parser for that shape: the message is rendered
@@ -5225,22 +5109,12 @@ fn continues_final_assistant_message(
 /// switch value never reaches `parse_reasoning_effort` (which rejects it, as
 /// the reference does) and leaves the effort unset, so a thinking-mode prompt
 /// carries the default budget.
-fn apply_deepseek_v41(
-    mut messages: Cow<'_, [serde_json::Value]>,
+fn resolve_deepseek_v41_request(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
-) -> Result<crate::encoders::PromptScratchHold> {
-    // A developer message reaches the encoder as written, as the engine's
-    // renderer hands it to its tokenizer wrapper (no developer-to-system
-    // rewrite on this path, see `apply_deepseek_v4`); the request's tools
-    // go to the encoder as they stand, and it renders them on the first
-    // system message. The request's response format goes to the encoder
-    // too, which writes it as the `## Response Format:` block after the
-    // tools on that same message, or, without tools, on a system message at
-    // the very start, as DeepSeek's API renders it; the output constraint
-    // still enforces it.
-    let response_format = deepseek_response_format(params, true);
-
+) -> Result<(deepseek_v32::ThinkingMode, deepseek_v41::EncodeParams)> {
+    #[cfg(test)]
+    tests::count_v41_resolve();
     let effort_kwarg = params
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"));
@@ -5285,35 +5159,30 @@ fn apply_deepseek_v41(
 
     let drop_thinking = boolean_kwarg_v41(params, "drop_thinking")?.unwrap_or(true);
 
-    // `continue_final_message` with a trailing assistant message reaches the
-    // encoder as `wo_eos` on that message: no EOS, no generation header. That
-    // is the only shape wired; `add_generation_prompt` alone is not read, as
-    // the engine's own encoder reads neither flag: with any other shape the
-    // generation header is written where the conversation takes one (V3.2/V4
-    // read neither flag either).
-    let continues_final_assistant_message = continues_final_assistant_message(&messages, params);
-    if continues_final_assistant_message {
-        if let Some(obj) = messages
-            .to_mut()
-            .last_mut()
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            obj.insert("wo_eos".into(), serde_json::Value::Bool(true));
-        }
-    }
-
     let encode_params = deepseek_v41::EncodeParams {
         add_default_bos_token: true,
         drop_thinking,
         reasoning_effort,
         effort_table,
     };
-    deepseek_v41::render_messages(
+    Ok((thinking_mode, encode_params))
+}
+
+fn apply_deepseek_v41_rendered(
+    messages: Cow<'_, [serde_json::Value]>,
+    params: &ChatTemplateParams,
+    effort_table: deepseek_v41::EffortTable,
+    prefix_reserve: usize,
+) -> Result<deepseek_v41::V41Render> {
+    let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
+    deepseek_v41::render_v41(
         messages,
         params.tools,
-        response_format,
+        deepseek_response_format(params, true),
         thinking_mode,
-        &encode_params,
+        encode_params,
+        params.continue_final_message,
+        prefix_reserve,
     )
     .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }

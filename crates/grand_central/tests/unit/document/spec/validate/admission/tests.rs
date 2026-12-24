@@ -105,6 +105,13 @@ fn refused_where_built(document: &PolicySpec, host: &StageRegistry, told: &SpecE
     }
 }
 
+fn holding_host() -> StageRegistry {
+    let host = StageRegistry::builtin();
+    #[cfg(feature = "in-process")]
+    let host = host.holding_requests();
+    host
+}
+
 fn refusal(document: &PolicySpec) -> SpecError {
     document.validate().expect_err("a refused document")
 }
@@ -125,9 +132,8 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     let unnamed = listing(least());
     assert!(unnamed.validate().is_ok());
     let held = &unnamed.admissions["held"];
-    assert!(!held.holds());
+    assert!(held.holds());
     let scheduler = held.scheduler.as_ref().expect("a scheduler");
-    assert_eq!(scheduler.mode, AdmissionMode::CountOnly);
     assert_eq!(scheduler.queues[0].priority, Some(-1));
     assert_eq!(held.load_limits.keys().collect::<Vec<_>>(), ["single"]);
     assert_eq!(serde_json::to_value(held).expect("JSON"), least());
@@ -135,19 +141,28 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
         "share": "auto",
         "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }], "headroom_percent": 0, "reopen_at_percent": 90 }] },
         "scheduler": {
-            "mode": "count-only",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000, "limit_percent": 100 }]
         }
     });
     assert_eq!(&listing(written).admissions["held"], held);
-    let on = scheduled(json!({ "mode": "enforce" }));
-    assert!(listing(on).admissions["held"].holds());
+    let mut unscheduled = least();
+    unscheduled
+        .as_object_mut()
+        .expect("an object")
+        .remove("scheduler");
+    assert!(!listing(unscheduled).admissions["held"].holds());
 }
 
 #[test]
 fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
-    let on = |mode: &str| holding(scheduled(json!({ "mode": mode })));
+    let on = holding(least());
+    let mut unscheduled = least();
+    unscheduled
+        .as_object_mut()
+        .expect("an object")
+        .remove("scheduler");
+    let bare = holding(unscheduled);
     let refused = |document: &PolicySpec, catalog: &StageRegistry| {
         let checked = document.validate_in(catalog, &[]);
         checked.expect_err("a refused document")
@@ -156,24 +171,23 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
         path: path.to_owned(),
         what,
     };
-    // The stock catalog holds no request: an `enforce` is refused. The engine over worker lists
-    // reads a request's priority itself, so it runs `count-only` under every host.
+    // The stock catalog holds no request: a written scheduler is refused.
     let stock = StageRegistry::builtin();
-    let told = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
-    assert_eq!(refusal(&on("enforce")), told);
-    assert_eq!(refused(&on("enforce"), &stock), told);
+    let told = lacks("admissions.held.scheduler", SCHEDULER_WITH_NO_HOLD);
+    assert_eq!(refusal(&on), told);
+    assert_eq!(refused(&on, &stock), told);
     #[cfg(feature = "in-process")]
-    assert!(on("count-only").validate().is_ok());
+    assert!(bare.validate().is_ok());
     #[cfg(not(feature = "in-process"))]
     {
         let told = lacks("admissions.held", ADMISSION_ON);
-        assert_eq!(refusal(&on("count-only")), told);
+        assert_eq!(refusal(&bare), told);
     }
     let keyed = StageRegistry::builtin().keying_by_binding();
-    let told = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
-    assert_eq!(refused(&on("enforce"), &keyed), told);
+    let told = lacks("admissions.held.scheduler", SCHEDULER_WITH_NO_HOLD);
+    assert_eq!(refused(&on, &keyed), told);
     #[cfg(feature = "in-process")]
-    assert!(on("count-only").validate_in(&keyed, &[]).is_ok());
+    assert!(bare.validate_in(&keyed, &[]).is_ok());
     // A fault of shape outranks what the build lacks.
     let misshapen = holding(queued(json!({ "size": 0 })));
     assert_eq!(
@@ -186,7 +200,7 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
 #[test]
 fn an_admission_in_enforce_under_a_host_that_holds_is_taken() {
     let holds = StageRegistry::builtin().holding_requests();
-    let on = holding(scheduled(json!({ "mode": "enforce" })));
+    let on = holding(least());
     let taken = on.validate_in(&holds, &[]);
     let taken = taken.expect("the host holds requests");
     let admitted = taken.admitted();
@@ -317,4 +331,21 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         let document = listing(written.clone());
         assert!(document.validate().is_ok(), "{written}");
     }
+}
+
+#[test]
+fn a_written_scheduler_enforces_without_mode_and_rejects_mode() {
+    let unnamed = listing(least());
+    assert!(unnamed.admissions["held"].holds());
+    for mode in ["count-only", "enforce"] {
+        let with_mode = scheduled(json!({ "mode": mode }));
+        let err = serde_json::from_value::<Admission>(with_mode)
+            .expect_err("scheduler.mode must be rejected");
+        assert!(err.to_string().contains("unknown field `mode`"), "{err}");
+    }
+    let stock = StageRegistry::builtin();
+    let err = holding(least())
+        .validate_in(&stock, &[])
+        .expect_err("a written scheduler needs a host that holds requests");
+    assert_eq!(err.field_path(), "admissions.held.scheduler");
 }

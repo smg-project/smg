@@ -87,7 +87,6 @@ impl ResponseProcessor {
         let mut flushed = Delta::default();
         let mut events = Events::new();
         let mut reader = Reader::new(assignment, tools, &mut events)?
-            .with_stop_tokenizer(tokenizer.as_ref(), original_request.marked_by_the_model)
             .first_call_only(original_request.first_tool_call_only);
         let stopped = reader
             .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)
@@ -96,7 +95,6 @@ impl ResponseProcessor {
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
         utils::warn_detokenize_recoveries(request_id, index as u32, stop_decoder);
-        reader.note_stop_ranges(stop_decoder.drain_resolved_stop_ranges());
         if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) =
             tail
         {
@@ -165,7 +163,6 @@ impl ResponseProcessor {
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
         utils::warn_detokenize_recoveries(&dispatch.request_id, 0, stop_decoder);
-        reader.note_stop_ranges(stop_decoder.drain_resolved_stop_ranges());
         if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) =
             tail
         {

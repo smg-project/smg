@@ -4,4 +4,4 @@ spec: spec.yaml
 exit: 1
 contains:
   - "admissions.batch.mode"
-  - "the word is written `scheduler.mode`"
+  - "a written `scheduler` always enforces"

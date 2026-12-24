@@ -1,7 +1,7 @@
 # A rate limit in a policy spec: a design
 
 [The target design](design-target-spec.md#rate-limits) proposes tenant overrides and a separate budget for requests without a tenant.
-Today a request with no tenant passes a per-tenant limit uncounted.
+Requests with no tenant share one fallback budget of the limit's default amounts, and tenants past 65,536 share another.
 
 **Status: pieces 1 to 11, 13, 17 and 18 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
@@ -44,6 +44,7 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 
 7. At a request's good end a limit of tokens settles: the answer's tokens and the prompt's true count, less the charge.
    The engine corrects each kind's budget by the counts of the worker's answer.
+   An early or failed end carrying gathered counts still charges those output tokens and any prompt overrun without refunding input or confirming a cached estimate.
 
 ## What is new
 
@@ -54,7 +55,7 @@ No flag is new.
 |---|---|---|
 | 1 | A limit sets its scope with `shared`, its amounts per minute and its `mode`. | As [The spec](#the-spec) lists them. |
 | 2 | The defaults are `shared: false` and `mode: count-only`. | A limit can be tried beside a hold that already enforces. |
-| 3 | Three bounds: four limits an admission, an amount from 1 to 4294967295, and 65,536 tenants a limit. [Cost](#cost) has a host's sum. | These. Past the last, a new tenant passes that limit uncounted. The other roads: one shared counter, dropping the idlest, or one bound for a host's limits together. |
+| 3 | Three bounds: four limits an admission, an amount from 1 to 4294967295, and 65,536 tenants a limit. [Cost](#cost) has a host's sum. | These. Past the last, new tenants share one fallback budget of the limit's default amounts. |
 | 4 | A use for the kept name `admission-limit`: the engine's refusal under the reason `FlowLimit`. | Yes. Main keeps the name since the admission step's first piece, so no kept name is new. No spec that validates today is refused. |
 | 5 | A meaning for a retry hint of zero, under that name alone: no retry helps. | Yes. The gateway then sends no `Retry-After`. |
 | 6 | The HTTP response defaults to 429 with `Retry-After` and the code `policy_rate_limit_exceeded`. | Yes. |
@@ -261,7 +262,7 @@ Its answers may hold 400,000 tokens.
 
 - **One counter for each limit and key.**
   The key is a tenant's fingerprint, or the admission itself.
-  A request that states no tenant passes a limit by tenant uncounted.
+  Requests that state no tenant share one fallback counter of the limit's default amounts, and new tenants past 65,536 share another; named tenant overrides never apply to either.
   A counter tracks requests and tokens.
   A limit that states any kind tracks all six amounts.
 
@@ -424,18 +425,20 @@ Its answers may hold 400,000 tokens.
 
 - **Which ends settle.**
   A pair settles at its decode's end.
-  A good end that states its output and no prompt takes the output, and the prompt's charge stands.
+  An end that states its output and no prompt takes the output, and the prompt's charge stands.
   A request with an item to encode settles at its pair's decode's end too.
 
 - **A controller settles the same ends.**
   A pair that it decides settles at its decode's `Completed` frame, and so does a request with an item to encode.
 
 - **Which ends keep the charge.**
-  An end that failed keeps it, and so does a request that is given up: what a failed attempt put out is never counted.
-  A pair whose decode is never sent is given up at its prefill's last word.
+  An end with no counts keeps it, and so does a request given up.
+  An unclean end carrying gathered counts keeps the prompt's charge (adding any prompt overrun) and charges the gathered output tokens.
+  A pair whose decode never went is given up at its prefill's last word.
 
 - **Such an end undoes an estimate.**
-  No count confirmed the part that the decision charged as cached, so each limit moves it to its uncached budget.
+  A retry settles against a wholly uncached body, so an unclean end confirms no cached part, even one its counts state.
+  Each limit moves the part that the decision charged as cached to its uncached budget, whether or not the end carried counts or a prompt count.
   The charge then stands as with no estimate.
   A request that is given nothing back keeps the cached charge as well.
 
@@ -479,7 +482,7 @@ Its answers may hold 400,000 tokens.
   It gives back where the decision charged too much, and takes where it charged too little.
 
 - **A limit by tenant keeps 16 tables.**
-  One that passed a new tenant uncounted gives nothing back to a ticket's turn or a call's later decision.
+  One that routed a new tenant to the overflow fallback bucket gives nothing back to a ticket's turn or a call's later decision.
 
 - **That table may never have counted such a request.**
   It gives nothing back until the host starts again, or a pushed spec drops that limit's counters.
@@ -490,8 +493,8 @@ Its answers may hold 400,000 tokens.
   So a long answer is paid for by its caller's next requests, never by the answer itself.
 
 - **An end that states no count keeps the charge.**
-  The decision's charge stands for a request whose client left, for a failed one, and for an answer with no usage.
-  A good end alone keeps an estimate too: any other end behind a pick moves it to the uncached budget.
+  The charge stands for an HTTP disconnect, a zero-token failure, or an answer without usage.
+  An unclean end with gathered counts, as on gRPC, charges those output tokens and any prompt overrun without refunding the prompt or confirming a cached split; any cached estimate still moves to uncached, with or without a prompt count.
 
 - **An end may state its output and no input.**
   A limit then takes the output alone, and all input budgets keep the decision's charge.
@@ -501,8 +504,8 @@ Its answers may hold 400,000 tokens.
 
 - **A forgotten counter is a full one.**
   A counter that has refilled is dropped.
-  A limit counts 65,536 tenants at most.
-  Past that a new tenant passes that limit uncounted, until a counter is dropped.
+  A limit counts 65,536 tracked tenants at most.
+  Past that, new tenants share one fallback budget of the limit's default amounts until a tracked counter is dropped.
 
 - **A pushed spec.**
   A counter carries over by admission name and list position if the limit keeps its scope and counter size.
@@ -573,7 +576,7 @@ A limit without a block returns 429 with no extra headers.
 A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
 
 The SMG gateway declares `answering_refusal_blocks` and uses the limit's status and headers.
-A controller does not support refusal blocks and supplies none when it refuses a request.
+The standalone controller also declares `answering_refusal_blocks` and sends the limit's block on `Decision.refusal` when a rate limit refuses a request; older controllers omit it and the gateway falls back to 429 with no extra headers.
 
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens, cached tokens or input tokens, and the first in that order where several had none.
@@ -630,7 +633,7 @@ Each budget is the limit's whole amount: the controller's count reads no `share`
 Its validator still refuses `enforce` where an amount times a `share` written as a number is under 1, a limit that it could count whole.
 Each gateway under it would refuse that spec, and keep the one before it.
 
-**A good end trues the controller's count up**, by the counts that its `Completed` frame states.
+**A `Completed` frame with counts trues the controller's count up**, on clean and early ends alike (with unclean ends keeping input reservations and undoing cached estimates).
 That end is a single request's, or the decode's of a pair or of a request with an item to encode.
 [The counter](#the-counter) names the ends that settle there and those that keep the charge.
 
@@ -680,6 +683,7 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 - A change of leader can lose charges or refunds after the last sample the standby applied.
   Without a matching copy, a limit starts full or keeps its own earlier spending after refill.
   Both replicas must support copies.
+  Fallback spending travels only to standbys that advertise `x-smg-rate-limit-fallbacks: 1`; older copy-capable standbys omit that header and receive tracked tenant rows alone during rolling upgrades.
 
 - What a gateway decides alone reaches no controller's count.
   A request whose answer came behind its ask's wait may be charged twice: at the controller and at its gateway.
@@ -723,7 +727,7 @@ Where a stage asks, the gateway states this of a prompt on main:
 | HTTP, a typed route | A pre-tokenized body's token ids on `/generate`, and on a pair's `/v1/completions`. Else the text: for ids to one worker's `/v1/completions`, their decimal text. |
 | HTTP, a batch | The first prompt alone on `/generate` and on a pair's `/v1/completions`. To one worker's `/v1/completions`, every prompt: texts joined, ids as decimal text. |
 | gRPC | The prompt's token ids, exact. |
-| HTTP to one worker, with an `x-smg-routing-tokens` header | That header's ids in place of the prompt's, 512 at most. Such a request can pass with its body unread. |
+| HTTP, with an `x-smg-routing-tokens` header | That header's ids in place of the prompt's, 512 at most. To one worker, such a request can pass with its body unread. |
 | The realtime selection | Nothing. |
 
 A batch on `/generate` and on a pair's `/v1/completions`, ids as decimal text, the header's road and the realtime selection state no true size.
@@ -739,7 +743,7 @@ A limit of tokens takes that end, as a stage that hears it does.
 
 | Road | What a worker's answer states |
 |---|---|
-| gRPC, a generation | The three counts, on every frame. The cached part counts once, as the prompt does: the greatest that a choice states. A pair's cached part is its prefill's. |
+| gRPC, a generation | The three counts, on every frame, including early disconnects and errors. The cached part is the latest per choice, greatest across choices, or a pair's prefill hit. |
 | gRPC, embeddings and classify | The input alone. |
 | HTTP, an answer with usage | The input and the output, and the cached part where the worker writes it. A pair's answer is its decode's, whose cached part is the transfer: none is read. |
 | HTTP, a whole `/generate` answer | The input and the output. Its cached part is not read yet. |
@@ -764,6 +768,7 @@ Where such a client states `continuous_usage_stats`, the gateway does not send t
 
 No other road needs the ask: gRPC states the counts on every frame, and the responses, messages and `/generate` streams state theirs unasked.
 An HTTP stream whose client leaves states nothing, so an output budget charges nothing for it.
+A gRPC stream that disconnects or errors mid-stream reports the counts gathered so far.
 
 ## Count-only, and what an operator sees
 
@@ -772,14 +777,14 @@ The table stays for the decisions that cite it, and the rows under it are the de
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under count-only, `no-tenant` where none is stated, or `past-bound` past the bound of tenants. |
-| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The counters that a limit holds now. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under count-only, `no-tenant` when passed on the shared no-tenant fallback budget, or `past-bound` when passed on the shared overflow fallback budget past 65,536 tenants. |
+| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The tracked counters that a limit holds now (excluding the two fixed fallback buckets). |
 | `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of a limit's charged requests at their ends, by kind, for a limit that states a kind. |
 
 - `rate_limit` is the limit's place in its list, from 0.
   No label names a tenant: tenants have no bound.
   A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  A `no-tenant` or `past-bound` count marks a request that passed on its shared fallback budget; one that exceeds that fallback budget counts under `refused` or `would-refuse` with its `amount`.
 
 - **The label `amount`** names the first amount with no room, in the refusal's order, under `refused` and `would-refuse`.
   Each of those two results has a row for each amount that the limit states: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` and `input_tokens`.
@@ -791,7 +796,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
   A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
 - No log line comes at a request.
-  One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
+  One WARN comes for each of the two causes when a limit first routes a request to its shared no-tenant or overflow fallback budget, and `would-refuse` shows what `enforce` would do.
 
 - **A host reads the amount that a count-only limit lacked**, where it lends a cell on its request: `PlaceRequest::would_refuse_kept`.
   A placing call writes the amount there where no rate limit refuses the request, and clears no cell.
@@ -819,7 +824,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | One request asks more than its gateway's part of an amount. | It has room on a full counter where it asks no more than the limit states. Its key then waits at that gateway until the refill has paid. |
 | Gateways with no controller get uneven parts of a key's requests. | Each saves `burst_s` seconds of its `share` at the most. One can refuse while another's counter stands full. A controller keeps one count. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit with `shared: true` bounds them together. |
-| More tenants than a limit counts. | Past 65,536 tenants the limit logs a warning and lets new tenants pass uncounted. A limit with `shared: true` still bounds them all. |
+| More tenants than a limit counts. | Past 65,536 tracked tenants the limit logs a warning and shares one fallback budget of the limit's default amounts among overflow tenants. A limit with `shared: true` still bounds them all. |
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
 | A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. A good end that states its counts corrects it. |
 | A pushed spec brings a limit of tokens under a request. | That limit never charged it. Its retry and its turn behind the push are given nothing back, and pay what they use beyond their size. |
@@ -834,11 +839,11 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
 | Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
 | A worker sends no usage frame when asked. | If a binding names an admission that limits tokens, the gateway requests usage on every HTTP chat or completions stream. Without usage, the original charge stands. |
-| A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
+| A client leaves its stream before the end. | On gRPC the gateway reports tokens gathered so far, charging output and any prompt overrun while keeping the prompt's charge and moving any cached estimate to uncached. On HTTP no count is stated, so output is uncharged while other limits still apply. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | The leader fails before a standby copies a burst. | The new leader can admit that burst again. [Replication](guarantees.md#replication) copies spending periodically and can miss the last requests. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
-| A gateway under a controller runs an older spec. | It states no tenant and possibly no size. A per-tenant limit counts nothing for those requests. A request limit with `shared: true` still bounds them. |
+| A gateway under a controller runs an older spec. | It states no tenant and possibly no size. A per-tenant limit charges those requests against its shared no-tenant fallback budget, and a request limit with `shared: true` still bounds them. |
 | A build from before `burst_s` reads a spec that writes it. | It refuses the spec, and the one in force stays. Under a newer controller such a gateway counts what it decides alone by its older spec. |
 
 ## Cost
@@ -1065,7 +1070,7 @@ The others:
 
 16. What a token is.
     Recommended: at the decision the prompt's tokens, in the size that decision 17 names.
-    The output's tokens come at a lease's good end, where its route reports them.
+    The output's tokens come at a lease's end, where its route reports them.
 
 17. A request's size under a limit of tokens.
     Recommended: the body's own, whole, the scope that the gateway's own limiter reads.
@@ -1078,8 +1083,7 @@ The others:
 19. Under a controller.
     The controller counts its decisions and sends spending samples to standbys.
     A gateway counts what it decides alone, by `share`: refusing in a controller's silence is an outage.
-    A request with no tenant stated passes a limit by tenant uncounted.
-    The other road: one shared counter.
+    Requests with no tenant share one fallback budget of the limit's default amounts, replicated to standbys with the table.
 
 20. What keys a counter across a pushed spec.
     Keep the admission's name, the limit's position and its scope.
@@ -1182,7 +1186,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    A controller takes an admission whose scheduler's `mode` is `enforce`, limits and all.
 
 9. **The true-up.**
-   A good end that states its counts settles each limit of tokens that charged its request.
+   An end that states its counts settles each limit of tokens that charged its request.
    Built: in a host's own process and under a controller.
    The gateway's routes state those counts with piece 4.
    Under a controller the gateway's cases true only a single request up.

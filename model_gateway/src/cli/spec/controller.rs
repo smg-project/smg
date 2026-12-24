@@ -1,18 +1,18 @@
-//! The controller validates and applies a change in one RPC.
+//! Control-listener client for policy spec reads and dry runs.
 
 use std::{
     io::{self, Write},
     time::Duration,
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use rustls::RootCertStore;
 use smg_grand_central::{
     document::operator::Format,
     service::{
         proto::{
             grand_central_client::GrandCentralClient, ApplyMode, ApplyRequest, ApplyResult,
-            GetPolicySpecRequest, RollbackRequest,
+            GetPolicySpecRequest,
         },
         protocol::PRINCIPAL_ENTRY,
     },
@@ -99,33 +99,15 @@ impl Client {
         &mut self,
         document: Vec<u8>,
         format: Format,
-        dry_run: bool,
         expected: Option<String>,
     ) -> Result<()> {
         let mut apply = ApplyRequest::default();
         apply.document = document;
         format.as_str().clone_into(&mut apply.format);
-        apply.set_mode(if dry_run {
-            ApplyMode::DryRun
-        } else {
-            ApplyMode::Enforce
-        });
+        apply.set_mode(ApplyMode::DryRun);
         apply.expected_digest = expected.unwrap_or_default();
-        let write = self.request(apply);
-        verdict(
-            self.rpc.apply_policy_spec(write).await?.into_inner(),
-            dry_run,
-        )
-    }
-
-    pub(super) async fn rollback(&mut self, generation: u64) -> Result<()> {
-        let mut rollback = RollbackRequest::default();
-        rollback.generation = generation;
-        let write = self.request(rollback);
-        verdict(
-            self.rpc.rollback_policy_spec(write).await?.into_inner(),
-            false,
-        )
+        let request = self.request(apply);
+        verdict(self.rpc.apply_policy_spec(request).await?.into_inner())
     }
 }
 
@@ -141,7 +123,7 @@ fn one_line(text: &str) -> String {
     line
 }
 
-fn verdict(result: ApplyResult, dry_run: bool) -> Result<()> {
+fn verdict(result: ApplyResult) -> Result<()> {
     let mut err = io::stderr().lock();
     for issue in result.issues {
         if !issue.plugin.is_empty() {
@@ -154,14 +136,10 @@ fn verdict(result: ApplyResult, dry_run: bool) -> Result<()> {
         }
         writeln!(err, "{}", one_line(&issue.message))?;
     }
-    if result.read_only && !dry_run {
-        bail!("controller is read-only, edit --spec-file or use a controller with --spec-store");
-    }
     ensure!(result.accepted, "controller refused the spec");
-    let label = if dry_run { "dry-run" } else { "current" };
     writeln!(
         err,
-        "{label} generation={} digest={}",
+        "dry-run generation={} digest={}",
         result.generation,
         one_line(&result.digest)
     )?;

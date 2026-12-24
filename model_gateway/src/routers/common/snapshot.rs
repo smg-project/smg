@@ -262,7 +262,9 @@ impl ModelWorkerSnapshot {
                 let workers = Arc::clone(self.pool(pool));
                 let facts = stated_facts(&workers);
                 let summary = self.routing.pool_summary(pool).cloned();
+                let index = self.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)
+                    .with_member_index(index)
             })
             .lent()
     }
@@ -294,7 +296,8 @@ impl Generation for ModelWorkerSnapshot {
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        let mut fleet = Self::new(Arc::clone(members));
+        let mut fleet =
+            Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
         fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
         Some(fleet)
     }
