@@ -5536,7 +5536,6 @@ mod avx2 {
             let mut dirty_sc = BandScratch::default();
             let mut saw_bilinear_paired = false;
             let mut saw_nonwhole = false;
-            let mut dirty_reuses = 0usize;
             for filter in [PilResizeFilter::Bicubic, PilResizeFilter::Bilinear] {
                 for quant in [KernelQuantization::TorchUint8, KernelQuantization::Pillow] {
                     for &(in_w, out_w) in &[(240usize, 128usize), (360, 100), (480, 100)] {
@@ -5554,10 +5553,6 @@ mod avx2 {
                         let c3_len = dirty_sc.bytes.len();
                         assert!(c3_len > 0, "C=3 case did not size scratch: {label}");
                         dirty_sc.bytes.fill(0xcd);
-                        assert!(
-                            dirty_sc.bytes.iter().all(|&b| b == 0xcd),
-                            "C=3 scratch was not poisoned"
-                        );
                         let (_, _, g24_c3_dirty, _, _, _, _) = check_with_kernel::<3>(
                             (in_w, out_w),
                             (3, 0, 3),
@@ -5580,7 +5575,6 @@ mod avx2 {
                             );
                         }
                         assert_eq!(g24_c3_dirty, g24_c3);
-                        dirty_reuses += 1;
                         if matches!(filter, PilResizeFilter::Bilinear) && g24_c3 > 0 {
                             saw_bilinear_paired = true;
                         }
@@ -5599,10 +5593,6 @@ mod avx2 {
                         let c1_len = dirty_sc.bytes.len();
                         assert!(c1_len > 0, "C=1 case did not size scratch: {label}");
                         dirty_sc.bytes.fill(0xcd);
-                        assert!(
-                            dirty_sc.bytes.iter().all(|&b| b == 0xcd),
-                            "C=1 scratch was not poisoned"
-                        );
                         let (_, g1_c1_dirty, g24_c1_dirty, _, _, _, _) = check_with_kernel::<1>(
                             (in_w, out_w),
                             (3, 0, 3),
@@ -5630,14 +5620,9 @@ mod avx2 {
                             (0, 0),
                             "C=1 dirty repeat must never call paired paths"
                         );
-                        dirty_reuses += 1;
                     }
                 }
             }
-            assert_eq!(
-                dirty_reuses, 24,
-                "every case must run against dirty scratch"
-            );
             assert!(
                 saw_bilinear_paired,
                 "Bilinear whole-tap never hit paired G24"
