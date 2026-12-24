@@ -1848,7 +1848,9 @@ impl ChainIndex {
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
+        const PREALLOC_CAP: usize = 1024;
+        let mut refs: Vec<BlockRef> =
+            Vec::with_capacity(hashes.len().min(map.len()).min(PREALLOC_CAP));
         map.remove_all(hashes, |at| refs.push(at));
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);

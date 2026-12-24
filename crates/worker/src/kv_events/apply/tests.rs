@@ -2430,3 +2430,655 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+struct RecordingIndex {
+    inner: KvIndex,
+    max_stored: std::cell::Cell<usize>,
+    max_removed: std::cell::Cell<usize>,
+    stored_calls: std::cell::Cell<usize>,
+    removed_calls: std::cell::Cell<usize>,
+}
+
+impl RecordingIndex {
+    fn new() -> Self {
+        Self {
+            inner: KvIndex::chain(),
+            max_stored: std::cell::Cell::new(0),
+            max_removed: std::cell::Cell::new(0),
+            stored_calls: std::cell::Cell::new(0),
+            removed_calls: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl BlockIndex for RecordingIndex {
+    type Held = ChainBlockMap;
+
+    fn apply_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        self.stored_calls.set(self.stored_calls.get() + 1);
+        self.max_stored.set(self.max_stored.get().max(blocks.len()));
+        self.inner.apply_stored(worker, blocks, parent, held)
+    }
+
+    fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+        self.removed_calls.set(self.removed_calls.get() + 1);
+        self.max_removed
+            .set(self.max_removed.get().max(hashes.len()));
+        self.inner.apply_removed(worker, hashes, held);
+    }
+
+    fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+        self.inner.apply_cleared(worker, held);
+    }
+
+    fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+        BlockIndex::groups(&self.inner, worker)
+    }
+}
+
+#[test]
+fn a_large_store_chains_across_chunks_with_bounded_scratch() {
+    const LARGE: usize = 3 * SCRATCH_CAP + 17;
+    let recorded = RecordingIndex::new();
+    let reference = KvIndex::chain();
+    let w1 = recorded.inner.intern_worker("http://w1:8000").unwrap();
+    let w_ref = reference.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let mut wb_ref = WorkerIndexState::default();
+
+    let small_a = KvBlocksStored {
+        blocks: (0..16)
+            .map(|i| block(5_000 + i as i64, &[9, i as u32, 2, 3]))
+            .collect(),
+        parent_block_hash: None,
+        ..Default::default()
+    };
+    let small_b = KvBlocksStored {
+        blocks: (0..16)
+            .map(|i| block(6_000 + i as i64, &[8, i as u32, 2, 3]))
+            .collect(),
+        parent_block_hash: None,
+        ..Default::default()
+    };
+    apply_stored(&small_a, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_stored.capacity(), 16);
+    assert_eq!(wb.scratch_indexed.capacity(), 16);
+    apply_stored(&small_b, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_stored.capacity(), 16);
+    assert_eq!(wb.scratch_indexed.capacity(), 16);
+
+    // Prime scratch above SCRATCH_CAP / 2 so naive doubling would exceed SCRATCH_CAP.
+    let warmup = KvBlocksStored {
+        blocks: (0..(SCRATCH_CAP / 2 + 100))
+            .map(|i| block(10_000 + i as i64, &[1, i as u32, 2, 3]))
+            .collect(),
+        parent_block_hash: None,
+        ..Default::default()
+    };
+    apply_stored(&warmup, w1, &recorded, &mut wb);
+    apply_cleared(w1, &recorded, &mut wb);
+    recorded.max_stored.set(0);
+
+    let root = block(1, &[0, 0, 0, 1]);
+    let root_ev = KvBlocksStored {
+        blocks: vec![root.clone()],
+        parent_block_hash: None,
+        ..Default::default()
+    };
+    apply_stored(&root_ev, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_stored.capacity(), SCRATCH_CAP / 2 + 100);
+    assert_eq!(wb.scratch_indexed.capacity(), SCRATCH_CAP / 2 + 100);
+    apply_stored(&root_ev, w_ref, &reference, &mut wb_ref);
+
+    let tail: Vec<KvBlock> = (0..LARGE)
+        .map(|i| block(2 + i as i64, &[i as u32 + 1, 7, 11, 13]))
+        .collect();
+    let large_ev = KvBlocksStored {
+        blocks: tail.clone(),
+        parent_block_hash: Some(1),
+        ..Default::default()
+    };
+    apply_stored(&large_ev, w1, &recorded, &mut wb);
+
+    let mut parent = Some(1i64);
+    for blk in &tail {
+        let single = KvBlocksStored {
+            blocks: vec![blk.clone()],
+            parent_block_hash: parent,
+            ..Default::default()
+        };
+        apply_stored(&single, w_ref, &reference, &mut wb_ref);
+        parent = Some(blk.block_hash);
+    }
+
+    assert!(
+        recorded.max_stored.get() <= SCRATCH_CAP,
+        "apply_stored passed {} blocks at once (cap {SCRATCH_CAP})",
+        recorded.max_stored.get()
+    );
+    assert!(wb.scratch_stored.capacity() <= SCRATCH_CAP);
+    assert!(wb.scratch_indexed.capacity() <= SCRATCH_CAP);
+    assert_eq!(recorded.inner.current_size(), LARGE + 1);
+    assert_eq!(
+        recorded.inner.chain.debug_blocks(),
+        reference.chain.debug_blocks()
+    );
+
+    let mut query = vec![compute_content_hash(&[0, 0, 0, 1])];
+    query.extend((0..LARGE).map(|i| compute_content_hash(&[i as u32 + 1, 7, 11, 13])));
+    assert_eq!(overlap(&recorded.inner, w1, &query), (LARGE + 1) as u32);
+
+    let calls_before = recorded.stored_calls.get();
+    let mut orphan_blocks: Vec<KvBlock> = (0..LARGE)
+        .map(|i| block(100_000 + i as i64, &[i as u32 + 1, 19, 23, 29]))
+        .collect();
+    orphan_blocks[LARGE - 1] = root;
+    let orphan = KvBlocksStored {
+        blocks: orphan_blocks,
+        parent_block_hash: Some(-999),
+        ..Default::default()
+    };
+    apply_stored(&orphan, w1, &recorded, &mut wb);
+    assert_eq!(recorded.stored_calls.get(), calls_before);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, LARGE as u64);
+    assert_eq!(
+        wb.copies.get(&SequenceHash::from(1i64)).copied(),
+        Some(Copies { device: 2, host: 0 })
+    );
+    let orphan_query: Vec<ContentHash> = (0..LARGE)
+        .map(|i| compute_content_hash(&[i as u32 + 1, 19, 23, 29]))
+        .collect();
+    assert_eq!(overlap(&recorded.inner, w1, &orphan_query), 0);
+}
+
+#[test]
+fn a_large_removal_stays_bounded_and_skips_an_empty_worker() {
+    const LARGE: usize = 3 * SCRATCH_CAP + 17;
+    const PRIME: usize = SCRATCH_CAP / 2 + 100;
+    let recorded = RecordingIndex::new();
+    let w1 = recorded.inner.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let unknown = KvBlocksRemoved {
+        block_hashes: (1..=LARGE as i64).collect(),
+        ..Default::default()
+    };
+    apply_removed(&unknown, w1, &recorded, &mut wb);
+    assert_eq!(
+        recorded.removed_calls.get(),
+        0,
+        "an empty worker with no copies or group view should skip apply_removed"
+    );
+    assert_eq!(wb.scratch_removed.capacity(), 0);
+
+    let unknown_host = KvBlocksRemoved {
+        block_hashes: (1..=LARGE as i64).collect(),
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    apply_removed(&unknown_host, w1, &recorded, &mut wb);
+    assert_eq!(recorded.removed_calls.get(), 0);
+    assert_eq!(wb.counters.unknown_copy, LARGE as u64);
+    assert_eq!(wb.scratch_removed.capacity(), 0);
+
+    // Prime scratch_removed above SCRATCH_CAP / 2 before exercising push_bounded.
+    let prime_stored = KvBlocksStored {
+        blocks: (1..=PRIME as i64)
+            .map(|i| block(50_000 + i, &[i as u32, 11, 13, 17]))
+            .collect(),
+        parent_block_hash: None,
+        ..Default::default()
+    };
+    apply_stored(&prime_stored, w1, &recorded, &mut wb);
+    apply_removed(
+        &KvBlocksRemoved {
+            block_hashes: (1..=PRIME as i64).map(|i| 50_000 + i).collect(),
+            ..Default::default()
+        },
+        w1,
+        &recorded,
+        &mut wb,
+    );
+    assert_eq!(wb.scratch_removed.capacity(), PRIME);
+
+    let stored = KvBlocksStored {
+        blocks: (1..=LARGE as i64)
+            .map(|i| block(i, &[i as u32, 3, 5, 7]))
+            .collect(),
+        parent_block_hash: None,
+        ..Default::default()
+    };
+    apply_stored(&stored, w1, &recorded, &mut wb);
+
+    let host_blocks = KvBlocksStored {
+        blocks: (1..=LARGE as i64)
+            .filter(|i| i % 3 == 0)
+            .map(|i| block(i, &[i as u32, 3, 5, 7]))
+            .collect(),
+        parent_block_hash: None,
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    apply_stored(&host_blocks, w1, &recorded, &mut wb);
+
+    apply_removed(&removed_event(1), w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_removed.capacity(), PRIME);
+
+    let remove_all = KvBlocksRemoved {
+        block_hashes: (2..=LARGE as i64).collect(),
+        ..Default::default()
+    };
+    apply_removed(&remove_all, w1, &recorded, &mut wb);
+    assert!(
+        recorded.max_removed.get() <= SCRATCH_CAP,
+        "apply_removed passed {} hashes at once (cap {SCRATCH_CAP})",
+        recorded.max_removed.get()
+    );
+    assert!(wb.scratch_removed.capacity() <= SCRATCH_CAP);
+    let host_kept = LARGE / 3;
+    assert_eq!(recorded.inner.current_size(), host_kept);
+
+    let remove_host = KvBlocksRemoved {
+        block_hashes: (1..=LARGE as i64).filter(|i| i % 3 == 0).collect(),
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    apply_removed(&remove_host, w1, &recorded, &mut wb);
+    assert_eq!(recorded.inner.current_size(), 0);
+    assert!(wb.copies.is_empty());
+    assert!(wb.scratch_removed.capacity() <= SCRATCH_CAP);
+
+    apply_stored(&stored, w1, &recorded, &mut wb);
+    recorded.max_removed.set(0);
+    apply_removed(
+        &KvBlocksRemoved {
+            block_hashes: (1..=LARGE as i64).collect(),
+            ..Default::default()
+        },
+        w1,
+        &recorded,
+        &mut wb,
+    );
+    assert!(
+        recorded.max_removed.get() <= SCRATCH_CAP,
+        "device fast-path apply_removed passed {} hashes at once (cap {SCRATCH_CAP})",
+        recorded.max_removed.get()
+    );
+    assert_eq!(recorded.inner.current_size(), 0);
+    assert!(wb.scratch_removed.capacity() <= SCRATCH_CAP);
+}
+
+#[test]
+fn a_large_hybrid_event_and_cap_refusal_preserve_state_across_chunks() {
+    const LARGE: usize = 2 * SCRATCH_CAP + 5;
+    let recorded = RecordingIndex::new();
+    let w1 = recorded.inner.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut root_main = stored_event(1, &[0, 2, 4, 6]);
+    root_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    root_main.group_idx = Some(0);
+    let main_ev = KvBlocksStored {
+        blocks: (2..=(LARGE + 1) as i64)
+            .map(|i| block(i, &[i as u32, 2, 4, 6]))
+            .collect(),
+        parent_block_hash: Some(1),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    let hashes: Vec<i64> = (1..=(LARGE + 1) as i64).collect();
+    let pending_hashes: Vec<i64> = (900_000..900_000 + SCRATCH_CAP as i64 + 3).collect();
+    apply_events(
+        &[
+            store_event(root_main),
+            store_event(main_ev),
+            group_store(1, Some("sliding_window"), Some(16), &hashes),
+            group_store(1, Some("sliding_window"), Some(16), &pending_hashes),
+        ],
+        w1,
+        &recorded,
+        &mut wb,
+    );
+    assert!(recorded.max_stored.get() <= SCRATCH_CAP);
+    assert!(wb.scratch_stored.capacity() <= SCRATCH_CAP);
+    assert!(wb.scratch_indexed.capacity() <= SCRATCH_CAP);
+    assert!(wb.scratch_removed.capacity() <= SCRATCH_CAP);
+    let view = recorded.inner.groups().get(w1).expect("the view");
+    assert_eq!(view.retained_blocks(), LARGE + 1);
+    assert_eq!(wb.counters.group_blocks, (LARGE + 1) as u64);
+    assert_eq!(wb.counters.group_unplaced, (SCRATCH_CAP + 3) as u64);
+
+    let pending_main = KvBlocksStored {
+        blocks: pending_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| block(h, &[i as u32 + 1, 3, 6, 9]))
+            .collect(),
+        parent_block_hash: None,
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    apply_events(&[store_event(pending_main)], w1, &recorded, &mut wb);
+    assert_eq!(
+        wb.counters.group_blocks,
+        (LARGE + 1 + SCRATCH_CAP + 3) as u64
+    );
+    assert_eq!(view.pending_blocks(), 0);
+    assert_eq!(view.retained_blocks(), LARGE + 1 + SCRATCH_CAP + 3);
+
+    let mut req_contents = vec![compute_content_hash(&[0, 2, 4, 6])];
+    req_contents
+        .extend((2..=(LARGE + 1) as i64).map(|i| compute_content_hash(&[i as u32, 2, 4, 6])));
+    let prefixes = request_prefix_hashes(&req_contents);
+    assert_eq!(
+        view.cap(&prefixes, (LARGE + 1) as u32, 4).depth,
+        (LARGE + 1) as u32
+    );
+
+    let mut all_hashes = hashes;
+    all_hashes.extend(pending_hashes);
+    let group_gone = KvBlocksRemoved {
+        block_hashes: all_hashes.clone(),
+        group_idx: Some(1),
+        ..Default::default()
+    };
+    let main_gone = KvBlocksRemoved {
+        block_hashes: all_hashes,
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    apply_events(
+        &[remove_event(group_gone), remove_event(main_gone)],
+        w1,
+        &recorded,
+        &mut wb,
+    );
+    assert!(recorded.max_removed.get() <= SCRATCH_CAP);
+    assert!(wb.scratch_removed.capacity() <= SCRATCH_CAP);
+    assert_eq!(recorded.inner.current_size(), 0);
+    assert_eq!(view.retained_blocks(), 0);
+
+    // Late-view store whose chunk 0 misses its parent in the group view keeps chunk 1 unnamed even
+    // when chunk 0's last hash already exists in the view.
+    let late = RecordingIndex::new();
+    let w_late = late.inner.intern_worker("http://late:8000").unwrap();
+    let mut wb_late = WorkerIndexState::default();
+    apply_stored(
+        &stored_event(500_000, &[9, 9, 9, 1]),
+        w_late,
+        &late,
+        &mut wb_late,
+    );
+    let chunk0_last = 500_000 + SCRATCH_CAP as i64;
+    let mut seed_view = stored_event(chunk0_last, &[9, 9, 9, 2]);
+    seed_view.kv_cache_spec_kind = Some("full_attention".to_string());
+    seed_view.group_idx = Some(0);
+    apply_events(
+        &[
+            store_event(seed_view),
+            group_store(1, Some("sliding_window"), Some(16), &[chunk0_last]),
+        ],
+        w_late,
+        &late,
+        &mut wb_late,
+    );
+    let late_ev = KvBlocksStored {
+        blocks: (1..=(SCRATCH_CAP + 5) as i64)
+            .map(|i| block(500_000 + i, &[i as u32, 8, 8, 1]))
+            .collect(),
+        parent_block_hash: Some(500_000),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    apply_events(&[store_event(late_ev)], w_late, &late, &mut wb_late);
+    assert_eq!(wb_late.counters.group_unnamed, (SCRATCH_CAP + 5) as u64);
+
+    // Real arena-cap refusal on chunk 0 counts remaining blocks once and keeps held copies in tail.
+    const HELD: i64 = 900_000;
+    let indexer = KvIndex::chain();
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    store_a_full_table(&indexer, w2, &mut wb2);
+    let held_blk = block(HELD, &[7, 7, 7, 7]);
+    apply_stored(
+        &KvBlocksStored {
+            blocks: vec![held_blk.clone()],
+            parent_block_hash: Some(child_hash(CHILDREN - 1)),
+            ..Default::default()
+        },
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert!(wb2.blocks.contains_key(SequenceHash::from(HELD)));
+    let mut over_blocks: Vec<KvBlock> = (0..SCRATCH_CAP + 4)
+        .map(|i| {
+            block(
+                child_hash(CHILDREN) + i as i64,
+                &[CHILDREN + i as u32, 0, 0, 1],
+            )
+        })
+        .collect();
+    over_blocks.push(held_blk);
+    let over_len = over_blocks.len();
+    let over = KvBlocksStored {
+        blocks: over_blocks,
+        parent_block_hash: Some(1),
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    apply_stored(&over, w2, &indexer, &mut wb2);
+    assert_eq!(wb2.counters.cap_refused_stores, 1);
+    assert_eq!(wb2.counters.cap_refused_blocks, over_len as u64);
+    assert_eq!(
+        wb2.copies[&SequenceHash::from(HELD)],
+        Copies { device: 1, host: 1 }
+    );
+    assert!(wb2.scratch_stored.capacity() <= SCRATCH_CAP);
+    assert!(wb2.scratch_indexed.capacity() <= SCRATCH_CAP);
+}
+
+#[test]
+fn chunked_stale_parent_partial_cap_and_emptying_cap_stay_consistent() {
+    use std::cell::Cell;
+
+    struct ScriptedIndex {
+        inner: KvIndex,
+        calls: Cell<usize>,
+        stale_on_call: usize,
+        partial_cap_on_call: usize,
+        partial_placed: usize,
+        empty_cap_on_call: usize,
+    }
+
+    impl BlockIndex for ScriptedIndex {
+        type Held = ChainBlockMap;
+
+        fn apply_stored(
+            &self,
+            worker: u32,
+            blocks: &[StoredBlock],
+            parent: Option<SequenceHash>,
+            held: &mut ChainBlockMap,
+        ) -> Result<(), ApplyError> {
+            let call = self.calls.get() + 1;
+            self.calls.set(call);
+            if call == self.stale_on_call {
+                return Err(ApplyError::ParentBlockNotFound);
+            }
+            if call == self.partial_cap_on_call {
+                let n = self.partial_placed.min(blocks.len());
+                if n > 0 {
+                    self.inner
+                        .apply_stored(worker, &blocks[..n], parent, held)?;
+                }
+                return Err(ApplyError::ArenaCapReached { placed: n });
+            }
+            if call == self.empty_cap_on_call {
+                self.inner.apply_cleared(worker, held);
+                return Err(ApplyError::ArenaCapReached { placed: 0 });
+            }
+            self.inner.apply_stored(worker, blocks, parent, held)
+        }
+
+        fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+            self.inner.apply_removed(worker, hashes, held);
+        }
+
+        fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+            self.inner.apply_cleared(worker, held);
+        }
+
+        fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+            BlockIndex::groups(&self.inner, worker)
+        }
+    }
+
+    // 1. Stale parent error on chunk 0 of a multi-chunk store counts all remaining blocks and
+    // records held copies in later chunks without calling the indexer again.
+    let stale = ScriptedIndex {
+        inner: KvIndex::chain(),
+        calls: Cell::new(0),
+        stale_on_call: 2,
+        partial_cap_on_call: 0,
+        partial_placed: 0,
+        empty_cap_on_call: 0,
+    };
+    let w1 = stale.inner.intern_worker("http://stale:8000").unwrap();
+    let mut wb1 = WorkerIndexState::default();
+    apply_stored(
+        &KvBlocksStored {
+            blocks: vec![block(1, &TOKENS), block(99, &THIRD)],
+            parent_block_hash: None,
+            ..Default::default()
+        },
+        w1,
+        &stale,
+        &mut wb1,
+    );
+    let mut stale_blocks: Vec<KvBlock> = (0..SCRATCH_CAP + 4)
+        .map(|i| block(1_000 + i as i64, &[i as u32 + 1, 5, 5, 1]))
+        .collect();
+    stale_blocks.push(block(99, &THIRD));
+    let stale_len = stale_blocks.len();
+    apply_stored(
+        &KvBlocksStored {
+            blocks: stale_blocks,
+            parent_block_hash: Some(1),
+            tier: Some(KvCacheTier::Host as i32),
+            ..Default::default()
+        },
+        w1,
+        &stale,
+        &mut wb1,
+    );
+    assert_eq!(stale.calls.get(), 2);
+    assert_eq!(wb1.counters.parentless_stores, 1);
+    assert_eq!(wb1.counters.parentless_blocks, stale_len as u64);
+    assert_eq!(
+        wb1.copies.get(&SequenceHash::from(99i64)).copied(),
+        Some(Copies { device: 1, host: 1 })
+    );
+
+    // 2. Partial ArenaCapReached on chunk 0 of a hybrid multi-chunk store names placed blocks,
+    // counts remaining blocks, and records held copies in tail.
+    let partial = ScriptedIndex {
+        inner: KvIndex::chain(),
+        calls: Cell::new(0),
+        stale_on_call: 0,
+        partial_cap_on_call: 2,
+        partial_placed: 3,
+        empty_cap_on_call: 0,
+    };
+    let w2 = partial.inner.intern_worker("http://partial:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    let mut seed = stored_event(1, &TOKENS);
+    seed.kv_cache_spec_kind = Some("full_attention".to_string());
+    seed.group_idx = Some(0);
+    apply_events(
+        &[
+            store_event(seed),
+            group_store(1, Some("sliding_window"), Some(16), &[1]),
+        ],
+        w2,
+        &partial,
+        &mut wb2,
+    );
+    let mut partial_blocks: Vec<KvBlock> = (0..SCRATCH_CAP + 4)
+        .map(|i| block(2_000 + i as i64, &[i as u32 + 1, 6, 6, 1]))
+        .collect();
+    partial_blocks.push(block(1, &TOKENS));
+    let partial_len = partial_blocks.len();
+    apply_events(
+        &[store_event(KvBlocksStored {
+            blocks: partial_blocks,
+            parent_block_hash: Some(1),
+            tier: Some(KvCacheTier::Host as i32),
+            kv_cache_spec_kind: Some("full_attention".to_string()),
+            group_idx: Some(0),
+            ..Default::default()
+        })],
+        w2,
+        &partial,
+        &mut wb2,
+    );
+    assert_eq!(partial.calls.get(), 2);
+    assert_eq!(wb2.counters.cap_refused_stores, 1);
+    assert_eq!(wb2.counters.cap_refused_blocks, (partial_len - 3) as u64);
+    assert_eq!(wb2.groups.as_ref().expect("view").named_blocks(), 1 + 3);
+    assert_eq!(
+        wb2.copies.get(&SequenceHash::from(1i64)).copied(),
+        Some(Copies { device: 1, host: 1 })
+    );
+
+    // 3. Emptying ArenaCapReached on chunk 1 of a multi-chunk store clears chunk 0's copies and
+    // restarts the group view even when the worker began empty before chunk 0.
+    let emptying = ScriptedIndex {
+        inner: KvIndex::chain(),
+        calls: Cell::new(0),
+        stale_on_call: 0,
+        partial_cap_on_call: 0,
+        partial_placed: 0,
+        empty_cap_on_call: 2,
+    };
+    let w3 = emptying
+        .inner
+        .intern_worker("http://emptying:8000")
+        .unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    let empty_ev = KvBlocksStored {
+        blocks: (1..=(SCRATCH_CAP + 5) as i64)
+            .map(|i| block(3_000 + i, &[i as u32, 7, 7, 1]))
+            .collect(),
+        parent_block_hash: None,
+        tier: Some(KvCacheTier::Host as i32),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    apply_events(
+        &[
+            store_event(empty_ev),
+            group_store(1, Some("sliding_window"), Some(16), &[3_001]),
+        ],
+        w3,
+        &emptying,
+        &mut wb3,
+    );
+    assert_eq!(emptying.calls.get(), 2);
+    assert_eq!(wb3.counters.cap_refused_stores, 1);
+    assert_eq!(wb3.counters.cap_refused_blocks, 5);
+    assert_eq!(wb3.blocks.len(), 0);
+    assert!(wb3.copies.is_empty());
+    assert_eq!(wb3.groups.as_ref().expect("view").named_blocks(), 0);
+}

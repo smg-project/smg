@@ -56,6 +56,12 @@ fn counted(work: impl FnOnce()) -> (u64, u64) {
     (CALLS.get() - before.0, LARGE_CALLS.get() - before.1)
 }
 
+fn counted_bytes(work: impl FnOnce()) -> (u64, u64) {
+    let before = (CALLS.get(), BYTES.get());
+    work();
+    (CALLS.get() - before.0, BYTES.get() - before.1)
+}
+
 fn mix(mut word: u64) -> u64 {
     word ^= word >> 33;
     word = word.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -397,4 +403,75 @@ fn a_lookup_sizes_its_score_map_once() {
         counted(|| drop(partials.find_matches(&request[..16], true))).0,
         1
     );
+}
+
+#[test]
+fn removing_many_unknown_hashes_stays_bounded_by_map_and_cap() {
+    const UNKNOWN: usize = 65_536;
+    const CAP_BYTES: u64 = 1024 * 8;
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("http://w1:8000").unwrap();
+    let mut map = ChainBlockMap::new();
+    let unknown: Vec<SequenceHash> = (0..UNKNOWN as u64)
+        .map(|i| SequenceHash(mix((1u64 << 48) + i + 1)))
+        .collect();
+
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "removing {UNKNOWN} unknown hashes from an empty map allocated {calls} times ({bytes} bytes)"
+    );
+
+    let small = blocks(100, 0, 4);
+    index.apply_stored(worker, &small, None, &mut map).unwrap();
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert!(
+        bytes <= 4 * 8,
+        "removing {UNKNOWN} unknown hashes from a 4-block map allocated {bytes} bytes ({calls} calls)"
+    );
+    assert_eq!(map.len(), 4);
+
+    let large = blocks(101, 0, 2_048);
+    index.apply_stored(worker, &large, None, &mut map).unwrap();
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert!(
+        bytes <= CAP_BYTES,
+        "removing {UNKNOWN} unknown hashes from a 2052-block map allocated {bytes} bytes ({calls} calls)"
+    );
+    let (small_calls, small_bytes) =
+        counted_bytes(|| index.apply_removed(worker, &unknown[..4], &mut map));
+    assert!(
+        small_bytes <= 4 * 8,
+        "removing 4 unknown hashes from a 2052-block map allocated {small_bytes} bytes ({small_calls} calls)"
+    );
+    assert_eq!(map.len(), 2_052);
+}
+
+#[test]
+fn removing_few_held_blocks_in_a_large_batch_stays_bounded() {
+    const TOTAL: usize = 65_536;
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("http://w1:8000").unwrap();
+    let mut map = ChainBlockMap::new();
+    let held = blocks(200, 0, 4);
+    index.apply_stored(worker, &held, None, &mut map).unwrap();
+
+    let mut batch: Vec<SequenceHash> = (0..TOTAL as u64)
+        .map(|i| SequenceHash(mix((2u64 << 48) + i + 1)))
+        .collect();
+    batch[100] = held[1].seq_hash;
+    batch[TOTAL - 1] = held[3].seq_hash;
+
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &batch, &mut map));
+    assert!(
+        bytes < 1024,
+        "removing 2 held blocks in a {TOTAL}-hash batch allocated {bytes} bytes ({calls} calls)"
+    );
+    assert_eq!(map.len(), 2);
+    assert_eq!(index.worker_block_count(worker), 2);
+    assert!(index.is_held(&map, held[0].seq_hash));
+    assert!(!index.is_held(&map, held[1].seq_hash));
+    assert!(index.is_held(&map, held[2].seq_hash));
+    assert!(!index.is_held(&map, held[3].seq_hash));
 }
