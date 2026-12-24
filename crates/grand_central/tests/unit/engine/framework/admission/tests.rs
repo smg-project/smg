@@ -1257,6 +1257,7 @@ thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_SCAN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_LIFT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_the_rejudge_step() {
@@ -1287,6 +1288,16 @@ pub(super) fn run_the_scan_step() {
 
 fn at_the_scan_step(step: impl FnOnce() + 'static) {
     AT_THE_SCAN.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_lift_step() {
+    if let Some(step) = AT_THE_LIFT.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+fn at_the_lift_step(step: impl FnOnce() + 'static) {
+    AT_THE_LIFT.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
@@ -6448,6 +6459,231 @@ fn sized_scan_revalidates_lifted_veto_when_unvetoed_peer_clears_mid_scan() {
         "vetoed peer with 100 free tokens must fit and book once the pool genuinely lifts vetoes"
     );
     room.load_limits.unbook(FIRST);
+}
+
+#[test]
+fn same_worker_veto_clear_before_lift_check_retries_and_admits_sized_ticket() {
+    use std::{cell::Cell, rc::Rc, sync::atomic::Ordering::SeqCst};
+
+    use super::at_the_in_flight_read;
+
+    let t0 = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_tally = Arc::clone(&tally);
+    let hold = Hold {
+        enforce: true,
+        ..measure::sizing(COUNT_ONLY)
+    };
+    let room = Rc::new(room_holding(
+        hold,
+        move |_| {
+            let mut in_flight = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+            in_flight.index = 1;
+            vec![
+                load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&rule_tally)),
+                in_flight,
+            ]
+        },
+        1,
+    ));
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(room.workers[0].set_overloaded(true));
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+    assert!(room.load_limits.pools[0].lifts_vetoes());
+
+    // Fast path (`takes`): same-worker veto clear right before `lifts_vetoes()` must retry.
+    let step_room = Rc::clone(&room);
+    at_the_lift_step(move || {
+        assert!(step_room.workers[0].set_overloaded(false));
+        step_room
+            .admitted
+            .swept(&step_room.clock, t0 + Duration::from_millis(10));
+        assert!(!step_room.load_limits.pools[0].lifts_vetoes());
+    });
+    assert!(
+        room.load_limits.fits(tok(50), FIRST),
+        "clearing the only worker's veto before lift_holds must retry and admit the fitting ticket"
+    );
+
+    // Retry path (`takes_after_restate`): force entry via restate-turn bump, then clear veto.
+    assert!(room.workers[0].set_overloaded(true));
+    room.admitted
+        .swept(&room.clock, t0 + Duration::from_millis(20));
+    assert!(room.load_limits.pools[0].lifts_vetoes());
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0");
+    let step_room = Rc::clone(&room);
+    let fired = Rc::new(Cell::new(false));
+    let fired_in_retry = Rc::clone(&fired);
+    at_the_in_flight_read(move || {
+        member.load.restating.fetch_add(2, SeqCst);
+        let retry_room = Rc::clone(&step_room);
+        let retry_fired = Rc::clone(&fired_in_retry);
+        at_the_in_flight_read(move || {
+            let clear_room = Rc::clone(&retry_room);
+            let clear_fired = Rc::clone(&retry_fired);
+            at_the_lift_step(move || {
+                clear_fired.set(true);
+                assert!(clear_room.workers[0].set_overloaded(false));
+                clear_room
+                    .admitted
+                    .swept(&clear_room.clock, t0 + Duration::from_millis(30));
+                assert!(!clear_room.load_limits.pools[0].lifts_vetoes());
+            });
+        });
+    });
+    assert!(
+        room.load_limits.fits(tok(50), FIRST),
+        "clearing the only worker's veto inside takes_after_restate must retry and admit the ticket"
+    );
+    assert!(
+        fired.get(),
+        "lift hook must have run inside takes_after_restate"
+    );
+}
+
+#[test]
+fn takes_after_restate_revalidates_lifted_veto_when_peer_clears_mid_retry() {
+    use std::{cell::Cell, rc::Rc, sync::atomic::Ordering::SeqCst};
+
+    use super::at_the_in_flight_read;
+
+    let t0 = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_tally = Arc::clone(&tally);
+    let hold = Hold {
+        enforce: true,
+        ..measure::sizing(COUNT_ONLY)
+    };
+    let room = Rc::new(room_holding(
+        hold,
+        move |_| {
+            let mut in_flight = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+            in_flight.index = 1;
+            vec![
+                load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&rule_tally)),
+                in_flight,
+            ]
+        },
+        2,
+    ));
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(room.workers[0].set_overloaded(true));
+    assert!(room.workers[1].set_overloaded(true));
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], t0), t0);
+    assert!(room.pick(1, 0, tok(80)));
+    assert!(room.load_limits.pools[0].lifts_vetoes());
+
+    let member_b = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[1], 0))
+        .expect("worker 1");
+    let step_room = Rc::clone(&room);
+    let fired = Rc::new(Cell::new(false));
+    let fired_in_retry = Rc::clone(&fired);
+    at_the_scan_step(move || {
+        // Force `takes(B)` into `takes_after_restate(B)`, then clear peer A before B's lift check.
+        let retry_room = Rc::clone(&step_room);
+        let retry_fired = Rc::clone(&fired_in_retry);
+        at_the_in_flight_read(move || {
+            member_b.load.restating.fetch_add(2, SeqCst);
+            let clear_room = Rc::clone(&retry_room);
+            let clear_fired = Rc::clone(&retry_fired);
+            at_the_in_flight_read(move || {
+                let lift_room = Rc::clone(&clear_room);
+                let lift_fired = Rc::clone(&clear_fired);
+                at_the_lift_step(move || {
+                    lift_fired.set(true);
+                    assert!(lift_room.workers[0].set_overloaded(false));
+                    lift_room
+                        .admitted
+                        .swept(&lift_room.clock, t0 + Duration::from_millis(10));
+                    assert!(!lift_room.load_limits.pools[0].lifts_vetoes());
+                });
+            });
+        });
+    });
+    assert!(
+        !room.load_limits.fits(tok(50), FIRST),
+        "takes_after_restate must reject vetoed worker B once unvetoed peer A clears mid-retry"
+    );
+    assert!(
+        fired.get(),
+        "lift hook must have run inside takes_after_restate"
+    );
+}
+
+#[test]
+fn turn_stands_counts_lifted_room_in_all_vetoed_pool() {
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 1);
+    let t0 = Instant::now();
+    assert!(room.workers[0].set_overloaded(true));
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+    assert!(room.load_limits.pools[0].lifts_vetoes());
+    assert!(room.load_limits.book(Part::default(), FIRST));
+    assert!(
+        room.load_limits.turn_stands(FIRST, 0),
+        "returning booked turn must see lifted room in an all-vetoed pool"
+    );
+    room.load_limits.unbook(FIRST);
+}
+
+#[test]
+fn lone_worker_becoming_vetoed_mid_scan_still_fits_sized_ticket() {
+    use std::rc::Rc;
+
+    let t0 = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_tally = Arc::clone(&tally);
+    let hold = Hold {
+        enforce: true,
+        ..measure::sizing(COUNT_ONLY)
+    };
+    let room = Rc::new(room_holding(
+        hold,
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&rule_tally),
+            )]
+        },
+        1,
+    ));
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+    assert!(!room.load_limits.pools[0].lifts_vetoes());
+
+    let step_room = Rc::clone(&room);
+    at_the_scan_step(move || {
+        assert!(step_room.workers[0].set_overloaded(true));
+        step_room
+            .admitted
+            .swept(&step_room.clock, t0 + Duration::from_millis(10));
+        assert!(step_room.load_limits.pools[0].lifts_vetoes());
+    });
+    assert!(
+        room.load_limits.fits(tok(50), FIRST),
+        "lone worker transitioning to lifted all-vetoed mid-scan must still fit the sized ticket"
+    );
 }
 
 #[test]

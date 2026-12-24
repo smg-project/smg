@@ -215,9 +215,7 @@ impl LoadLimits {
                 .turns_out
                 .load(SeqCst)
                 .saturating_sub(u32::from(on & bit != 0));
-            !self.unbooking_closed()
-                && i64::from(room.free.get(level).map_or(0, |free| free.load(SeqCst)))
-                    > i64::from(others)
+            !self.unbooking_closed() && i64::from(room.free_at(level)) > i64::from(others)
         })
     }
 
@@ -361,6 +359,25 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
+    /// The scan's mask may predate a switch: a vetoed member takes only while its pool lifts vetoes.
+    #[inline(always)]
+    fn lift_holds(&self, pool: usize, over: u64) -> bool {
+        if over & VETOED == 0 {
+            return true;
+        }
+        #[cfg(test)]
+        super::tests::run_the_lift_step();
+        self.pools[pool].lifts_vetoes()
+    }
+
+    #[inline(always)]
+    fn room_holds(&self, pool: usize, over: u64, mask: u64, level: usize) -> bool {
+        has_room(over & mask, level)
+            || (over & VETOED != 0
+                && has_room(over & (self.queue_rules & !VETOED), level)
+                && self.pools[pool].lifts_vetoes())
+    }
+
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
     fn takes(
@@ -373,16 +390,17 @@ impl LoadLimits {
     ) -> bool {
         let turn = load.restating.load(SeqCst);
         let over = load.over.load(SeqCst);
-        if !has_room(over & mask, level) {
+        if !self.room_holds(pool, over, mask, level) {
             return false;
         }
         if turn & 1 != 0 {
             return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
         }
-        let takes = self.takes_rules(load, pool, (level, part), turn);
+        let takes =
+            self.takes_rules(load, pool, (level, part), turn) && self.lift_holds(pool, over);
         let next = load.restating.load(SeqCst);
         if next == turn {
-            return takes && (over & VETOED == 0 || self.pools[pool].lifts_vetoes());
+            return takes;
         }
         rejudge && self.takes_after_restate(load, pool, (level, part), next)
     }
@@ -436,8 +454,9 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
+            let mask = self.pool_mask(pool);
             let over = load.over.load(SeqCst);
-            if !has_room(self.pool_word(pool, over), level) {
+            if !self.room_holds(pool, over, mask, level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -447,10 +466,11 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let takes = self.takes_rules(load, pool, (level, part), turn);
+            let takes =
+                self.takes_rules(load, pool, (level, part), turn) && self.lift_holds(pool, over);
             let next = load.restating.load(SeqCst);
             if next == turn {
-                return takes && (over & VETOED == 0 || self.pools[pool].lifts_vetoes());
+                return takes;
             }
             turn = next;
         }
