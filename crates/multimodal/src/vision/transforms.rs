@@ -9343,8 +9343,8 @@ fn torch_aa_passes_impl<F: FnMut(&[f32]), const WIDTH_KEPT: bool, const USE_VERT
             let base = in_strip * row;
             let ran_vert_4 = if USE_VERT_4 && count == 4 {
                 if out.len() == base {
-                    // Keep `out` non-escaping: passing `&mut out` out-of-line regressed 1080p
-                    // crate-own +0.57 to +0.59% and 4k stills +0.33%.
+                    // Keep `out` non-escaping here: passing `&mut out` to an out-of-line appending
+                    // kernel slows the surrounding generic vertical loop on 1080p and 4K rows.
                     out.resize(base + row, 0.0);
                 }
                 let dst = &mut out[base..][..row];
