@@ -1264,6 +1264,14 @@ mod tests {
             ]),
             Ok(20.0)
         );
+        assert_eq!(
+            decode_step_ms(&[
+                decode_sample(&every_20ms(10.0, 10), Some(20)),
+                decode_sample(&every_20ms(0.0, 11), None),
+                decode_sample(&every_20ms(5.0, 11), Some(44)),
+            ]),
+            Ok(10.0)
+        );
 
         assert_eq!(
             decode_step_ms(&[
