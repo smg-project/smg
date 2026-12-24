@@ -7357,6 +7357,24 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
     );
 }
 
+/// A thinking switch is a name the template reads from its context. LFM2.5's
+/// template reads `thinking` only as a loop-local it sets from a history
+/// message, and NVIDIA Nemotron Nano 9B v2's reads `enable_thinking` only as a
+/// namespace attribute set from the messages' `/think`: neither has a switch,
+/// and the parser starts inside `<think>`, where their prompts leave it.
+#[test]
+fn a_switch_name_the_template_does_not_read_from_its_context_is_no_switch() {
+    for template in [
+        include_str!("../../../tests/fixtures/lfm25/chat_template.jinja"),
+        include_str!("../../../tests/fixtures/nemotron_nano_v2/chat_template.jinja"),
+    ] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert_eq!(state.thinking_key_name(), None);
+        assert_eq!(state.thinking_toggle(), ThinkingToggle::None);
+        assert!(state.prefill_opens_think_block());
+    }
+}
+
 /// MiniMax M2's template builds its generation prompt by concatenation
 /// (`']~b]ai' ~ '\n' ~ '<think>' ~ '\n'`), and ERNIE 4.5 21B A3B Thinking's
 /// writes `<think>` after its loop, outside any `add_generation_prompt`

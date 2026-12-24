@@ -144,9 +144,9 @@ pub enum ThinkingToggle {
 /// and what its default value is, from the template's text. A `thinking`
 /// variable counts where the template's code reads it
 /// (`mentions_thinking_variable`), not where its prose prints the word. A
-/// state built from the template settles the key and the default by the
-/// template's own renders where they say
-/// (`ChatTemplateState::rendered_thinking_key`,
+/// state built from the template drops a boolean key the template never
+/// reads from its context (`ContextNames`), and settles the rest by its
+/// renders where they say (`ChatTemplateState::rendered_thinking_key`,
 /// `ChatTemplateState::rendered_thinking_default`): this is the answer
 /// where they do not.
 pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
@@ -171,15 +171,20 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
             Some(ThinkingKeyName::ThinkingMode),
         );
     }
-    boolean_thinking_switch(template)
+    boolean_thinking_switch(template, &|_| true)
 }
 
 /// The boolean thinking switch the template's text names, and its default:
-/// `enable_thinking` where the template mentions it, else a `thinking`
-/// variable it reads; none where it names neither.
-fn boolean_thinking_switch(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
-    let has_enable_thinking = template.contains("enable_thinking");
-    let has_thinking_var = mentions_thinking_variable(template);
+/// `enable_thinking`, else a `thinking` variable, each only where the
+/// template reads it from its context (`reads`, see [`ContextNames`]).
+/// `set enable_thinking = thinking | default(true)` names none: it binds
+/// `enable_thinking`, and the text matcher does not see its `thinking`.
+fn boolean_thinking_switch(
+    template: &str,
+    reads: &dyn Fn(&str) -> bool,
+) -> (ThinkingToggle, Option<ThinkingKeyName>) {
+    let has_enable_thinking = template.contains("enable_thinking") && reads("enable_thinking");
+    let has_thinking_var = mentions_thinking_variable(template) && reads("thinking");
 
     if !has_enable_thinking && !has_thinking_var {
         return (ThinkingToggle::None, None);
@@ -980,19 +985,33 @@ struct Detected {
 /// the names read and whether the template only writes the values its root
 /// statements build.
 fn detect_all(template: &str) -> Detected {
-    let (thinking_toggle, thinking_key_name) = detect_thinking_toggle(template);
-    let boolean_toggle = match thinking_key_name {
-        Some(ThinkingKeyName::ThinkingMode) => boolean_thinking_switch(template).0,
-        _ => thinking_toggle,
-    };
     let (
         content_format,
         think_in_prefill,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        context_names,
         lowered,
     ) = detect_all_with_ast(template);
+    let (mut thinking_toggle, mut thinking_key_name) = detect_thinking_toggle(template);
+    // A boolean switch counts only where the template reads its name from its
+    // context; a template that did not parse has every name count.
+    let reads = |name: &str| {
+        context_names
+            .as_ref()
+            .is_none_or(|names| names.contains(name))
+    };
+    if matches!(
+        thinking_key_name,
+        Some(ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking)
+    ) {
+        (thinking_toggle, thinking_key_name) = boolean_thinking_switch(template, &reads);
+    }
+    let boolean_toggle = match thinking_key_name {
+        Some(ThinkingKeyName::ThinkingMode) => boolean_thinking_switch(template, &reads).0,
+        _ => thinking_toggle,
+    };
     Detected {
         content_format,
         think_in_prefill,
@@ -1006,10 +1025,13 @@ fn detect_all(template: &str) -> Detected {
     }
 }
 
-/// AST detection of content format, think-in-prefill, whether the generation
-/// prompt leaves a think block open, the names the template reads (`None`
-/// where it did not parse), and whether the root `set` statements build
-/// values that the template only writes ([`built_values_read_plainly`]).
+/// The answers [`detect_all`] takes from the template's AST, in the order it
+/// names them. Each `Option` is `None` where the template did not parse, and
+/// `lowered` also where no single-line concatenation was split.
+#[expect(
+    clippy::type_complexity,
+    reason = "one tuple of the AST's answers, named where `detect_all` takes it apart"
+)]
 fn detect_all_with_ast(
     template: &str,
 ) -> (
@@ -1018,6 +1040,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
+    Option<HashSet<String>>,
     Option<String>,
 ) {
     let template = plain_generation_blocks(template);
@@ -1043,6 +1066,12 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
+    let context_names = Some(
+        ContextNames::of(&ast)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    );
     let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
     (
         content_format,
@@ -1050,8 +1079,221 @@ fn detect_all_with_ast(
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        context_names,
         lowered,
     )
+}
+
+/// The names a template reads from its context, where a request's kwargs
+/// reach: a bare name read before a `set`, loop target, macro parameter or
+/// import binds it in its scope (`ns.x` reads `ns`). The walk follows the
+/// text, not a render: a `set` binds for the rest of its scope, even one in an
+/// `if` branch, a loop's `else` or a block that the render skips or leaves.
+struct ContextNames<'a> {
+    scopes: Vec<HashSet<&'a str>>,
+    read: HashSet<&'a str>,
+}
+
+impl<'a> ContextNames<'a> {
+    fn of(ast: &'a Stmt<'a>) -> HashSet<&'a str> {
+        let mut names = Self {
+            scopes: vec![HashSet::new()],
+            read: HashSet::new(),
+        };
+        names.stmt(ast);
+        names.read
+    }
+
+    fn bind(&mut self, target: &'a Expr<'a>) {
+        match target {
+            Expr::Var(v) => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(v.id);
+                }
+            }
+            Expr::List(l) => {
+                for item in &l.items {
+                    self.bind(item);
+                }
+            }
+            // `set ns.x = …` writes an attribute: it reads `ns`.
+            other => self.expr(other),
+        }
+    }
+
+    fn stmts(&mut self, stmts: &'a [Stmt<'a>]) {
+        for stmt in stmts {
+            self.stmt(stmt);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt<'a>) {
+        match stmt {
+            Stmt::Template(t) => self.stmts(&t.children),
+            Stmt::EmitExpr(e) => self.expr(&e.expr),
+            Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
+            Stmt::ForLoop(fl) => {
+                self.expr(&fl.iter);
+                self.scopes.push(HashSet::from(["loop"]));
+                self.bind(&fl.target);
+                if let Some(filter) = &fl.filter_expr {
+                    self.expr(filter);
+                }
+                self.stmts(&fl.body);
+                self.scopes.pop();
+                self.stmts(&fl.else_body);
+            }
+            Stmt::IfCond(ic) => {
+                self.expr(&ic.expr);
+                self.stmts(&ic.true_body);
+                self.stmts(&ic.false_body);
+            }
+            Stmt::WithBlock(w) => {
+                for (_, value) in &w.assignments {
+                    self.expr(value);
+                }
+                self.scopes.push(HashSet::new());
+                for (target, _) in &w.assignments {
+                    self.bind(target);
+                }
+                self.stmts(&w.body);
+                self.scopes.pop();
+            }
+            Stmt::Set(s) => {
+                self.expr(&s.expr);
+                self.bind(&s.target);
+            }
+            Stmt::SetBlock(s) => {
+                if let Some(filter) = &s.filter {
+                    self.expr(filter);
+                }
+                self.stmts(&s.body);
+                self.bind(&s.target);
+            }
+            Stmt::AutoEscape(a) => {
+                self.expr(&a.enabled);
+                self.stmts(&a.body);
+            }
+            Stmt::FilterBlock(f) => {
+                self.expr(&f.filter);
+                self.stmts(&f.body);
+            }
+            Stmt::Block(b) => self.stmts(&b.body),
+            Stmt::Import(i) => {
+                self.expr(&i.expr);
+                self.bind(&i.name);
+            }
+            Stmt::FromImport(f) => {
+                self.expr(&f.expr);
+                for (name, alias) in &f.names {
+                    self.bind(alias.as_ref().unwrap_or(name));
+                }
+            }
+            Stmt::Extends(e) => self.expr(&e.name),
+            Stmt::Include(i) => self.expr(&i.name),
+            Stmt::Macro(m) => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(m.name);
+                }
+                self.macro_body(m);
+            }
+            Stmt::CallBlock(cb) => {
+                self.call(&cb.call);
+                self.macro_body(&cb.macro_decl);
+            }
+            Stmt::Do(d) => self.call(&d.call),
+        }
+    }
+
+    fn macro_body(&mut self, m: &'a Macro<'a>) {
+        for default in &m.defaults {
+            self.expr(default);
+        }
+        self.scopes
+            .push(HashSet::from(["caller", "varargs", "kwargs"]));
+        for arg in &m.args {
+            self.bind(arg);
+        }
+        self.stmts(&m.body);
+        self.scopes.pop();
+    }
+
+    fn call(&mut self, call: &'a Call<'a>) {
+        self.expr(&call.expr);
+        self.args(&call.args);
+    }
+
+    fn args(&mut self, args: &'a [CallArg<'a>]) {
+        for arg in args {
+            match arg {
+                CallArg::Pos(e)
+                | CallArg::Kwarg(_, e)
+                | CallArg::PosSplat(e)
+                | CallArg::KwargSplat(e) => self.expr(e),
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &'a Expr<'a>) {
+        match expr {
+            Expr::Var(v) => {
+                if !self.scopes.iter().any(|scope| scope.contains(v.id)) {
+                    self.read.insert(v.id);
+                }
+            }
+            Expr::Const(_) => {}
+            Expr::Slice(s) => {
+                self.expr(&s.expr);
+                for bound in [&s.start, &s.stop, &s.step].into_iter().flatten() {
+                    self.expr(bound);
+                }
+            }
+            Expr::UnaryOp(u) => self.expr(&u.expr),
+            Expr::BinOp(b) => {
+                self.expr(&b.left);
+                self.expr(&b.right);
+            }
+            Expr::Compare(c) => {
+                self.expr(&c.expr);
+                for op in &c.ops {
+                    self.expr(&op.expr);
+                }
+            }
+            Expr::IfExpr(i) => {
+                self.expr(&i.test_expr);
+                self.expr(&i.true_expr);
+                if let Some(e) = &i.false_expr {
+                    self.expr(e);
+                }
+            }
+            Expr::Filter(f) => {
+                if let Some(e) = &f.expr {
+                    self.expr(e);
+                }
+                self.args(&f.args);
+            }
+            Expr::Test(t) => {
+                self.expr(&t.expr);
+                self.args(&t.args);
+            }
+            Expr::GetAttr(g) => self.expr(&g.expr),
+            Expr::GetItem(g) => {
+                self.expr(&g.expr);
+                self.expr(&g.subscript_expr);
+            }
+            Expr::Call(c) => self.call(c),
+            Expr::List(l) => {
+                for item in &l.items {
+                    self.expr(item);
+                }
+            }
+            Expr::Map(m) => {
+                for e in m.keys.iter().chain(&m.values) {
+                    self.expr(e);
+                }
+            }
+        }
+    }
 }
 
 /// Parameters for chat template application
