@@ -52,7 +52,10 @@ use zeromq::{
 };
 
 mod bind;
+#[cfg(test)]
+pub(crate) use bind::alloc_non_ephemeral_port;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
+pub(crate) use bind::{close_all, KvPublisherGuard};
 
 use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 
@@ -127,16 +130,34 @@ type OptCfg = Result<Option<KvZmqConfig>, String>;
 
 pub(crate) async fn bind_checked(p: &EngineParams, cfg: OptCfg) -> Result<Option<Bound>, String> {
     let Some(c) = cfg? else { return Ok(None) };
-    check_compat(p.prefix_cache, &p.kv_cache_groups, c.wire).map_err(|e| e.to_string())?;
+    check_compat(
+        p.prefix_cache,
+        Some(p.block_size),
+        &p.kv_cache_groups,
+        c.wire,
+    )
+    .map_err(|e| e.to_string())?;
     bind(&c).await.map(|b| Some((c, b)))
 }
 
-fn check_compat(prefix_cache: bool, g: &[KvCacheGroup], wire: Wire) -> io::Result<()> {
-    let msg = match (prefix_cache, KvCacheGroup::validate(g), wire, g.len() > 1) {
-        (false, _, _, _) => "KV-event publishing requires prefix caching".into(),
-        (_, Err(msg), _, _) => msg,
-        (_, _, Wire::Sglang, true) => "SGLang KV-event wire supports a single cache group".into(),
-        _ => return Ok(()),
+pub(crate) fn check_compat(
+    prefix_cache: bool,
+    block_size: Option<u32>,
+    groups: &[KvCacheGroup],
+    wire: Wire,
+) -> io::Result<()> {
+    let sglang_bad = wire == Wire::Sglang
+        && !matches!(groups, [g] if KvCacheGroup::MAIN_KINDS.contains(&g.kind.as_str()));
+    let msg = if !prefix_cache {
+        "KV-event publishing requires prefix caching".into()
+    } else if block_size == Some(0) {
+        "--block-size must be at least 1".into()
+    } else if let Err(msg) = KvCacheGroup::validate(groups) {
+        msg
+    } else if sglang_bad {
+        "SGLang KV-event wire supports a single main-attention cache group".into()
+    } else {
+        return Ok(());
     };
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
@@ -167,7 +188,7 @@ pub async fn run_until(
     mut bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Err(e) = check_compat(engine.kv_enabled(), engine.kv_groups(), cfg.wire) {
+    if let Err(e) = check_compat(engine.kv_enabled(), None, engine.kv_groups(), cfg.wire) {
         bound.close().await;
         return Err(e);
     }
@@ -182,7 +203,7 @@ pub async fn run_until(
     tokio::select! {
         biased;
         () = shutdown => {}
-        () = run(engine, cfg, &mut bound.2 .0, &mut bound.2 .1) => {}
+        () = run(engine, cfg, &mut bound.publisher, &mut bound.replay) => {}
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
@@ -245,13 +266,18 @@ async fn run(
     }
 }
 
-async fn forward(s: &mut Publisher, g: &mut u64, p: &mut PubSocket, item: &Published) {
-    if item.generation != *g {
-        *g = item.generation;
-        s.restart();
+async fn forward(
+    state: &mut Publisher,
+    generation: &mut u64,
+    publisher: &mut PubSocket,
+    item: &Published,
+) {
+    if item.generation != *generation {
+        *generation = item.generation;
+        state.restart();
     }
-    for msg in s.released(item) {
-        let res = p.send(msg).await;
+    for msg in state.released(item) {
+        let res = publisher.send(msg).await;
         let _ = res.inspect_err(|e| tracing::warn!("kv-events publish failed: {e}"));
     }
 }
@@ -705,42 +731,6 @@ fn write_cleared(buf: &mut Vec<u8>) {
     msgpack::map_head(buf, 1);
     msgpack::string(buf, "type");
     msgpack::string(buf, "AllBlocksCleared");
-}
-
-#[cfg(test)]
-pub(crate) fn alloc_non_ephemeral_port(span: u16) -> u16 {
-    use std::sync::{
-        atomic::{AtomicU32, Ordering},
-        OnceLock,
-    };
-
-    const BASE: u16 = 20_000;
-    const WIDTH: u16 = 10_000;
-    assert!(span > 0 && span <= WIDTH);
-    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
-    let cursor = NEXT.get_or_init(|| {
-        let seed = (std::process::id().wrapping_mul(2_654_435_761) >> 16) % u32::from(WIDTH);
-        AtomicU32::new(seed)
-    });
-    for _ in 0..WIDTH {
-        let off =
-            u16::try_from(cursor.fetch_add(u32::from(span), Ordering::Relaxed) % u32::from(WIDTH))
-                .expect("offset fits in u16");
-        if off > WIDTH - span {
-            continue;
-        }
-        let base = BASE + off;
-        let probed: Option<Vec<_>> = (0..span)
-            .map(|d| std::net::TcpListener::bind(("127.0.0.1", base + d)).ok())
-            .collect();
-        if probed.is_some() {
-            return base;
-        }
-    }
-    panic!(
-        "no free non-ephemeral port span of {span} in {BASE}..{}",
-        BASE + WIDTH
-    );
 }
 
 #[cfg(test)]

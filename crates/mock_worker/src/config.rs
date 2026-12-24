@@ -578,10 +578,14 @@ impl Config {
                     .to_string(),
             );
         }
-        if cfg.kv_events_wire == Wire::Sglang && cfg.engine.kv_cache_groups.len() > 1 {
+        let one_main_group = matches!(
+            cfg.engine.kv_cache_groups.as_slice(),
+            [group] if KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str())
+        );
+        if cfg.kv_events_wire == Wire::Sglang && !one_main_group {
             return Err(
-                "--kv-cache-groups names several groups, but the SGLang wire (--kv-events-wire \
-                 sglang) publishes one cache group"
+                "the SGLang wire (--kv-events-wire sglang) publishes one cache group of a \
+                 main-attention kind (--kv-cache-groups)"
                     .to_string(),
             );
         }
@@ -934,7 +938,14 @@ impl Config {
         self.bootstrap_base_port?.checked_add(index)
     }
 
-    pub(crate) fn check_kv_zmq_ports(&self, n: u64) -> Result<Option<(u16, Option<u16>)>, String> {
+    pub(crate) fn grpc_kv_zmq_slots(&self) -> u64 {
+        u64::from(self.grpc_count) * u64::from(self.grpc_dp_size.max(1))
+    }
+
+    pub(crate) fn check_kv_zmq_ports(
+        &self,
+        min_slots: u64,
+    ) -> Result<Option<(u16, Option<u16>)>, String> {
         let rb = self.kv_events_zmq_replay_base_port;
         let Some(pub_base) = self.kv_events_zmq_base_port else {
             let e = "--kv-events-zmq-replay-base-port requires --kv-events-zmq-base-port";
@@ -942,15 +953,17 @@ impl Config {
         };
         if !self.engine.prefix_cache {
             return Err("--kv-events-zmq-base-port needs --prefix-cache true".into());
-        } else if self.grpc_dp_size > 1 {
-            return Err("--grpc-dp-size above 1 does not publish ZMQ KV events".into());
+        } else if self.grpc_dp_size > 1 && rb.is_none() {
+            return Err("--grpc-dp-size above 1 requires --kv-events-zmq-replay-base-port".into());
         } else if pub_base == 0 || rb == Some(0) {
             return Err("--kv-events-zmq-{base,replay-base}-port must be non-zero".into());
         }
         let (g, z) = (self.grpc_count, self.zmq_count);
+        let dp = u64::from(self.grpc_dp_size.max(1));
+        let g_slots = u64::from(g.max(u16::from(z == 0))) * dp;
         let z_slots = u64::from(z > 0) * (u64::from(self.zmq_start_index) + u64::from(z));
         // Reserve 0..zmq_start_index for lower sibling ranks sharing the same host/bases.
-        let slots = (u64::from(g.max(u16::from(z == 0))) + z_slots).max(n);
+        let slots = (g_slots + z_slots).max(min_slots);
         let (ps, last, max) = (u64::from(pub_base), slots - 1, u64::from(u16::MAX));
         let (pe, rr) = match rb.map(u64::from) {
             None => (ps + last * 2 + u64::from(self.kv_events_replay), None),
@@ -975,7 +988,11 @@ impl Config {
         };
         let port = (u64::from(base) + slot * (u64::from(r.is_none()) + 1)) as u16;
         let rp = r.map_or_else(|| u64::from(port) + 1, |rb| u64::from(rb) + slot) as u16;
-        let several_ranks = index >= self.grpc_count as u32 && (dp_rank > 0 || self.zmq_count > 1);
+        let several_ranks = if slot < self.grpc_kv_zmq_slots() {
+            self.grpc_dp_size > 1 || dp_rank > 0
+        } else {
+            dp_rank > 0 || self.zmq_count > 1
+        };
         Ok(Some(KvZmqConfig {
             host: self.host.clone(),
             port,
@@ -985,6 +1002,29 @@ impl Config {
             dp_rank: several_ranks.then_some(dp_rank),
             wire: self.kv_events_wire,
         }))
+    }
+
+    /// ZMQ KV-event publisher config for gRPC worker `worker_index` and data-parallel rank `dp_rank`.
+    pub fn try_kv_zmq_for_grpc(
+        &self,
+        worker_index: u32,
+        dp_rank: u32,
+    ) -> Result<Option<KvZmqConfig>, String> {
+        self.check_kv_zmq_ports(1)?;
+        let dp = u32::from(self.grpc_dp_size.max(1));
+        if dp_rank >= dp {
+            return Err(format!(
+                "gRPC DP rank {dp_rank} out of range for --grpc-dp-size {dp}"
+            ));
+        }
+        let slot = u64::from(worker_index) * u64::from(dp) + u64::from(dp_rank);
+        let slot =
+            u32::try_from(slot).map_err(|_| "kv-events ZMQ slot overflows u32".to_string())?;
+        let mut cfg = self.try_kv_zmq_for(slot, dp_rank as i32)?;
+        if let Some(kv) = &mut cfg {
+            kv.dp_rank = (self.grpc_dp_size > 1).then_some(dp_rank as i32);
+        }
+        Ok(cfg)
     }
 
     /// Test-only shorthand over [`Config::try_kv_zmq_for`].
@@ -1118,8 +1158,8 @@ pub fn usage() -> String {
        --grpc-dp-size <n>       data-parallel ranks per gRPC worker (default 1; realistic engine only):\n\
                                 dp_size advertised, one engine per rank, a pinned request runs on its\n\
                                 rank, an unpinned one on the rank with the fewest of its own requests,\n\
-                                GetLoads and the KV-event stream report per rank; no\n\
-                                --kv-events-zmq-base-port publisher (it would carry rank 0 alone)\n\
+                                GetLoads and the KV-event stream report per rank; ZMQ KV publishing\n\
+                                needs --kv-events-zmq-replay-base-port (contiguous pub_base+i/+replay)\n\
        --grpc-wire <tokenspeed|vllm|sglang|trtllm>  the scheduler proto the gRPC workers serve\n\
                                 (default tokenspeed): the same answers, engine and ranks behind\n\
                                 each, and the roles behind each but trtllm;\n\
@@ -1218,7 +1258,8 @@ pub fn usage() -> String {
                                 or Messages request adds where it stands; set, the generate\n\
                                 routes take a body past 2 MiB (default 0)\n\
        --kv-events-zmq-base-port <port>  ZMQ KV-event publishers (needs --prefix-cache true):\n\
-                                stride-2 (base+2i/+1), or base+i with replay-base below\n\
+                                stride-2 (base+2i/+1), or contiguous base+i with replay-base below\n\
+                                (required when --grpc-dp-size > 1)\n\
        --kv-events-zmq-replay-base-port <port>  contiguous replay base (replay_base+i)\n\
        --kv-events-replay <bool>  serve replay requests on the ROUTER port (default true)\n\
        --kv-events-topic <s>    topic frame (default empty, as vLLM)\n\
@@ -1230,7 +1271,7 @@ pub fn usage() -> String {
                                 sliding_window:<tokens>, sliding_window_mla:<tokens> and mamba: a
                                 window group's stores name the window tail and a Mamba group's the
                                 state block at the prompt's replay boundary, as vLLM 0.31.0 retains
-                                them by default (one group on the SGLang wire)\n\
+                                them by default (one main-attention group on the SGLang wire)\n\
        --loads-like <mock|vllm>  kept for starts that name it: both values report the same\n\
                                 figures (the vLLM servicer fills all the simulator knows)\n\
        --step-reports <bool>    the load record says the wire reports every scheduler step (as\n\
@@ -1815,24 +1856,21 @@ mod tests {
                 },
             ]
         );
-        let err = with(&[
-            "--kv-events-wire",
-            "sglang",
-            "--kv-cache-groups",
+        for spec in [
             "full_attention,mamba",
-        ])
-        .expect_err("one group on the SGLang wire");
-        assert!(err.contains("one cache group"), "{err}");
-        assert!(
-            with(&[
-                "--kv-events-wire",
-                "sglang",
-                "--kv-cache-groups",
-                "full_attention"
-            ])
-            .is_ok(),
-            "one group is the SGLang wire's shape"
-        );
+            "sliding_window:64",
+            "sliding_window_mla:64",
+        ] {
+            let err = with(&["--kv-events-wire", "sglang", "--kv-cache-groups", spec])
+                .expect_err("one main-attention group on the SGLang wire");
+            assert!(err.contains("one cache group"), "{spec}: {err}");
+        }
+        for spec in ["full_attention", "mla_attention", "sink_full_attention"] {
+            assert!(
+                with(&["--kv-events-wire", "sglang", "--kv-cache-groups", spec]).is_ok(),
+                "{spec} is a single main-attention group on the SGLang wire"
+            );
+        }
         for spec in [
             "sliding_window:64",
             "sliding_window:64,mamba",
@@ -2331,17 +2369,46 @@ mod tests {
             (19100, Some(19101), None)
         );
 
-        let standalone_dp = Config {
+        let standalone_dp_no_replay = Config {
             realistic: true,
             grpc_dp_size: 2,
             kv_events_zmq_base_port: Some(19100),
-            kv_events_zmq_replay_base_port: Some(19110),
             ..Config::default()
         };
-        assert!(standalone_dp
+        assert!(standalone_dp_no_replay
             .try_kv_zmq_for(0, 0)
-            .expect_err("standalone dp>1 must error")
-            .contains("--grpc-dp-size above 1 does not publish"));
+            .expect_err("standalone dp>1 without replay base must error")
+            .contains("--grpc-dp-size above 1 requires --kv-events-zmq-replay-base-port"));
+
+        let standalone_dp_overlap = Config {
+            kv_events_zmq_replay_base_port: Some(19101),
+            ..standalone_dp_no_replay.clone()
+        };
+        assert!(standalone_dp_overlap
+            .try_kv_zmq_for_grpc(0, 0)
+            .expect_err("standalone dp=2 reserves 2 slots and detects overlap at 19101")
+            .contains("overlap"));
+
+        let standalone_dp = Config {
+            kv_events_zmq_replay_base_port: Some(19102),
+            ..standalone_dp_no_replay
+        };
+        let r0 = standalone_dp
+            .try_kv_zmq_for_grpc(0, 0)
+            .expect("standalone dp=2 rank 0 ok")
+            .expect("rank 0 config");
+        let r1 = standalone_dp
+            .try_kv_zmq_for_grpc(0, 1)
+            .expect("standalone dp=2 rank 1 ok")
+            .expect("rank 1 config");
+        assert_eq!(
+            (r0.port, r0.replay_port, r0.dp_rank),
+            (19100, Some(19102), Some(0))
+        );
+        assert_eq!(
+            (r1.port, r1.replay_port, r1.dp_rank),
+            (19101, Some(19103), Some(1))
+        );
 
         let replay_edge = Config {
             realistic: true,
@@ -2695,27 +2762,27 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_of_several_ranks_has_no_zmq_publisher() {
+    fn multi_rank_grpc_kv_zmq_requires_replay_base_and_computes_contiguous_slots() {
         let grpc = [
             "--grpc-base-port",
             "19000",
             "--grpc-count",
-            "1",
+            "2",
             "--engine",
             "realistic",
             "--grpc-dp-size",
-            "2",
+            "3",
         ];
         assert_eq!(
             parse(&grpc)
                 .expect("ranks on the realistic engine")
                 .grpc_dp_size,
-            2
+            3
         );
         assert!(
             parse(&[&grpc[..], &["--kv-events-zmq-base-port", "19100"]].concat())
                 .expect_err("no per-rank stride-2 publisher ports")
-                .contains("--grpc-dp-size above 1 does not publish")
+                .contains("--grpc-dp-size above 1 requires --kv-events-zmq-replay-base-port")
         );
         assert!(parse(
             &[
@@ -2724,13 +2791,210 @@ mod tests {
                     "--kv-events-zmq-base-port",
                     "19100",
                     "--kv-events-zmq-replay-base-port",
-                    "19110",
+                    "19105",
                 ],
             ]
             .concat()
         )
-        .expect_err("no per-rank contiguous publisher ports")
-        .contains("--grpc-dp-size above 1 does not publish"));
+        .expect_err("2 workers * 3 ranks = 6 slots overlap at 19105")
+        .contains("overlap"));
+
+        let cfg = parse(
+            &[
+                &grpc[..],
+                &[
+                    "--kv-events-zmq-base-port",
+                    "19100",
+                    "--kv-events-zmq-replay-base-port",
+                    "19106",
+                ],
+            ]
+            .concat(),
+        )
+        .expect("6 contiguous slots fit at 19100/19106");
+        let w1r1 = cfg
+            .try_kv_zmq_for_grpc(1, 1)
+            .expect("worker 1 rank 1 valid")
+            .expect("worker 1 rank 1 config");
+        assert_eq!(
+            (w1r1.port, w1r1.replay_port, w1r1.dp_rank),
+            (19104, Some(19110), Some(1))
+        );
+        let w1r2 = cfg
+            .try_kv_zmq_for_grpc(1, 2)
+            .expect("worker 1 rank 2 valid")
+            .expect("worker 1 rank 2 config");
+        assert_eq!(
+            (w1r2.port, w1r2.replay_port, w1r2.dp_rank),
+            (19105, Some(19111), Some(2))
+        );
+        assert!(cfg
+            .try_kv_zmq_for_grpc(0, 3)
+            .expect_err("dp_rank == dp_size rejected")
+            .contains("out of range"));
+        assert!(cfg
+            .try_kv_zmq_for_grpc(0, 4)
+            .expect_err("dp_rank > dp_size rejected")
+            .contains("out of range"));
+        assert!(cfg
+            .try_kv_zmq_for_grpc(u32::MAX, 0)
+            .expect_err("u32 slot overflow rejected")
+            .contains("overflows u32"));
+
+        let unconfigured_dp = Config {
+            realistic: true,
+            grpc_dp_size: 2,
+            ..Config::default()
+        };
+        assert_eq!(unconfigured_dp.try_kv_zmq_for_grpc(0, 0), Ok(None));
+        assert!(unconfigured_dp
+            .try_kv_zmq_for_grpc(u32::MAX, 0)
+            .expect_err("u32 slot overflow rejected even without base port")
+            .contains("overflows u32"));
+
+        let bad_flags = Config {
+            realistic: false,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(19100),
+            ..Config::default()
+        };
+        assert!(bad_flags
+            .try_kv_zmq_for_grpc(0, 5)
+            .expect_err("flag error takes precedence over dp_rank range and canned mode")
+            .contains("--grpc-dp-size above 1 requires --kv-events-zmq-replay-base-port"));
+
+        let single_rank = Config {
+            realistic: true,
+            grpc_count: 1,
+            grpc_dp_size: 1,
+            kv_events_zmq_base_port: Some(19100),
+            ..Config::default()
+        };
+        assert_eq!(
+            single_rank
+                .try_kv_zmq_for_grpc(0, 0)
+                .expect("single rank ok")
+                .expect("cfg")
+                .dp_rank,
+            None
+        );
+        assert_eq!(
+            single_rank
+                .try_kv_zmq_for(0, 1)
+                .expect("explicit dp_rank>0 on grpc slot")
+                .expect("cfg")
+                .dp_rank,
+            Some(1)
+        );
+        let zero_dp = Config {
+            grpc_dp_size: 0,
+            ..single_rank
+        };
+        assert_eq!(
+            zero_dp
+                .try_kv_zmq_for_grpc(0, 0)
+                .expect("dp_size 0 clamped to 1")
+                .expect("cfg")
+                .dp_rank,
+            None
+        );
+        assert!(zero_dp
+            .try_kv_zmq_for_grpc(0, 1)
+            .expect_err("rank 1 out of range for clamped dp 1")
+            .contains("out of range"));
+
+        let zmq_only_dp = parse(&[
+            "--zmq-handshake",
+            "ipc:///tmp/mock-hs",
+            "--zmq-count",
+            "2",
+            "--grpc-dp-size",
+            "2",
+            "--engine",
+            "realistic",
+            "--kv-events-zmq-base-port",
+            "19100",
+            "--kv-events-zmq-replay-base-port",
+            "19102",
+        ])
+        .expect("zmq-only fleet with grpc_dp_size=2 reserves 0 gRPC slots");
+        assert_eq!(zmq_only_dp.grpc_kv_zmq_slots(), 0);
+
+        let mixed = parse(&[
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--grpc-dp-size",
+            "2",
+            "--zmq-handshake",
+            "ipc:///tmp/mock-hs",
+            "--zmq-count",
+            "2",
+            "--engine",
+            "realistic",
+            "--kv-events-zmq-base-port",
+            "19100",
+            "--kv-events-zmq-replay-base-port",
+            "19104",
+        ])
+        .expect("mixed 1*2 gRPC + 2 ZMQ = 4 slots");
+        assert_eq!(mixed.grpc_kv_zmq_slots(), 2);
+        let g0 = mixed
+            .try_kv_zmq_for_grpc(0, 0)
+            .expect("g0")
+            .expect("g0 cfg");
+        let g1 = mixed
+            .try_kv_zmq_for_grpc(0, 1)
+            .expect("g1")
+            .expect("g1 cfg");
+        let z0 = mixed.try_kv_zmq_for(2, 0).expect("z0").expect("z0 cfg");
+        let z1 = mixed.try_kv_zmq_for(3, 1).expect("z1").expect("z1 cfg");
+        assert_eq!(
+            (g0.port, g0.replay_port, g0.dp_rank),
+            (19100, Some(19104), Some(0))
+        );
+        assert_eq!(
+            (g1.port, g1.replay_port, g1.dp_rank),
+            (19101, Some(19105), Some(1))
+        );
+        assert_eq!(
+            (z0.port, z0.replay_port, z0.dp_rank),
+            (19102, Some(19106), Some(0))
+        );
+        assert_eq!(
+            (z1.port, z1.replay_port, z1.dp_rank),
+            (19103, Some(19107), Some(1))
+        );
+
+        let mixed_one_zmq = Config {
+            zmq_count: 1,
+            ..mixed
+        };
+        assert_eq!(
+            mixed_one_zmq
+                .try_kv_zmq_for(0, 0)
+                .expect("grpc slot 0")
+                .expect("cfg")
+                .dp_rank,
+            Some(0)
+        );
+        assert_eq!(
+            mixed_one_zmq
+                .try_kv_zmq_for(1, 1)
+                .expect("grpc slot 1")
+                .expect("cfg")
+                .dp_rank,
+            Some(1)
+        );
+        assert_eq!(
+            mixed_one_zmq
+                .try_kv_zmq_for(2, 0)
+                .expect("lone zmq slot 2")
+                .expect("cfg")
+                .dp_rank,
+            None
+        );
     }
 
     #[test]

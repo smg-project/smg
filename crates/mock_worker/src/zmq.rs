@@ -396,29 +396,78 @@ pub async fn serve_until(
     engine_index: u32,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    serve_until_with_kv(cfg, handshake_address, engine_index, None, shutdown).await;
+}
+
+/// Serve one mock ZMQ EngineCore rank, optionally using a pre-bound KV-event publisher.
+pub async fn serve_until_with_kv(
+    cfg: Arc<Config>,
+    handshake_address: String,
+    engine_index: u32,
+    kv: Option<(kv_zmq::KvZmqConfig, kv_zmq::BoundPublisher)>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
     if cfg.context_length == 0 {
         tracing::error!("zmq engine {engine_index}: --context-length must be at least 1");
+        close_kv(kv).await;
         return;
     }
     let name = format!("zmq:{engine_index}");
     let params = cfg.engine_params_for(&name);
     if params.block_size == 0 {
         tracing::error!("zmq engine {engine_index}: --block-size must be at least 1");
+        close_kv(kv).await;
         return;
     }
     if let Err(e) = script::ensure_loaded(&cfg) {
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
+        close_kv(kv).await;
         return;
     }
-    let idx = u32::from(cfg.grpc_count).saturating_add(engine_index);
-    let kv_zmq = cfg.try_kv_zmq_for(idx, i32::try_from(engine_index).unwrap_or(i32::MAX));
-    let kv_bound = match kv_zmq::bind_checked(&params, kv_zmq).await {
-        Ok(bound) => bound,
-        Err(e) => return tracing::error!("zmq engine {engine_index}: {e}"),
+    let kv_bound = match kv {
+        Some((kv_cfg, bound)) => {
+            let compat = if cfg.realistic {
+                kv_zmq::check_compat(
+                    params.prefix_cache,
+                    Some(params.block_size),
+                    &params.kv_cache_groups,
+                    kv_cfg.wire,
+                )
+                .map_err(|e| e.to_string())
+            } else {
+                Err("pre-bound KV-event publisher requires --engine realistic".into())
+            };
+            if let Err(e) = compat {
+                tracing::error!("zmq engine {engine_index}: {e}");
+                bound.close().await;
+                return;
+            }
+            Some((kv_cfg, bound))
+        }
+        None => {
+            let kv_zmq = cfg.check_kv_zmq_ports(1).and_then(|opt| match opt {
+                None => Ok(None),
+                Some(_) => cfg
+                    .grpc_kv_zmq_slots()
+                    .checked_add(u64::from(engine_index))
+                    .and_then(|s| u32::try_from(s).ok())
+                    .ok_or_else(|| "kv-events ZMQ slot overflows u32".to_string())
+                    .and_then(|i| {
+                        cfg.try_kv_zmq_for(i, i32::try_from(engine_index).unwrap_or(i32::MAX))
+                    }),
+            });
+            match kv_zmq::bind_checked(&params, kv_zmq).await {
+                Ok(bound) => bound,
+                Err(e) => return tracing::error!("zmq engine {engine_index}: {e}"),
+            }
+        }
     };
     let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let mut ready = default_ready_response();
+    if let Some((kv_cfg, bound)) = &kv_bound {
+        ready.kv_events_config = Some(bound.handshake_config(kv_cfg));
+    }
     ready.data_parallel_rank = engine_index;
     ready.instance_id = format!("mock-zmq-{engine_index}");
     ready.max_model_len = u64::from(cfg.context_length);
@@ -527,13 +576,9 @@ pub async fn serve_until(
     let engine = cfg
         .realistic
         .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "publisher self-terminates when the engine's event channel closes"
-    )]
-    if let (Some(e), Some(kv)) = (&engine, kv_bound) {
-        let _publisher = tokio::spawn(kv_zmq::run_logged(e.clone(), kv, pending::<()>()));
-    }
+    let kv_guard = kv_zmq::KvPublisherGuard::spawn(
+        engine.as_ref().zip(kv_bound).map(|(e, kv)| (e.clone(), kv)),
+    );
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();
     // The frontend's aborts take their own lane to the writer so that only they drop a request's
@@ -936,9 +981,10 @@ pub async fn serve_until(
         if let Err(e) = writer.await {
             tracing::error!("zmq engine {engine_index} output writer panicked: {e}");
         }
-        return;
+    } else {
+        forwarders.detach_all();
     }
-    forwarders.detach_all();
+    kv_guard.stop().await;
 }
 
 async fn forward_request(
@@ -2801,6 +2847,537 @@ mod tests {
             .await
             .expect("rank exits within timeout")
             .expect("rank did not panic");
+    }
+
+    #[tokio::test]
+    async fn handshake_advertises_non_default_kv_events_config_and_none_by_default() {
+        use tokio::sync::oneshot;
+        use zeromq::{
+            prelude::{Socket, SocketRecv},
+            RouterSocket,
+        };
+
+        use crate::{engine::KvCacheGroup, kv_zmq::Wire};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut seq = 0u32;
+        let mut handshake_kv =
+            |cfg: Config,
+             engine_index: u32,
+             kv: Option<(kv_zmq::KvZmqConfig, kv_zmq::BoundPublisher)>| {
+                let id = seq;
+                seq += 1;
+                let base = dir.path().to_path_buf();
+                async move {
+                    let (hs, input, output) = (
+                        format!("ipc://{}", base.join(format!("hs-{id}.sock")).display()),
+                        format!("ipc://{}", base.join(format!("in-{id}.sock")).display()),
+                        format!("ipc://{}", base.join(format!("out-{id}.sock")).display()),
+                    );
+                    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test stops and joins the rank task"
+                    )]
+                    let rank = tokio::spawn(serve_until_with_kv(
+                        Arc::new(cfg),
+                        hs.clone(),
+                        engine_index,
+                        kv,
+                        async move {
+                            let _ = stop_rx.await;
+                        },
+                    ));
+                    let transport =
+                        connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
+                            .await
+                            .expect("handshake succeeds");
+                    let advertised = transport.engines[0].ready_response.kv_events_config.clone();
+                    let _ = stop_tx.send(());
+                    tokio::time::timeout(Duration::from_secs(5), rank)
+                        .await
+                        .expect("rank exits")
+                        .expect("rank ok");
+                    drop(transport);
+                    advertised
+                }
+            };
+
+        assert!(
+            handshake_kv(test_config(), 0, None).await.is_none(),
+            "default realistic rank omits kv_events_config"
+        );
+        let pub_canned = kv_zmq::alloc_non_ephemeral_port(2);
+        let canned = Config {
+            realistic: false,
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(pub_canned),
+            ..test_config()
+        };
+        assert!(
+            handshake_kv(canned, 0, None).await.is_none(),
+            "canned rank omits kv_events_config"
+        );
+
+        let pub_base = kv_zmq::alloc_non_ephemeral_port(10);
+        let replay_base = pub_base + 5;
+        let mixed_wildcard = Config {
+            host: "0.0.0.0".to_string(),
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            zmq_count: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(replay_base),
+            kv_events_topic: "custom".to_string(),
+            kv_events_buffer_steps: 64,
+            ..test_config()
+        };
+        let hs = handshake_kv(mixed_wildcard, 0, None)
+            .await
+            .expect("non-default KV config advertised in handshake");
+        assert!(hs.enable_kv_cache_events);
+        assert_eq!(hs.publisher, "zmq");
+        assert_eq!(hs.endpoint, format!("tcp://127.0.0.1:{}", pub_base + 2));
+        assert_eq!(
+            hs.replay_endpoint.as_deref(),
+            Some(format!("tcp://127.0.0.1:{}", replay_base + 2).as_str())
+        );
+        assert_eq!(hs.topic, "custom");
+        assert_eq!(hs.buffer_steps, 64);
+
+        let no_replay_port = kv_zmq::alloc_non_ephemeral_port(1);
+        let no_replay = Config {
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(no_replay_port),
+            kv_events_replay: false,
+            kv_events_buffer_steps: 0,
+            ..test_config()
+        };
+        let hs = handshake_kv(no_replay, 0, None)
+            .await
+            .expect("no-replay KV config advertised");
+        assert_eq!(hs.endpoint, format!("tcp://127.0.0.1:{no_replay_port}"));
+        assert_eq!(hs.replay_endpoint, None);
+        assert_eq!(hs.buffer_steps, 1);
+
+        let unbound = format!("ipc://{}", dir.path().join("overflow.sock").display());
+        let slot_overflow = Config {
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(19_100),
+            kv_events_zmq_replay_base_port: Some(19_110),
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            serve_until(Arc::new(slot_overflow), unbound, u32::MAX, pending()),
+        )
+        .await
+        .expect("u32 flat slot overflow returns before dialing handshake");
+
+        let reject_hs = format!("ipc://{}", dir.path().join("reject.sock").display());
+        let mut hs_router = RouterSocket::new();
+        hs_router.bind(&reject_hs).await.expect("bind router");
+        let missing_script = dir.path().join("does-not-exist.jsonl");
+        let mut bad_script_cfg = test_config();
+        bad_script_cfg.replay.script = Some(missing_script);
+        let reject_cases = [
+            (
+                "context_length=0",
+                Config {
+                    context_length: 0,
+                    ..test_config()
+                },
+                Wire::Vllm,
+            ),
+            (
+                "block_size=0",
+                Config {
+                    engine: EngineParams {
+                        block_size: 0,
+                        ..EngineParams::default()
+                    },
+                    ..test_config()
+                },
+                Wire::Vllm,
+            ),
+            ("missing script", bad_script_cfg, Wire::Vllm),
+            (
+                "canned",
+                Config {
+                    realistic: false,
+                    ..test_config()
+                },
+                Wire::Vllm,
+            ),
+            (
+                "prefix_cache=false",
+                Config {
+                    engine: EngineParams {
+                        prefix_cache: false,
+                        ..EngineParams::default()
+                    },
+                    ..test_config()
+                },
+                Wire::Vllm,
+            ),
+            (
+                "multi-group sglang",
+                Config {
+                    engine: EngineParams {
+                        kv_cache_groups: vec![
+                            KvCacheGroup::full_attention(),
+                            KvCacheGroup {
+                                kind: "mamba".to_string(),
+                                sliding_window: 0,
+                            },
+                        ],
+                        ..EngineParams::default()
+                    },
+                    ..test_config()
+                },
+                Wire::Sglang,
+            ),
+            (
+                "window-only sglang",
+                Config {
+                    engine: EngineParams {
+                        kv_cache_groups: vec![KvCacheGroup {
+                            kind: "sliding_window".to_string(),
+                            sliding_window: 64,
+                        }],
+                        ..EngineParams::default()
+                    },
+                    ..test_config()
+                },
+                Wire::Sglang,
+            ),
+        ];
+        for (label, cfg, wire) in reject_cases {
+            let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+            let replay_port = pub_port + 1;
+            let kv_cfg = kv_zmq::KvZmqConfig {
+                port: pub_port,
+                replay_port: Some(replay_port),
+                wire,
+                ..kv_zmq::KvZmqConfig::default()
+            };
+            let bound = kv_zmq::bind(&kv_cfg).await.expect("pre-bind fixed ports");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                serve_until_with_kv(
+                    Arc::new(cfg),
+                    reject_hs.clone(),
+                    0,
+                    Some((kv_cfg, bound)),
+                    pending(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: must reject before handshake"));
+            std::net::TcpListener::bind(("127.0.0.1", pub_port))
+                .unwrap_or_else(|e| panic!("{label}: PUB port not closed synchronously: {e}"));
+            std::net::TcpListener::bind(("127.0.0.1", replay_port))
+                .unwrap_or_else(|e| panic!("{label}: ROUTER port not closed synchronously: {e}"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), hs_router.recv())
+                    .await
+                    .is_err(),
+                "{label}: rejected rank must not send HELLO/READY"
+            );
+        }
+        drop(hs_router);
+    }
+
+    #[tokio::test]
+    async fn zmq_rank_exit_synchronously_unbinds_kv_ports_on_drain_and_disconnect() {
+        use tokio::sync::oneshot;
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            DealerSocket, ZmqMessage,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (idx, graceful_drain) in [(0u32, true), (1u32, false)] {
+            let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+            let replay_port = pub_port + 1;
+            let cfg = Config {
+                zmq_count: 1,
+                kv_events_zmq_base_port: Some(pub_port),
+                kv_events_zmq_replay_base_port: Some(replay_port),
+                ..test_config()
+            };
+            let (hs, input, output) = (
+                format!(
+                    "ipc://{}",
+                    dir.path().join(format!("hs-{idx}.sock")).display()
+                ),
+                format!(
+                    "ipc://{}",
+                    dir.path().join(format!("in-{idx}.sock")).display()
+                ),
+                format!(
+                    "ipc://{}",
+                    dir.path().join(format!("out-{idx}.sock")).display()
+                ),
+            );
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the rank task"
+            )]
+            let rank = tokio::spawn(async move {
+                serve_until(Arc::new(cfg), hs, 0, async move {
+                    if graceful_drain {
+                        let _ = stop_rx.await;
+                    } else {
+                        pending::<()>().await;
+                    }
+                })
+                .await;
+                (
+                    std::net::TcpListener::bind(("127.0.0.1", pub_port)).is_ok(),
+                    std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
+                )
+            });
+            let mut transport = connect_handshake(
+                &format!(
+                    "ipc://{}",
+                    dir.path().join(format!("hs-{idx}.sock")).display()
+                ),
+                1,
+                &input,
+                &output,
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("handshake");
+
+            let mut dealer = DealerSocket::new();
+            dealer
+                .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+                .await
+                .expect("dealer connects");
+            let mut req = ZmqMessage::from(Vec::new());
+            req.push_back(0u64.to_be_bytes().to_vec().into());
+            dealer.send(req).await.expect("probe");
+            let reply = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+                .await
+                .expect("probe reply")
+                .expect("probe ok");
+            assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+
+            if graceful_drain {
+                let _ = stop_tx.send(());
+            } else {
+                send_message(
+                    &mut transport.input_send,
+                    &transport.engines[0].engine_id,
+                    bytes::Bytes::from_static(b"BOGUS"),
+                    bytes::Bytes::new(),
+                    Vec::new(),
+                )
+                .await
+                .expect("send malformed frame to close input loop");
+            }
+            let (pub_free, replay_free) = tokio::time::timeout(Duration::from_secs(5), rank)
+                .await
+                .expect("rank exits promptly")
+                .expect("rank task ok");
+            assert!(
+                pub_free,
+                "graceful_drain={graceful_drain}: PUB port must unbind before serve_until returns"
+            );
+            assert!(
+                replay_free,
+                "graceful_drain={graceful_drain}: ROUTER port must unbind before serve_until returns"
+            );
+            drop((dealer, transport));
+        }
+    }
+
+    #[tokio::test]
+    async fn two_mock_zmq_ranks_discover_kv_events_through_vllm_servicer_handshake() {
+        use std::collections::BTreeSet;
+
+        use engine_servicer::{
+            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
+        };
+        use smg_grpc_client::{
+            common_proto as common,
+            vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient},
+        };
+        use tokio::sync::oneshot;
+        use tonic::transport::Channel;
+
+        let hs_port = kv_zmq::alloc_non_ephemeral_port(1);
+        let handshake = format!("tcp://127.0.0.1:{hs_port}");
+        let mut servicer = ServicerConfig::new("127.0.0.1:0", &handshake, &handshake);
+        servicer.engine_count = 2;
+        let server = VllmServicerServer::start(VllmServicerConfig {
+            servicer,
+            model: VllmModelInfo {
+                model_path: "mock-model".to_string(),
+                is_generation: true,
+                max_context_length: 8_192,
+                vocab_size: 100_000,
+                data_parallel_size: 2,
+                kv_events_endpoint: String::new(),
+                ..Default::default()
+            },
+            parallel_config: Default::default(),
+            media_processor: None,
+        })
+        .expect("vllm servicer starts");
+
+        let cfg = Arc::new(Config {
+            zmq_count: 2,
+            engine: EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..EngineParams::default()
+            },
+            ..test_config()
+        });
+
+        let mut stop_txs = Vec::new();
+        let mut rank_tasks = Vec::new();
+        for rank in 0..2u32 {
+            let bound = kv_zmq::bind_ephemeral(true)
+                .await
+                .expect("ephemeral bind for rank");
+            let pub_addr = bound
+                .endpoint()
+                .strip_prefix("tcp://")
+                .expect("tcp endpoint")
+                .to_string();
+            let replay_addr = bound
+                .replay_endpoint()
+                .expect("replay endpoint")
+                .strip_prefix("tcp://")
+                .expect("tcp replay endpoint")
+                .to_string();
+            let kv_cfg = kv_zmq::KvZmqConfig {
+                topic: format!("kv-r{rank}"),
+                dp_rank: Some(rank as i32),
+                ..kv_zmq::KvZmqConfig::default()
+            };
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            stop_txs.push(stop_tx);
+            let cfg_rank = Arc::clone(&cfg);
+            let hs_rank = handshake.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins both rank tasks"
+            )]
+            let task = tokio::spawn(async move {
+                serve_until_with_kv(cfg_rank, hs_rank, rank, Some((kv_cfg, bound)), async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+                (
+                    std::net::TcpListener::bind(&pub_addr).is_ok(),
+                    std::net::TcpListener::bind(&replay_addr).is_ok(),
+                )
+            });
+            rank_tasks.push(task);
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(server.engine_ready() && server.kv_relay_subscribed()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "servicer did not finish handshake and KV discovery (ready={}, subscribed={}, err={:?})",
+                server.engine_ready(),
+                server.kv_relay_subscribed(),
+                server.last_error()
+            )
+        });
+
+        let channel = Channel::from_shared(format!("http://{}", server.address()))
+            .expect("grpc uri")
+            .timeout(Duration::from_secs(10))
+            .connect()
+            .await
+            .expect("grpc connect");
+        let mut client = VllmEngineClient::new(channel);
+        let mut kv_stream = client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                ..Default::default()
+            })
+            .await
+            .expect("subscribe_kv_events succeeds via handshake discovery")
+            .into_inner();
+
+        for (rank, base_tok) in [(0i32, 30_000u32), (1, 40_000)] {
+            let mut gen_stream = client
+                .generate(vllm::GenerateRequest {
+                    request_id: format!("hs-r{rank}"),
+                    input: Some(vllm::generate_request::Input::Tokenized(
+                        vllm::TokenizedInput {
+                            original_text: String::new(),
+                            input_ids: (base_tok..base_tok + 32).collect(),
+                        },
+                    )),
+                    sampling_params: Some(vllm::SamplingParams {
+                        max_tokens: Some(1),
+                        ..Default::default()
+                    }),
+                    stream: true,
+                    data_parallel_rank: Some(rank),
+                    ..Default::default()
+                })
+                .await
+                .expect("pinned generate")
+                .into_inner();
+            while gen_stream.message().await.expect("chunk").is_some() {}
+        }
+
+        let mut seen_ranks = BTreeSet::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen_ranks.len() < 2 {
+                let batch = kv_stream
+                    .message()
+                    .await
+                    .expect("kv stream ok")
+                    .expect("kv stream open");
+                let has_stored = batch
+                    .events
+                    .iter()
+                    .any(|ev| matches!(ev.data, Some(common::kv_cache_event::Data::Stored(_))));
+                if has_stored {
+                    if let Some(rank) = batch.dp_rank {
+                        seen_ranks.insert(rank);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both ranks' BlockStored batches must arrive over gRPC SubscribeKvEvents");
+        assert_eq!(seen_ranks, BTreeSet::from([0, 1]));
+
+        drop(kv_stream);
+        for stop_tx in stop_txs {
+            let _ = stop_tx.send(());
+        }
+        for (rank, task) in rank_tasks.into_iter().enumerate() {
+            let (pub_free, replay_free) = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("rank exits cleanly")
+                .expect("rank task ok");
+            assert!(pub_free, "rank {rank} PUB port released immediately");
+            assert!(replay_free, "rank {rank} ROUTER port released immediately");
+        }
+        server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
     #[tokio::test]
