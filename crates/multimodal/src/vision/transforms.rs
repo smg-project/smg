@@ -5006,6 +5006,375 @@ mod avx2 {
             }
         }
     }
+
+    #[cfg(test)]
+    mod paired_g24_tests {
+        use super::{
+            super::{
+                BandScratch, FixedKernel, KernelQuantization, PilResizeFilter, SplitTaps, WidthPass,
+            },
+            NEAR_STEPS, PAIRED_G1_CALLS, PAIRED_G24_CALLS,
+        };
+
+        fn make_pixels<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(w * h * C);
+            for y in 0..h {
+                for x in 0..w {
+                    for ch in 0..C {
+                        let v = (x.wrapping_mul(31)
+                            ^ y.wrapping_mul(101)
+                            ^ ch.wrapping_mul(67)
+                            ^ seed.wrapping_mul(19)) as u8;
+                        out.push(v);
+                    }
+                }
+            }
+            out
+        }
+
+        fn near_and_fours<const C: usize>(
+            in_w: usize,
+            out_w: usize,
+            kernel: &FixedKernel,
+            split: &SplitTaps,
+        ) -> (usize, usize) {
+            let row_in = in_w * C;
+            let reach = 4 * C * (split.pairs / 2 - 1) + 16;
+            let safe = kernel
+                .bounds
+                .iter()
+                .position(|&(x0, _)| x0 * C + reach > row_in)
+                .unwrap_or(out_w);
+            let fours = safe - safe % 4;
+            let near = 4 * split
+                .fours
+                .iter()
+                .take(fours / 4)
+                .take_while(|four| four.base as usize + NEAR_STEPS + reach <= row_in)
+                .count();
+            (near, fours)
+        }
+
+        fn check_case<const C: usize>(
+            (in_w, out_w): (usize, usize),
+            (total_h, y0, rows): (usize, usize, usize),
+            filter: PilResizeFilter,
+            quant: KernelQuantization,
+            seed: usize,
+        ) -> (usize, usize, usize, usize, usize) {
+            let kernel = FixedKernel::new(in_w, out_w, filter, quant);
+            let split = SplitTaps::of_width::<C>(&kernel);
+            let groups = split.pairs / 2;
+            let whole = split.whole;
+            let (near, fours) = if whole && groups >= 1 {
+                near_and_fours::<C>(in_w, out_w, &kernel, &split)
+            } else {
+                (0, 0)
+            };
+            let src = make_pixels::<C>(in_w, total_h, seed);
+
+            let mut want = vec![0x5a_u8; rows * out_w * C];
+            WidthPass::Portable.rows::<C>(
+                &src,
+                &kernel,
+                in_w,
+                out_w,
+                y0,
+                &mut want,
+                &mut BandScratch::default(),
+            );
+
+            let avx = WidthPass::Avx2(split);
+            PAIRED_G1_CALLS.with(|c| c.set(0));
+            PAIRED_G24_CALLS.with(|c| c.set(0));
+            let mut got = vec![0xa5_u8; rows * out_w * C];
+            avx.rows::<C>(
+                &src,
+                &kernel,
+                in_w,
+                out_w,
+                y0,
+                &mut got,
+                &mut BandScratch::default(),
+            );
+            let g1_calls = PAIRED_G1_CALLS.with(std::cell::Cell::get);
+            let g24_calls = PAIRED_G24_CALLS.with(std::cell::Cell::get);
+
+            let want_g1 = if whole && groups == 1 && fours > 0 {
+                rows / 2
+            } else {
+                0
+            };
+            let want_g24 = if whole && (2..=4).contains(&groups) && fours > 0 {
+                rows / 2
+            } else {
+                0
+            };
+            assert_eq!(
+                (g1_calls, g24_calls),
+                (want_g1, want_g24),
+                "calls C={C} in_w={in_w} out_w={out_w} G={groups} rows={rows} filter={filter:?}"
+            );
+            assert_eq!(
+                got, want,
+                "portable parity C={C} in_w={in_w} out_w={out_w} G={groups} y0={y0} rows={rows} filter={filter:?}"
+            );
+
+            if rows >= 2 {
+                let row_out = out_w * C;
+                let mut sc_single = BandScratch::default();
+                for r in 0..rows {
+                    let mut single = vec![0xa5_u8; row_out];
+                    avx.rows::<C>(
+                        &src,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        y0 + r,
+                        &mut single,
+                        &mut sc_single,
+                    );
+                    assert_eq!(
+                        &got[r * row_out..(r + 1) * row_out],
+                        &single[..],
+                        "single-row AVX2 C={C} row={r}/{rows} in_w={in_w} out_w={out_w} G={groups}"
+                    );
+                }
+            }
+            (groups, g1_calls, g24_calls, near, fours)
+        }
+
+        #[test]
+        fn paired_g24_matches_portable_across_channels_groups_widths_near_and_odd_rows() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut saw_g_c3 = [0usize; 5];
+            let mut saw_g_c4 = [0usize; 5];
+            let mut saw_near_zero = false;
+            let mut saw_near_mid = false;
+            let mut saw_near_full = false;
+            let shapes: &[(usize, usize)] = &[
+                // Source widths 1..=9 and tiny outputs
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 2),
+                (5, 2),
+                (6, 3),
+                (7, 3),
+                (8, 3),
+                (9, 4),
+                // G = 2 (1.5x..2.0x bicubic downscale, all tails 0..=9 past a four)
+                (120, 64),
+                (120, 65),
+                (120, 66),
+                (120, 67),
+                (120, 68),
+                (120, 69),
+                (120, 70),
+                (120, 71),
+                (120, 72),
+                (120, 73),
+                // G = 3 (~2.5x..3.0x downscale)
+                (300, 100),
+                (300, 101),
+                (300, 102),
+                (300, 103),
+                (1920, 672),
+                // G = 4 (~3.5x..4.0x downscale)
+                (400, 100),
+                (400, 101),
+                (400, 102),
+                (400, 103),
+                (1080, 336),
+                // Near == 0 (large step > 255 bytes) and near in the middle
+                (384, 96),
+                (80, 20),
+            ];
+            for (i, &dims) in shapes.iter().enumerate() {
+                for band in [(1, 0, 1), (2, 0, 2), (3, 0, 3), (5, 2, 3), (4, 0, 4)] {
+                    let (g3, _, c3, n3, f3) = check_case::<3>(
+                        dims,
+                        band,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        i + band.2,
+                    );
+                    if (2..=4).contains(&g3) && c3 > 0 {
+                        saw_g_c3[g3] += 1;
+                        if n3 == 0 {
+                            saw_near_zero = true;
+                        } else if n3 < f3 {
+                            saw_near_mid = true;
+                        } else {
+                            saw_near_full = true;
+                        }
+                    }
+                    let (g4, _, c4, _, _) = check_case::<4>(
+                        dims,
+                        band,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        i + band.2 + 50,
+                    );
+                    if (2..=4).contains(&g4) && c4 > 0 {
+                        saw_g_c4[g4] += 1;
+                    }
+                }
+            }
+            for g in 2..=4 {
+                assert!(saw_g_c3[g] > 0, "C=3 G={g} never hit paired path");
+                assert!(saw_g_c4[g] > 0, "C=4 G={g} never hit paired path");
+            }
+            assert!(saw_near_mid, "never covered 0 < near < fours");
+            assert!(saw_near_full || saw_near_zero, "never covered near edge");
+        }
+
+        #[test]
+        fn paired_g24_gates_isolate_g1_g24_and_g5_to_g8() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            // Exact boundary sweep across G = 1 -> 2, 2 -> 3, 3 -> 4, 4 -> 5 on 400 px source.
+            let mut crossed = [false; 5];
+            let mut prev_g = None;
+            for out_w in (60..=399).rev() {
+                let k = FixedKernel::new(
+                    400,
+                    out_w,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let s = SplitTaps::of_width::<3>(&k);
+                if !s.whole {
+                    continue;
+                }
+                let g = s.pairs / 2;
+                if let Some(pg) = prev_g {
+                    if pg < g && (1..=4).contains(&pg) && g == pg + 1 {
+                        crossed[pg] = true;
+                        for w in [out_w + 1, out_w] {
+                            check_case::<3>(
+                                (400, w),
+                                (4, 0, 4),
+                                PilResizeFilter::Bicubic,
+                                KernelQuantization::TorchUint8,
+                                w,
+                            );
+                            check_case::<4>(
+                                (400, w),
+                                (4, 0, 4),
+                                PilResizeFilter::Bicubic,
+                                KernelQuantization::TorchUint8,
+                                w + 7,
+                            );
+                        }
+                    }
+                }
+                prev_g = Some(g);
+            }
+            for (edge, &hit) in crossed.iter().enumerate().skip(1) {
+                assert!(hit, "never crossed G={edge} -> G={}", edge + 1);
+            }
+
+            // Explicit G = 5, 6, 7, 8 must NOT take paired G24 (or G1) path.
+            for want_g in 5..=8usize {
+                let mut found = false;
+                for in_w in (400..=1_200).step_by(8) {
+                    let k = FixedKernel::new(
+                        in_w,
+                        100,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                    );
+                    let s = SplitTaps::of_width::<3>(&k);
+                    if !s.whole || s.pairs / 2 != want_g {
+                        continue;
+                    }
+                    let (g, g1, g24, _, _) = check_case::<3>(
+                        (in_w, 100),
+                        (4, 0, 4),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        want_g,
+                    );
+                    assert_eq!(g, want_g);
+                    assert_eq!((g1, g24), (0, 0), "G={want_g} must stay off paired paths");
+                    found = true;
+                    break;
+                }
+                assert!(found, "did not construct G={want_g} whole-tap kernel");
+            }
+        }
+
+        #[test]
+        fn paired_g24_c3_store16_preserves_row_b_and_c4_alpha_stays_per_row() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for (in_w, out_w) in [(240, 128), (360, 128), (480, 128)] {
+                let k = FixedKernel::new(
+                    in_w,
+                    out_w,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                // C=3: verify row B first pixel isn't clobbered by row A's store16 & odd last row matches.
+                let src3 = make_pixels::<3>(in_w, 5, in_w);
+                let mut want3 = vec![0x5a_u8; 5 * out_w * 3];
+                let mut got3 = vec![0xa5_u8; 5 * out_w * 3];
+                WidthPass::Portable.rows::<3>(
+                    &src3,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut want3,
+                    &mut BandScratch::default(),
+                );
+                WidthPass::Avx2(SplitTaps::of_width::<3>(&k)).rows::<3>(
+                    &src3,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut got3,
+                    &mut BandScratch::default(),
+                );
+                assert_eq!(got3, want3, "C=3 {in_w}->{out_w}");
+
+                // C=4: row 0 alpha = 10, row 1 alpha = 240 so taking row A's alpha for row B fails immediately.
+                let mut src4 = make_pixels::<4>(in_w, 3, in_w + 11);
+                for x in 0..in_w {
+                    src4[x * 4 + 3] = 10;
+                    src4[(in_w + x) * 4 + 3] = 240;
+                    src4[(2 * in_w + x) * 4 + 3] = 125;
+                }
+                let mut want4 = vec![0x5a_u8; 3 * out_w * 4];
+                let mut got4 = vec![0xa5_u8; 3 * out_w * 4];
+                WidthPass::Portable.rows::<4>(
+                    &src4,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut want4,
+                    &mut BandScratch::default(),
+                );
+                WidthPass::Avx2(SplitTaps::of_width::<4>(&k)).rows::<4>(
+                    &src4,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut got4,
+                    &mut BandScratch::default(),
+                );
+                assert_eq!(got4, want4, "C=4 alpha per-row {in_w}->{out_w}");
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
