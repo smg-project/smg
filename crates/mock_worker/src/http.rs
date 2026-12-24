@@ -3079,6 +3079,31 @@ mod tests {
             )
         };
 
+        for batch in [json!([[1, 2], [3, 4]]), json!([[1, 2, 3]])] {
+            for with_text in [false, true] {
+                for stream in [false, true] {
+                    let mut body = json!({"input_ids": batch, "stream": stream});
+                    if with_text {
+                        body["text"] = json!("alpha beta");
+                    }
+                    let resp = post(body).await;
+                    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+                    let why = text_of(resp).await;
+                    assert!(why.contains("batch") && why.contains("flat list"), "{why}");
+                }
+            }
+        }
+        assert_eq!(
+            state.ops.status()["peak_in_flight"],
+            0,
+            "refused batches are never admitted"
+        );
+        let records = engine::records_since(0, 100_000)
+            .into_iter()
+            .filter(|r| r.worker == "http:realistic-generate-input-ids")
+            .count();
+        assert_eq!(records, 0, "refused batches leave no engine record");
+
         let plain = json_of(post(json!({"input_ids": [1, 2, 3], "stream": false})).await).await;
         assert_eq!(plain["meta_info"]["prompt_tokens"], 3, "{plain}");
         assert_recorded(plain["meta_info"]["id"].as_str().unwrap(), 3, 0);
@@ -3107,30 +3132,6 @@ mod tests {
             assert_eq!(with_text["meta_info"]["prompt_tokens"], 2, "bad={bad}");
             assert_eq!(bare["meta_info"]["prompt_tokens"], 0, "bad={bad}");
         }
-
-        let before = engine::records_since(0, 100_000)
-            .into_iter()
-            .filter(|r| r.worker == "http:realistic-generate-input-ids")
-            .count();
-        for batch in [json!([[1, 2], [3, 4]]), json!([[1, 2, 3]])] {
-            for with_text in [false, true] {
-                for stream in [false, true] {
-                    let mut body = json!({"input_ids": batch, "stream": stream});
-                    if with_text {
-                        body["text"] = json!("alpha beta");
-                    }
-                    let resp = post(body).await;
-                    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
-                    let why = text_of(resp).await;
-                    assert!(why.contains("batch") && why.contains("flat list"), "{why}");
-                }
-            }
-        }
-        let after = engine::records_since(0, 100_000)
-            .into_iter()
-            .filter(|r| r.worker == "http:realistic-generate-input-ids")
-            .count();
-        assert_eq!(after, before, "refused batches leave no engine record");
 
         let ids: Vec<u32> = (10..42).collect();
         let cold = json_of(post(json!({"input_ids": ids})).await).await;
