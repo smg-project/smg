@@ -393,6 +393,7 @@ impl LoadLimits {
     /// Returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
+        let mut lost = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
@@ -401,11 +402,18 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
-                        gained = true;
+                    if has {
+                        if i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                            gained = true;
+                        }
+                    } else {
+                        lost = true;
                     }
                 }
             }
+        }
+        if lost {
+            self.close(pool);
         }
         self.moved_counted(pool, was, is);
         gained
@@ -878,15 +886,15 @@ impl Since {
         }
         load_limits.moved_over(was, was | marks);
         self.mark_sizing_dirty();
-        let should_close = match pending {
-            Some(pending) => pending.apply_closing(was, was | marks),
+        match pending {
+            Some(pending) => {
+                if pending.apply_closing(was, was | marks) {
+                    load_limits.close(self.pool);
+                }
+            }
             None => {
                 load_limits.moved(self.pool, was, was | marks);
-                true
             }
-        };
-        if should_close {
-            load_limits.close(self.pool);
         }
         // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
         // `Acquire` read of `worker.load()` in `Self::stabilize` is totally

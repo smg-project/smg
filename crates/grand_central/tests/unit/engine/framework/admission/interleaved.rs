@@ -17,8 +17,9 @@ use parking_lot::Mutex;
 
 use super::{
     at_the_rejudge, between, load_limit, load_panics::on_worker_load, look,
-    one_rank_load_reqs_only, room, DispatchCredit, Key, LoadField, LoadLimitRule, LoadSnapshot,
-    OwnLimit, Part, Room, SentSettings, BETWEEN, FIRST, QUEUED,
+    one_rank_load_reqs_only, room, room_holding, DispatchCredit, Hold, Key, LoadField,
+    LoadLimitRule, LoadSnapshot, OwnLimit, Part, Room, SentSettings, BETWEEN, COUNT_ONLY, FIRST,
+    QUEUED,
 };
 use crate::{
     engine::framework::admission::{over_bit, Since, WorkerLoad, CROSSED},
@@ -790,5 +791,124 @@ fn a_pick_waits_while_a_restate_publishes_stated_load_and_ceiling() {
     assert!(
         waits,
         "the pick waited for the restate to publish load and ceiling"
+    );
+}
+
+fn sweep_order(room: &Room, at: Instant) -> (usize, usize) {
+    let worker_zero = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 is counted");
+    let first_is_zero = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&first_is_zero);
+    at_the_stated(move || {
+        seen.set(Some(worker_zero.load.judging.is_owned_by_current_thread()));
+    });
+    room.admitted.swept(&room.clock, at);
+    if first_is_zero.get().expect("the sweep restated a worker") {
+        (0, 1)
+    } else {
+        (1, 0)
+    }
+}
+
+#[test]
+fn a_restate_that_marks_the_last_free_worker_closes_the_latch_before_a_waiting_pick_returns() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let hold = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let (first, second) = sweep_order(room, start);
+
+    assert!(room.pick(1, second, Part::default()));
+    assert!(room.load_limits.open(), "one worker still has room");
+
+    let waited = Rc::new(Cell::new(None));
+    let observed = Rc::new(Cell::new(None));
+    let (inside, seen) = (Rc::clone(&waited), Rc::clone(&observed));
+    at_the_stated(move || {
+        inside.set(Some(beside(move || {
+            assert!(room.pick(2, first, Part::default()));
+        })));
+        let waited_for_join = Rc::clone(&inside);
+        let seen_after_pick = Rc::clone(&seen);
+        look::at_the_look(move || {
+            let (waits, handle): Other = waited_for_join
+                .take()
+                .expect("the first restate spawned the pick");
+            handle
+                .join()
+                .expect("the pick on the last free worker ends");
+            seen_after_pick.set(Some((
+                waits,
+                room.load_limits.open(),
+                room.load_limits.open_at(0),
+            )));
+        });
+    });
+
+    let at = start + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, at);
+
+    let (waits, open, open_at) = observed
+        .get()
+        .expect("the second worker ran before Admitted::latched");
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    room.admitted.unbook(Key::Seed(2), FIRST);
+    assert!(waits, "the pick waited on the restate's judging lock");
+    assert!(
+        !open && !open_at,
+        "latch stayed open after both workers filled and the second pick returned"
+    );
+}
+
+#[test]
+fn a_report_overloading_the_last_free_worker_closes_the_latch_before_restating_other_workers() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        1.0,
+        Some(&tally),
+    );
+    let hold = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let worker_zero = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 is counted");
+
+    let observed = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&observed);
+    at_the_stated(move || {
+        let other = usize::from(worker_zero.load.judging.is_owned_by_current_thread());
+        assert!(room.pick(1, other, Part::default()));
+        assert!(room.load_limits.open(), "one worker still has room");
+        let seen_mid_pass = Rc::clone(&seen);
+        look::at_the_look(move || {
+            seen_mid_pass.set(Some((room.load_limits.open(), room.load_limits.open_at(0))));
+        });
+    });
+
+    let at = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 1), (1, 1)], at), &room.clock, at);
+
+    let (open, open_at) = observed
+        .get()
+        .expect("the second worker ran before Admitted::latched");
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(
+        !open && !open_at,
+        "latch stayed open mid-report after the last free worker was marked overloaded"
     );
 }
