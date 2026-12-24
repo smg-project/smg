@@ -82,7 +82,7 @@ use std::{
 use crossbeam_queue::SegQueue;
 use crossbeam_utils::CachePadded;
 use dashmap::{mapref::entry::Entry, DashMap};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::{
@@ -741,10 +741,13 @@ impl ChainIndex {
     }
 
     fn forwards_to(&self, from: BlockRef, to: BlockRef) -> bool {
-        let mut at = from;
+        self.forwards_until(from, |at| at == to)
+    }
+
+    fn forwards_until(&self, mut at: BlockRef, hit: impl Fn(BlockRef) -> bool) -> bool {
         let mut expected: Option<u32> = None;
         loop {
-            if at == to {
+            if hit(at) {
                 return true;
             }
             match self.hop(at, expected) {
@@ -1297,28 +1300,38 @@ impl ChainIndex {
         self.arena.free_table(table);
     }
 
-    /// The caller holds the run's lock, and the run must be an uncovered leaf.
-    fn unlink_locked(&self, worker: u32, run_id: u32, meta: &mut RunMeta, freed: &mut FreedRuns) {
+    /// The caller hands over the run's lock, and the run must be an uncovered leaf.
+    fn unlink_locked<'a>(
+        &'a self,
+        worker: u32,
+        mut run_id: u32,
+        mut meta: MutexGuard<'a, RunMeta>,
+        freed: &mut FreedRuns,
+    ) {
         if is_root(run_id) || meta.dead {
             return;
         }
-        let writer = self.slab.writer(run_id);
         loop {
+            let writer = self.slab.writer(run_id);
             let parent_id = writer.parent.load(Ordering::Acquire);
             let (parent, parent_writer, parent_coverage) = self.run_writer_and_coverage(parent_id);
             // Child-then-parent is the only order in which two run locks are ever held. A split
             // of the parent may have re-parented this run while we waited; check and retry.
-            let mut parent_meta = parent_writer.meta.lock();
+            let parent_meta = parent_writer.meta.lock();
             if writer.parent.load(Ordering::Acquire) != parent_id {
                 continue;
             }
             self.unlink_child(parent_id, parent, parent_writer, run_id);
-            self.kill(worker, run_id, meta);
+            self.kill(worker, run_id, &mut meta);
             freed.push(run_id);
+            drop(meta);
             if parent_coverage.is_some_and(|cov| {
                 parent.children.load(Ordering::Relaxed) == NONE && !self.has_holders(parent, cov)
             }) {
-                self.unlink_locked(worker, parent_id, &mut parent_meta, freed);
+                debug_assert!(!parent_meta.dead, "a parent with a live child is alive");
+                run_id = parent_id;
+                meta = parent_meta;
+                continue;
             }
             return;
         }
@@ -1417,12 +1430,41 @@ impl ChainIndex {
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
+            self.skip_moves_into_batch(&mut moved, blocks, pending, map);
             if self.apply_removals(worker, moved) {
                 self.apply_cleared(worker, map);
                 return true;
             }
         }
         false
+    }
+
+    /// Skip old places that are or forward into a slot kept by this batch so they are not evicted.
+    #[cold]
+    #[inline(never)]
+    fn skip_moves_into_batch(
+        &self,
+        moved: &mut Vec<BlockRef>,
+        blocks: &[StoredBlock],
+        pending: &[Placed],
+        map: &ChainBlockMap,
+    ) {
+        let mut kept: FxHashSet<BlockRef> = FxHashSet::default();
+        for placed in pending {
+            for (i, stored) in blocks[placed.start..placed.start + placed.count]
+                .iter()
+                .enumerate()
+            {
+                let at = BlockRef {
+                    run: placed.run,
+                    offset: placed.offset + i as u32,
+                };
+                if map.get(stored.seq_hash) == Some(at) {
+                    kept.insert(at);
+                }
+            }
+        }
+        moved.retain(|&old| !self.forwards_until(old, |at| kept.contains(&at)));
     }
 
     fn store_walk_locked(
@@ -1727,10 +1769,7 @@ impl ChainIndex {
             .arena
             .table_find(window.children, self.child_key(offset, head))
         {
-            Some((child, generation)) => {
-                prefetch_read(std::ptr::from_ref(self.slab.run(child)));
-                Plan::Descend(child, generation)
-            }
+            Some((child, generation)) => Plan::Descend(child, generation),
             None => Plan::InsertAt(offset),
         }
     }
@@ -2069,7 +2108,7 @@ impl ChainIndex {
         let (forgot, has_holders) =
             self.remove_ranges(worker, run_id, state, current, &mut meta, offsets);
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
-            self.unlink_locked(worker, run_id, &mut meta, freed);
+            self.unlink_locked(worker, run_id, meta, freed);
         }
         forgot
     }
@@ -2171,7 +2210,7 @@ impl ChainIndex {
         let mut freed = FreedRuns::Empty;
         while let Some((run_id, generation)) = work.pop() {
             let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
-            let mut meta = writer.meta.lock();
+            let meta = writer.meta.lock();
             if meta.dead || generation != run.generation() {
                 continue;
             }
@@ -2200,10 +2239,13 @@ impl ChainIndex {
                 );
                 self.distinct_sub(worker, before - after);
                 if after == 0 && run.children.load(Ordering::Relaxed) == NONE {
-                    self.unlink_locked(worker, run_id, &mut meta, &mut freed);
+                    self.unlink_locked(worker, run_id, meta, &mut freed);
+                } else {
+                    drop(meta);
                 }
+            } else {
+                drop(meta);
             }
-            drop(meta);
             self.recycle(&mut freed);
         }
     }
