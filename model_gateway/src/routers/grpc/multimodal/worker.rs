@@ -653,14 +653,17 @@ impl WorkerMediaPipeline {
             .is_some_and(|limit| limit.limit > 0)
         {
             let image_processor = vision_processors.image()?;
-            if let Some(expected) = settings.expected_vision_geometry {
-                let actual = image_processor.patch_downsample_geometry();
+            if let Some((patch_size, ratio)) = settings.expected_vision_geometry {
+                let resolved = image_processor.patch_downsample_geometry();
                 anyhow::ensure!(
-                    actual == Some(expected),
-                    "the {spec_name} image processor geometry {actual:?} does not match the \
-                     served model's vision geometry (patch_size={}, downsample_ratio={})",
-                    expected.0,
-                    expected.1
+                    resolved == Some((patch_size, ratio)),
+                    "the {spec_name} preprocessor resolves {}, which does not match the served \
+                     model's vision geometry (patch_size={patch_size}, downsample_ratio={ratio}); \
+                     remove the conflicting override from the model's preprocessor config",
+                    resolved.map_or_else(
+                        || "no patch geometry".to_string(),
+                        |(p, r)| format!("patch_size={p}, downsample_ratio={r}"),
+                    )
                 );
             }
         }
@@ -1822,10 +1825,13 @@ mod tests {
             Ok(_) => panic!("expected startup geometry mismatch error"),
             Err(err) => err,
         };
+        let mismatch_msg = format!("{mismatch_err:#}");
         assert!(
-            format!("{mismatch_err:#}")
-                .contains("does not match the served model's vision geometry"),
-            "{mismatch_err:#}"
+            mismatch_msg.contains("patch_size=14, downsample_ratio=3")
+                && mismatch_msg.contains("does not match the served model's vision geometry")
+                && mismatch_msg.contains("patch_size=16, downsample_ratio=3")
+                && mismatch_msg.contains("remove the conflicting override"),
+            "{mismatch_msg}"
         );
     }
 
