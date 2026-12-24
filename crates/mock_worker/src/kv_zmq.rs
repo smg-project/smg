@@ -5,9 +5,9 @@
 //! Common to both (`ZmqEventPublisher` in vLLM's `distributed/kv_events.py`
 //! and SGLang's `disaggregation/kv_events.py`):
 //!
-//! - one PUB socket per worker; one multipart message per pass:
-//!   `[topic, sequence as u64 big-endian, msgpack payload]`, the sequence
-//!   counting from 0 per publisher;
+//! - one PUB (and optional replay ROUTER) per rank (a multi-rank gRPC worker with
+//!   `--grpc-dp-size > 1` binds one per rank); one multipart message per pass:
+//!   `[topic, sequence as u64 big-endian, msgpack payload]`, sequence from 0 per publisher;
 //! - the payload is the array-like `EventBatch` `[ts, events, rank]` with
 //!   tagged-map events (`type`);
 //! - optional replay on a ROUTER socket at `replay_port` (next port in stride-2,
@@ -34,11 +34,11 @@
 //! and nothing else (no medium, group or spec fields), one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
-//! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
-//! of several ZMQ ranks of the process, as SGLang names it under attention
-//! DP, and is nil otherwise (a gRPC worker; a ZMQ rank 0 alone in its
-//! process, also as rank 0 of a group split over processes, which the
-//! process cannot tell from an engine of one rank); the publisher starts
+//! slot (`attn_dp_rank`) encodes the rank (including `0` for rank 0) for a
+//! multi-rank gRPC worker (`--grpc-dp-size > 1`), a ZMQ rank past rank 0, or
+//! one of several ZMQ ranks in the process (as under SGLang attention DP), and
+//! is nil for a single-rank gRPC worker (`--grpc-dp-size == 1`) or a standalone
+//! ZMQ rank 0 (also rank 0 of a group split over processes); the publisher starts
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
