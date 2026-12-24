@@ -84,6 +84,10 @@ const LOW_CONCURRENCY_LIMIT: usize = 8;
 const LOW_CONCURRENCY_CPU_MULTIPLIER: usize = 2;
 const HIGH_CONCURRENCY_CPU_BUDGET_NUMERATOR: usize = 6;
 const HIGH_CONCURRENCY_CPU_BUDGET_DENOMINATOR: usize = 7;
+// Decoded-pixel work tiers capping single-decode H.264 FFmpeg frame threads.
+const SMALL_WORK_DECODED_PIXELS: u64 = 30_000_000;
+const MEDIUM_WORK_DECODED_PIXELS: u64 = 150_000_000;
+const _: () = assert!(SMALL_WORK_DECODED_PIXELS < MEDIUM_WORK_DECODED_PIXELS);
 
 use super::{
     error::MediaConnectorError,
@@ -1892,7 +1896,7 @@ fn decode_video_with_opencv_file(
     })?;
 
     let active_decode = ActiveVideoDecode::enter();
-    let decoder_threads = decoder_threads(active_decode.count());
+    let decoder_threads = decoder_threads(active_decode.count(), None);
     let capture = open_opencv_video_capture(input, decoder_threads)?;
     decode_video_from_opencv_capture(capture, cfg, budget)
 }
@@ -1904,7 +1908,7 @@ fn decode_video_with_opencv_bytes(
     budget: Option<&VideoByteBudget>,
 ) -> Result<DecodedVideoFrames, MediaConnectorError> {
     let active_decode = ActiveVideoDecode::enter();
-    let decoder_threads = decoder_threads(active_decode.count());
+    let decoder_threads = decoder_threads(active_decode.count(), None);
     let capture = open_opencv_video_capture_from_buffer(bytes, decoder_threads)?;
     decode_video_from_opencv_capture(capture, cfg, budget)
 }
@@ -2216,16 +2220,38 @@ impl Drop for ActiveVideoDecode {
     }
 }
 
-fn decoder_threads(active_decodes: usize) -> i32 {
+fn estimated_h264_decoded_pixels(
+    metadata: Option<VideoMetadata>,
+    selection: Option<&FrameSelection>,
+) -> Option<u64> {
+    let metadata = metadata.filter(|meta| meta.single_h264_track)?;
+    let frames = selection
+        .map(FrameSelection::sequential_frames)
+        .filter(|&frames| frames > 0)
+        .or_else(|| metadata.total_frames.filter(|&frames| frames > 0))
+        .or_else(|| {
+            let frames = (metadata.duration_seconds? * metadata.source_fps?).round();
+            (frames.is_finite() && frames >= 1.0).then_some(frames as usize)
+        })?;
+    u64::from(metadata.width)
+        .checked_mul(u64::from(metadata.height))?
+        .checked_mul(frames as u64)
+}
+
+fn decoder_threads(active_decodes: usize, h264_decoded_pixels: Option<u64>) -> i32 {
     let available = *AVAILABLE_DECODE_CPUS.get_or_init(|| {
         std::thread::available_parallelism()
             .map(|parallelism| parallelism.get())
             .unwrap_or(1)
     });
-    adaptive_decoder_threads(available, active_decodes)
+    adaptive_decoder_threads(available, active_decodes, h264_decoded_pixels)
 }
 
-fn adaptive_decoder_threads(available_cpus: usize, active_decodes: usize) -> i32 {
+fn adaptive_decoder_threads(
+    available_cpus: usize,
+    active_decodes: usize,
+    h264_decoded_pixels: Option<u64>,
+) -> i32 {
     let available_cpus = available_cpus.max(1);
     let active_decodes = active_decodes.max(1);
 
@@ -2248,7 +2274,23 @@ fn adaptive_decoder_threads(available_cpus: usize, active_decodes: usize) -> i32
         )
     };
 
-    (decoder_budget.max(1) / active_decodes).clamp(1, max_threads) as i32
+    let base_threads = (decoder_budget.max(1) / active_decodes).clamp(1, max_threads);
+    let threads = match h264_decoded_pixels {
+        // A lone H.264 decode only: capping bursts regressed, and other codecs are unmeasured.
+        Some(pixels) if active_decodes == 1 && pixels > 0 => {
+            if available_cpus == 1 {
+                1
+            } else if pixels <= SMALL_WORK_DECODED_PIXELS {
+                base_threads.min(2)
+            } else if pixels <= MEDIUM_WORK_DECODED_PIXELS {
+                base_threads.min(4)
+            } else {
+                base_threads
+            }
+        }
+        _ => base_threads,
+    };
+    threads as i32
 }
 
 /// The source index of each output frame of a clip of `total_frames` at `fps` under `cfg`, in
@@ -3333,6 +3375,15 @@ mod unselected_switch {
     }
 }
 
+#[cfg(test)]
+mod png_sizing_hint {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static LAST: Cell<Option<Option<u64>>> = const { Cell::new(None) };
+    }
+}
+
 async fn decode_video_with_ffmpeg_runners(
     input_path: &Path,
     input_bytes: usize,
@@ -3403,7 +3454,7 @@ async fn decode_video_with_ffmpeg_runners(
                         input_path,
                         input_bytes,
                         cfg,
-                        Some(metadata),
+                        Some(metadata.without_sizing_hint()),
                         selection,
                         sampling,
                         budget,
@@ -3433,7 +3484,7 @@ async fn decode_video_with_ffmpeg_runners(
                     input_path,
                     input_bytes,
                     cfg,
-                    Some(metadata),
+                    Some(metadata.without_sizing_hint()),
                     selection,
                     sampling,
                     budget,
@@ -3987,6 +4038,93 @@ async fn run_video_command_checked(
     Ok(output)
 }
 
+fn ffmpeg_sized_decode_command(
+    active_decodes: usize,
+    metadata: Option<VideoMetadata>,
+    selection: Option<&FrameSelection>,
+    autorotate: bool,
+) -> Command {
+    let threads = decoder_threads(
+        active_decodes,
+        estimated_h264_decoded_pixels(metadata, selection),
+    );
+    ffmpeg_decode_command(threads, autorotate)
+}
+
+fn ffmpeg_ppm_decode_command(
+    input_path: &Path,
+    frame_args: &FfmpegFrameArgs,
+    output_limit: usize,
+    active_decodes: usize,
+    metadata: VideoMetadata,
+    selection: Option<&FrameSelection>,
+) -> Command {
+    let mut command = ffmpeg_sized_decode_command(active_decodes, Some(metadata), selection, true);
+    command.arg(input_path);
+    frame_args.apply(&mut command);
+    command.args([
+        "-fs",
+        &output_limit.to_string(),
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "ppm",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+    command
+}
+
+fn ffmpeg_raw_decode_command(
+    input_path: &Path,
+    frame_args: &FfmpegFrameArgs,
+    output_limit: &str,
+    active_decodes: usize,
+    metadata: VideoMetadata,
+    selection: Option<&FrameSelection>,
+) -> Command {
+    let mut command = ffmpeg_sized_decode_command(active_decodes, Some(metadata), selection, false);
+    command.arg(input_path);
+    frame_args.apply(&mut command);
+    command.args([
+        "-fs",
+        output_limit,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+    command
+}
+
+fn ffmpeg_png_decode_command(
+    input_path: &Path,
+    frame_args: &FfmpegFrameArgs,
+    output_limit: &str,
+    active_decodes: usize,
+    metadata: Option<VideoMetadata>,
+    selection: Option<&FrameSelection>,
+) -> Command {
+    #[cfg(test)]
+    png_sizing_hint::LAST
+        .with(|last| last.set(Some(estimated_h264_decoded_pixels(metadata, selection))));
+    let mut command = ffmpeg_sized_decode_command(active_decodes, metadata, selection, true);
+    command.arg(input_path);
+    frame_args.apply(&mut command);
+    command.args([
+        "-fs",
+        output_limit,
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ]);
+    command
+}
+
 async fn decode_video_with_ffmpeg_ppm(
     input_path: &Path,
     cfg: VideoFetchConfig,
@@ -4006,20 +4144,14 @@ async fn decode_video_with_ffmpeg_ppm(
         .unwrap_or_else(video_max_decoded_bytes)
         .min(video_max_decoded_bytes());
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), true);
-    command.arg(input_path);
-    frame_args.apply(&mut command);
-    command.args([
-        "-fs",
-        &output_limit.to_string(),
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "ppm",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
+    let command = ffmpeg_ppm_decode_command(
+        input_path,
+        &frame_args,
+        output_limit,
+        active_decode.count(),
+        metadata,
+        selection,
+    );
     let past_limit = if selection.is_none() && target_frames < cfg.max_frames {
         frame_size.saturating_add(64)
     } else {
@@ -4080,18 +4212,14 @@ async fn decode_video_with_ffmpeg_raw(
     // Rawvideo has no per-frame header, so stdout is framed by the metadata's size; autorotation is
     // disabled because a display-matrix rotation can swap width and height.
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), false);
-    command.arg(input_path);
-    frame_args.apply(&mut command);
-    command.args([
-        "-fs",
+    let command = ffmpeg_raw_decode_command(
+        input_path,
+        &frame_args,
         &output_limit,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
+        active_decode.count(),
+        metadata,
+        selection,
+    );
     let stdout_bytes = counted.map_or(0, |_| decoded_bytes);
     let stdout_limit = video_max_decoded_bytes().saturating_add(frame_size);
     let output = run_video_command_checked(
@@ -4161,18 +4289,14 @@ async fn decode_video_with_ffmpeg_png(
     };
     let output_limit = video_max_decoded_bytes().to_string();
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), true);
-    command.arg(input_path);
-    frame_args.apply(&mut command);
-    command.args([
-        "-fs",
+    let command = ffmpeg_png_decode_command(
+        input_path,
+        &frame_args,
         &output_limit,
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "pipe:1",
-    ]);
+        active_decode.count(),
+        metadata,
+        selection,
+    );
     let stdout_limit = ffmpeg_png_stdout_limit();
     if let Some(budget) = budget {
         budget.admit(0, 0)?;
@@ -4249,11 +4373,19 @@ struct VideoMetadata {
     total_frames: Option<usize>,
     container_frames: Option<usize>,
     from_container: bool,
+    single_h264_track: bool,
 }
 
 impl VideoMetadata {
     fn is_unsized(&self) -> bool {
         self.width == 0 || self.height == 0
+    }
+
+    fn without_sizing_hint(self) -> Self {
+        Self {
+            single_h264_track: false,
+            ..self
+        }
     }
 }
 
@@ -4272,11 +4404,17 @@ async fn probe_video_metadata(input_path: &Path) -> Result<VideoMetadata, MediaC
     let from_container = task::spawn_blocking(move || crate::mp4_metadata::read(&path))
         .await
         .map_err(MediaConnectorError::Blocking)?;
-    let (info, from_container) = match from_container {
-        Ok(Some(container)) => (probed_from_container(&container), true),
-        _ => (probe_video_info(input_path).await?, false),
+    let (info, from_container, single_h264_track) = match from_container {
+        Ok(Some(container)) => (
+            probed_from_container(&container),
+            true,
+            container.single_h264_track,
+        ),
+        _ => (probe_video_info(input_path).await?, false, false),
     };
-    video_metadata_from(info, from_container)
+    let mut metadata = video_metadata_from(info, from_container)?;
+    metadata.single_h264_track = single_h264_track;
+    Ok(metadata)
 }
 
 fn video_metadata_from(
@@ -4297,6 +4435,7 @@ fn video_metadata_from(
         total_frames: info.total_frames,
         container_frames: info.container_frames,
         from_container,
+        single_h264_track: false,
     })
 }
 
@@ -4453,7 +4592,8 @@ async fn decode_video_with_ffmpeg_seek(
     let frame_size = rawvideo_frame_size(metadata.width, metadata.height)?;
     let expected_bytes = checked_decoded_rgb_bytes(selection.unique_count(), frame_size)?;
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let parallel = usize::try_from(decoder_threads(active_decode.count()))
+    // Pass None: this bounds concurrent -threads 1 seek processes, not frame-decoder threads.
+    let parallel = usize::try_from(decoder_threads(active_decode.count(), None))
         .unwrap_or(1)
         .max(1);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(parallel));
