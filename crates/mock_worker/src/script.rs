@@ -550,6 +550,23 @@ impl Answer {
         self
     }
 
+    pub fn http_cut_refusal(&self, max_new_tokens: Option<u32>) -> Option<String> {
+        let limit = usize::try_from(max_new_tokens?).unwrap_or(usize::MAX);
+        let ids = self.output_ids.len();
+        if limit == 0 || limit >= ids {
+            return None;
+        }
+        let pieces = self.output_text.as_deref()?;
+        if pieces.len() == ids || pieces.iter().all(String::is_empty) {
+            return None;
+        }
+        let noun = if pieces.len() == 1 { "piece" } else { "pieces" };
+        Some(format!(
+            "output_text is {} {noun} for {ids} output_ids; token limit {limit} cuts inside it and an HTTP worker has no tokenizer: give one piece per id",
+            pieces.len(),
+        ))
+    }
+
     pub(crate) fn counted_on(mut self, wire: SchedulerWire) -> Self {
         if self.recorded_wire.is_some_and(|recorded| recorded != wire) {
             let carried = u32::try_from(self.output_ids.len()).unwrap_or(u32::MAX);
@@ -2864,6 +2881,44 @@ mod tests {
             ),
             (1, None, 1, "length")
         );
+    }
+
+    #[test]
+    fn http_cut_refusal_refuses_only_positive_cuts_inside_unmatched_non_empty_text() {
+        let answer = |raw: &str| parse(raw).expect("answer").answer;
+        let unmatched = answer(r#"{"output_ids":[10,11,12],"output_text":"one two three"}"#);
+        for limit in [Some(1), Some(2)] {
+            let why = unmatched
+                .http_cut_refusal(limit)
+                .expect("positive cut inside unmatched text is refused");
+            assert!(why.contains("1 piece for 3 output_ids"), "{why}");
+            assert!(why.contains(&format!("limit {}", limit.unwrap())), "{why}");
+            assert!(why.contains("give one piece per id"), "{why}");
+        }
+        for limit in [Some(0), Some(3), Some(5), None] {
+            assert_eq!(unmatched.http_cut_refusal(limit), None, "{limit:?}");
+        }
+        let mut two_pieces = unmatched.clone();
+        two_pieces.output_text = Some(vec!["one".to_string(), " two three".to_string()]);
+        let why = two_pieces
+            .http_cut_refusal(Some(2))
+            .expect("2 pieces for 3 ids is refused");
+        assert!(why.contains("2 pieces for 3 output_ids"), "{why}");
+
+        let mut two_empty = unmatched;
+        two_empty.output_text = Some(vec![String::new(), String::new()]);
+        let allowed = [
+            answer(r#"{"output_ids":[10,11,12]}"#),
+            answer(r#"{"output_text":["a","b","c"]}"#),
+            answer(r#"{"output_text":"abc"}"#),
+            answer(r#"{"output_ids":[10,11,12],"output_text":["a","b","c"]}"#),
+            answer(r#"{"output_ids":[10,11,12],"output_text":""}"#),
+            two_empty,
+        ];
+        for item in &allowed {
+            assert_eq!(item.http_cut_refusal(Some(1)), None, "{item:?}");
+            assert_eq!(item.http_cut_refusal(Some(2)), None, "{item:?}");
+        }
     }
 
     #[test]

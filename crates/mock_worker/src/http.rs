@@ -675,8 +675,14 @@ async fn completion_response(
         extract_n(route, &parsed),
     ) {
         Ok(Some(answers)) => {
-            request.admit();
             let limit = extract_max_tokens(&parsed);
+            if let Some(why) = answers
+                .iter()
+                .find_map(|answer| answer.http_cut_refusal(limit))
+            {
+                return (StatusCode::PRECONDITION_FAILED, why).into_response();
+            }
+            request.admit();
             let answers = answers
                 .into_iter()
                 .map(|answer| answer.cut_to(limit))
@@ -766,8 +772,12 @@ async fn handle_messages(
     match script::take_per_choice(state.ops.name(), &prompt_ids, Some(&prompt_text), 1) {
         Ok(Some(answers)) => {
             if let Some(answer) = answers.into_iter().next() {
+                let limit = extract_max_tokens(&parsed);
+                if let Some(why) = answer.http_cut_refusal(limit) {
+                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                }
                 request.admit();
-                let answer = answer.cut_to(extract_max_tokens(&parsed));
+                let answer = answer.cut_to(limit);
                 if !answer.stall.is_zero() {
                     tokio::time::sleep(answer.stall).await;
                 }
