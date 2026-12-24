@@ -316,7 +316,8 @@ fn contains_image_token(s: &str) -> bool {
 }
 
 /// Validates `messages` against image-placeholder rules and reports
-/// `(needs_rewrite, has_content_blocks)`.
+/// `(needs_rewrite, has_content_blocks)`. `has_content_blocks` is complete when
+/// `needs_rewrite` is `false`; otherwise `process_image_messages` scans all messages.
 fn image_messages_need_rewrite(messages: &[Value]) -> Result<(bool, bool), DsEncodingError> {
     let mut has_blocks = false;
     for msg in messages {
@@ -412,7 +413,11 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool)
         let blocks = match field(msg, "content_blocks") {
             Some(Value::Array(blocks)) => {
                 needs_marked = true;
-                Some(process_content_blocks(text(msg, "role"), blocks)?)
+                Some(process_content_blocks(
+                    text(msg, "role"),
+                    blocks,
+                    &mut needs_marked,
+                )?)
             }
             _ => None,
         };
@@ -474,11 +479,16 @@ fn blocks_text(blocks: &[Value]) -> String {
 /// a tool result's list content is walked the same way, and a text block may
 /// not carry the placeholder; any other block stays as it is, for
 /// `push_content_block` to mark.
-fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
+fn process_content_blocks(
+    role: &str,
+    blocks: &[Value],
+    wrote_image: &mut bool,
+) -> Result<Vec<Value>, DsEncodingError> {
     blocks
         .iter()
         .map(|block| match text(block, "type") {
             "image" | "image_url" if image_has_source(block) => {
+                *wrote_image = true;
                 Ok(json!({ "type": "text", "text": IMAGE }))
             }
             "image" | "image_url" => Err(DsEncodingError::InvalidMessage {
@@ -487,7 +497,7 @@ fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, Ds
             }),
             "tool_result" => match field(block, "content") {
                 Some(Value::Array(items)) => {
-                    let content = Value::Array(process_content_blocks(role, items)?);
+                    let content = Value::Array(process_content_blocks(role, items, wrote_image)?);
                     let mut block = block.clone();
                     if let Some(obj) = block.as_object_mut() {
                         obj.insert("content".to_string(), content);

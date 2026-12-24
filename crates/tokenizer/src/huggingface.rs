@@ -4124,40 +4124,14 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
-/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V4.1.
-enum MarkedPrompt {
-    Owned(String),
-    Scratch(crate::encoders::PromptScratchHold),
-}
-
-impl std::ops::Deref for MarkedPrompt {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        match self {
-            Self::Owned(text) => text,
-            Self::Scratch(hold) => hold,
-        }
-    }
-}
-
-impl MarkedPrompt {
-    fn push_str(&mut self, suffix: &str) {
-        match self {
-            Self::Owned(text) => text.push_str(suffix),
-            Self::Scratch(hold) => hold.buf().push_str(suffix),
-        }
-    }
-}
-
 impl HuggingFaceTokenizer {
-    /// Marked prompt for marked Jinja, DeepSeek V4, and DeepSeek V4.1
-    /// (DeepSeek V3.2 emits control spans directly).
+    /// Marked prompt for marked Jinja and DeepSeek V4 (DeepSeek V3.2 and V4.1
+    /// render through their own span-first entries).
     fn render_marked(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
-    ) -> Result<(MarkedPrompt, bool)> {
+    ) -> Result<(String, bool)> {
         self.render_marked_with_controls(messages, params, &[])
     }
 
@@ -4166,23 +4140,21 @@ impl HuggingFaceTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         control_spans: &[ControlSpan],
-    ) -> Result<(MarkedPrompt, bool)> {
+    ) -> Result<(String, bool)> {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
-            Renderer::Jinja if self.chat_template.marked() => self
-                .apply_jinja_with_controls(messages, params, control_spans)
-                .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
+            Renderer::Jinja if self.chat_template.marked() => {
+                self.apply_jinja_with_controls(messages, params, control_spans)
+            }
             Renderer::Jinja
             | Renderer::Glm53(_)
             | Renderer::Inkling2
-            | Renderer::DeepseekV32 => Err(Error::msg(
-                "the Jinja, GLM, Inkling2 and DeepSeek V3.2 renderers render no marked prompt here",
+            | Renderer::DeepseekV32
+            | Renderer::DeepseekV41(_) => Err(Error::msg(
+                "the Jinja, GLM, Inkling2, DeepSeek V3.2 and V4.1 renderers render no marked prompt here",
             )),
-            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
-                .map(|marked| (MarkedPrompt::Owned(marked), false)),
-            Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
-                .map(|(hold, continued)| (MarkedPrompt::Scratch(hold), continued)),
+            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params).map(|m| (m, false)),
         }
     }
 
@@ -4225,6 +4197,24 @@ impl HuggingFaceTokenizer {
         })
     }
 
+    #[inline]
+    fn v41_prompt_encoding(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+        make_segments: impl FnOnce() -> Result<Vec<PromptSegment>>,
+    ) -> Result<PromptEncoding> {
+        if self.core.can_encode_from_text(text, controls, false, None) {
+            Ok(PromptEncoding::FromText)
+        } else {
+            let segments = make_segments()?;
+            let core = Arc::clone(&self.core);
+            Ok(PromptEncoding::Deferred(EncodeJob::new(move || {
+                core.encode_segments(&segments).map(Encoding::Plain)
+            })))
+        }
+    }
+
     /// Direct-span path for DeepSeek V4.1 with single-pass marked fallback when
     /// `render_v41` encounters an image or `content_blocks`; kept out of line
     /// so `apply_with_encoding`'s prologue stays small for other renderers.
@@ -4236,72 +4226,54 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         effort_table: deepseek_v41::EffortTable,
     ) -> Result<ChatTemplateOutput> {
-        match apply_deepseek_v41_rendered(
-            messages,
-            &params,
-            effort_table,
-            assistant_prefix.map_or(0, str::len),
-        )? {
-            deepseek_v41::V41Render::Direct {
-                mut spans,
-                continued_final_message,
-            } => {
-                let generation_prompt =
-                    ends_with_generation_header_spans(spans.text(), spans.controls());
-                if let Some(prefix) = assistant_prefix {
-                    spans.push_str(&marks::strip(prefix));
-                }
-                let encoding =
-                    if self
-                        .core
-                        .can_encode_from_text(spans.text(), spans.controls(), false, None)
-                    {
-                        PromptEncoding::FromText
-                    } else {
-                        let segments = marks::segments_from_spans(spans.text(), spans.controls());
-                        let core = Arc::clone(&self.core);
-                        PromptEncoding::Deferred(EncodeJob::new(move || {
-                            core.encode_segments(&segments).map(Encoding::Plain)
-                        }))
-                    };
-                Ok(ChatTemplateOutput {
-                    text: spans.into_text(),
-                    encoding,
-                    unbilled_prompt_tokens: 0,
+        let (text, encoding, continued_final_message, generation_prompt) =
+            match apply_deepseek_v41_rendered(
+                messages,
+                &params,
+                effort_table,
+                assistant_prefix.map_or(0, str::len),
+            )? {
+                deepseek_v41::V41Render::Direct {
+                    mut spans,
                     continued_final_message,
-                    generation_prompt,
-                })
-            }
-            deepseek_v41::V41Render::Marked {
-                mut marked,
-                continued_final_message,
-            } => {
-                let generation_prompt = ends_with_generation_header(&marked);
-                if let Some(prefix) = assistant_prefix {
-                    marked.buf().push_str(&marks::strip(prefix));
+                } => {
+                    let generation_prompt =
+                        ends_with_generation_header_spans(spans.text(), spans.controls());
+                    if let Some(prefix) = assistant_prefix {
+                        spans.push_str(&marks::strip(prefix));
+                    }
+                    let encoding =
+                        self.v41_prompt_encoding(spans.text(), spans.controls(), || {
+                            Ok(marks::segments_from_spans(spans.text(), spans.controls()))
+                        })?;
+                    (
+                        spans.into_text(),
+                        encoding,
+                        continued_final_message,
+                        generation_prompt,
+                    )
                 }
-                let (text, controls) = marks::flatten(&marked)?;
-                let encoding = if self
-                    .core
-                    .can_encode_from_text(&text, &controls, false, None)
-                {
-                    PromptEncoding::FromText
-                } else {
-                    let segments = marks::segments(&marked)?;
-                    let core = Arc::clone(&self.core);
-                    PromptEncoding::Deferred(EncodeJob::new(move || {
-                        core.encode_segments(&segments).map(Encoding::Plain)
-                    }))
-                };
-                Ok(ChatTemplateOutput {
-                    text,
-                    encoding,
-                    unbilled_prompt_tokens: 0,
+                deepseek_v41::V41Render::Marked {
+                    mut marked,
                     continued_final_message,
-                    generation_prompt,
-                })
-            }
-        }
+                } => {
+                    let generation_prompt = ends_with_generation_header(&marked);
+                    if let Some(prefix) = assistant_prefix {
+                        marked.buf().push_str(&marks::strip(prefix));
+                    }
+                    let (text, controls) = marks::flatten(&marked)?;
+                    let encoding =
+                        self.v41_prompt_encoding(&text, &controls, || marks::segments(&marked))?;
+                    (text, encoding, continued_final_message, generation_prompt)
+                }
+            };
+        Ok(ChatTemplateOutput {
+            text,
+            encoding,
+            unbilled_prompt_tokens: 0,
+            continued_final_message,
+            generation_prompt,
+        })
     }
 
     /// The prompt of a renderer with an encoder of its own, encoded by
@@ -4313,22 +4285,21 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        // The native encoders read neither flag, as the engines' own encoders
-        // do, and the flags report what the renderer wrote: a continuation by
-        // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`suppress_eos`; V4 closes it with EOS); the header read
-        // from the marked render for V4 and V4.1 (their encoders' final
-        // transition, after their own preprocessing).
+        // DeepSeek V4 closes a trailing assistant with EOS and reports the
+        // header read from the marked render after preprocessing.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let (mut marked, continued_final_message) =
             self.render_marked_with_controls(messages, params, control_spans)?;
         let generation_prompt = match self.renderer {
-            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
+            Renderer::DeepseekV4 => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
             Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
             // No marked prompt: `render_marked` refused above.
-            Renderer::DeepseekV32 | Renderer::Glm53(_) | Renderer::Inkling2 => false,
+            Renderer::DeepseekV32
+            | Renderer::DeepseekV41(_)
+            | Renderer::Glm53(_)
+            | Renderer::Inkling2 => false,
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
@@ -5195,23 +5166,6 @@ fn resolve_deepseek_v41_request(
         effort_table,
     };
     Ok((thinking_mode, encode_params))
-}
-
-fn apply_deepseek_v41(
-    messages: Cow<'_, [serde_json::Value]>,
-    params: &ChatTemplateParams,
-    effort_table: deepseek_v41::EffortTable,
-) -> Result<(crate::encoders::PromptScratchHold, bool)> {
-    let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
-    deepseek_v41::render_messages(
-        messages,
-        params.tools,
-        deepseek_response_format(params, true),
-        thinking_mode,
-        encode_params,
-        params.continue_final_message,
-    )
-    .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 
 fn apply_deepseek_v41_rendered(
