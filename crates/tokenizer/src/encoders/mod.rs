@@ -18,7 +18,7 @@ mod deepseek_common;
 #[cfg(test)]
 pub(crate) use deepseek_common::SMALL_OBJECT_MAX;
 pub(crate) use deepseek_common::{
-    field, has_tools, render_request_tools_schemas, InvalidToolMessagesDisplay, PromptScratchHold,
+    field, has_tools, render_request_tools_schemas, InvalidToolMessagesDisplay,
 };
 pub mod deepseek_v32;
 pub mod deepseek_v4;
