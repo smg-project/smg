@@ -680,6 +680,7 @@ async fn completion_response(
                 .iter()
                 .find_map(|answer| answer.http_cut_refusal(limit))
             {
+                tracing::error!("{}: {why}", state.ops.name());
                 return (StatusCode::PRECONDITION_FAILED, why).into_response();
             }
             request.admit();
@@ -774,6 +775,7 @@ async fn handle_messages(
             if let Some(answer) = answers.into_iter().next() {
                 let limit = extract_max_tokens(&parsed);
                 if let Some(why) = answer.http_cut_refusal(limit) {
+                    tracing::error!("{}: {why}", state.ops.name());
                     return (StatusCode::PRECONDITION_FAILED, why).into_response();
                 }
                 request.admit();
