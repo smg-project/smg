@@ -6914,6 +6914,30 @@ mod tests {
         assert!(pool.fits_with_prefix(2, 5, &[3, 4]));
         assert!(pool.fits_with_prefix(2, 5, &[1, 1, 3]));
         assert!(!pool.fits_with_prefix(2, 5, &[1, 2]));
+        for prefix in [
+            &[][..],
+            &[1],
+            &[2, 1],
+            &[1, 1, 3],
+            &[3, 4],
+            &[1, 2, 3, 4],
+            &[9],
+            &[1, 9, 2],
+        ] {
+            for n in 0..=6 {
+                for capacity in 0..=6 {
+                    let mut after = pool.clone();
+                    for &k in prefix {
+                        after.hit(k);
+                    }
+                    assert_eq!(
+                        pool.fits_with_prefix(n, capacity, prefix),
+                        after.fits(n, capacity),
+                        "prefix={prefix:?} n={n} capacity={capacity}"
+                    );
+                }
+            }
+        }
         assert_eq!(pool, before);
     }
 
