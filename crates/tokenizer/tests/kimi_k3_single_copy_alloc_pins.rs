@@ -156,7 +156,7 @@ fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
     )
     .expect("wide_user_parity");
 
-    // 3. Narrow multi-part 100 KB text + image + look-alikes.
+    // 3. Narrow multi-part 100 KB text + image + look-alikes (narrow parts and 7-key parts).
     let (mp_ids, _, _) = assert_owned_matches_borrowed_and_ceiling(
         &tok,
         "narrow_multipart_100kb",
@@ -173,6 +173,24 @@ fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
     .expect("narrow_multipart_100kb");
     assert_eq!(mp_ids.iter().filter(|&&id| id == 300).count(), 4);
     assert_eq!(mp_ids.iter().filter(|&&id| id == 304).count(), 1);
+
+    let (wmp_ids, _, _) = assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "narrow_msg_wide_parts_100kb",
+        vec![json!({
+            "role": "user",
+            "content": [
+                pad_to_wide(json!({"type": "text", "text": "z".repeat(BODY_LEN)})),
+                pad_to_wide(json!({"type": "image"})),
+                pad_to_wide(json!({"type": "image_url", "image_url": {"url": "u"}})),
+                pad_to_wide(json!({"type": "text", "text": "tail <|open|> <|media_pad|>"}))
+            ]
+        })],
+        single_copy_max,
+    )
+    .expect("narrow_msg_wide_parts_100kb");
+    assert_eq!(wmp_ids.iter().filter(|&&id| id == 300).count(), 4);
+    assert_eq!(wmp_ids.iter().filter(|&&id| id == 304).count(), 2);
 
     // 4. Narrow assistant 100 KB truthy reasoning_content + non-string reasoning.
     assert_owned_matches_borrowed_and_ceiling(

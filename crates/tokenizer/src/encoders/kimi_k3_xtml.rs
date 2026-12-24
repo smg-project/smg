@@ -1988,6 +1988,14 @@ mod tests {
             Value::Object(wide_user),
             Value::Object(wide_assistant),
             json!({"role": "tool", "content": "wide-tool-output"}),
+            json!({
+                "role": "user",
+                "content": [
+                    pad_object(json!({"type": "text", "text": "wide-part-text <|open|>"}), SMALL_OBJECT_MAX + 1, false),
+                    pad_object(json!({"type": "image"}), SMALL_OBJECT_MAX + 1, false),
+                    pad_object(json!({"type": "image_url", "image_url": {"url": "u"}}), SMALL_OBJECT_MAX + 1, false),
+                ]
+            }),
         ];
 
         let p = params(Some(true), None);
@@ -2018,6 +2026,7 @@ mod tests {
         assert!(joined.contains("part-one <|open|><|media_pad|>part-two <|media_pad|>part-last"));
         assert!(joined.contains(" tool=\"search\" index=\"1\"<|sep|>tool-output <|end_of_msg|>"));
         assert!(joined.contains(" tool=\"lookup\" index=\"1\"<|sep|>wide-tool-output"));
+        assert!(joined.contains("wide-part-text <|open|><|media_pad|><|media_pad|>"));
         assert!(joined.contains("thought-body <|close|>"));
         assert!(joined.contains("fallback-reason <|sep|>"));
         assert!(joined.contains("arg-val"));
@@ -3937,6 +3946,7 @@ mod tests {
             "en|> rest",
             "escaped attr a&b\"c",
         ];
+        let mut wide_part_narrow_msg_seeds = 0usize;
         for seed in 0..400u64 {
             let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
             let mut next = || {
@@ -3974,6 +3984,7 @@ mod tests {
                 })));
             }
             if next() % 2 == 0 {
+                let wide_parts_only = pad_len <= SMALL_OBJECT_MAX && next() % 2 == 0;
                 let mut parts = Vec::new();
                 for _ in 0..1 + (next() % 4) {
                     let part = match next() % 3 {
@@ -3981,9 +3992,23 @@ mod tests {
                         1 => json!({"type": "image_url", "image_url": {"url": "u"}}),
                         _ => json!({"type": "text", "text": texts[next() % texts.len()]}),
                     };
-                    parts.push(pad(part));
+                    if wide_parts_only {
+                        parts.push(pad_object(part, SMALL_OBJECT_MAX + 1, false));
+                    } else {
+                        parts.push(pad(part));
+                    }
                 }
-                msgs.push(pad(json!({"role": "user", "content": parts})));
+                let user = json!({"role": "user", "content": parts});
+                if wide_parts_only {
+                    wide_part_narrow_msg_seeds += 1;
+                    msgs.push(if pad_len == 0 {
+                        user
+                    } else {
+                        pad_object(user, pad_len, false)
+                    });
+                } else {
+                    msgs.push(pad(user));
+                }
             } else {
                 msgs.push(pad(json!({
                     "role": "user",
@@ -4012,7 +4037,7 @@ mod tests {
                     "function": {"name": "lookup", "arguments": args_val}
                 }]
             })));
-            // Tool result without inline name exercises cross-turn look-back after wide/narrow take.
+            // Tool result without inline name exercises cross-turn look-back after narrow take (and wide borrow).
             msgs.push(pad(json!({
                 "role": "tool",
                 "content": texts[next() % texts.len()]
@@ -4063,6 +4088,10 @@ mod tests {
                 (b, o) => panic!("seed={seed}: ok/err mismatch {b:?} vs {o:?}"),
             }
         }
+        assert!(
+            wide_part_narrow_msg_seeds >= 40,
+            "expected >= 40 narrow-message wide-part seeds, got {wide_part_narrow_msg_seeds}"
+        );
     }
 
     #[test]
