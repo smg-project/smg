@@ -10,7 +10,7 @@ use std::{
 
 use crossbeam_utils::CachePadded;
 use dashmap::{mapref::entry::Entry, DashMap};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 
 use super::{
@@ -146,6 +146,7 @@ type TestHook = Box<dyn FnOnce()>;
 #[cfg(test)]
 thread_local! {
     static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EVICT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATH_LOOKUP_RETRY_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static MERGE_AFTER_CLONE_HOOK: std::cell::RefCell<Option<TestHook>> =
@@ -370,6 +371,9 @@ struct MutationQuiesce {
     mutations_finished: CachePadded<AtomicU64>,
     quiesce_waiters: CachePadded<AtomicUsize>,
     quiesce_lock: RwLock<()>,
+    /// Held by an eviction sweep for its whole run: sweeps run one at a time, so no sweep pops
+    /// an entry that another sweep has already stripped.
+    sweeping: Mutex<()>,
 }
 
 struct MutationGuard<'a> {
@@ -569,6 +573,7 @@ impl Tree {
                 mutations_finished: CachePadded::new(AtomicU64::new(0)),
                 quiesce_waiters: CachePadded::new(AtomicUsize::new(0)),
                 quiesce_lock: RwLock::new(()),
+                sweeping: Mutex::new(()),
             }),
         }
     }
@@ -1351,7 +1356,40 @@ impl Tree {
             return;
         }
         let _mutation = self.enter_mutation();
+        self.sweep_leaves(None, max_size);
 
+        // An entry whose node left without passing `forget_hash` (a record that crossed the node's
+        // detach) leaves here, at an eviction pass that gets past the budget check.
+        self.hashed.retain(|_, node| node.strong_count() > 0);
+    }
+
+    fn has_child_owning(node: &NodeRef, tenant: &TenantId) -> bool {
+        node.children.iter().any(|child| {
+            #[cfg(test)]
+            EVICT_PROBES.set(EVICT_PROBES.get() + 1);
+            child.tenant_last_access_time.contains_key(tenant.as_ref())
+        })
+    }
+
+    /// Evicts tenant leaves (of `only`, or of every tenant), oldest first, until the size is at
+    /// or under `max` or every leaf that one scan found, and every parent they uncover, is taken.
+    fn sweep_leaves(&self, only: Option<&TenantId>, max: usize) {
+        let _sweeping = self.quiesce.sweeping.lock();
+        let over =
+            || only.map_or_else(|| self.total_char_size(), |t| self.tenant_char_size(t)) > max;
+        if !over() {
+            return;
+        }
+        let mut pq = self.scan_leaves(only);
+        while over() {
+            let Some(Reverse(entry)) = pq.pop() else {
+                break;
+            };
+            self.evict_leaf(entry, over, &mut pq);
+        }
+    }
+
+    fn scan_leaves(&self, only: Option<&TenantId>) -> BinaryHeap<Reverse<EvictionEntry>> {
         let mut stack = vec![Arc::clone(&self.root)];
         let mut pq = BinaryHeap::new();
 
@@ -1364,7 +1402,12 @@ impl Tree {
                 continue;
             }
 
-            for tenant in Tree::leaf_of(&curr) {
+            let leaves = match only {
+                Some(tenant) if Self::has_child_owning(&curr, tenant) => Vec::new(),
+                Some(tenant) => vec![Arc::clone(tenant)],
+                None => Tree::leaf_of(&curr),
+            };
+            for tenant in leaves {
                 if let Some(timestamp) = curr.tenant_last_access_time.get(tenant.as_ref()) {
                     pq.push(Reverse(EvictionEntry {
                         timestamp: *timestamp,
@@ -1374,72 +1417,61 @@ impl Tree {
                 }
             }
         }
+        pq
+    }
 
-        while self.total_char_size() > max_size {
-            let Some(Reverse(entry)) = pq.pop() else {
-                break;
-            };
-            let EvictionEntry { tenant, node, .. } = entry;
+    /// Takes `entry`'s tenant off its node if the node is still a leaf for it and the size is
+    /// still `over`, detaches what that empties, and queues each parent that is now a leaf for
+    /// the tenant: the one that lost this child, and a prefix that a split put above the node
+    /// since. The eviction guard keeps children out between the check and the removal; one `text`
+    /// guard covers the removal and the parent link, so a split cannot change which parent lost it.
+    fn evict_leaf(
+        &self,
+        entry: EvictionEntry,
+        over: impl Fn() -> bool,
+        pq: &mut BinaryHeap<Reverse<EvictionEntry>>,
+    ) {
+        let EvictionEntry { tenant, node, .. } = entry;
+        let evict = EvictGuard::lock(&node.leaf_state);
+        if !node.tenant_last_access_time.contains_key(tenant.as_ref())
+            || Self::has_child_owning(&node, &tenant)
+        {
+            return;
+        }
+        hook!(on_evict_leaf);
+        if !over() {
+            return;
+        }
+        let text = node.text.read();
+        if node
+            .tenant_last_access_time
+            .remove(tenant.as_ref())
+            .is_none()
+        {
+            return;
+        }
+        let lost = node.parent.read().as_ref().and_then(Weak::upgrade);
+        let size = text.char_count() + NODE_WEIGHT;
+        drop((text, evict));
+        self.sub_tenant_chars(&tenant, size);
+        hook!(on_evict_parent);
+        self.detach_empty_ancestors(&node);
 
-            if Arc::ptr_eq(&node, &self.root) {
+        let now = node.parent.read().as_ref().and_then(Weak::upgrade);
+        let moved = now.filter(|now| !lost.as_ref().is_some_and(|lost| Arc::ptr_eq(lost, now)));
+        for parent in lost.into_iter().chain(moved) {
+            if Arc::ptr_eq(&parent, &self.root) || Self::has_child_owning(&parent, &tenant) {
                 continue;
             }
-
-            let _evict = EvictGuard::lock(&node.leaf_state);
-            let is_still_leaf = node.tenant_last_access_time.contains_key(tenant.as_ref())
-                && !node.children.iter().any(|child| {
-                    child
-                        .value()
-                        .tenant_last_access_time
-                        .contains_key(tenant.as_ref())
-                });
-            if !is_still_leaf {
-                continue;
-            }
-            hook!(on_evict_leaf);
-            if self.total_char_size() <= max_size {
-                break;
-            }
-
-            let node_len = self.remove_tenant_from_node(&node, &tenant);
-            drop(_evict);
-            self.sub_tenant_chars(&tenant, node_len);
-            hook!(on_evict_parent);
-
-            let parent_opt = node.parent.read().as_ref().and_then(Weak::upgrade);
-
-            if node.is_empty() {
-                if let Some(ref parent) = parent_opt {
-                    self.detach_if_empty(parent, &node);
-                }
-            }
-
-            if let Some(ref parent) = parent_opt {
-                if parent.tenant_last_access_time.contains_key(tenant.as_ref()) {
-                    let has_child_with_tenant = parent.children.iter().any(|child| {
-                        child
-                            .value()
-                            .tenant_last_access_time
-                            .contains_key(tenant.as_ref())
-                    });
-
-                    if !has_child_with_tenant {
-                        if let Some(timestamp) = parent.tenant_last_access_time.get(tenant.as_ref())
-                        {
-                            pq.push(Reverse(EvictionEntry {
-                                timestamp: *timestamp,
-                                tenant: Arc::clone(&tenant),
-                                node: Arc::clone(parent),
-                            }));
-                        }
-                    }
-                }
+            let stamp = parent.tenant_last_access_time.get(tenant.as_ref());
+            if let Some(timestamp) = stamp.map(|ts| *ts) {
+                pq.push(Reverse(EvictionEntry {
+                    timestamp,
+                    tenant: Arc::clone(&tenant),
+                    node: parent,
+                }));
             }
         }
-
-        // An entry whose node left without passing `forget_hash` (a record that crossed the node's
-        // detach) leaves here, at an eviction pass that gets past the budget check.
-        self.hashed.retain(|_, node| node.strong_count() > 0);
     }
 
     pub fn get_tenant_char_count(&self) -> HashMap<String, usize> {
@@ -1480,7 +1512,7 @@ impl Tree {
         }
 
         let _mutation = self.enter_mutation();
-        self.evict_tenant_entries(tenant, current_count - max_chars);
+        self.sweep_leaves(Some(tenant), max_chars);
     }
 
     /// Remove a tenant from all nodes in the tree (including root), detach nodes the removal
@@ -1568,55 +1600,47 @@ impl Tree {
         }
     }
 
+    /// Detaches `node` while it is empty, then each ancestor the detach left empty. Where the
+    /// edge no longer names the node, a split moved it under a new prefix (tried next) or it has
+    /// left the tree (the link reads the same parent again).
     fn detach_empty_ancestors(&self, node: &NodeRef) {
         let mut current = Arc::clone(node);
+        let mut tried: Option<NodeRef> = None;
         while current.is_empty() {
-            let Some(parent) = current.parent.read().as_ref().and_then(Weak::upgrade) else {
-                break;
+            let Some((parent, first_char)) = Self::node_link(&current) else {
+                return;
             };
-            self.detach_if_empty(&parent, &current);
-            current = parent;
-        }
-    }
-
-    /// `remove_if` checks the node is still this child and empty under the shard lock. The first
-    /// char is read before taking the entry because a split locks in the reverse order.
-    fn detach_if_empty(&self, parent: &NodeRef, node: &NodeRef) {
-        let first_char = node.text.read().first_char();
-        if let Some(first_char) = first_char {
-            let detached = parent
-                .children
-                .remove_if(&first_char, |_, child| {
-                    Arc::ptr_eq(child, node) && child.is_empty()
-                })
-                .is_some();
-            if detached {
-                self.forget_hash(node);
+            if tried
+                .as_ref()
+                .is_some_and(|tried| Arc::ptr_eq(tried, &parent))
+            {
+                return;
+            }
+            match self.detach_if_empty(&parent, first_char, &current) {
+                Some(true) => (current, tried) = (parent, None),
+                Some(false) => return,
+                None => tried = Some(parent),
             }
         }
     }
 
-    fn evict_tenant_entries(&self, tenant_id: &TenantId, chars_to_evict: usize) {
-        if chars_to_evict == 0 {
-            return;
+    /// `remove_if` checks under the shard lock that the edge names this node and that it is empty:
+    /// `Some(true)` detached, `Some(false)` linked and not empty, `None` not at this edge.
+    fn detach_if_empty(&self, parent: &NodeRef, first_char: char, node: &NodeRef) -> Option<bool> {
+        #[cfg(test)]
+        EVICT_PROBES.set(EVICT_PROBES.get() + 1);
+        let mut linked = false;
+        let detached = parent
+            .children
+            .remove_if(&first_char, |_, child| {
+                linked = Arc::ptr_eq(child, node);
+                linked && child.is_empty()
+            })
+            .is_some();
+        if detached {
+            self.forget_hash(node);
         }
-
-        let mut evicted = 0;
-
-        let mut nodes_with_time: Vec<(NodeRef, u64)> = Vec::new();
-        self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes_with_time);
-
-        nodes_with_time.sort_by_key(|(_, ts)| *ts);
-
-        for (node, _) in nodes_with_time {
-            if evicted >= chars_to_evict {
-                break;
-            }
-
-            evicted += self.remove_tenant_from_node(&node, tenant_id);
-        }
-
-        self.sub_tenant_chars(tenant_id, evicted);
+        linked.then_some(detached)
     }
 
     fn collect_tenant_nodes(
@@ -1632,13 +1656,9 @@ impl Tree {
                     result.push((Arc::clone(&node), *ts));
                 }
             }
-            let start = stack.len();
             for child in &node.children {
                 stack.push(Arc::clone(child.value()));
             }
-            // Popped in map order: eviction by tenant sorts by time with a stable sort, so equal
-            // times keep this order.
-            stack[start..].reverse();
         }
     }
 

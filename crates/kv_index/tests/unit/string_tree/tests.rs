@@ -2111,7 +2111,7 @@ fn test_remove_tenant_all_falls_back_after_non_prefix_closed_eviction() {
     tree.insert_text("apple", "tenant1");
     tree.insert_text("application", "tenant2");
 
-    tree.evict_by_tenant(&Arc::from("tenant1"), 3 + NODE_WEIGHT);
+    strip_oldest_first(&tree, &Arc::from("tenant1"), 3 + NODE_WEIGHT);
     tree.remove_tenant_all(&Arc::from("tenant1"));
 
     assert!(!tree.get_tenant_char_count().contains_key("tenant1"));
@@ -2136,6 +2136,36 @@ fn test_remove_tenant_all_sole_owner_detaches_subtree() {
     assert!(!tree.get_tenant_char_count().contains_key("tenant1"));
     let r = tree.match_prefix_with_counts("solo prefix chain");
     assert_eq!(r.matched_char_count, 0);
+}
+
+/// Strips `tenant` from its nodes down to `max_chars`, oldest stamp first and a parent before
+/// its children, without detaching: the shape a tree has after owners left out of leaf order.
+fn strip_oldest_first(tree: &Tree, tenant: &TenantId, max_chars: usize) {
+    let _mutation = tree.enter_mutation();
+    let mut nodes = Vec::new();
+    let mut stack = vec![Arc::clone(&tree.root)];
+    while let Some(node) = stack.pop() {
+        if let Some(stamp) = node.tenant_last_access_time.get(tenant) {
+            if !Arc::ptr_eq(&node, &tree.root) {
+                nodes.push((Arc::clone(&node), *stamp));
+            }
+        }
+        let start = stack.len();
+        for child in &node.children {
+            stack.push(Arc::clone(child.value()));
+        }
+        stack[start..].reverse();
+    }
+    nodes.sort_by_key(|(_, stamp)| *stamp);
+    let mut over = tree.tenant_char_size(tenant).saturating_sub(max_chars);
+    for (node, _) in nodes {
+        if over == 0 {
+            break;
+        }
+        let removed = tree.remove_tenant_from_node(&node, tenant);
+        tree.sub_tenant_chars(tenant, removed);
+        over = over.saturating_sub(removed);
+    }
 }
 
 fn reachable_chars(tree: &Tree, tenant: &str) -> usize {
@@ -4554,7 +4584,7 @@ fn merge_tree_preserves_surviving_descendant_across_mid_clone_targeted_eviction(
         remote.insert_text("qw", "G");
         remote.insert_text("q", "G");
 
-        remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        strip_oldest_first(&remote, &t, 2 * (1 + NODE_WEIGHT));
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
         let r_c = Arc::clone(r_b.children.get(&'c').unwrap().value());
@@ -4581,7 +4611,7 @@ fn merge_tree_preserves_surviving_descendant_across_mid_clone_targeted_eviction(
             drop(hold_v);
             panic!("clone never parked on gate `v`");
         }
-        remote.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+        strip_oldest_first(&remote, &t, 1 + NODE_WEIGHT);
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
         assert!(r_c.tenant_last_access_time.contains_key("T"));
         drop(hold_v);
@@ -4616,7 +4646,7 @@ fn merge_tree_preserves_surviving_descendant_across_mid_clone_targeted_eviction(
         remote.insert_text("qw", "G");
         remote.insert_text("q", "G");
 
-        remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        strip_oldest_first(&remote, &t, 2 * (1 + NODE_WEIGHT));
         let r_q = Arc::clone(remote.root.children.get(&'q').unwrap().value());
         let r_w = Arc::clone(r_q.children.get(&'w').unwrap().value());
         let r_u = Arc::clone(r_w.children.get(&'u').unwrap().value());
@@ -4636,7 +4666,7 @@ fn merge_tree_preserves_surviving_descendant_across_mid_clone_targeted_eviction(
             drop(hold_v);
             panic!("clone never parked on gate `v`");
         }
-        remote.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+        strip_oldest_first(&remote, &t, 1 + NODE_WEIGHT);
         drop(hold_v);
 
         rx.recv_timeout(Duration::from_secs(10))
@@ -4663,7 +4693,7 @@ fn merge_tree_keeps_child_tenant_across_static_gap_above_live_parent() {
     remote.insert_text("xa", "R");
     remote.insert_text("x", "R");
     remote.insert_text("xab", "T");
-    remote.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+    strip_oldest_first(&remote, &t, 1 + NODE_WEIGHT);
 
     let r_0 = Arc::clone(remote.root.children.get(&'0').unwrap().value());
     let r_y = Arc::clone(r_0.children.get(&'y').unwrap().value());
@@ -4690,7 +4720,7 @@ fn merge_tree_keeps_child_tenant_across_static_gap_above_live_parent() {
         panic!("clone never parked on gate `z`");
     }
     remote.insert_text("xab", "T");
-    remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+    strip_oldest_first(&remote, &t, 2 * (1 + NODE_WEIGHT));
     assert!(!r_x.tenant_last_access_time.contains_key("T"));
     assert!(r_a.tenant_last_access_time.contains_key("T"));
     assert!(r_b.tenant_last_access_time.contains_key("T"));
@@ -5333,7 +5363,7 @@ fn merge_tree_mid_clone_purge_and_sibling_reinsert_does_not_leak_purged_sibling(
     }
     remote.insert_text("ab", "T");
     remote.insert_text("ac", "T");
-    remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+    strip_oldest_first(&remote, &t, 2 * (1 + NODE_WEIGHT));
     for text in ["qwu", "qw", "q"] {
         remote.insert_text(text, "G");
     }
@@ -5394,7 +5424,7 @@ fn merge_tree_mid_clone_temporary_parent_reattach_preserves_child_tenant() {
         remote.insert_text(text, "R");
     }
     remote.insert_text("ab", "T");
-    remote.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+    strip_oldest_first(&remote, &t, 1 + NODE_WEIGHT);
 
     let r_0 = Arc::clone(remote.root.children.get(&'0').unwrap().value());
     let r_z = Arc::clone(r_0.children.get(&'z').unwrap().value());
@@ -5432,7 +5462,7 @@ fn merge_tree_mid_clone_temporary_parent_reattach_preserves_child_tenant() {
         drop(hold_v);
         panic!("clone never parked on gate `v`");
     }
-    remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+    strip_oldest_first(&remote, &t, 2 * (1 + NODE_WEIGHT));
     assert!(!r_a.tenant_last_access_time.contains_key("T"));
     assert!(r_b.tenant_last_access_time.contains_key("T"));
     assert!(r_x.tenant_last_access_time.contains_key("T"));
@@ -5656,7 +5686,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         }
         assert!(updated, "live finish_match must advance timestamp");
 
-        remote.evict_by_tenant(&t, 0);
+        strip_oldest_first(&remote, &t, 0);
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
@@ -5696,7 +5726,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
             let remote = Arc::clone(&remote);
             let t = Arc::clone(&t);
             BEFORE_LOOKUP_TOUCH_HOOK.with(|cell| {
-                *cell.borrow_mut() = Some(Box::new(move || remote.evict_by_tenant(&t, 0)));
+                *cell.borrow_mut() = Some(Box::new(move || strip_oldest_first(&remote, &t, 0)));
             });
         }
         assert_eq!(remote.prefix_match_tenant("ab", "T"), "ab");
@@ -5776,7 +5806,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         };
 
         start.wait();
-        remote.evict_by_tenant(&t, 0);
+        strip_oldest_first(&remote, &t, 0);
         stop.store(true, Ordering::Release);
         reader.join().expect("reader thread panicked");
 
@@ -6972,7 +7002,7 @@ fn merge_nodes_graft_retry_does_not_credit_detached_parent() {
     remote.insert_text("a", "t1");
     remote.insert_text("ab", "t1");
     remote.insert_text("ab", "t2");
-    remote.evict_by_tenant(&t2, 1 + NODE_WEIGHT);
+    strip_oldest_first(&remote, &t2, 1 + NODE_WEIGHT);
 
     let ra = Arc::clone(remote.root.children.get(&'a').unwrap().value());
     let rb = Arc::clone(ra.children.get(&'b').unwrap().value());
@@ -7193,7 +7223,7 @@ fn merge_nodes_prunes_ownerless_branch_bottom_up() {
         remote.insert_text("abcd", "t1");
         remote.insert_text("abcdef", "t1");
         remote.insert_text("ab", "t1");
-        remote.evict_by_tenant(&t1, 4 + 2 * NODE_WEIGHT);
+        strip_oldest_first(&remote, &t1, 4 + 2 * NODE_WEIGHT);
 
         let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
@@ -7290,7 +7320,7 @@ fn merge_nodes_prunes_ownerless_leaf_under_surviving_prefix() {
         remote.insert_text("abcd", "t1");
         remote.insert_text("abcdef", "t1");
         remote.insert_text("abcdef", "t3");
-        remote.evict_by_tenant(&t3, 2 + NODE_WEIGHT);
+        strip_oldest_first(&remote, &t3, 2 + NODE_WEIGHT);
 
         let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
@@ -7390,7 +7420,7 @@ fn merge_nodes_lazy_filter_handles_wide_merge_and_deep_static_gaps() {
         remote.insert_text("abcdef", "t1");
         remote.insert_text("abcdefgh", "t1");
         remote.insert_text("ab", "t1");
-        remote.evict_by_tenant(&t1, 4 + 2 * NODE_WEIGHT);
+        strip_oldest_first(&remote, &t1, 4 + 2 * NODE_WEIGHT);
 
         let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
@@ -7445,8 +7475,8 @@ fn merge_nodes_prunes_preexisting_tenantless_chain_under_parent() {
         remote.insert_text("abcdef", "t1");
         remote.insert_text("abcdefgh", "t1");
         remote.insert_text("ab", "t1");
-        remote.evict_by_tenant(&t1, 4 + 2 * NODE_WEIGHT);
-        remote.evict_by_tenant(&t1, 2 + NODE_WEIGHT);
+        strip_oldest_first(&remote, &t1, 4 + 2 * NODE_WEIGHT);
+        strip_oldest_first(&remote, &t1, 2 + NODE_WEIGHT);
 
         let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
@@ -7496,7 +7526,7 @@ fn merge_nodes_prunes_preexisting_tenantless_chain_under_parent() {
         remote.insert_text("abcd", "t2");
         remote.insert_text("abcdef", "t1");
         remote.insert_text("abcdefgh", "t1");
-        remote.evict_by_tenant(&t1, 0);
+        strip_oldest_first(&remote, &t1, 0);
 
         let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
@@ -7709,3 +7739,6 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+#[path = "eviction_sweep.rs"]
+mod eviction_sweep;
