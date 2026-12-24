@@ -1190,6 +1190,11 @@ async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() 
         Ok(None),
         "with nothing in flight, the first listing answers on its own"
     );
+    assert_eq!(
+        cancel_registration(queue, url, &standing).await,
+        Ok(Some(0)),
+        "the standing id with nothing in flight ends nothing: the removal goes on"
+    );
     QueueTest::hold_url_for_tests(queue, url, Job::REGISTRATION_TYPE);
 
     let marks = QueueTest::state(queue).cancelled_before_start;
