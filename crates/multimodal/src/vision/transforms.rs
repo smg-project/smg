@@ -4849,7 +4849,9 @@ mod avx2 {
             }
             let mut saw_p = [0usize; 8];
             let mut saw_tail = [false; 32];
-            // Covers P = 5, 6, 7 across full outputs and every output height 1..=9.
+            let mut saw_h = [false; 10];
+            // Covers P = 5, 6, 7 across full outputs and every output height 1..=9 (10->2 and 9->1
+            // reach P = 5; 6->2 and 3->1 below stay at P <= 3 on the non-p57 path).
             let pair_shapes: &[(usize, usize)] = &[
                 (100, 46),
                 (120, 42),
@@ -4861,8 +4863,8 @@ mod avx2 {
                 (15, 5),
                 (12, 4),
                 (9, 3),
-                (6, 2),
-                (3, 1),
+                (10, 2),
+                (9, 1),
             ];
             for (idx, &(in_h, out_h)) in pair_shapes.iter().enumerate() {
                 for rem in 0..32usize {
@@ -4877,7 +4879,29 @@ mod avx2 {
                     if b.whole && (5..=7).contains(&b.pairs) && b.c57 > 0 {
                         saw_p[b.pairs] += 1;
                         saw_tail[row_len % 32] = true;
+                        if out_h < saw_h.len() {
+                            saw_h[out_h] = true;
+                        }
                     }
+                }
+            }
+            for (idx, &(in_h, out_h, want_pairs)) in
+                [(6usize, 2usize, 3usize), (3, 1, 2)].iter().enumerate()
+            {
+                for rem in 0..32usize {
+                    let row_len = 64 + rem;
+                    let b = check_v_band(
+                        (in_h, out_h, row_len),
+                        (0, out_h),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        900 + idx * 37 + rem,
+                    );
+                    assert_eq!(
+                        (b.pairs, b.c14, b.c_sub5, b.c57, b.cgen, b.cfb),
+                        (want_pairs, out_h, 0, 0, 0, 0),
+                        "short non-p57 height {in_h}->{out_h} row_len={row_len}"
+                    );
                 }
             }
             // Pin both sides of `V_BAND_WIDE_MIN_ROW` (63 narrow vs 64 wide) plus `first_row > 0` sub-bands.
@@ -4926,6 +4950,12 @@ mod avx2 {
             assert!(saw_bilinear, "Bilinear never reached p57 path");
             for (p, &count) in saw_p.iter().enumerate().skip(5) {
                 assert!(count > 0, "P={p} never ran through v_band_wide_whole_57");
+            }
+            for (h, &hit) in saw_h.iter().enumerate().skip(1) {
+                assert!(
+                    hit,
+                    "output height {h} never ran through v_band_wide_whole_57"
+                );
             }
             for (r, &hit) in saw_tail.iter().enumerate() {
                 assert!(hit, "trailing byte remainder {r} never covered");
@@ -4999,8 +5029,9 @@ mod avx2 {
             assert!(crossed_45, "never crossed 4|5 boundary");
             assert!(crossed_78, "never crossed 7|8 boundary");
 
-            // Mixed-pair bands across dispatch edges: 1080->504 mixes 2 P=3, 178 P=4, 324 P=5 rows
-            // (0 fallback calls); 1080->300 mixes P=4..=8 in a split.pairs==8 band.
+            // Mixed-pair bands across dispatch edges: bicubic 1080->504 mixes 2 P=3, 178 P=4,
+            // 324 P=5 rows; bicubic 1080->300 mixes 2 P=5, 180 P=7, 118 P=8 rows; Lanczos 96->40
+            // mixes 2 P=4, 2 P=6, 22 P=7, 14 P=8 rows so both 1..=4 const and general arms run.
             let b_mix5 = check_v_band(
                 (1080, 504, 131),
                 (0, 504),
@@ -5020,8 +5051,36 @@ mod avx2 {
                 KernelQuantization::TorchUint8,
                 1380,
             );
-            assert_eq!((b_mix8.pairs, b_mix8.c_sub5, b_mix8.c57), (8, 0, 0));
-            assert!(b_mix8.cgen > 0);
+            assert_eq!(
+                (
+                    b_mix8.pairs,
+                    b_mix8.c14,
+                    b_mix8.c_sub5,
+                    b_mix8.c57,
+                    b_mix8.cgen,
+                    b_mix8.cfb,
+                ),
+                (8, 0, 0, 0, 300, 0)
+            );
+            let b_lanczos8 = check_v_band(
+                (96, 40, 131),
+                (0, 40),
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+                136,
+            );
+            assert_eq!(
+                (
+                    b_lanczos8.pairs,
+                    b_lanczos8.c14,
+                    b_lanczos8.c_sub5,
+                    b_lanczos8.c57,
+                    b_lanczos8.cgen,
+                    b_lanczos8.cfb,
+                ),
+                (8, 2, 0, 0, 38, 0),
+                "Lanczos 96->40 must split 2 P=4 const rows and 38 general rows with 0 p57/fallback"
+            );
 
             let mut saw_nonwhole = false;
             for in_h in [100usize, 120, 140] {
