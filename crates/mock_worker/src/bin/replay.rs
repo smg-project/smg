@@ -757,7 +757,11 @@ impl StreamObserver {
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
             let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
-            if let Some(n) = usage.get("prompt_tokens").and_then(as_u32) {
+            if let Some(n) = usage
+                .get("prompt_tokens")
+                .and_then(as_u32)
+                .filter(|&n| n > 0)
+            {
                 self.prompt_tokens = n;
             }
             if let Some(n) = usage.get("completion_tokens").and_then(as_u32) {
@@ -2117,11 +2121,11 @@ mod tests {
     }
 
     #[test]
-    fn null_or_non_integer_usage_fields_keep_earlier_counts() {
+    fn non_count_usage_fields_keep_earlier_counts() {
         let c = |s| delta_chunk("content", s);
         let cases = [
             json!({"prompt_tokens": null, "prompt_tokens_details": {"cached_tokens": null}}),
-            json!({"prompt_tokens": "32", "cached_tokens": "8"}),
+            json!({"prompt_tokens": "40", "cached_tokens": "8"}),
             json!({"prompt_tokens": -1, "prompt_tokens_details": {"cached_tokens": 1.5}}),
             json!({"prompt_tokens": true, "cached_tokens": false}),
         ];
@@ -2132,7 +2136,7 @@ mod tests {
     }
 
     #[test]
-    fn null_details_cached_tokens_falls_back_to_top_level_cached_tokens() {
+    fn invalid_details_cached_tokens_falls_back_to_top_level_cached_tokens() {
         let c = |s| delta_chunk("content", s);
         let over = u64::from(u32::MAX) + 1;
         let cases = [
@@ -2189,8 +2193,22 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_usage_fields_replace_earlier_counts() {
+    fn explicit_zero_replaces_cached_tokens_and_keeps_prompt_tokens() {
         let c = |s| delta_chunk("content", s);
+        let prompt_zero_only = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "completion_tokens": 5})),
+        ]);
+        assert_eq!(
+            (
+                prompt_zero_only.prompt_tokens,
+                prompt_zero_only.cached_tokens
+            ),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&prompt_zero_only), ("ok", 5, true, 1, 0, 0));
+
         let details_zero = observe_ok(&[
             c("a"),
             usage_full(32, 16, 1),
@@ -2198,7 +2216,7 @@ mod tests {
         ]);
         assert_eq!(
             (details_zero.prompt_tokens, details_zero.cached_tokens),
-            (0, 0)
+            (32, 0)
         );
 
         let top_zero = observe_ok(&[
@@ -2206,7 +2224,40 @@ mod tests {
             usage_full(32, 16, 1),
             usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 0})),
         ]);
-        assert_eq!((top_zero.prompt_tokens, top_zero.cached_tokens), (0, 0));
+        assert_eq!((top_zero.prompt_tokens, top_zero.cached_tokens), (32, 0));
+
+        let single_zero = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": 0, "completion_tokens": 3})),
+        ]);
+        assert_eq!(
+            (single_zero.prompt_tokens, single_zero.cached_tokens),
+            (0, 0)
+        );
+        assert_eq!(token_summary(&single_zero), ("ok", 3, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn output_between_usage_blocks_keeps_prompt_and_cached_and_updates_completion() {
+        let c = |s| delta_chunk("content", s);
+        let with_later = observe_ok(&[
+            usage_full(32, 16, 1),
+            c("a"),
+            finish_stop(),
+            usage_chunk(json!({"completion_tokens": 2})),
+        ]);
+        assert_eq!(
+            (with_later.prompt_tokens, with_later.cached_tokens),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&with_later), ("ok", 2, true, 1, 0, 0));
+
+        let without_later = observe_ok(&[usage_full(32, 16, 1), c("a"), c("b"), finish_stop()]);
+        assert_eq!(
+            (without_later.prompt_tokens, without_later.cached_tokens),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&without_later), ("ok", 2, false, 2, 0, 0));
     }
 
     #[test]
