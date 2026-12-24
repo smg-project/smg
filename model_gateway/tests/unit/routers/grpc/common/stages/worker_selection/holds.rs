@@ -211,7 +211,7 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
                     "metrics":[{"name":"sent.requests"}]
                 }]
             },
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":0,"size":4,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
             "profile":{"encode":"p","prefill":"p","decode":"p"},

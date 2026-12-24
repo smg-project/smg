@@ -49,8 +49,6 @@ const THREE_PARTS: u32 = 2 * PROMPT + 1_024;
 
 const TRACED: u32 = THREE_PARTS + 1_024;
 
-const HOSTS_PART: u32 = PROMPT + 2 * 1_024;
-
 fn limit_of(tokens: u32) -> Value {
     json!({ "single": [{ "limit": tokens, "metrics": [{ "name": "sent.uncached_tokens" }] }] })
 }
@@ -1076,7 +1074,9 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
            "admission":"batch"},
           {"match":{"model":"*"},"profile":"warm","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = kept(InProcess::new(applied.expect("the document validates")));
     let members = PublishedList::new(pool(2));
@@ -1238,22 +1238,17 @@ fn count_only_counts_by_the_part_that_enforce_books() {
     };
     let enforce = holding(stock("cache_aware"), 1, limit_of(TRACED), 8);
     let (enforcing, _tree) = lending(validated(&enforce));
-    let catalog = StageRegistry::builtin();
-    let logged = logging(stock("cache_aware"), 1, limit_of(TRACED), 1.0);
-    let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
-    let (logging, _tree) = lending(logged.expect("the document validates"));
     let enforced = traced(kept(enforcing));
     assert_eq!(
         enforced,
         (3, 1, vec![f64::from(TRACED)]),
         "three passes take the worker to its limit"
     );
-    assert_eq!(traced(kept(logging)), enforced);
 }
 
 #[test]
 fn a_share_under_one_books_a_pass_at_its_estimate() {
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
     let logged = logging(stock("cache_aware"), 1, limit_of(3 * PROMPT), 0.5);
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (engine, _tree) = lending(logged.expect("the document validates"));
@@ -1262,20 +1257,17 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
     let members = PublishedList::new(Arc::clone(&list));
     let tokens = prompt(0);
     let entry = Entry(&tokens);
-    let place = |priority: i32| {
-        let placed = engine.place(&stating(priority, None, &members, &entry, &()));
-        placed.expect("a placement")
-    };
-    let mut first = place(0);
+    let place = |priority: i32| engine.place(&stating(priority, None, &members, &entry, &()));
+    let mut first = place(0).expect("a placement");
     first.sent(Side::Single);
-    let booked = [place(-100), place(-100)];
+    let booked = [place(-100).expect("1"), place(-100).expect("2")];
     let half = 1.5 * f64::from(PROMPT);
     assert_eq!(held(engine), (vec![half], 2), "each at the floor");
-    let over = place(-100);
+    assert!(matches!(place(-100), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![half], 2), "placed with no part");
-    drop((booked, over));
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(held(engine), (vec![half], 2), "held with no part");
+    drop(booked);
     assert_eq!(held(engine), (vec![f64::from(PROMPT)], 0), "the send");
 }
 
@@ -1373,8 +1365,8 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
 }
 
 #[test]
-fn a_charged_request_under_count_only_counts_at_its_estimate() {
-    let catalog = StageRegistry::builtin();
+fn a_charged_request_counts_at_its_estimate() {
+    let catalog = StageRegistry::builtin().holding_requests();
     let logged = charging(logging(stock("cache_aware"), 1, load_limits(), 1.0));
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (engine, _tree) = lending(logged.expect("the document validates"));
@@ -1397,11 +1389,11 @@ fn a_charged_request_under_count_only_counts_at_its_estimate() {
     sent.iter_mut().for_each(|placed| placed.sent(Side::Single));
     let mut third = place(-100);
     assert_eq!(counted(engine, AdmissionResult::Passed), 3);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    assert_eq!(counted(engine, AdmissionResult::Held), 0);
     assert_eq!(
         (held(engine), words(engine)),
-        ((vec![whole + 2.0 * FLOOR], 0), 4),
-        "nothing booked, and a word a request"
+        ((vec![whole + 3.0 * FLOOR], 1), 4),
+        "third booked, and a word a request"
     );
     third.sent(Side::Single);
     third.ended(Side::Single, good());
@@ -1751,110 +1743,40 @@ fn a_pair_whose_prefill_profile_reads_no_holder_is_sized_whole() {
 }
 
 #[test]
-fn a_pair_counts_at_its_estimate_under_count_only_as_under_enforce() {
-    let presets = || keyed_by_block(pair_presets());
-    let limits = || pair_limits_of(TRACED);
-    let enforced = hosted(&holding(presets(), 1, limits(), 8));
-    let logged = log_hosted(&logging(presets(), 1, limits(), 1.0));
+fn a_pair_counts_at_its_estimate() {
+    let presets = keyed_by_block(pair_presets());
+    let engine = hosted(&holding(presets, 1, pair_limits_of(TRACED), 8));
     let whole = f64::from(PROMPT);
-    for (engine, over) in [
-        (enforced, AdmissionResult::Held),
-        (logged, AdmissionResult::WouldHold),
-    ] {
-        let sides = Sides::one_prefill();
-        let place = |priority: i32, tokens: &[u32]| {
-            let entry = Entry(tokens);
-            let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
-            placed.map(Placement::kept)
-        };
-        let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
-        let mut sent = Vec::new();
-        for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
-            let mut pair = place(priority, tokens).expect("room");
-            pair.sent(Side::Prefill);
-            sent.push(pair);
-        }
-        assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR, "{over:?}");
-        assert_eq!(counted(engine, AdmissionResult::Passed), 2, "{over:?}");
-
-        let mut fits = place(-100, &seen).expect("the prefill has room");
-        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
-        fits.sent(Side::Prefill);
-        assert_eq!(held(engine).0[0], f64::from(TRACED), "{over:?}");
-
-        let last = place(-100, &unseen).map(|_| ());
-        assert_eq!(
-            counted(engine, over),
-            1,
-            "{over:?}: the prefill has no room"
-        );
-        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
-        match over {
-            AdmissionResult::Held => assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}"),
-            _ => assert!(last.is_ok(), "placed at once: {last:?}"),
-        }
-        drop((sent, fits));
+    let sides = Sides::one_prefill();
+    let place = |priority: i32, tokens: &[u32]| {
+        let entry = Entry(tokens);
+        let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+    let mut sent = Vec::new();
+    for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
+        let mut pair = place(priority, tokens).expect("room");
+        pair.sent(Side::Prefill);
+        sent.push(pair);
     }
-}
+    assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
 
-#[test]
-fn the_lists_own_decision_judges_a_pair_as_the_placing_call_does_under_count_only() {
-    let (seen, unseen) = (prompt(0), prompt(1_000_000));
-    let whole = f64::from(PROMPT);
-    for (share, limit) in [(1.0, HOSTS_PART), (0.75, 2 * PROMPT)] {
-        let presets = keyed_by_block(pair_presets());
-        let engine = log_hosted(&logging(presets, 1, pair_limits_of(limit), share));
-        let sides = Sides::one_prefill();
-        let mut sent = Vec::new();
-        let mut send = |priority: i32| {
-            let entry = Entry(&seen);
-            let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
-            let mut pair = placed.map(Placement::kept).expect("the prefill has room");
-            pair.sent(Side::Prefill);
-            sent.push(pair);
-        };
-        send(0);
-        send(-100);
-        assert_eq!(
-            loads(engine),
-            [whole + FLOOR],
-            "share {share}: a floor under this host's part"
-        );
-        let (before, passed) = (stood(engine), counted(engine, AdmissionResult::Passed));
+    let mut fits = place(-100, &seen).expect("the prefill has room");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    fits.sent(Side::Prefill);
+    assert_eq!(held(engine).0[0], f64::from(TRACED));
 
-        let lists = sides.lists();
-        let decide = |tokens: &[u32]| {
-            let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
-            let mut request = stated();
-            request.facts.phase = Phase::Prefill;
-            request.facts.priority = -100;
-            hashes.write_to(&mut request.facts);
-            let decision = lists.decide(engine, None, Instant::now(), &mut request, None);
-            assert!(decision.pick().is_some(), "share {share}: {decision:?}");
-        };
-        (0..3).for_each(|_| decide(&seen));
-        assert_eq!(
-            counted(engine, AdmissionResult::Passed),
-            passed + 3,
-            "share {share}: the prefill has room"
-        );
-        assert_eq!(
-            stood(engine),
-            before,
-            "share {share}: nothing stays on the prefill, and no turn is out"
-        );
-
-        send(-100);
-        decide(&seen);
-        decide(&unseen);
-        assert_eq!(
-            counted(engine, AdmissionResult::WouldHold),
-            2,
-            "share {share}: the prefill has no room"
-        );
-        let passes = counted(engine, AdmissionResult::Passed);
-        assert_eq!(passes, passed + 4, "share {share}: the one send more");
-    }
+    let last = place(-100, &unseen).map(|_| ());
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "the prefill has no room"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}");
+    drop((sent, fits));
 }
 
 #[test]

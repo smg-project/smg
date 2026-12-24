@@ -62,6 +62,10 @@ impl HeaderAsked {
         Self { at, values }
     }
 
+    pub(crate) fn values(&self) -> &[Box<str>] {
+        &self.values
+    }
+
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
         self.carried_in(facts.headers)
     }
