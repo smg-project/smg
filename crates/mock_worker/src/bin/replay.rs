@@ -39,7 +39,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use futures::StreamExt;
-use mock_worker::sse::{LineSplitter, SplitError};
+use mock_worker::sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
@@ -649,7 +649,10 @@ async fn run_one(job: Job) -> ReqResult {
                 break;
             }
         };
-        reader.feed(&chunk, |v| observer.observe(&v, Instant::now()));
+        if let Err(e) = reader.feed(&chunk, |v| observer.observe(&v, Instant::now())) {
+            result.status = format!("stream-error: {e}");
+            break;
+        }
     }
     result.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     observer.finish(started, &mut result);
@@ -1062,35 +1065,87 @@ agreement: {agree}/{} (gateway credit vs engine truth; {} rows shown)
     (out, altered)
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseReadError {
+    LineTooLong { limit: usize },
+    EventTooLong { limit: usize },
+}
+
+impl std::fmt::Display for SseReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LineTooLong { limit } => {
+                SplitError::<Infallible>::LineTooLong { limit: *limit }.fmt(f)
+            }
+            Self::EventTooLong { limit } => write!(f, "SSE event exceeded {limit} bytes"),
+        }
+    }
+}
+
 struct SseReader {
     lines: LineSplitter,
     data_lines: Vec<String>,
+    data_bytes: usize,
+    failed: Option<SseReadError>,
+}
+
+impl Default for SseReader {
+    fn default() -> Self {
+        Self {
+            lines: LineSplitter::new(Some(MAX_SSE_EVENT_BYTES)),
+            data_lines: Vec::new(),
+            data_bytes: 0,
+            failed: None,
+        }
+    }
 }
 
 impl SseReader {
-    fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) {
+    fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) -> Result<(), SseReadError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
         let mut lines = std::mem::take(&mut self.lines);
-        let res = lines.try_feed(bytes, |line| -> Result<(), Infallible> {
+        let res = lines.try_feed(bytes, |line| {
             if line.is_empty() {
                 self.flush_frame(&mut on_value);
             } else if let Some(rest) = String::from_utf8_lossy(line).strip_prefix("data:") {
-                self.data_lines.push(rest.trim().to_string());
+                let data = rest.trim();
+                let next = self.data_bytes.saturating_add(data.len()).saturating_add(1);
+                if next > MAX_SSE_EVENT_BYTES {
+                    self.data_lines.clear();
+                    self.data_bytes = 0;
+                    return Err(SseReadError::EventTooLong {
+                        limit: MAX_SSE_EVENT_BYTES,
+                    });
+                }
+                self.data_bytes = next;
+                self.data_lines.push(data.to_string());
             }
             Ok(())
         });
         self.lines = lines;
         match res {
-            // SseReader uses the unbounded Default splitter, so LineTooLong cannot occur.
-            Ok(()) | Err(SplitError::LineTooLong { .. }) => {}
-            Err(SplitError::Callback(never)) => match never {},
+            Ok(()) => Ok(()),
+            Err(SplitError::LineTooLong { limit }) => {
+                let err = SseReadError::LineTooLong { limit };
+                self.failed = Some(err);
+                self.data_lines.clear();
+                self.data_bytes = 0;
+                Err(err)
+            }
+            Err(SplitError::Callback(err)) => {
+                self.failed = Some(err);
+                Err(err)
+            }
         }
     }
 
     #[cfg(test)]
     fn feed_vec(&mut self, bytes: &[u8]) -> Vec<Value> {
         let mut out = Vec::new();
-        self.feed(bytes, |v| out.push(v));
+        self.feed(bytes, |v| out.push(v))
+            .expect("SSE stream within limits");
         out
     }
 
@@ -1112,6 +1167,7 @@ impl SseReader {
             }
         }
         self.data_lines.clear();
+        self.data_bytes = 0;
     }
 }
 
@@ -2844,13 +2900,161 @@ mod tests {
     }
 
     #[test]
-    fn sse_reader_accepts_line_above_one_mib() {
-        let content = "a".repeat(1024 * 1024 + 64);
-        let stream = format!("data: {{\"content\":\"{content}\"}}\n\n");
-        let mut reader = SseReader::default();
+    fn sse_reader_rejects_line_above_one_mib_and_accepts_exact_limit() {
+        let (head, tail) = ("data: {\"content\":\"", "\"}");
+        let exact_content = "a".repeat(MAX_SSE_EVENT_BYTES - head.len() - tail.len());
+        let exact_line = format!("{head}{exact_content}{tail}");
+        let over_line = format!("{head}{exact_content}a{tail}");
         assert_eq!(
-            reader.feed_vec(stream.as_bytes()),
-            vec![json!({"content": content})]
+            (exact_line.len(), over_line.len()),
+            (MAX_SSE_EVENT_BYTES, MAX_SSE_EVENT_BYTES + 1)
+        );
+        let expected = vec![json!({"content": exact_content})];
+        let want_err = SseReadError::LineTooLong {
+            limit: MAX_SSE_EVENT_BYTES,
+        };
+        assert_eq!(
+            want_err.to_string(),
+            format!("SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+
+        for eol in ["\n", "\r\n", "\r"] {
+            let exact_stream = format!("{exact_line}{eol}{eol}");
+            assert_eq!(
+                SseReader::default().feed_vec(exact_stream.as_bytes()),
+                expected
+            );
+
+            let over_stream = format!("{over_line}{eol}{eol}");
+            let over_bytes = over_stream.as_bytes();
+            let (mut reader, mut emitted) = (SseReader::default(), Vec::new());
+            assert_eq!(
+                reader.feed(&over_bytes[..MAX_SSE_EVENT_BYTES], |v| emitted.push(v)),
+                Ok(())
+            );
+            assert_eq!(
+                reader.feed(
+                    &over_bytes[MAX_SSE_EVENT_BYTES..=MAX_SSE_EVENT_BYTES],
+                    |v| emitted.push(v)
+                ),
+                Err(want_err)
+            );
+            let follow = format!(
+                "{}data: {{\"ok\":1}}{eol}{eol}",
+                &over_stream[MAX_SSE_EVENT_BYTES + 1..]
+            );
+            assert_eq!(
+                reader.feed(follow.as_bytes(), |v| emitted.push(v)),
+                Err(want_err)
+            );
+            assert!(emitted.is_empty());
+
+            let exact_bytes = exact_stream.as_bytes();
+            let max_cut = (MAX_SSE_EVENT_BYTES + 1 + eol.len() + 1).min(exact_bytes.len());
+            for cut in (MAX_SSE_EVENT_BYTES - 4)..=max_cut {
+                let mut reader = SseReader::default();
+                let mut got = reader.feed_vec(&exact_bytes[..cut]);
+                got.extend(reader.feed_vec(&exact_bytes[cut..]));
+                assert_eq!(got, expected, "exact line cut {cut} ({eol:?})");
+
+                let (mut reader, mut got) = (SseReader::default(), Vec::new());
+                let r1 = reader.feed(&over_bytes[..cut], |v| got.push(v));
+                let r2 = reader.feed(&over_bytes[cut..], |v| got.push(v));
+                let want_r1 = if cut <= MAX_SSE_EVENT_BYTES {
+                    Ok(())
+                } else {
+                    Err(want_err)
+                };
+                assert_eq!(
+                    (r1, r2),
+                    (want_r1, Err(want_err)),
+                    "over cut {cut} ({eol:?})"
+                );
+                assert!(got.is_empty(), "over line leaked value at cut {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn sse_reader_bounds_frame_data_bytes_and_empty_data_lines() {
+        let half = MAX_SSE_EVENT_BYTES / 2;
+        let a_val = "a".repeat(half - 1 - 8);
+        let b_val = "b".repeat(MAX_SSE_EVENT_BYTES - half - 1 - 7);
+        let p1 = format!("{{\"a\":\"{a_val}\",");
+        let p2_exact = format!("\"b\":\"{b_val}\"}}");
+        let p2_over = format!("\"b\":\"{b_val}b\"}}");
+        assert_eq!((p1.len() + 1) + (p2_exact.len() + 1), MAX_SSE_EVENT_BYTES);
+        let want_err = SseReadError::EventTooLong {
+            limit: MAX_SSE_EVENT_BYTES,
+        };
+        assert_eq!(
+            want_err.to_string(),
+            format!("SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+
+        for eol in ["\n", "\r\n", "\r"] {
+            let exact =
+                format!("data: {p1}{eol}data: {p2_exact}{eol}{eol}data: {{\"ok\":1}}{eol}{eol}");
+            assert_eq!(
+                SseReader::default().feed_vec(exact.as_bytes()),
+                vec![json!({"a": a_val, "b": b_val}), json!({"ok": 1})]
+            );
+
+            let over = format!("data: {p1}{eol}data: {p2_over}{eol}{eol}");
+            let (mut reader, mut got) = (SseReader::default(), Vec::new());
+            assert_eq!(reader.feed(over.as_bytes(), |v| got.push(v)), Err(want_err));
+            assert_eq!(
+                reader.feed(format!("data: {{\"ok\":2}}{eol}{eol}").as_bytes(), |v| {
+                    got.push(v);
+                }),
+                Err(want_err)
+            );
+            assert!(got.is_empty());
+
+            let block = format!("data:{eol}").repeat(1024);
+            let blocks = MAX_SSE_EVENT_BYTES / 1024;
+            let (mut exact_empty, mut over_empty) = (SseReader::default(), SseReader::default());
+            for _ in 0..blocks {
+                assert_eq!(exact_empty.feed(block.as_bytes(), |_| panic!()), Ok(()));
+                assert_eq!(over_empty.feed(block.as_bytes(), |_| panic!()), Ok(()));
+            }
+            assert_eq!(
+                exact_empty.feed_vec(format!("{eol}data: {{\"ok\":3}}{eol}{eol}").as_bytes()),
+                vec![json!({"ok": 3})]
+            );
+            assert_eq!(
+                over_empty.feed(format!("data:{eol}").as_bytes(), |_| panic!()),
+                Err(want_err)
+            );
+            assert_eq!(
+                over_empty.feed(
+                    format!("{eol}data: {{\"ok\":4}}{eol}{eol}").as_bytes(),
+                    |_| panic!()
+                ),
+                Err(want_err)
+            );
+        }
+    }
+
+    #[test]
+    fn sse_reader_64_mib_without_line_end_stops_at_limit() {
+        let mut reader = SseReader::default();
+        let chunk = vec![b'a'; 64 * 1024];
+        let chunks_per_mib = MAX_SSE_EVENT_BYTES / chunk.len();
+        let mut emitted = 0usize;
+        for _ in 0..chunks_per_mib {
+            assert_eq!(reader.feed(&chunk, |_| emitted += 1), Ok(()));
+        }
+        let want_err = SseReadError::LineTooLong {
+            limit: MAX_SSE_EVENT_BYTES,
+        };
+        assert_eq!(reader.feed(b"a", |_| emitted += 1), Err(want_err));
+        for _ in 0..(63 * chunks_per_mib) {
+            assert_eq!(reader.feed(&chunk, |_| emitted += 1), Err(want_err));
+        }
+        assert_eq!(
+            (emitted, reader.data_lines.len(), reader.data_bytes),
+            (0, 0, 0)
         );
     }
 
@@ -3224,6 +3428,221 @@ mod tests {
         assert_eq!(err.completion_tokens, 2);
         assert!(!err.completion_tokens_stated);
         assert!(err.ttft_ms.is_some() && err.itl_mean_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_one_enforces_sse_limits_stops_reading_and_serves_next_row() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TAIL_BYTES: usize = 64 * 1024 * 1024;
+        let tok = |id: &str, t: &str| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{t}\"}},\"finish_reason\":null}}]}}\n\n")
+        };
+        let usage = |id: &str, p: u32, c: u32, comp: Option<u32>| {
+            let ct = comp.map_or(String::new(), |n| format!(",\"completion_tokens\":{n}"));
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{p}{ct},\"prompt_tokens_details\":{{\"cached_tokens\":{c}}}}}}}\n\n")
+        };
+
+        let over_line = format!(
+            "{}{}{}data: {}\n\n",
+            tok("chatcmpl-line", "hel"),
+            tok("chatcmpl-line", "lo"),
+            usage("chatcmpl-line", 20, 4, None),
+            "x".repeat(MAX_SSE_EVENT_BYTES - 5),
+        );
+        let over_frame = format!(
+            "{}{}{}{}\n",
+            tok("chatcmpl-frame", "hel"),
+            tok("chatcmpl-frame", "lo"),
+            usage("chatcmpl-frame", 24, 8, None),
+            format!("data: {}\n", "a".repeat(1023)).repeat(1025),
+        );
+        let (eh, et) = (
+            "data: {\"id\":\"chatcmpl-exact\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
+            "\"},\"finish_reason\":null}]}",
+        );
+        let exact_line = format!(
+            "{eh}{}{et}\n\n",
+            "a".repeat(MAX_SSE_EVENT_BYTES - eh.len() - et.len())
+        );
+        let half = MAX_SSE_EVENT_BYTES / 2;
+        let (f1h, f1t) = (
+            "{\"id\":\"chatcmpl-exact\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
+            "\"},",
+        );
+        let (f2h, f2t) = ("\"finish_reason\":\"stop\"}],\"pad\":\"", "\"}");
+        let f1 = format!("{f1h}{}{f1t}", "b".repeat(half - 1 - f1h.len() - f1t.len()));
+        let f2 = format!(
+            "{f2h}{}{f2t}",
+            "c".repeat(MAX_SSE_EVENT_BYTES - half - 1 - f2h.len() - f2t.len())
+        );
+        assert_eq!((f1.len() + 1) + (f2.len() + 1), MAX_SSE_EVENT_BYTES);
+        let exact_body = format!(
+            "{exact_line}data: {f1}\ndata: {f2}\n\n{}data: [DONE]\n\n",
+            usage("chatcmpl-exact", 16, 4, Some(2))
+        );
+        let normal_body = format!(
+            "{}{}{}data: [DONE]\n\n",
+            tok("chatcmpl-next", "ok"),
+            tok("chatcmpl-next", "!"),
+            usage("chatcmpl-next", 12, 4, Some(2)),
+        );
+        let plans = vec![
+            (over_line.into_bytes(), TAIL_BYTES),
+            (over_frame.into_bytes(), TAIL_BYTES),
+            (exact_body.into_bytes(), 0),
+            (normal_body.into_bytes(), 0),
+        ];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<Vec<(usize, bool)>> = JoinSet::new();
+        server.spawn(async move {
+            let (mut outcomes, tail_chunk) =
+                (Vec::with_capacity(plans.len()), vec![b'z'; 64 * 1024]);
+            for (prefix, tail_total) in plans {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let (mut req, mut buf, mut head_end, mut clen) = (Vec::new(), [0u8; 4096], None, 0);
+                while head_end.is_none() || req.len() < head_end.unwrap() + clen {
+                    let n = sock.read(&mut buf).await.expect("read req");
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if head_end.is_none() {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            clen = String::from_utf8_lossy(&req[..pos])
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            head_end = Some(pos + 4);
+                        }
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    prefix.len() + tail_total
+                );
+                let (mut tail_written, mut stopped_early) = (0usize, false);
+                if sock.write_all(head.as_bytes()).await.is_err()
+                    || sock.write_all(&prefix).await.is_err()
+                    || sock.flush().await.is_err()
+                {
+                    stopped_early = true;
+                } else {
+                    while tail_written < tail_total {
+                        if sock.write_all(&tail_chunk).await.is_err() {
+                            stopped_early = true;
+                            break;
+                        }
+                        tail_written += tail_chunk.len();
+                    }
+                }
+                let _ = sock.shutdown().await;
+                outcomes.push((tail_written, stopped_early));
+            }
+            outcomes
+        });
+
+        let client = http_client_builder()
+            .no_proxy()
+            .pool_max_idle_per_host(4)
+            .build()
+            .expect("client");
+        let url = format!("http://{addr}/v1/chat/completions");
+        let run_row = |row_index: usize| {
+            run_one(Job {
+                client: client.clone(),
+                url: url.clone(),
+                model: "mock-model".to_string(),
+                row_index,
+                trace_row: row_index,
+                row: TraceRow {
+                    timestamp: 0,
+                    input_length: 16,
+                    output_length: 4,
+                    hash_ids: vec![1],
+                },
+                body_prompt: "hello".to_string(),
+                max_output: 4,
+                sent_at_ms: 0.0,
+                chat_template_kwargs: None,
+            })
+        };
+
+        let rows = [
+            run_row(0).await,
+            run_row(1).await,
+            run_row(2).await,
+            run_row(3).await,
+        ];
+        let outcomes = server
+            .join_next()
+            .await
+            .expect("server outcome")
+            .expect("server task");
+        fn summary(r: &ReqResult) -> (&str, &str, &str, u32, u32, bool, u32, u32, bool) {
+            (
+                r.status.as_str(),
+                r.request_id.as_str(),
+                r.worker.as_str(),
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.completion_tokens_stated,
+                r.cached_tokens,
+                r.tokens_seen,
+                r.ttft_ms.is_some() && r.itl_mean_ms.is_some(),
+            )
+        }
+        let line_err = format!("stream-error: SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes");
+        let frame_err = format!("stream-error: SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes");
+        let want = [
+            (
+                line_err.as_str(),
+                "chatcmpl-line",
+                "http:mock",
+                20,
+                2,
+                false,
+                4,
+                2,
+                true,
+            ),
+            (
+                frame_err.as_str(),
+                "chatcmpl-frame",
+                "http:mock",
+                24,
+                2,
+                false,
+                8,
+                2,
+                true,
+            ),
+            ("ok", "chatcmpl-exact", "http:mock", 16, 2, true, 4, 2, true),
+            ("ok", "chatcmpl-next", "http:mock", 12, 2, true, 4, 2, true),
+        ];
+        for (got, expected) in rows.iter().zip(want) {
+            assert_eq!(summary(got), expected);
+        }
+        assert!(
+            outcomes[0].1 && outcomes[0].0 < TAIL_BYTES,
+            "line overflow: {:?}",
+            outcomes[0]
+        );
+        assert!(
+            outcomes[1].1 && outcomes[1].0 < TAIL_BYTES,
+            "frame overflow: {:?}",
+            outcomes[1]
+        );
+        assert_eq!((outcomes[2].1, outcomes[3].1), (false, false));
     }
 
     #[tokio::test]
