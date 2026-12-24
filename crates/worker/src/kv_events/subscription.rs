@@ -1393,7 +1393,7 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
         steps = steps.saturating_add(1);
         match &event.data {
             Some(kv_cache_event::Data::Stored(stored)) => {
-                steps = steps.saturating_add(stored.blocks.len());
+                steps = steps.saturating_add(stored.blocks.len().max(stored.block_hashes.len()));
                 if steps > limit {
                     return true;
                 }
@@ -3160,6 +3160,22 @@ mod tests {
         assert!(takes_more_steps_than(&removed_only, 1));
         assert!(takes_more_steps_than(&removed_only, 2));
         assert!(!takes_more_steps_than(&removed_only, 3));
+
+        let flat = KvEventBatch {
+            sequence_number: 2,
+            events: vec![common::KvCacheEvent {
+                event_id: 3,
+                data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                    block_hashes: vec![10, 11, 12, 13],
+                    content_hashes: vec![100, 101, 102, 103],
+                    block_size: 16,
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        assert!(takes_more_steps_than(&flat, 4));
+        assert!(!takes_more_steps_than(&flat, 5));
     }
 
     #[test]
