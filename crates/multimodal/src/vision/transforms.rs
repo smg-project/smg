@@ -1896,6 +1896,7 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.whole {
+            const _: () = assert!(super::SPLIT_FOURS_MAX_GROUPS >= 4);
             if C != 1 {
                 let groups = split.pairs / 2;
                 if groups == 1 || groups > super::SPLIT_FOURS_MAX_GROUPS {
@@ -1909,7 +1910,9 @@ mod avx2 {
                     );
                 }
             }
-            return h_whole_band::<C, 0>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            return h_whole_band::<C, PAIR_SINGLE>(
+                src, kernel, split, in_w, out_w, y0, band, scratch,
+            );
         }
         if C != 1 {
             return h_split_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
@@ -2343,6 +2346,12 @@ mod avx2 {
         }
     }
 
+    /// Closed pair-mode discriminants for `h_whole_band`: single-row (`0`), one-group pair (`1`),
+    /// and two-to-four-group pair (`2`).
+    const PAIR_SINGLE: u8 = 0;
+    const PAIR_G1: u8 = 1;
+    const PAIR_G24: u8 = 2;
+
     #[target_feature(enable = "avx2")]
     #[expect(
         clippy::too_many_arguments,
@@ -2358,11 +2367,12 @@ mod avx2 {
         band: &mut [u8],
         scratch: &mut BandScratch,
     ) {
+        const { assert!(PAIR_MODE <= PAIR_G24, "invalid h_whole_band pair mode") };
         let row_in = in_w * C;
         let row_out = out_w * C;
         let reach = if C == 1 {
             2 * split.pairs
-        } else if PAIR_MODE == 1 {
+        } else if PAIR_MODE == PAIR_G1 {
             16
         } else {
             4 * C * (split.pairs / 2 - 1) + 16
@@ -2406,17 +2416,18 @@ mod avx2 {
                 let row_b = &src[(y + 1) * row_in..(y + 2) * row_in];
                 tail_b[..kept].copy_from_slice(&row_b[tail_from * C..]);
                 let (out_a, out_b) = step.split_at_mut(row_out);
-                if PAIR_MODE == 1 {
-                    h_whole_fours_pair_g1::<C>(
-                        (row_a, row_b),
-                        fours,
-                        near,
-                        kernel,
-                        split,
-                        (out_a, out_b),
-                    );
-                } else if PAIR_MODE == 2 {
-                    match split.pairs / 2 {
+                match PAIR_MODE {
+                    PAIR_G1 => {
+                        h_whole_fours_pair_g1::<C>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        );
+                    }
+                    PAIR_G24 => match split.pairs / 2 {
                         2 => h_whole_fours_pair_g::<C, 2>(
                             (row_a, row_b),
                             fours,
@@ -2433,7 +2444,8 @@ mod avx2 {
                             split,
                             (out_a, out_b),
                         ),
-                        4 => h_whole_fours_pair_g::<C, 4>(
+                        // `h_whole_band_g24` asserts `split.pairs / 2` is in `2..=4`.
+                        _ => h_whole_fours_pair_g::<C, 4>(
                             (row_a, row_b),
                             fours,
                             near,
@@ -2441,15 +2453,11 @@ mod avx2 {
                             split,
                             (out_a, out_b),
                         ),
-                        _ => {
-                            debug_assert!(false, "PAIR_MODE == 2 expects 2..=4 groups");
-                            h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
-                            h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
-                        }
+                    },
+                    _ => {
+                        h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
+                        h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
                     }
-                } else {
-                    h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
-                    h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
                 }
                 h_whole_outputs::<C>(
                     row_a,
@@ -2478,7 +2486,7 @@ mod avx2 {
         if !rest.is_empty() {
             let row_a = &src[y * row_in..(y + 1) * row_in];
             tail_a[..kept].copy_from_slice(&row_a[tail_from * C..]);
-            if PAIR_MODE == 1 {
+            if PAIR_MODE == PAIR_G1 {
                 h_whole_fours_of::<C, 1>(row_a, 0..fours, near, kernel, split, rest);
             } else {
                 h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, rest);
@@ -2514,7 +2522,7 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.pairs / 2 == 1 {
-            h_whole_band::<C, 1>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            h_whole_band::<C, PAIR_G1>(src, kernel, split, in_w, out_w, y0, band, scratch);
         } else {
             h_whole_band_long::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
@@ -2536,7 +2544,11 @@ mod avx2 {
         band: &mut [u8],
         scratch: &mut BandScratch,
     ) {
-        h_whole_band::<C, 2>(src, kernel, split, in_w, out_w, y0, band, scratch);
+        assert!(
+            (2..=4).contains(&(split.pairs / 2)),
+            "h_whole_band_g24 requires two to four tap groups"
+        );
+        h_whole_band::<C, PAIR_G24>(src, kernel, split, in_w, out_w, y0, band, scratch);
     }
 
     #[target_feature(enable = "avx2")]
@@ -3017,6 +3029,8 @@ mod avx2 {
         static PAIRED_G1_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static PAIRED_G1_FAST_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static PAIRED_G24_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G24_FAST_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G24_FAR_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -3186,6 +3200,8 @@ mod avx2 {
         #[cfg(test)]
         PAIRED_G24_CALLS.with(|calls| calls.set(calls.get() + 1));
         debug_assert_eq!(split.pairs / 2, G);
+        debug_assert_eq!(row_a.len(), row_b.len());
+        debug_assert_eq!(out_a.len(), out_b.len());
         let (first, second) = (paired::<C>(0), paired::<C>(1));
         let half = _mm256_set1_epi32(kernel.half());
         let shift = _mm_cvtsi32_si128(kernel.precision as i32);
@@ -3204,6 +3220,9 @@ mod avx2 {
             .0
             .chunks_exact(2 * G);
         let near = near.min(fours);
+        // For C == 3, hold back the final four when near == fours and fewer than four trailing
+        // bytes remain in the row (e.g. center-cropped windows with out_w % 4 in {0, 1}), so
+        // 16-byte stores stay inside out_a/out_b and put_four writes the last four safely.
         let fast_n = (near / 4)
             .min(taps.len())
             .min(out_a.len().saturating_sub(16 - 4 * C) / (4 * C));
@@ -3235,24 +3254,44 @@ mod avx2 {
             }};
         }
 
+        macro_rules! eval_four {
+            ($w0:expr, $w1:expr, $w2:expr, $w3:expr, $t01:expr, $t23:expr) => {{
+                let s01 = sum_one_pair!($w0, $w1, $t01);
+                let s23 = sum_one_pair!($w2, $w3, $t23);
+                four_pixels::<C>(s01, s23, shift)
+            }};
+        }
+
         for (idx, (four, quad_taps)) in split.fours[..fast_n].iter().zip(taps.by_ref()).enumerate()
         {
+            #[cfg(test)]
+            PAIRED_G24_FAST_ITERS.with(|iters| iters.set(iters.get() + 1));
             let (taps01, taps23) = quad_taps.split_at(G);
             let base = four.base as usize;
             let [s1, s2, s3] = four.steps;
             let (s1, s2, s3) = (usize::from(s1), usize::from(s2), usize::from(s3));
             let at = idx * (4 * C);
             let read_a = &row_a[base..base + near_read];
-            let sa01 = sum_one_pair!(&read_a[..reach], &read_a[s1..s1 + reach], taps01);
-            let sa23 = sum_one_pair!(&read_a[s2..s2 + reach], &read_a[s3..s3 + reach], taps23);
-            let px_a = four_pixels::<C>(sa01, sa23, shift);
+            let px_a = eval_four!(
+                &read_a[..reach],
+                &read_a[s1..s1 + reach],
+                &read_a[s2..s2 + reach],
+                &read_a[s3..s3 + reach],
+                taps01,
+                taps23
+            );
             if let Some(da) = dst_a[at..at + 16].first_chunk_mut::<16>() {
                 store16(da, px_a);
             }
             let read_b = &row_b[base..base + near_read];
-            let sb01 = sum_one_pair!(&read_b[..reach], &read_b[s1..s1 + reach], taps01);
-            let sb23 = sum_one_pair!(&read_b[s2..s2 + reach], &read_b[s3..s3 + reach], taps23);
-            let px_b = four_pixels::<C>(sb01, sb23, shift);
+            let px_b = eval_four!(
+                &read_b[..reach],
+                &read_b[s1..s1 + reach],
+                &read_b[s2..s2 + reach],
+                &read_b[s3..s3 + reach],
+                taps01,
+                taps23
+            );
             if let Some(db) = dst_b[at..at + 16].first_chunk_mut::<16>() {
                 store16(db, px_b);
             }
@@ -3265,6 +3304,8 @@ mod avx2 {
             .iter()
             .zip(taps)
         {
+            #[cfg(test)]
+            PAIRED_G24_FAR_ITERS.with(|iters| iters.set(iters.get() + 1));
             let (taps01, taps23) = quad_taps.split_at(G);
             let (x0, x1, x2, x3) = (
                 bounds[0].0 * C,
@@ -3272,12 +3313,24 @@ mod avx2 {
                 bounds[2].0 * C,
                 bounds[3].0 * C,
             );
-            let sa01 = sum_one_pair!(&row_a[x0..x0 + reach], &row_a[x1..x1 + reach], taps01);
-            let sa23 = sum_one_pair!(&row_a[x2..x2 + reach], &row_a[x3..x3 + reach], taps23);
-            place_a = put_four::<C>(place_a, four_pixels::<C>(sa01, sa23, shift));
-            let sb01 = sum_one_pair!(&row_b[x0..x0 + reach], &row_b[x1..x1 + reach], taps01);
-            let sb23 = sum_one_pair!(&row_b[x2..x2 + reach], &row_b[x3..x3 + reach], taps23);
-            place_b = put_four::<C>(place_b, four_pixels::<C>(sb01, sb23, shift));
+            let px_a = eval_four!(
+                &row_a[x0..x0 + reach],
+                &row_a[x1..x1 + reach],
+                &row_a[x2..x2 + reach],
+                &row_a[x3..x3 + reach],
+                taps01,
+                taps23
+            );
+            place_a = put_four::<C>(place_a, px_a);
+            let px_b = eval_four!(
+                &row_b[x0..x0 + reach],
+                &row_b[x1..x1 + reach],
+                &row_b[x2..x2 + reach],
+                &row_b[x3..x3 + reach],
+                taps01,
+                taps23
+            );
+            place_b = put_four::<C>(place_b, px_b);
         }
     }
 
