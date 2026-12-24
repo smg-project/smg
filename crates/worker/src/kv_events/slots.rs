@@ -396,6 +396,18 @@ impl<T> Slots<T> {
         }
     }
 
+    pub(super) fn clear_refused(&mut self, key: &str, url: &str) {
+        if let Some(m) = self
+            .engines
+            .get_mut(key)
+            .and_then(|s| s.members.get_mut(url))
+        {
+            if std::mem::replace(&mut m.refused, false) {
+                m.live = Arc::new(parking_lot::RwLock::new(true));
+            }
+        }
+    }
+
     pub(super) fn set_waiting(&mut self, key: &str, url: &str, waiting: bool) -> bool {
         let Some(m) = self
             .engines
@@ -454,7 +466,12 @@ impl<T> Slots<T> {
             .collect()
     }
 
-    pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
+    pub(super) fn has_events_member_except(
+        &self,
+        skip_key: &str,
+        model: &str,
+        held: Held<'_>,
+    ) -> bool {
         let ok = |m: &Member| {
             !m.refused
                 && m.kind == SubscriptionKind::Events
@@ -462,8 +479,9 @@ impl<T> Slots<T> {
                 && m.worker.upgrade().as_ref().is_some_and(held)
         };
         self.engines
-            .values()
-            .flat_map(|s| s.members.values())
+            .iter()
+            .filter(|(key, _)| key.as_str() != skip_key)
+            .flat_map(|(_, slot)| slot.members.values())
             .any(ok)
     }
 
@@ -707,8 +725,8 @@ mod tests {
 
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
-        assert!(slots.has_events_member("m", &|_| true));
-        assert!(!slots.has_events_member("other", &|_| true));
+        assert!(slots.has_events_member_except("", "m", &|_| true));
+        assert!(!slots.has_events_member_except("", "other", &|_| true));
         assert_eq!(slots.events_members(ENGINE, &|_| true).len(), 1);
         assert_eq!(
             slots.member(ENGINE, events.url()).map(|m| m.kind),
@@ -721,7 +739,7 @@ mod tests {
             .runtime
             .and_then(|r| r.upgrade())
             .is_some_and(|rt| Arc::ptr_eq(&rt, &events_rt)));
-        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(!slots.has_events_member_except("", "m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
     }
@@ -832,7 +850,7 @@ mod tests {
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
         assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
-        assert!(slots.has_events_member("m", &|_| true));
+        assert!(slots.has_events_member_except("", "m", &|_| true));
 
         assert!(slots.set_waiting(ENGINE, events.url(), true));
         assert!(slots.any_waiting());
@@ -847,7 +865,7 @@ mod tests {
             .member(ENGINE, events.url())
             .is_some_and(|m| m.refused));
         assert_eq!(wanted(&slots), Some((Loads, Some(1), "m".to_string())));
-        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(!slots.has_events_member_except("", "m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
         assert!(slots.holds(ENGINE, &events));
@@ -896,5 +914,48 @@ mod tests {
         slots.drain(|_| true);
         assert_eq!(slots.waiting_count, 0);
         assert!(!slots.any_waiting());
+    }
+
+    #[test]
+    fn clear_refused_reopens_refused_gate_and_preserves_live_gate() {
+        let mut slots = Slots::<u8>::default();
+        let (events, loads) = (rank_worker(0), rank_worker(1));
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(ENGINE, &loads, "m".to_string(), Loads);
+
+        let loads_gate = Arc::clone(&slots.member(ENGINE, loads.url()).expect("loads").live);
+        slots.clear_refused(ENGINE, loads.url());
+        let loads_gate_after = &slots.member(ENGINE, loads.url()).expect("loads").live;
+        assert!(Arc::ptr_eq(&loads_gate, loads_gate_after));
+        assert!(*loads_gate_after.read());
+
+        let old_events_gate = Arc::clone(&slots.member(ENGINE, events.url()).expect("events").live);
+        slots.refuse(ENGINE, events.url());
+        assert!(slots
+            .member(ENGINE, events.url())
+            .is_some_and(|m| m.refused));
+        assert!(!*old_events_gate.read());
+
+        slots.clear_refused(ENGINE, events.url());
+        let reopened = slots.member(ENGINE, events.url()).expect("events");
+        assert!(!reopened.refused);
+        assert!(!Arc::ptr_eq(&old_events_gate, &reopened.live));
+        assert!(!*old_events_gate.read());
+        assert!(*reopened.live.read());
+        assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
+    }
+
+    #[test]
+    fn has_events_member_except_skips_only_named_slot() {
+        let mut slots = Slots::<u8>::default();
+        let (events, other) = (rank_worker(0), rank_worker(1));
+        let other_engine = "grpc://other-slots:9000";
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(other_engine, &other, "m".to_string(), Events);
+        assert!(slots.has_events_member_except(ENGINE, "m", &|_| true));
+
+        slots.leave(other_engine, other.url());
+        assert!(!slots.has_events_member_except(ENGINE, "m", &|_| true));
+        assert!(slots.has_events_member_except(other_engine, "m", &|_| true));
     }
 }
