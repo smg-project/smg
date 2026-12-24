@@ -195,7 +195,7 @@ pub fn apply_batch_measured<I: BlockIndex>(
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
-    let lag = if batch.snapshot.is_some() {
+    let lag = if batch.snapshot.is_some() || batch.replayed {
         None
     } else {
         batch_lag(batch.timestamp)

@@ -22,6 +22,7 @@ fn long_clip_metadata() -> VideoMetadata {
         total_frames: Some(1_080_000),
         container_frames: Some(1_080_000),
         from_container: false,
+        single_h264_track: false,
     }
 }
 

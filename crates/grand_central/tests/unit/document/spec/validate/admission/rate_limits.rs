@@ -448,12 +448,13 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     assert_eq!(refused(&in_count_only, &stock), uncounted());
     let off = listing(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
     assert!(off.validate().is_ok());
-    let mut enforcing = admission(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
-    enforcing["scheduler"]["mode"] = json!("enforce");
-    let unheld = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
+    let enforcing = admission(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
+    let unheld = lacks("admissions.held.scheduler", SCHEDULER_WITH_NO_HOLD);
     assert_eq!(refused(&holding(enforcing), &stock), unheld);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
-    let both = holding(admission(json!({ "rate_limits": limits })));
+    let mut bare = admission(json!({ "rate_limits": limits }));
+    bare.as_object_mut().expect("an object").remove("scheduler");
+    let both = holding(bare);
     #[cfg(not(feature = "in-process"))]
     assert_eq!(refused(&both, &stock), uncounted());
     #[cfg(feature = "in-process")]

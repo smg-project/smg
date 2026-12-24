@@ -530,17 +530,16 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
                 .or_default()
                 .max_priority = Some(highest);
         }
-        let mode = if run.enforced {
-            r#""mode":"enforce","#
-        } else {
-            ""
-        };
         let block = run.block.words();
         written.push(format!(
             r#""load_limits":{{{}}},
-               "scheduler":{{{mode}{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
+               "scheduler":{{{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
             load_limits.join(","),
-            queues.into_iter().map(|(_, queue)| queue).collect::<Vec<_>>().join(",")
+            queues
+                .into_iter()
+                .map(|(_, queue)| queue)
+                .collect::<Vec<_>>()
+                .join(",")
         ));
     }
     let mut apart = None;
@@ -646,7 +645,7 @@ pub(super) fn validator(
             .holding_labels()
             .following_first_decisions()
             .stating_tenants();
-        if run.enforced {
+        if run.admission.is_some() {
             catalog = catalog.holding_requests();
         }
         if run.block != Block::No {
@@ -790,7 +789,6 @@ fn held(host: &Host) -> Ticket {
 fn issue(host: &Host) {
     match asked(host, None) {
         Err(Unplaced::Held(ticket)) => host.engine.give_up(ticket, ReleaseReason::ClientGone),
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
@@ -816,7 +814,6 @@ fn issue_lending(host: &Host) {
             black_box(block.expect("a held request reads the scheduler's block"));
             host.engine.give_up(ticket, ReleaseReason::ClientGone);
         }
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
@@ -825,7 +822,6 @@ fn issue_lending(host: &Host) {
 fn full(host: &Host) {
     match asked(host, None) {
         Err(Unplaced::Held(_) | Unplaced::Shed { .. }) => {}
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
     }
@@ -839,7 +835,6 @@ fn full_lending(host: &Host) {
         Err(Unplaced::Shed { .. }) => {
             black_box(block.expect("a full queue's refusal reads the scheduler's block"));
         }
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
     }
@@ -870,7 +865,6 @@ fn reach(host: &Host) {
                 host.engine.give_up(ticket, ReleaseReason::ClientGone);
             }
         }
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }

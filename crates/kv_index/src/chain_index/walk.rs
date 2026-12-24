@@ -74,13 +74,18 @@ impl ChainIndex {
         walked
     }
 
+    #[inline(never)]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let (root_id, key) = self.root_for_key(first);
-        let root = self.slab.run(root_id);
+        let (shard, key) = self.root_for_key(first);
+        let root = &self.roots[shard as usize].run;
         loop {
-            let (window, version) = root.snapshot();
-            let found = self.arena.table_find(window.children, key);
-            if root.confirm(version) {
+            let (window, version) = root.run.snapshot();
+            let found = if window.children == NONE {
+                root.find_single(key)
+            } else {
+                self.arena.table_find(window.children, key)
+            };
+            if root.run.confirm(version) {
                 return found;
             }
         }
@@ -153,7 +158,8 @@ impl ChainIndex {
                 {
                     let (_, used) = self.arena.partials_shape(window.partials);
                     for slot in self.arena.words(window.partials + 2, used) {
-                        let entry = slot.load(Ordering::Relaxed);
+                        // Acquire pairs with partial_remove's Release TOMB; re-read sees promotion.
+                        let entry = slot.load(Ordering::Acquire);
                         if entry != 0 && entry != TOMB && partials < MAX_PARTIAL {
                             partial[partials] = entry;
                             partials += 1;
