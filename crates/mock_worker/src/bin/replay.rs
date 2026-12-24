@@ -1086,7 +1086,6 @@ struct SseReader {
     lines: LineSplitter,
     frame: String,
     frame_lines: usize,
-    data_bytes: usize,
     failed: Option<SseReadError>,
 }
 
@@ -1096,7 +1095,6 @@ impl Default for SseReader {
             lines: LineSplitter::new(Some(MAX_SSE_EVENT_BYTES)),
             frame: String::new(),
             frame_lines: 0,
-            data_bytes: 0,
             failed: None,
         }
     }
@@ -1106,7 +1104,6 @@ impl SseReader {
     fn clear_frame(&mut self) {
         self.frame.clear();
         self.frame_lines = 0;
-        self.data_bytes = 0;
     }
 
     fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) -> Result<(), SseReadError> {
@@ -1119,14 +1116,17 @@ impl SseReader {
                 self.flush_frame(&mut on_value);
             } else if let Some(rest) = String::from_utf8_lossy(line).strip_prefix("data:") {
                 let data = rest.trim();
-                let next = self.data_bytes.saturating_add(data.len()).saturating_add(1);
-                if next > MAX_SSE_EVENT_BYTES {
+                let needed = self
+                    .frame
+                    .len()
+                    .saturating_add(usize::from(self.frame_lines > 0))
+                    .saturating_add(data.len());
+                if needed >= MAX_SSE_EVENT_BYTES {
                     self.clear_frame();
                     return Err(SseReadError::EventTooLong {
                         limit: MAX_SSE_EVENT_BYTES,
                     });
                 }
-                let needed = self.frame.len() + data.len() + usize::from(self.frame_lines > 0);
                 if needed > self.frame.capacity() {
                     let target = self
                         .frame
@@ -1141,7 +1141,6 @@ impl SseReader {
                 }
                 self.frame.push_str(data);
                 self.frame_lines += 1;
-                self.data_bytes = next;
             }
             Ok(())
         });
@@ -3095,15 +3094,7 @@ mod tests {
         for _ in 0..(63 * chunks_per_mib) {
             assert_eq!(reader.feed(&chunk, |_| emitted += 1), Err(want_err));
         }
-        assert_eq!(
-            (
-                emitted,
-                reader.frame.len(),
-                reader.frame_lines,
-                reader.data_bytes
-            ),
-            (0, 0, 0, 0)
-        );
+        assert_eq!((emitted, reader.frame.len(), reader.frame_lines), (0, 0, 0));
     }
 
     #[test]
