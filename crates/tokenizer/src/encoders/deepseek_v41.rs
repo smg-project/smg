@@ -1279,9 +1279,9 @@ pub(crate) mod tests {
             continue_final_message,
             prefix_reserve,
         )
-        .unwrap_or_else(|e| panic!("{label}: render_spans failed: {e}"))
+        .unwrap_or_else(|e| panic!("{label}: render_v41 failed: {e}"))
         else {
-            panic!("{label}: render_spans unexpectedly fell back");
+            panic!("{label}: render_v41 unexpectedly took marked path");
         };
         let want_continued = continue_final_message
             && marks::without_marks(msgs)
@@ -1297,7 +1297,7 @@ pub(crate) mod tests {
         assert_eq!(
             marks::FLATTEN_CALLS.with(std::cell::Cell::get),
             f_before,
-            "{label}: render_spans must not call flatten"
+            "{label}: render_v41 direct path must not call flatten"
         );
 
         let (marked, marked_continued) = render_messages(
@@ -1427,6 +1427,36 @@ pub(crate) mod tests {
             false,
             0,
         );
+        for (lbl, direct_msgs) in [
+            (
+                "two_part_text_array",
+                [json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "part1"},
+                        {"type": "input_text", "text": "part2"}
+                    ]
+                })],
+            ),
+            (
+                "marked_content_key_text_only",
+                [json!({
+                    "role": "user",
+                    "con\u{FDD0}tent": [{"type": "text", "text": "ok"}]
+                })],
+            ),
+        ] {
+            assert_v41_spans_match_flatten(
+                lbl,
+                &direct_msgs,
+                None,
+                None,
+                ThinkingMode::Chat,
+                p_def,
+                false,
+                0,
+            );
+        }
         for (lbl, fallback_msgs, expect_err) in [
             (
                 "part_image_url",
@@ -1488,6 +1518,22 @@ pub(crate) mod tests {
                 ],
                 false,
             ),
+            (
+                "text_array_before_content_blocks_image",
+                vec![
+                    json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+                    json!({"role": "user", "content_blocks": [{"type": "image", "url": "https://example.invalid/x.png"}]}),
+                ],
+                false,
+            ),
+            (
+                "text_array_before_content_blocks_text",
+                vec![
+                    json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+                    json!({"role": "user", "content": "q", "content_blocks": [{"type": "text", "text": "b"}]}),
+                ],
+                false,
+            ),
         ] {
             let res = render_v41(
                 Cow::Borrowed(&fallback_msgs),
@@ -1508,6 +1554,17 @@ pub(crate) mod tests {
                 );
             }
         }
+        let mut pcb_img = false;
+        let _ = process_content_blocks(
+            "user",
+            &[json!({"type": "image", "url": "https://example.invalid/x.png"})],
+            &mut pcb_img,
+        )
+        .expect("process_content_blocks image");
+        assert!(
+            pcb_img,
+            "process_content_blocks must set wrote_image on IMAGE"
+        );
 
         let look = "<｜User｜>\u{FDD0}</think>\u{FDD1}<｜ref｜>a<｜/ref｜>";
         let tools = [json!({
@@ -1829,32 +1886,70 @@ pub(crate) mod tests {
             "",
             "future_type",
         ];
+        let p_def = EncodeParams::default();
         for ty in candidates {
             let want_text = matches!(ty, "text" | "input_text" | "output_text");
+            let want_image = matches!(ty, "image" | "image_url" | "input_image" | "image_pil");
             let mut owned_img = false;
             let mut single = [json!({"type": ty, "text": "ok"})];
-            let owned_is_text = flatten_content_parts_owned(&mut single, &mut owned_img)
-                .is_ok_and(|v| v.as_str() == Some("ok"))
-                && !owned_img
-                && single[0]["text"].is_null();
+            let owned_res = flatten_content_parts_owned(&mut single, &mut owned_img);
             let mut flat_img = false;
-            let flat_is_text = flatten_content_parts(
-                &[
-                    json!({"type": ty, "text": "ok"}),
-                    json!({"type": "text", "text": "tail"}),
-                ],
-                &mut flat_img,
-            )
-            .is_ok_and(|s| s == "ok\n\ntail")
-                && !flat_img;
-            assert_eq!(
-                owned_is_text, want_text,
-                "flatten_content_parts_owned disagreed on type={ty:?}"
+            let two_parts = [
+                json!({"type": ty, "text": "ok"}),
+                json!({"type": "text", "text": "tail"}),
+            ];
+            let flat_res = flatten_content_parts(&two_parts, &mut flat_img);
+            let v41_res = render_v41(
+                Cow::Owned(vec![json!({"role": "user", "content": two_parts})]),
+                None,
+                None,
+                ThinkingMode::Chat,
+                p_def,
+                false,
+                0,
             );
-            assert_eq!(
-                flat_is_text, want_text,
-                "flatten_content_parts disagreed on type={ty:?}"
-            );
+            if want_text {
+                assert!(
+                    owned_res.as_ref().is_ok_and(|v| v.as_str() == Some("ok"))
+                        && !owned_img
+                        && single[0]["text"].is_null(),
+                    "flatten_content_parts_owned must take text path on type={ty:?}"
+                );
+                assert!(
+                    flat_res.as_deref().is_ok_and(|s| s == "ok\n\ntail") && !flat_img,
+                    "flatten_content_parts must take text path on type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_res, Ok(V41Render::Direct { .. })),
+                    "render_v41 must take Direct on text type={ty:?}"
+                );
+            } else if want_image {
+                assert!(
+                    owned_res.is_ok() && owned_img,
+                    "flatten_content_parts_owned must set wrote_image on type={ty:?}"
+                );
+                assert!(
+                    flat_res.is_ok() && flat_img,
+                    "flatten_content_parts must set wrote_image on type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_res, Ok(V41Render::Marked { .. })),
+                    "render_v41 must take Marked on image type={ty:?}"
+                );
+            } else {
+                assert!(
+                    matches!(owned_res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "flatten_content_parts_owned must reject type={ty:?}"
+                );
+                assert!(
+                    matches!(flat_res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "flatten_content_parts must reject type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "render_v41 must reject type={ty:?}"
+                );
+            }
         }
     }
 

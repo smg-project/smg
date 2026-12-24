@@ -1551,7 +1551,7 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
         .unwrap_or_else(|e| panic!("{label} direct spans err: {e}"));
         assert!(
             matches!(direct_spans, SpanRender::Marked { .. }),
-            "{label}: apply_deepseek_v41_spans must take the marked road"
+            "{label}: apply_deepseek_v41_rendered must take the marked road"
         );
         let direct_wrapper = v41
             .apply_deepseek_v41_with_encoding(
