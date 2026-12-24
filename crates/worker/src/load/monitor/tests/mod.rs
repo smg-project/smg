@@ -6995,9 +6995,10 @@ async fn late_recovery_retry_runs_while_sibling_ordinary_fetch_is_open() {
     registry.register(Arc::clone(&r0)).expect("register r0");
     registry.register(Arc::clone(&r1)).expect("register r1");
 
+    tokio::time::advance(interval).await;
     let t0_tokio = tokio::time::Instant::now();
     let t0 = t0_tokio.into_std();
-    monitor.apply_pushed_load(&r0, 0, &pushed(1), t0);
+    monitor.apply_pushed_load(&r0, 0, &pushed(1), t0 - Duration::from_secs(9));
     monitor.apply_pushed_load(&r1, 1, &pushed(1), t0);
     r1.set_stall(Some(StallReason::Unreachable));
 
@@ -7016,10 +7017,8 @@ async fn late_recovery_retry_runs_while_sibling_ordinary_fetch_is_open() {
     assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
     assert!(open.asked.is_empty());
 
-    tokio::time::advance(interval).await;
     let t1_tokio = tokio::time::Instant::now();
     let t1 = t1_tokio.into_std();
-    monitor.apply_pushed_load(&r1, 1, &pushed(2), t1);
     assert_eq!(monitor.poll_mode_for(&r0, t1, interval), PollMode::Fallback);
     assert_eq!(
         monitor.poll_mode_for(&r1, t1, interval),
@@ -7074,14 +7073,220 @@ async fn late_recovery_retry_runs_while_sibling_ordinary_fetch_is_open() {
     assert!(Arc::ptr_eq(&open.asked[0], &r0));
 
     r0_release.notify_one();
+    let t3_tokio = tokio::time::Instant::now();
     poll_group(
         &monitor,
         &group,
         interval,
-        tokio::time::Instant::now().into_std(),
+        t3_tokio.into_std(),
         &mut open,
-        None,
+        Some(t3_tokio + Duration::from_secs(1)),
         None,
     )
     .await;
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        4,
+        "late rank 0 answer must not trigger a second recovery poll for rank 1 in the same tick"
+    );
+    assert_eq!(
+        monitor.poll_totals().poll_failures.deadline,
+        0,
+        "gated fetches must finish with the scripted Unavailable error, not LOAD_POLL_DEADLINE"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_engine_does_not_claim_non_recovery_rank_across_groups() {
+    struct AgeSink {
+        pushed_rank: usize,
+        pushed_at: Instant,
+        on_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl LoadSink for AgeSink {
+        fn record(
+            &self,
+            _: &Arc<dyn Worker>,
+            _: i32,
+            _: &WorkerLoadResponse,
+            _: Instant,
+            _: Instant,
+        ) {
+        }
+
+        fn poll_mode(
+            &self,
+            worker: &Arc<dyn Worker>,
+            now: Instant,
+            interval: Duration,
+        ) -> PollMode {
+            if worker.dp_rank() != Some(self.pushed_rank) {
+                return PollMode::Poll;
+            }
+            let decision = self.on_decision.lock().take();
+            if let Some(run) = decision {
+                run();
+            }
+            if now.saturating_duration_since(self.pushed_at) < interval {
+                PollMode::Suppressed
+            } else {
+                PollMode::Fallback
+            }
+        }
+
+        fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+            PolledRanks::default()
+        }
+
+        fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+            Vec::new()
+        }
+
+        fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+
+        fn forget(&self, _: &Arc<dyn Worker>) {}
+
+        fn reset(&self) {}
+    }
+
+    let t0 = tokio::time::Instant::now().into_std();
+    let sink = Arc::new(AgeSink {
+        pushed_rank: 1,
+        pushed_at: t0,
+        on_decision: Mutex::new(None),
+    });
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::clone(&sink) as Arc<dyn LoadSink>,
+        1,
+        false,
+        false,
+    ));
+
+    let load = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_running_reqs: 1,
+            ..Default::default()
+        }],
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-cross-group-claim.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .models(vec![ModelCard::new("fast"), ModelCard::new("slow")])
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&r0_polls),
+                load.clone(),
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-cross-group-claim.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .models(vec![ModelCard::new("fast"), ModelCard::new("slow")])
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&r1_polls),
+                load,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    let fast_group = WorkerGroupKey {
+        model_id: "fast".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let slow_group = WorkerGroupKey {
+        model_id: "slow".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let members = [Arc::clone(&r0), Arc::clone(&r1)];
+
+    let mut fast_open = OpenFetches::new(&monitor);
+    fast_open.ask(
+        &monitor,
+        &fast_group,
+        Duration::from_secs(1),
+        t0,
+        0,
+        &members,
+    );
+    assert_eq!(fast_open.asked.len(), 1);
+    assert!(Arc::ptr_eq(&fast_open.asked[0], &r0));
+    assert_eq!(fast_open.answers.len(), 1);
+    assert!(!fast_open.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
+
+    let now = t0 + Duration::from_millis(1500);
+    let r1_rt = r1.runtime_state().expect("r1 runtime");
+    r1_rt.note_transport_failure();
+    let slow_open = Arc::new(Mutex::new(OpenFetches::new(&monitor)));
+    use std::sync::atomic::AtomicBool;
+    let ran = Arc::new(AtomicBool::new(false));
+    {
+        let slow_open = Arc::clone(&slow_open);
+        let ran = Arc::clone(&ran);
+        let monitor = Arc::clone(&monitor);
+        let slow_group = slow_group.clone();
+        let members = members.clone();
+        *sink.on_decision.lock() = Some(Box::new(move || {
+            ran.store(true, Ordering::SeqCst);
+            slow_open.lock().ask(
+                &monitor,
+                &slow_group,
+                Duration::from_secs(10),
+                now,
+                0,
+                &members,
+            );
+        }));
+    }
+
+    fast_open.ask(
+        &monitor,
+        &fast_group,
+        Duration::from_secs(1),
+        now,
+        0,
+        &members,
+    );
+
+    assert!(ran.load(Ordering::SeqCst));
+    assert_eq!(fast_open.answers.len(), 1);
+    assert!(!fast_open.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
+    let mut slow = Arc::try_unwrap(slow_open)
+        .ok()
+        .expect("callback dropped")
+        .into_inner();
+    assert_eq!(
+        slow.answers.len(),
+        1,
+        "open 1s group must not claim Fallback rank 1 and block the 10s group's recovery poll"
+    );
+    assert!(slow.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
+    let answer = futures::StreamExt::next(&mut slow.answers)
+        .await
+        .expect("recovery answer");
+    assert!(answer.recovery_only);
+    assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
+    assert!(!r1_rt.transport_failure_pending());
 }

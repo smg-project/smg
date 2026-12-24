@@ -4035,7 +4035,10 @@ impl OpenFetches {
                 if !grpc {
                     continue;
                 }
-                engine.retain(liveness::needs_recovery);
+                engine.retain(|worker| {
+                    liveness::needs_recovery(worker)
+                        && monitor.poll_mode_for(worker, now, interval) == PollMode::Suppressed
+                });
                 if engine.is_empty() {
                     continue;
                 }
@@ -4177,6 +4180,7 @@ async fn poll_group<G: Generation>(
     }
 
     let mut told = false;
+    let mut recovered_this_tick: FxHashSet<usize> = FxHashSet::default();
     while let Some(first) = by(ends, futures::StreamExt::next(&mut open.answers))
         .await
         .flatten()
@@ -4202,6 +4206,13 @@ async fn poll_group<G: Generation>(
             .flat_map(|answer| &answer.engine)
             .map(|(worker, _)| Arc::as_ptr(worker).addr())
             .collect();
+        recovered_this_tick.extend(
+            engines
+                .iter()
+                .filter(|answer| answer.recovery_only && answer.asked >= now)
+                .flat_map(|answer| &answer.engine)
+                .map(|(worker, _)| Arc::as_ptr(worker).addr()),
+        );
         if open.answers.is_empty() {
             open.asked.clear();
         } else {
@@ -4240,8 +4251,10 @@ async fn poll_group<G: Generation>(
                 let again: Vec<Arc<dyn Worker>> = workers
                     .iter()
                     .filter(|worker| {
-                        late_keys.contains(&engine_of(worker.as_ref()))
-                            || late_recovery.contains(&Arc::as_ptr(worker).addr())
+                        let key = Arc::as_ptr(worker).addr();
+                        (late_keys.contains(&engine_of(worker.as_ref()))
+                            && !recovered_this_tick.contains(&key))
+                            || late_recovery.contains(&key)
                     })
                     .cloned()
                     .collect();
