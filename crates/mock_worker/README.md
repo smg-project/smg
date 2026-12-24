@@ -29,7 +29,9 @@ Two modes:
   chunk with empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
-  by `GET /admin/requests`
+  by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
+  the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
+  `stop`)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
@@ -459,7 +461,8 @@ experiments against it transfer to engines:
 | `--admin-port` | off | process-wide admin API (below) |
 | `--drain-timeout-secs` | 5 | on SIGTERM or SIGINT: stop accepting, let the requests in flight finish for this long, then exit 0 either way |
 | `--prefill-engine` | false | a gRPC worker in the prefill role runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled; such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
-| `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire (below) |
+| `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire; requires `--prefix-cache true`; alone uses stride-2 (`base+2i` PUB, `base+2i+1` ROUTER) (below) |
+| `--kv-events-zmq-replay-base-port` | off | paired with `--kv-events-zmq-base-port`, switches to contiguous DP layout (`pub_base+i` PUB, `replay_base+i` ROUTER) matching `engine_servicer` (below) |
 | `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores only the window tail ending at the prompt's aligned replay boundary and a Mamba group the one state block there (vLLM 0.31.0's default retention), a sparse store's `token_ids` on the vLLM wire spanning the whole step as the engine writes it, and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
 
 ```bash
@@ -525,8 +528,35 @@ A/B harness for policies and validate absolute numbers on GPUs.
 `--kv-events-zmq-base-port <port>` gives every realistic engine the publisher
 vLLM runs (`ZmqEventPublisher` in `vllm/distributed/kv_events.py`), so the
 servicers' relays (`crates/engine_servicer`, the Python servicer) can be
-exercised end to end without a GPU: worker `i` (gRPC workers by port offset,
-then ZMQ ranks) publishes on `base + 2i` and answers replay on `base + 2i + 1`.
+exercised end to end without a GPU. It requires `--prefix-cache true`, rejects
+`--grpc-dp-size > 1` (each gRPC worker publishes its single rank alone), and
+supports two port layouts over flat publisher slot `i` (single-rank gRPC workers
+first, then ZMQ ranks via `Config::try_kv_zmq_for`):
+
+- **Stride-2 (default when `--kv-events-zmq-base-port` is passed alone):**
+  slot `i` publishes on `base + 2i` (PUB) and answers replay on `base + 2i + 1`
+  (ROUTER).
+- **Contiguous DP (`--kv-events-zmq-base-port <pub_base>` +
+  `--kv-events-zmq-replay-base-port <replay_base>`):** matches
+  `engine_servicer::kv_events::rank_sources`; slot `i` publishes on
+  `pub_base + i` (PUB) and answers replay on `replay_base + i` (ROUTER).
+
+Validation for both layouts rejects `--prefix-cache false`, `--grpc-dp-size > 1`,
+zero bases, and `u16` port overflow across all configured slots; when
+`--zmq-start-index` splits one DP group across sibling processes on the same
+host, validation reserves slots `0..zmq_start_index` for the lower sibling ranks
+sharing those base ports. Contiguous DP additionally rejects any overlap between
+the PUB and replay port ranges (not checked with `--kv-events-replay false`,
+which binds no ROUTER).
+
+In-process Rust tests can bind sockets ahead of time (including race-free
+ephemeral sockets) with `kv_zmq::bind` or `kv_zmq::bind_ephemeral` returning
+an opaque `kv_zmq::BoundPublisher`, and drive publishing via `kv_zmq::run_on`
+or `kv_zmq::run_until` (which reject engines without prefix caching, invalid
+cache-group configurations, or multi-group engines on `Wire::Sglang`, and
+synchronously unbind both sockets on exit). `grpc::serve_until`,
+`grpc::serve_with_listener_until`, and `zmq::serve_until` validate engine
+compatibility and pre-bind KV-event sockets before registering or sending READY.
 
 - PUB frames: `[topic, sequence as u64 big-endian, msgpack]`, the sequence
   counting from 0 per publisher (`--kv-events-topic`, empty by default as

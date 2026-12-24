@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use super::*;
-use crate::engine::view::DECODE_PAGE;
+use crate::{engine::view::DECODE_PAGE, stages::registry::StageRegistry};
 
 fn row_with(position: u32, role: Role, running: u32, queued: u32, in_flight: u32) -> Candidate {
     let mut c = candidate(position, in_flight);
@@ -326,7 +326,8 @@ fn raising_report_delay_on_reload_rejects_earlier_zero_delay_deduction_before_ne
             "bindings": [{ "profile": "p", "admission": "batch" }]
         }))
         .expect("valid spec");
-        AppliedSpec::validate(&spec).expect("valid")
+        let catalog = StageRegistry::builtin().holding_requests();
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid")
     };
 
     let gen1 = doc_with(1, None);

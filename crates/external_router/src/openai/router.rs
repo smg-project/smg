@@ -49,8 +49,8 @@ pub(super) fn resolve_provider(
     worker: &dyn ExternalWorker,
     model: &str,
 ) -> Arc<dyn super::provider::Provider> {
-    if let Some(pt) = worker.provider_for_model(model) {
-        return registry.get_arc(pt);
+    if let Some(pt) = worker.effective_provider_for_model(model) {
+        return registry.get_arc(&pt);
     }
     if let Some(pt) = ProviderType::from_model_name(model) {
         return registry.get_arc(&pt);
@@ -316,3 +316,7 @@ impl ExternalRouter for OpenAIRouter {
         "openai"
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/openai/router/tests.rs"]
+mod tests;
