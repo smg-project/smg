@@ -4302,7 +4302,6 @@ pub(crate) mod tests {
                     spans.text()
                 );
 
-                // Thinking mode only prefixes index 0, never index 1.
                 let V41Render::Direct { spans: two, .. } = render_v41(
                     Cow::Borrowed(&two_turns),
                     None,
@@ -4321,7 +4320,6 @@ pub(crate) mod tests {
                     "table={table:?} effort={effort:?}: effort prefix must appear only at index 0"
                 );
 
-                // Chat mode emits no reasoning effort prefix.
                 let V41Render::Direct { spans: chat, .. } = render_v41(
                     Cow::Borrowed(&single_turn),
                     None,
@@ -4342,83 +4340,162 @@ pub(crate) mod tests {
         }
     }
 
+    fn process_image_messages_reference(
+        mut messages: Vec<Value>,
+    ) -> Result<(Vec<Value>, bool), DsEncodingError> {
+        let mut needs_marked = false;
+        for msg in &mut messages {
+            let content = msg.get("content");
+            validate_no_image_sp_tokens(content, msg.get("reasoning_content"))?;
+            let content_is_text = matches!(content, Some(Value::String(_)));
+            let flattened = match msg.get("content") {
+                Some(Value::Array(parts)) => Some(Value::String(flatten_content_parts(
+                    parts,
+                    &mut needs_marked,
+                )?)),
+                _ => None,
+            };
+            let blocks = match msg.get("content_blocks") {
+                Some(Value::Array(blocks)) => {
+                    needs_marked = true;
+                    Some(process_content_blocks(
+                        msg.get("role").and_then(Value::as_str).unwrap_or(""),
+                        blocks,
+                        &mut needs_marked,
+                    )?)
+                }
+                _ => None,
+            };
+            if let Some(obj) = msg.as_object_mut() {
+                if let Some(text) = flattened {
+                    obj.insert("content".to_string(), text);
+                }
+                if let Some(blocks) = blocks {
+                    if !content_is_text && !blocks.is_empty() {
+                        obj.insert("content".to_string(), Value::String(blocks_text(&blocks)));
+                    }
+                    obj.insert("content_blocks".to_string(), Value::Array(blocks));
+                }
+            }
+        }
+        Ok((messages, needs_marked))
+    }
+
     #[test]
     fn process_image_messages_inplace_flatten_precedence_key_order_and_small_object_cutoff() {
         let keys_of =
             |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
 
-        // 1. Existing string content (non-empty or empty) must NOT be overwritten by content_blocks.
-        for existing in ["keep-me", ""] {
-            let (out, marked) = process_image_messages(vec![json!({
-                "content": existing,
-                "role": "user",
-                "content_blocks": [{"type": "text", "text": "from-blocks"}]
-            })])
-            .unwrap();
-            assert!(marked);
-            assert_eq!(out[0]["content"], json!(existing));
-            assert_eq!(keys_of(&out[0]), vec!["content", "role", "content_blocks"]);
+        let content_cases: [(&str, Option<Value>, bool, bool); 6] = [
+            ("absent", None, false, false),
+            ("string", Some(json!("keep-me")), true, false),
+            ("empty_string", Some(json!("")), true, false),
+            ("null", Some(Value::Null), false, false),
+            ("empty_array", Some(json!([])), false, true),
+            (
+                "non_empty_array",
+                Some(json!([{"type": "text", "text": "from-parts"}])),
+                false,
+                true,
+            ),
+        ];
+        let block_cases: [(&str, Option<Value>, bool, bool); 4] = [
+            ("absent", None, false, false),
+            ("non_array", Some(json!(7)), false, false),
+            ("empty_array", Some(json!([])), true, false),
+            (
+                "non_empty_array",
+                Some(json!([
+                    {"type": "text", "text": "from-blocks"},
+                    {"type": "image", "url": "https://example.invalid/i.png"}
+                ])),
+                true,
+                true,
+            ),
+        ];
+
+        for &(c_name, ref c_val, c_is_str, c_is_arr) in &content_cases {
+            for &(b_name, ref b_val, b_is_arr, b_non_empty) in &block_cases {
+                for outer_len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+                    let mut obj = serde_json::Map::with_capacity(outer_len);
+                    if let Some(cv) = c_val {
+                        obj.insert("content".to_string(), cv.clone());
+                    }
+                    obj.insert("role".to_string(), json!("user"));
+                    if let Some(bv) = b_val {
+                        obj.insert("content_blocks".to_string(), bv.clone());
+                    }
+                    let mut pad_idx = 0usize;
+                    while obj.len() < outer_len {
+                        obj.insert(format!("mp{pad_idx}"), json!(pad_idx));
+                        pad_idx += 1;
+                    }
+                    let input = Value::Object(obj);
+                    let (want_out, want_marked) =
+                        process_image_messages_reference(vec![input.clone()]).unwrap();
+                    let want_keys = keys_of(&want_out[0]);
+
+                    super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+                    let ((got_out, got_marked), _lin, got_hash) =
+                        crate::small_map::count_lookups(|| {
+                            process_image_messages(vec![input]).unwrap()
+                        });
+                    let got_scan =
+                        super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get);
+
+                    assert_eq!(
+                        got_out, want_out,
+                        "object mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                    assert_eq!(
+                        keys_of(&got_out[0]),
+                        want_keys,
+                        "key order mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                    assert_eq!(
+                        got_marked, want_marked,
+                        "needs_marked mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                    if b_non_empty {
+                        assert_eq!(
+                            got_out[0]["content_blocks"][1],
+                            json!({"type": "text", "text": IMAGE}),
+                            "rewritten image block missing cell=({c_name}, {b_name}) outer_len={outer_len}"
+                        );
+                    }
+
+                    let want_scan = usize::from(outer_len <= SMALL_OBJECT_MAX);
+                    let overwrites_content_from_blocks = b_is_arr && !c_is_str && b_non_empty;
+                    let grew_past_cap = outer_len == SMALL_OBJECT_MAX
+                        && c_val.is_none()
+                        && overwrites_content_from_blocks;
+                    let want_hash = if outer_len <= SMALL_OBJECT_MAX {
+                        usize::from(grew_past_cap)
+                    } else {
+                        usize::from(c_is_arr)
+                            + if b_is_arr { 3 } else { 0 }
+                            + usize::from(overwrites_content_from_blocks)
+                    };
+                    assert_eq!(
+                        (got_scan, got_hash),
+                        (want_scan, want_hash),
+                        "lookup gate mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                }
+            }
         }
 
-        // 2. Non-string content (array, empty array, null) overwritten by non-empty content_blocks, keeping key order.
-        for raw_content in [
-            json!([{"type": "text", "text": "from-parts"}]),
-            json!([]),
-            json!(null),
-        ] {
-            let (out, marked) = process_image_messages(vec![json!({
-                "content": raw_content,
-                "role": "user",
-                "content_blocks": [{"type": "text", "text": "from-blocks"}]
-            })])
-            .unwrap();
-            assert!(marked);
-            assert_eq!(out[0]["content"], json!("from-blocks"));
-            assert_eq!(keys_of(&out[0]), vec!["content", "role", "content_blocks"]);
-        }
-
-        // 3. Array content with empty content_blocks keeps flattened text and marks needs_marked.
-        let (out, marked) = process_image_messages(vec![json!({
-            "content": [{"type": "text", "text": "from-parts"}],
-            "role": "user",
-            "content_blocks": []
-        })])
-        .unwrap();
-        assert!(marked);
-        assert_eq!(out[0]["content"], json!("from-parts"));
-        assert_eq!(keys_of(&out[0]), vec!["content", "role", "content_blocks"]);
-
-        // 4. Absent content key with non-empty content_blocks appends "content" at the end.
-        let (out, marked) = process_image_messages(vec![json!({
-            "role": "user",
-            "content_blocks": [{"type": "text", "text": "from-blocks"}]
-        })])
-        .unwrap();
-        assert!(marked);
-        assert_eq!(out[0]["content"], json!("from-blocks"));
-        assert_eq!(keys_of(&out[0]), vec!["role", "content_blocks", "content"]);
-
-        // 5. In-place text-array flatten preserves key order (content stays at index 0).
-        let (out, marked) = process_image_messages(vec![json!({
-            "content": [{"type": "text", "text": "hello"}],
-            "role": "user",
-            "extra": 1
-        })])
-        .unwrap();
-        assert!(!marked);
-        assert_eq!(out[0]["content"], json!("hello"));
-        assert_eq!(keys_of(&out[0]), vec!["content", "role", "extra"]);
-
-        // 6. Error precedence: content parts error fires before content_blocks error.
         let err = process_image_messages(vec![json!({
             "role": "user",
             "content": [{"type": "text", "text": IMAGE_PLACEHOLDER}],
             "content_blocks": [{"type": "image"}]
         })])
         .unwrap_err();
-        assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+        assert!(
+            matches!(err, DsEncodingError::PlaceholderInText),
+            "content parts error must precede content_blocks error: {err}"
+        );
 
-        // 7. Small-object cutoff at SMALL_OBJECT_MAX (6) vs SMALL_OBJECT_MAX + 1 (7) on outer msg & part.
         let make_padded = |outer_len: usize, part_len: usize| -> Value {
             let mut part = serde_json::Map::with_capacity(part_len);
             part.insert("type".to_string(), json!("text"));
@@ -4449,13 +4526,97 @@ pub(crate) mod tests {
             let ((out, marked), lin, hash) =
                 crate::small_map::count_lookups(|| process_image_messages(vec![msg]).unwrap());
             let scan = super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get);
-            assert!(!marked);
+            assert!(!marked, "text part must not set needs_marked");
             assert_eq!(out[0]["content"], json!("ok"));
             assert_eq!(keys_of(&out[0]), want_keys);
             assert_eq!(
                 (scan, lin, hash),
                 (want_scan, want_lin, want_hash),
-                "outer_len={outer_len} part_len={part_len}"
+                "part cutoff mismatch outer_len={outer_len} part_len={part_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_rewrite_and_process_scans_match_keys_and_cutoff() {
+        let pad_msg = |entries: &[(&str, Value)], total_len: usize| -> Value {
+            let mut m = serde_json::Map::with_capacity(total_len);
+            for (k, v) in entries {
+                m.insert((*k).to_string(), v.clone());
+            }
+            let mut i = 0usize;
+            while m.len() < total_len {
+                m.insert(format!("p{i}"), json!(i));
+                i += 1;
+            }
+            Value::Object(m)
+        };
+
+        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let want_scan = usize::from(len <= SMALL_OBJECT_MAX);
+            let plain = pad_msg(&[("role", json!("user")), ("content", json!("ok"))], len);
+
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+            assert!(
+                !image_messages_need_rewrite(std::slice::from_ref(&plain))
+                    .unwrap()
+                    .0
+            );
+            assert_eq!(
+                super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get),
+                want_scan,
+                "image_messages_need_rewrite cutoff mismatch len={len}"
+            );
+
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+            assert!(!process_image_messages(vec![plain]).unwrap().1);
+            assert_eq!(
+                super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get),
+                want_scan,
+                "process_image_messages cutoff mismatch len={len}"
+            );
+
+            for (label, key) in [
+                ("content_placeholder", "content"),
+                ("reasoning_placeholder", "reasoning_content"),
+            ] {
+                let bad = pad_msg(
+                    &[("role", json!("user")), (key, json!(IMAGE_PLACEHOLDER))],
+                    len,
+                );
+                assert!(
+                    matches!(
+                        image_messages_need_rewrite(std::slice::from_ref(&bad)),
+                        Err(DsEncodingError::PlaceholderInText)
+                    ),
+                    "image_messages_need_rewrite missed {label} len={len}"
+                );
+                assert!(
+                    matches!(
+                        process_image_messages(vec![bad]),
+                        Err(DsEncodingError::PlaceholderInText)
+                    ),
+                    "process_image_messages missed {label} len={len}"
+                );
+            }
+
+            let with_blocks = pad_msg(
+                &[
+                    ("role", json!("user")),
+                    ("content", json!("keep")),
+                    ("content_blocks", json!([])),
+                ],
+                len,
+            );
+            assert!(
+                image_messages_need_rewrite(std::slice::from_ref(&with_blocks))
+                    .unwrap()
+                    .1,
+                "image_messages_need_rewrite missed content_blocks len={len}"
+            );
+            assert!(
+                process_image_messages(vec![with_blocks]).unwrap().1,
+                "process_image_messages missed content_blocks len={len}"
             );
         }
     }
