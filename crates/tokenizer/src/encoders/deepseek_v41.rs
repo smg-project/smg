@@ -267,7 +267,7 @@ macro_rules! effort_line {
 }
 
 pub const REASONING_EFFORT_TEMPLATE: &str =
-    // Single source of truth shared with the static effort lines below.
+    // The 8-byte "{budget}" placeholder outlasts any 3-digit u8, bounding `base_span_capacity`.
     effort_line!("{budget}");
 const REASONING_EFFORT_PREFIX: &str = effort_prefix!();
 const REASONING_EFFORT_SUFFIX: &str = effort_suffix!();
