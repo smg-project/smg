@@ -101,7 +101,7 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
             let what = format!("{size} workers, one in {takes_one_in} taken, seed {seed}");
             let now = Instant::now();
             let mut facts = made.bare(plain, seed).facts;
-            let target = loaded.place_drawn_ruled(own, profile, &mut facts, now, &rule);
+            let target = loaded.place_drawn_ruled(own, profile, &mut facts, now, false, &rule);
 
             let mut facts = made.bare(plain, seed).facts;
             let pool = own.records(spec, &engine.clock);

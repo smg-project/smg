@@ -16,7 +16,7 @@ use smg_worker::load::state::LoadSnapshot;
 #[cfg(feature = "follower")]
 use super::overlap::ToldBlockSizes;
 use super::{
-    document::InForce,
+    document::{InForce, SingleFirst},
     hold,
     lists::LentList,
     made::{first_ask, Made},
@@ -31,12 +31,13 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, WorkerVerdicts,
-                DECODES, FIRST,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, ReportRefused,
+                WorkerVerdicts, DECODES, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
         },
+        refused_places::RefusedSet,
         view::{Phase, RequestFacts, WireModes},
         HeldDecision,
     },
@@ -44,7 +45,9 @@ use crate::{
 };
 
 /// `None` where no binding of the model names an admission that is on.
-pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool, Option<Arc<ReportRefused>>)>;
+
+type CachedLimits<'m> = (&'m Arc<LoadLimits>, bool, Option<&'m ReportRefused>);
 
 pub(super) type Pools<'m, 'a> = (&'a [&'m PoolMembers], Option<LentList<'m>>);
 
@@ -92,15 +95,29 @@ impl PoolMembers {
         listed
     }
 
+    #[inline(always)]
+    pub(crate) const fn load_limits_slot(pool: usize, phase: Phase) -> usize {
+        if pool == 0 && !matches!(phase, Phase::Single) {
+            admission::POOLS
+        } else {
+            pool
+        }
+    }
+
     /// The load limits are found once per list and pool, for the model of its first ask; a request
     /// of another model reads `None`.
     #[inline]
-    fn cached_limits(&self, pool: usize, model: &str) -> Option<Option<(&Arc<LoadLimits>, bool)>> {
-        let (named, word) = self.load_limits.get(pool)?.get()?;
+    fn cached_limits(
+        &self,
+        pool: usize,
+        (model, phase): (&str, Phase),
+    ) -> Option<Option<CachedLimits<'_>>> {
+        let slot = Self::load_limits_slot(pool, phase);
+        let (named, word) = self.load_limits.get(slot)?.get()?;
         let found = word
             .as_ref()
             .filter(|_| str_eq(named, model))
-            .map(|(load_limits, every)| (load_limits, *every));
+            .map(|(load_limits, every, refused)| (load_limits, *every, refused.as_deref()));
         Some(found)
     }
 
@@ -110,11 +127,12 @@ impl PoolMembers {
     }
 
     pub(super) fn may_size(&self, pool: usize) -> bool {
-        let Some((_, word)) = self.load_limits.get(pool).and_then(|kept| kept.get()) else {
+        let slot = Self::load_limits_slot(pool, Phase::Prefill);
+        let Some((_, word)) = self.load_limits.get(slot).and_then(|kept| kept.get()) else {
             return true;
         };
         word.as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.sized())
+            .is_some_and(|(load_limits, _, _)| load_limits.sized())
     }
 
     /// A yes stands for good, since one list may stand in two pools and be asked first in each.
@@ -123,7 +141,7 @@ impl PoolMembers {
     fn keep_encoders_load_limit(&self, found: &LoadLimitsWord) {
         let load_limited = found
             .as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.reads_encoders());
+            .is_some_and(|(load_limits, _, _)| load_limits.reads_encoders());
         if load_limited {
             self.encoders_load_limit.store(LOAD_LIMITED, Relaxed);
         } else {
@@ -168,6 +186,13 @@ pub(super) fn judge<'m>(
     None
 }
 
+pub(super) enum DrawnVerdicts<'m> {
+    None,
+    AllClear,
+    Refused(&'m RefusedSet),
+    Fallback,
+}
+
 impl<'d> Loaded<'_, 'd> {
     #[inline]
     pub(super) fn holding_limits<'m>(
@@ -179,6 +204,63 @@ impl<'d> Loaded<'_, 'd> {
     ) -> Option<&'m Arc<LoadLimits>> {
         let (_, limits) = self.worker_limits(facts, pools, loads, now)?;
         limits.holds(facts.priority).then_some(limits)
+    }
+
+    #[inline]
+    pub(super) fn drawn_verdicts<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &'m PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> DrawnVerdicts<'m> {
+        let spec = &self.document.spec;
+        let engine = spec.engine();
+        let Some(admitted) = engine.admitted() else {
+            return DrawnVerdicts::None;
+        };
+        if !members.admits_ahead(spec, facts.model, facts.phase) {
+            return DrawnVerdicts::None;
+        }
+        let place = (facts.model, facts.phase);
+        let found = match members.cached_limits(0, place) {
+            Some(found) => found,
+            None => self.staff_pools_first((place, now), (&[members], None), loads),
+        };
+        let Some((limits, every, refused)) = found else {
+            return DrawnVerdicts::None;
+        };
+        if !every {
+            let Some(at) = engine.binding_position_of(facts, facts.phase) else {
+                return DrawnVerdicts::None;
+            };
+            if admitted.of_binding(at).is_none() {
+                return DrawnVerdicts::None;
+            }
+        }
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
+            self.object.tickets.reported(self.document, now);
+        }
+        if !limits.filters_single() || (limits.report_only_single() && limits.hears_no_report()) {
+            return DrawnVerdicts::None;
+        }
+        if !limits.report_only_single() {
+            return DrawnVerdicts::Fallback;
+        }
+        let Some(cell) = refused else {
+            return DrawnVerdicts::Fallback;
+        };
+        let zero = limits.pool0_vetoed_zero();
+        if limits.report_refused_dirty() {
+            return DrawnVerdicts::Fallback;
+        }
+        if zero {
+            return DrawnVerdicts::AllClear;
+        }
+        cell.get()
+            .map_or(DrawnVerdicts::Fallback, DrawnVerdicts::Refused)
     }
 
     #[inline]
@@ -228,12 +310,12 @@ impl<'d> Loaded<'_, 'd> {
         let found = match pools
             .first()
             .filter(|_| pools.len() == 1 && encoders.is_none())
-            .and_then(|p| p.cached_limits(0, place.0))
+            .and_then(|p| p.cached_limits(0, place))
         {
             Some(found) => found,
             None => self.staff_pools((place, now), (pools, encoders), loads),
         };
-        let (limits, every) = found?;
+        let (limits, every, _) = found?;
         if !every {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
@@ -257,7 +339,7 @@ impl<'d> Loaded<'_, 'd> {
         (place, now): ((&str, Phase), Instant),
         (pools, encoders): Pools<'m, '_>,
         loads: Option<&Arc<LoadSnapshot>>,
-    ) -> Option<(&'m Arc<LoadLimits>, bool)> {
+    ) -> Option<CachedLimits<'m>> {
         let &first = pools.first()?;
         let mut found = None;
         let mut uncached = false;
@@ -265,7 +347,7 @@ impl<'d> Loaded<'_, 'd> {
             if pool == LoadLimits::ENCODERS && !first.may_gate_encoders() {
                 break;
             }
-            match m.cached_limits(pool, place.0) {
+            match m.cached_limits(pool, place) {
                 Some(w) => found = found.or(w),
                 None => uncached = true,
             }
@@ -273,7 +355,7 @@ impl<'d> Loaded<'_, 'd> {
         if let Some(lent) = encoders.filter(|_| first.may_gate_encoders()) {
             match self
                 .members_kept(lent)
-                .and_then(|m| m.cached_limits(2, place.0))
+                .and_then(|m| m.cached_limits(2, place))
             {
                 Some(w) => found = found.or(w),
                 None => uncached = true,
@@ -292,7 +374,7 @@ impl<'d> Loaded<'_, 'd> {
         (place, now): ((&str, Phase), Instant),
         (pools, encoders): Pools<'m, '_>,
         loads: Option<&Arc<LoadSnapshot>>,
-    ) -> Option<(&'m Arc<LoadLimits>, bool)> {
+    ) -> Option<CachedLimits<'m>> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let admitted = engine.admitted()?;
@@ -315,11 +397,12 @@ impl<'d> Loaded<'_, 'd> {
         let batch = &all[..n];
         let Some((admission, every, catches, labels)) = adm else {
             for (pool, &m) in batch.iter().enumerate() {
-                if m.load_limits[pool].get().is_none() {
-                    if !m.workers.is_empty() {
+                let slot = PoolMembers::load_limits_slot(pool, place.1);
+                if m.load_limits[slot].get().is_none() {
+                    if !m.workers.is_empty() && !matches!(place.1, Phase::Single) {
                         m.keep_encoders_load_limit(&None);
                     }
-                    let _ = m.load_limits[pool].set((place.0.into(), None));
+                    let _ = m.load_limits[slot].set((place.0.into(), None));
                 }
             }
             return None;
@@ -327,11 +410,12 @@ impl<'d> Loaded<'_, 'd> {
         let schedules = admitted.schedules(admission);
         let mut joins = [None; admission::POOLS];
         for (pool, &m) in batch.iter().enumerate() {
-            if m.load_limits[pool].get().is_some() {
+            let slot = PoolMembers::load_limits_slot(pool, place.1);
+            if m.load_limits[slot].get().is_some() {
                 continue;
             }
             if m.workers.is_empty() && !schedules {
-                let _ = m.load_limits[pool].set((place.0.into(), None));
+                let _ = m.load_limits[slot].set((place.0.into(), None));
                 continue;
             }
             let r = m.records(spec, &self.clock);
@@ -341,27 +425,37 @@ impl<'d> Loaded<'_, 'd> {
         if joins.iter().any(Option::is_some) {
             let load_limits = admitted.load_limits(admission, place.0)?;
             let mut wake = StaffWake(self, now, admission::DeferredDrops::default());
-            let check = |p: usize| batch[p].load_limits[p].get().is_none();
-            let commit = |p: usize| {
-                let word = Some((Arc::clone(&load_limits), every && catches));
-                if !batch[p].workers.is_empty() {
+            let check = |p: usize| {
+                let slot = PoolMembers::load_limits_slot(p, place.1);
+                batch[p].load_limits[slot].get().is_none()
+            };
+            let commit = |p: usize, refused: Option<Arc<ReportRefused>>| {
+                let slot = PoolMembers::load_limits_slot(p, place.1);
+                let word = Some((Arc::clone(&load_limits), every && catches, refused));
+                if !batch[p].workers.is_empty() && !matches!(place.1, Phase::Single) {
                     batch[p].keep_encoders_load_limit(&word);
                 }
-                let _ = batch[p].load_limits[p].set((place.0.into(), word));
+                let _ = batch[p].load_limits[slot].set((place.0.into(), word));
             };
-            admitted.staffed_into_pools(
+            let want_refused =
+                place.1 == Phase::Single && self.document.single_first == SingleFirst::Drawn;
+            admitted.staffed_into_pools_refused(
                 &load_limits,
                 &joins,
                 loads,
                 (&self.clock, now),
                 &mut wake.2,
+                want_refused,
                 (check, commit),
             );
+            if load_limits.report_refused_dirty() {
+                self.object.loads.unbuilt.notify_one();
+            }
         }
         batch
             .iter()
             .enumerate()
-            .find_map(|(p, m)| m.cached_limits(p, place.0).flatten())
+            .find_map(|(p, m)| m.cached_limits(p, place).flatten())
     }
 }
 
@@ -1028,6 +1122,12 @@ impl InProcess {
         if let Some(admitted) = document.spec.engine().admitted() {
             self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
+        }
+    }
+
+    pub(super) fn admitted_unbuilt(&self) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.build_report_refused();
         }
     }
 

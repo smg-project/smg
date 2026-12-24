@@ -177,7 +177,8 @@ fn draw_two_open(
 }
 
 /// Draw two distinct uniform positions from the next two values. Requires `n >= 2`.
-fn two_below(draw: &mut Draw, n: usize) -> (usize, usize) {
+#[inline(always)]
+pub(crate) fn two_below(draw: &mut Draw, n: usize) -> (usize, usize) {
     let a = draw.below(n);
     let mut b = draw.below(n - 1);
     if b >= a {

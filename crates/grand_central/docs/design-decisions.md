@@ -591,8 +591,8 @@ The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16
 | Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as a pair's decode does |
 
 The turn holds under a document whose admission states no load limit, not even a report-only one.
-Under any load limit the engine ends sends, and a later `sent.` limit trusts those ends.
-A single counted at its issue and released unsent would then stand live until its worker's next report.
+Under a send-reading load limit the engine ends sends, and a later `sent.` limit trusts those ends; report-only load limits keep singles dispatch-counted as well so no load-limited document mixes issue-counted sends into its tallies.
+A single counted at its issue and released unsent would otherwise stand live until its worker's next report.
 So under a load limit, or behind a reload that superseded the decision, a single stays under (a); rate limits alone keep the turn.
 
 A prefill or decode frame that stands alone under a plan that pairs no side of its phase carries a single's lease and follows the same rule (if a host holds a standalone decode across prefill, it behaves as a pair's decode does).

@@ -2237,6 +2237,52 @@ mod in_process {
     }
 
     #[test]
+    fn a_report_only_power_of_two_placement_allocates_nothing_over_classic() {
+        use smg_grand_central::{
+            document::{PolicySettings, RoutingSettings},
+            tracking::Placed,
+        };
+
+        let settings = RoutingSettings {
+            policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            worker_overload_protection: true,
+            worker_overload_waiting_requests: Some(8),
+            worker_overload_token_usage: Some(0.8),
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("settings build");
+        document.generation = 1;
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(2);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        let classic_serve = || {
+            let placed = Placed::from(Arc::clone(&list[0]));
+            drop(placed.guard(None));
+        };
+        let placed_serve = || {
+            let placement = engine.place(&request).expect("a worker of the list");
+            let placed = Placed::try_from(placement).expect("single placement");
+            drop(placed.guard(None));
+        };
+        for _ in 0..3 * SENDS_KEPT {
+            placed_serve();
+        }
+        classic_serve();
+        let classic_allocs = allocations_during(classic_serve).1;
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(placed_serve);
+            assert_eq!(
+                (allocations, frees() - freed),
+                (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+                "report-only power_of_two allocates nothing over classic"
+            );
+        }
+    }
+
+    #[test]
     fn a_request_decided_inside_a_lent_placement_map_allocates_its_owed_send_alone() {
         for n in [8usize, 64] {
             let map = Arc::new(PlacementMap::default());

@@ -225,10 +225,10 @@ fn a_dispatch_a_host_tells_the_engine_itself_counts_whole_under_the_uncached_cre
 }
 
 #[cfg(feature = "in-process")]
-fn report_only_holding() -> (Engine, Arc<DispatchCredit>) {
+fn holding_under(metric: &str) -> (Engine, Arc<DispatchCredit>) {
     let mut document = credited(Some(100));
     let admission = json!({
-        "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }] }] },
+        "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": metric }] }] },
     });
     let admission = serde_json::from_value(admission).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
@@ -245,9 +245,9 @@ fn report_only_holding() -> (Engine, Arc<DispatchCredit>) {
 
 #[cfg(feature = "in-process")]
 #[test]
-fn a_holding_count_under_a_report_only_load_limit_cuts_off_superseded_sends_and_ends_by_remainder()
+fn a_holding_count_under_a_send_reading_load_limit_cuts_off_superseded_sends_and_ends_by_remainder()
 {
-    let (engine, sent) = report_only_holding();
+    let (engine, sent) = holding_under("sent.requests");
     let worker = row(471, 3);
     let rank = (worker.id, worker.dp_rank);
     let lease = |generation, issued_micros| Lease {
@@ -301,7 +301,7 @@ fn a_holding_count_under_a_report_only_load_limit_cuts_off_superseded_sends_and_
     assert_eq!(flying(), (2, 1_400), "superseded send is born ended");
     assert!(
         engine.ends_by_holding(),
-        "report-only limit ends by remainder"
+        "send-reading limit ends by remainder"
     );
     let held = if engine.ends_by_holding() { 600 } else { 0 };
     engine.send_ended(&live_cached, rank, Side::Single, held);
@@ -319,10 +319,10 @@ fn a_holding_count_under_a_report_only_load_limit_cuts_off_superseded_sends_and_
 
 #[cfg(feature = "in-process")]
 #[test]
-fn an_unleased_holding_send_under_a_report_only_load_limit_ends_by_remainder() {
+fn an_unleased_holding_send_under_a_send_reading_load_limit_ends_by_remainder() {
     use crate::tracking::rank_credit::{RankSend, SendSize};
 
-    let (engine, sent) = report_only_holding();
+    let (engine, sent) = holding_under("sent.requests");
     let worker = row(473, 3);
     let rank = (worker.id, worker.dp_rank);
     let cached = RankSend {
@@ -359,4 +359,24 @@ fn an_unleased_holding_send_under_a_report_only_load_limit_ends_by_remainder() {
         (1, 1_000),
         "unleased cached send gives back remainder only"
     );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_holding_count_under_a_report_only_load_limit_counts_by_remainder_without_ending_sends() {
+    use crate::tracking::rank_credit::{RankSend, SendSize};
+
+    let (engine, sent) = holding_under("load.queued");
+    assert!(!engine.ends_sends());
+    assert!(!engine.ends_by_holding());
+    let worker = row(475, 3);
+    let cached = RankSend {
+        rank: (worker.id, worker.dp_rank),
+        at_micros: START + 1,
+        size: SendSize::stated(1_000),
+        share: decision::Overlap::in_map(600, 1_000).share(),
+    };
+    engine.sent(cached, || true);
+    let counts = sent.pass(&clock(START + 700)).counts(&worker);
+    assert_eq!((counts.requests, counts.tokens), (1, 400));
 }

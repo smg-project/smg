@@ -312,7 +312,7 @@ pub(crate) struct PoolMembers {
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     affinity: PoolAffinity,
     load_limits:
-        [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS],
+        [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS + 1],
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
@@ -2315,6 +2315,44 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
+        passed: bool,
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
+        let spec = &self.document.spec;
+        let engine = spec.engine();
+        if !passed && engine.seat_flags() & super::framework::ADMISSIONS != 0 {
+            return self.place_drawn_admitted(members, profile, facts, now);
+        }
+        let records = members.records(spec, &self.clock);
+        let (workers, rows) = (members.workers(), records.len());
+        let kept = self.loads.newest_if(self.document.reads_loads);
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation(), list_revision));
+        let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
+            .turning(&members.rotation.0);
+        facts.now_micros = live.now_micros();
+        if rows >= 2 && !records.has_ranks() && records.stands() {
+            if let Some(target) =
+                super::records::pick_drawn(engine, records, profile, workers, &live, facts)
+            {
+                return Ok((target, LiftedVeto::None));
+            }
+        }
+        self.first_decided(records, workers, live, facts)
+    }
+
+    #[inline(never)]
+    fn place_drawn_admitted(
+        self,
+        members: &PoolMembers,
+        profile: AloneProfile,
+        facts: &mut super::view::RequestFacts<'_>,
+        now: Instant,
     ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let spec = &self.document.spec;
         let engine = spec.engine();
@@ -2332,14 +2370,85 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
-        if drawn {
-            let target =
-                super::records::pick_drawn(engine, records, profile, workers, &live, facts);
+        let judged = self.drawn_verdicts(facts, members, loads, now);
+        if rows >= 2 && !records.has_ranks() && records.stands() {
+            let target = match judged {
+                admitted::DrawnVerdicts::None => {
+                    super::records::pick_drawn(engine, records, profile, workers, &live, facts)
+                }
+                admitted::DrawnVerdicts::AllClear => super::records::pick_drawn_clear(
+                    engine, records, profile, workers, &live, facts,
+                ),
+                admitted::DrawnVerdicts::Refused(set) => super::records::pick_drawn_refused(
+                    engine, records, profile, workers, &live, facts, set,
+                ),
+                admitted::DrawnVerdicts::Fallback => {
+                    return self.place_drawn_verdicts(
+                        members, records, profile, workers, live, facts, loads, now,
+                    );
+                }
+            };
             if let Some(target) = target {
                 return Ok((target, LiftedVeto::None));
             }
         }
+        self.first_decided_admitted(members, records, workers, live, facts, loads, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold admitted fallback carrying list, records, profile, workers, live state, facts, loads, and timestamp"
+    )]
+    fn place_drawn_verdicts(
+        self,
+        members: &PoolMembers,
+        records: &PoolRecords,
+        profile: AloneProfile,
+        workers: &[Arc<dyn Worker>],
+        live: super::records::Live<'_>,
+        facts: &mut super::view::RequestFacts<'_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
+        let verdicts = self.worker_verdicts(facts, &[members], loads, now, true);
+        let live = live.judged_by(
+            super::view::Role::Single,
+            verdicts.as_ref().map(|v| v.as_dyn()),
+        );
+        if verdicts.is_none() || records.len() >= super::framework::DRAW_FROM {
+            let engine = self.document.spec.engine();
+            if let Some(target) =
+                super::records::pick_drawn(engine, records, profile, workers, &live, facts)
+            {
+                return Ok((target, LiftedVeto::None));
+            }
+        }
+        self.first_decided(records, workers, live, facts)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold admitted fallback carrying list, records, workers, live state, facts, loads, and timestamp"
+    )]
+    fn first_decided_admitted(
+        self,
+        members: &PoolMembers,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: super::records::Live<'_>,
+        facts: &mut super::view::RequestFacts<'_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
+        let verdicts = self.worker_verdicts(facts, &[members], loads, now, true);
+        let live = live.judged_by(
+            super::view::Role::Single,
+            verdicts.as_ref().map(|v| v.as_dyn()),
+        );
         self.first_decided(records, workers, live, facts)
     }
 
@@ -2350,6 +2459,7 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
+        passed: bool,
         takes: &impl Fn(&dyn Worker) -> bool,
     ) -> Option<Target> {
         let spec = &self.document.spec;
@@ -2367,11 +2477,34 @@ impl Loaded<'_, '_> {
             .as_ref()
             .and_then(|g| g.as_deref())
             .and_then(|k| k.snapshot_for(spec.generation(), list_revision));
+        let (overload, verdicts) = if !passed
+            && engine.seat_flags() & super::framework::ADMISSIONS != 0
+        {
+            match self.drawn_verdicts(facts, members, loads, now) {
+                admitted::DrawnVerdicts::None => (super::records::DrawnOverload::Leave, None),
+                admitted::DrawnVerdicts::AllClear => (super::records::DrawnOverload::Clear, None),
+                admitted::DrawnVerdicts::Refused(set) => {
+                    (super::records::DrawnOverload::Refused(set), None)
+                }
+                admitted::DrawnVerdicts::Fallback => (
+                    super::records::DrawnOverload::Leave,
+                    self.worker_verdicts(facts, &[members], loads, now, true),
+                ),
+            }
+        } else {
+            (super::records::DrawnOverload::Leave, None)
+        };
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
+            .judged_by(
+                super::view::Role::Single,
+                verdicts.as_ref().map(|v| v.as_dyn()),
+            )
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
         let workers = members.workers();
-        super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
+        super::records::pick_drawn_ruled(
+            engine, records, profile, workers, &live, facts, overload, takes,
+        )
     }
 
     #[inline(never)]

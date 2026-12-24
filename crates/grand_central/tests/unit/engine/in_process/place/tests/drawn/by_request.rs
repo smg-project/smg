@@ -257,7 +257,7 @@ fn held_by_its_binding(
         let (profile, _) = spec.engine().drawn_profile_of(&facts);
         let profile = profile.expect("a binding takes the request");
         assert_eq!(loaded.label_at(profile.0), label);
-        let target = loaded.place_drawn(own, profile, &mut facts, now);
+        let target = loaded.place_drawn(own, profile, &mut facts, now, false);
         let mut whole = loaded.made(&made, true, true);
         whole.facts.seed = seed;
         let mut said = None;

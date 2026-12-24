@@ -38,6 +38,7 @@ use crate::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
             DecisionClock,
         },
+        refused_places::RefusedSet,
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
     load::{
@@ -640,8 +641,11 @@ pub(crate) struct LoadLimits {
     local_pools: u8,
     queue_pools: u8,
     request_pools: u8,
+    report_only_single: bool,
     queue_rules: u64,
     report_rules: u64,
+    pool0_vetoed: AtomicI32,
+    report_refused_dirty: AtomicBool,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
@@ -685,6 +689,7 @@ impl LoadLimits {
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
         let (mut request_pools, mut report_rules) = (0, 0);
+        let mut pool0_non_report = false;
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
@@ -693,6 +698,8 @@ impl LoadLimits {
             }
             if rule.reads_report() && !rule.reads_sends() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+            } else if rule.pool == 0 {
+                pool0_non_report = true;
             }
             if !rule.reads_sends() {
                 continue;
@@ -707,6 +714,10 @@ impl LoadLimits {
                 slot.get_or_insert_with(Sizing::new);
             }
         }
+        let report_only_single = queue_pools & 1 == 0
+            && request_pools & 1 == 0
+            && !pool0_non_report
+            && hold.entries.levels() == 1;
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
         let floor = left.map_or(0, |count| count.floor());
         let takes_ends = rules
@@ -726,8 +737,11 @@ impl LoadLimits {
             local_pools,
             queue_pools,
             request_pools,
+            report_only_single,
             queue_rules,
             report_rules,
+            pool0_vetoed: AtomicI32::new(0),
+            report_refused_dirty: AtomicBool::new(false),
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             takes_ends,
@@ -842,6 +856,59 @@ impl LoadLimits {
     #[inline(always)]
     pub(crate) const fn reads_request(&self) -> bool {
         self.request_pools != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn filters_single(&self) -> bool {
+        self.filtered_pools & 1 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn report_only_single(&self) -> bool {
+        self.report_only_single
+    }
+
+    #[inline(always)]
+    pub(crate) fn report_refused_dirty(&self) -> bool {
+        self.report_refused_dirty.load(Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn pool0_vetoed_zero(&self) -> bool {
+        self.pool0_vetoed.load(Acquire) == 0
+    }
+
+    #[inline(always)]
+    const fn is_vetoed_level0(&self, word: u64) -> bool {
+        if word & RETIRED != 0 {
+            return false;
+        }
+        let mut w = word & !NOT_READY;
+        if w & UNREPORTED != 0 {
+            w &= !self.report_rules;
+        }
+        !has_room(w, 0)
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_report_refused_dirty(&self, pool: usize) {
+        if pool == 0 && self.report_only_single && self.filtered_pools & 1 != 0 {
+            self.report_refused_dirty.store(true, SeqCst);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn moved_report_vetoed(&self, pool: usize, was: u64, is: u64) {
+        if pool != 0 || !self.report_only_single || self.filtered_pools & 1 == 0 {
+            return;
+        }
+        let had = self.is_vetoed_level0(was);
+        let has = self.is_vetoed_level0(is);
+        if had != has {
+            self.report_refused_dirty.store(true, SeqCst);
+            self.pool0_vetoed
+                .fetch_add(i32::from(has) - i32::from(had), SeqCst);
+        }
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -1671,6 +1738,14 @@ struct Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
+        if self.pool == 0 && self.load_limits.report_only_single {
+            let was = self.since.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
+            if was & RETIRED == 0 {
+                self.load_limits.mark_report_refused_dirty(self.pool);
+                self.load_limits
+                    .moved_report_vetoed(self.pool, was, was | RETIRED);
+            }
+        }
         let slot = self.since.sizing_slot.swap(sizing::NO_SLOT, SeqCst);
         if slot != sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
@@ -2427,6 +2502,7 @@ impl Held {
             if unobservable {
                 load_limits.unobservable_joined();
             }
+            load_limits.moved_report_vetoed(pool, RETIRED, UNCOUNTED | UNREPORTED);
             self.of.push(Member {
                 load_limits: Arc::clone(load_limits),
                 pool,
@@ -2503,7 +2579,7 @@ type Listed = (
     Weak<[Arc<dyn Worker>]>,
     Option<Weak<()>>,
     u64,
-    Box<[(u32, Key)]>,
+    Arc<[(u32, Key)]>,
 );
 
 fn listed_live((workers, token, ..): &Listed) -> bool {
@@ -2576,12 +2652,100 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
+/// A drawn list's bitmap of the rows its reports refuse, unset until a pass off the request
+/// path first builds it.
+pub(crate) type ReportRefused = OnceLock<RefusedSet>;
+
+/// A registered bitmap beside its list's own `(place, key)` pairs.
+type Registered = (Weak<ReportRefused>, Arc<[(u32, Key)]>);
+
+/// A request's pass (`build` false) reads no worker here: it clears the flag only where no
+/// worker is vetoed and no row refused, and leaves the rest to the engine's task.
+fn sync_report_refused(
+    known: &[Known],
+    workers: &FxHashMap<Key, Held>,
+    dirty: &FxHashMap<Key, u16>,
+    build: bool,
+) {
+    use crate::engine::RefusedPlaces as _;
+
+    if !dirty.is_empty() {
+        return;
+    }
+    for entry in known {
+        let limits = &entry.load_limits;
+        if !limits.report_only_single || limits.filtered_pools & 1 == 0 {
+            continue;
+        }
+        if !limits.report_refused_dirty.load(Relaxed) {
+            continue;
+        }
+        let none_vetoed = limits.hears_no_report() || limits.pool0_vetoed.load(Relaxed) == 0;
+        if !build {
+            let refuses = |(cell, _): &Registered| {
+                let cell = cell.upgrade();
+                cell.is_some_and(|cell| cell.get().is_some_and(|set| set.refused_count() != 0))
+            };
+            if none_vetoed && !entry.report_refused.iter().any(refuses) {
+                limits.report_refused_dirty.store(false, Release);
+            }
+            continue;
+        }
+        let is_over = |key: &Key| {
+            #[cfg(test)]
+            tests::count_report_refused_probe();
+            workers
+                .get(key)
+                .and_then(|h| {
+                    h.of.iter()
+                        .find(|m| m.pool == 0 && Arc::ptr_eq(&m.load_limits, limits))
+                })
+                .is_some_and(|m| limits.is_vetoed_level0(m.since.load.over.load(SeqCst)))
+        };
+        for (cell, keys) in &entry.report_refused {
+            let Some(cell) = cell.upgrade() else {
+                continue;
+            };
+            let Some(set) = cell.get() else {
+                if !none_vetoed {
+                    let built = RefusedSet::new(keys.len());
+                    for &(place, key) in &**keys {
+                        if is_over(&key) {
+                            built.refuse(place as usize);
+                        }
+                    }
+                    let _ = cell.set(built);
+                }
+                continue;
+            };
+            if none_vetoed {
+                if set.refused_count() == 0 {
+                    continue;
+                }
+                for &(place, _) in &**keys {
+                    set.open(place as usize);
+                }
+                continue;
+            }
+            for &(place, key) in &**keys {
+                if is_over(&key) {
+                    set.refuse(place as usize);
+                } else {
+                    set.open(place as usize);
+                }
+            }
+        }
+        limits.report_refused_dirty.store(false, Release);
+    }
+}
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
     model: Arc<str>,
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
+    report_refused: Vec<Registered>,
     said: Box<[edges::Said]>,
 }
 
@@ -3145,6 +3309,12 @@ impl Admitted {
         self.reads_sends
     }
 
+    pub(crate) fn reads_request_of(&self, admission: usize) -> bool {
+        self.admissions
+            .get(admission)
+            .is_some_and(|of| of.rules.iter().any(LoadLimitRule::reads_request))
+    }
+
     pub(crate) const fn reads_in_flight(&self) -> bool {
         self.reads_in_flight
     }
@@ -3430,6 +3600,7 @@ impl Admitted {
         }
         for known in &kept.known {
             known.load_limits.hear_no_report();
+            known.load_limits.report_refused_dirty.store(true, Relaxed);
         }
         let Kept {
             workers,
@@ -3508,6 +3679,7 @@ impl Admitted {
             model,
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
+            report_refused: Vec::new(),
             said,
         });
         // Publish last so lock-free readers see a room already registered in `kept.known`.
@@ -3518,14 +3690,43 @@ impl Admitted {
     /// Lists join their pools' live lists in one `kept` turn so no concurrent pass observes a
     /// mid-batch pair as unstaffed. Only label matches contribute reports and sends (`cut` in
     /// ascending order, or `None` for the whole list).
+    #[cfg(test)]
     pub(crate) fn staffed_into_pools(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pools: &[Option<PoolJoin<'_>>],
+        loads: Option<&Arc<LoadSnapshot>>,
+        at: (&DecisionClock, Instant),
+        deferred: &mut DeferredDrops,
+        (should_join, mut commit): (impl FnMut(usize) -> bool, impl FnMut(usize)),
+    ) -> (bool, u64) {
+        self.staffed_into_pools_refused(
+            load_limits,
+            pools,
+            loads,
+            at,
+            deferred,
+            false,
+            (should_join, |pool, _| commit(pool)),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the admission room, pool joins, loads, clock, deferred drops, draw-bitmap flag, and commit hooks"
+    )]
+    pub(crate) fn staffed_into_pools_refused(
         &self,
         load_limits: &Arc<LoadLimits>,
         pools: &[Option<PoolJoin<'_>>],
         loads: Option<&Arc<LoadSnapshot>>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
-        (mut should_join, mut commit): (impl FnMut(usize) -> bool, impl FnMut(usize)),
+        want_refused: bool,
+        (mut should_join, mut commit): (
+            impl FnMut(usize) -> bool,
+            impl FnMut(usize, Option<Arc<ReportRefused>>),
+        ),
     ) -> (bool, u64) {
         let DeferredDrops {
             workers,
@@ -3542,6 +3743,7 @@ impl Admitted {
             return (false, 0);
         };
         let mut joined = 0_u8;
+        let mut refused = None;
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
                 continue;
@@ -3553,11 +3755,15 @@ impl Admitted {
                     load_limits,
                     pool,
                     list,
+                    want_refused && pool == 0,
                     (workers, reopened),
-                );
+                )
             };
             match catch_unwind(AssertUnwindSafe(step)) {
-                Ok(()) => {
+                Ok(set) => {
+                    if pool == 0 && set.is_some() {
+                        refused = set;
+                    }
                     joined |= 1 << pool;
                     #[cfg(test)]
                     tests::index::run_the_between_pools_step(pool);
@@ -3581,7 +3787,8 @@ impl Admitted {
             if restate_panic.is_none() {
                 for pool in 0..POOLS {
                     if joined & (1 << pool) != 0 {
-                        commit(pool);
+                        let set = if pool == 0 { refused.take() } else { None };
+                        commit(pool, set);
                     }
                 }
             }
@@ -3605,6 +3812,10 @@ impl Admitted {
         (woke, faults)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "kept state, room index, load limits, pool, join list, draw-bitmap flag, and deferred outputs"
+    )]
     fn join_pool(
         &self,
         kept: &mut Kept,
@@ -3612,8 +3823,9 @@ impl Admitted {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (workers, live, ids, cut, labels): JoinList<'_>,
+        want_refused: bool,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
-    ) {
+    ) -> Option<Arc<ReportRefused>> {
         let Kept {
             known,
             workers: held,
@@ -3632,7 +3844,7 @@ impl Admitted {
         let keys = (0..).zip(ids.iter().copied().zip(ranks));
         let listed = keys.zip(workers.iter());
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
-        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        let keys: Arc<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         let mut resumed_parked = Vec::new();
         for ((_, key), worker) in members {
@@ -3673,6 +3885,22 @@ impl Admitted {
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
+        let refused = (want_refused
+            && pool == 0
+            && load_limits.report_only_single
+            && load_limits.filtered_pools & 1 != 0
+            && cut.is_none()
+            && !keys.is_empty())
+        .then(|| {
+            let cell = Arc::new(ReportRefused::new());
+            known[known_idx]
+                .report_refused
+                .push((Arc::downgrade(&cell), Arc::clone(&keys)));
+            if load_limits.pool0_vetoed.load(Relaxed) != 0 {
+                load_limits.report_refused_dirty.store(true, SeqCst);
+            }
+            cell
+        });
         let (listed, token) = (Arc::downgrade(workers), live.map(Arc::downgrade));
         let same = |(w, t, kept_labels, _): &Listed| {
             w.ptr_eq(&listed)
@@ -3690,6 +3918,7 @@ impl Admitted {
         for pk in resumed_parked {
             parked.remove(&pk);
         }
+        refused
     }
 
     #[cfg(test)]
@@ -3748,6 +3977,12 @@ impl Admitted {
         drop(kept);
         drop(defer);
         faults
+    }
+
+    /// For the engine's task, behind a first request that left a list's bitmap unbuilt.
+    pub(crate) fn build_report_refused(&self) {
+        let kept = self.kept.lock();
+        sync_report_refused(&kept.known, &kept.workers, &kept.dirty, true);
     }
 
     /// Once a second, refresh health and list membership. Sweep ended eviction
@@ -3907,6 +4142,7 @@ impl Admitted {
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
+        let builds = matches!(update, Update::Publication | Update::Sweep);
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
         let (given, published, is_sweep, mut first_panic) = match update {
@@ -3925,13 +4161,16 @@ impl Admitted {
                 let listed = every.any(listed_live);
                 let unasked = !listed && known.load_limits.never_listed();
                 let number = known.load_limits.number();
+                known
+                    .report_refused
+                    .retain(|(cell, _)| cell.strong_count() != 0);
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|entry| {
                         if listed_live(entry) {
                             return true;
                         }
                         if entry.0.strong_count() != 0 {
-                            for &(_, key) in &entry.3 {
+                            for &(_, key) in &*entry.3 {
                                 expired_lists
                                     .entry((number, pool, key))
                                     .or_default()
@@ -4181,6 +4420,7 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
+        sync_report_refused(known, workers, dirty, builds);
         self.latched(known, payloads);
         if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
@@ -4391,6 +4631,7 @@ impl Admitted {
         let Kept {
             known,
             workers,
+            dirty,
             retry,
             ..
         } = &mut *kept;
@@ -4413,6 +4654,7 @@ impl Admitted {
                 }
             }
         }
+        sync_report_refused(known, workers, dirty, false);
         self.latched(known, defer.sink());
         let faults = defer.sink().faults;
         drop(kept);
@@ -5027,7 +5269,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
-    on_set_step,
+    on_set_step, report_refused_probes, report_refused_registered,
 };
 
 #[cfg(test)]

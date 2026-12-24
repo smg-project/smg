@@ -3726,6 +3726,7 @@ type JoinStep = Box<dyn Fn(&dyn Worker)>;
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPORT_REFUSED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -3740,6 +3741,30 @@ pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
 
 pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn count_report_refused_probe() {
+    REPORT_REFUSED_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn report_refused_probes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    REPORT_REFUSED_PROBES.with(|count| count.set(0));
+    let out = f();
+    (out, REPORT_REFUSED_PROBES.with(std::cell::Cell::get))
+}
+
+/// How many bitmaps stand registered, and whether each shares its list's own key array.
+pub(crate) fn report_refused_registered(admitted: &Admitted) -> (usize, bool) {
+    let kept = admitted.kept.lock();
+    let (mut registered, mut shared) = (0, true);
+    for known in &kept.known {
+        for (_, keys) in &known.report_refused {
+            let listed = |(.., listed): &super::Listed| Arc::ptr_eq(keys, listed);
+            registered += 1;
+            shared &= known.lists[0].iter().any(listed);
+        }
+    }
+    (registered, shared)
 }
 
 struct JoinHookGuard;

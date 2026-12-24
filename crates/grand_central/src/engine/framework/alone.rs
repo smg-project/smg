@@ -754,9 +754,20 @@ impl Engine {
 
     fn asks_the_profile_and_its_match(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
+        #[cfg(feature = "in-process")]
+        let admitted = self.admitted_at(place.at)
+            && !self.admitted.as_ref().is_some_and(|a| {
+                a.of_binding(place.at)
+                    .is_some_and(|of| !a.reads_request_of(of))
+                    && a.limits_of(place.at).is_empty()
+                    && !a.reads_sends()
+            });
+        #[cfg(not(feature = "in-process"))]
+        let admitted = self.admitted_at(place.at);
         binding.plan == Plan::Single
             && binding.sessions.is_none()
-            && !self.asks_more_of_a_keyless_request(place)
+            && !self.asks_more_beside_an_admission(place)
+            && !admitted
     }
 
     fn asks_the_profile_and_its_charge(&self, place: Named<'_>) -> bool {

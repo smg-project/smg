@@ -1089,7 +1089,7 @@ fn main() {
     let Built {
         routing,
         feed,
-        runtime: _engine_runtime,
+        runtime: engine_runtime,
     } = build(&cell);
     // Until the controller session is established, the gateway's engine can place requests.
     let mut ahead = 0u64;
@@ -1104,12 +1104,20 @@ fn main() {
             ahead += 1;
         }
     }
-    let warm = (cell.workers as u64 * 8).max(4_096) * cell.models.max(1) as u64;
+    let models = cell.models.max(1) as u64;
+    let warm = (cell.workers as u64 * 8).max(4_096) * models;
     for turn in 0..warm {
         assert!(
             routing(tokens_at(turn), turn).is_some(),
             "a fleet with a ready worker takes every request"
         );
+        // Queue behind the engine's task once every model's first request has woken it, so a
+        // Valgrind run builds off-path state (such as refusal bitmaps) before the measured loop.
+        if let (Some(runtime), true) =
+            (&engine_runtime, cell.path == "engine" && turn + 1 == models)
+        {
+            runtime.block_on(runtime.spawn(async {})).unwrap();
+        }
     }
     recorder.run_upkeep();
 
@@ -1285,6 +1293,6 @@ fn main() {
         nanos
     );
     if cell.no_drop {
-        std::mem::forget((cell, routing, feed, _engine_runtime, prompts, recorder));
+        std::mem::forget((cell, routing, feed, engine_runtime, prompts, recorder));
     }
 }

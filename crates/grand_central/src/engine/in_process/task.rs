@@ -1,5 +1,6 @@
-//! Engine upkeep, deferred order wakes, registry events and load publications share one task, so a
-//! slow wake or a stage that blocks on a report delays all four.
+//! Engine upkeep, deferred order wakes, registry events, load publications and the bitmaps that
+//! first requests leave unbuilt share one task, so a slow wake or a stage that blocks on a report
+//! delays all five.
 
 use std::{
     fmt,
@@ -60,6 +61,8 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
+    /// A first request that leaves a report refusal bitmap unbuilt asks the task for it here.
+    pub(super) unbuilt: Notify,
 }
 
 impl fmt::Debug for Loads {
@@ -247,6 +250,9 @@ impl InProcess {
                 () = wake_orders.notified() => {
                     let now = time::Instant::now().into_std();
                     self.wake_tickets(now);
+                }
+                () = self.loads.unbuilt.notified() => {
+                    let _built = self.held(|| self.admitted_unbuilt());
                 }
                 went_on = published(feed.as_mut()) => {
                     if went_on {

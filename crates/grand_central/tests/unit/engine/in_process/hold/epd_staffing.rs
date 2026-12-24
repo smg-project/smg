@@ -24,7 +24,7 @@ use crate::{
             admission::{self, LoadLimits},
             EncodeItems, EncodePlaced,
         },
-        in_process::{hold::take_unfiled, tickets::tests::at_the_file, LendsLists},
+        in_process::{hold::take_unfiled, tickets::tests::at_the_file, LendsLists, PoolMembers},
         view::{Constraints, FixedFacts, Identity, WorkerId},
         EncodeLists, EncoderFacts,
     },
@@ -86,10 +86,11 @@ fn make_worker(url: &str, kind: WorkerType) -> Arc<dyn Worker> {
 }
 
 fn pool_asked(engine: &InProcess, list: &PublishedList, pool: usize) -> bool {
+    let slot = PoolMembers::load_limits_slot(pool, Phase::Prefill);
     engine
         .loaded()
         .members_kept(list.lent())
-        .is_some_and(|m| m.load_limits[pool].get().is_some())
+        .is_some_and(|m| m.load_limits[slot].get().is_some())
 }
 
 fn list_kept(engine: &InProcess, list: &PublishedList) -> bool {

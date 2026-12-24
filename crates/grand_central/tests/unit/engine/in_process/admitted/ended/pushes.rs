@@ -545,7 +545,6 @@ fn a_send_decided_ahead_of_a_report_only_load_limit_is_not_stranded_under_a_late
             drop(early_done);
             drop(sent(engine, &members, 0));
             let in_flight = (gen2_sample != 0).then(|| sent(engine, &members, 0));
-            let expected = if in_flight.is_some() { 1.0 } else { 0.0 };
             let third = applied(&admitting(under(None, None), 3, sends_alone(100)));
             engine
                 .apply(third)
@@ -554,17 +553,21 @@ fn a_send_decided_ahead_of_a_report_only_load_limit_is_not_stranded_under_a_late
             swept(engine);
             assert_eq!(
                 load_limits_of(engine),
-                [(expected, 200.0, 2)],
-                "superseded sends must not count (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
+                [(0.0, 200.0, 2)],
+                "report-only gen 2 ends no sends, so gen 3 starts clear (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
             );
+            let live_gen3 = sent(engine, &members, 0);
+            swept(engine);
+            assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
             drop(early_late);
+            drop(in_flight);
             swept(engine);
             assert_eq!(
                 load_limits_of(engine),
-                [(expected, 200.0, 2)],
-                "completing the superseded send takes nothing (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
+                [(1.0, 200.0, 2)],
+                "completing earlier sends takes nothing (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
             );
-            drop(in_flight);
+            drop(live_gen3);
             swept(engine);
             assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
         }

@@ -6,6 +6,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly}
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
+    refused_places::RefusedSet,
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
@@ -39,6 +40,7 @@ pub(crate) fn pick_drawn(
                 move |fixed, row| {
                     singly.write_fast_regular::<false, false, false>(table, origin, fixed, row);
                 },
+                (),
                 scratch,
             )
         } else {
@@ -48,12 +50,123 @@ pub(crate) fn pick_drawn(
                 &pool.fixed,
                 rows,
                 |fixed, row| singly.write(fixed, row),
+                (),
                 scratch,
             )
         }
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DrawnOverload<'a> {
+    Leave,
+    Clear,
+    Refused(&'a RefusedSet),
+}
+
+pub(crate) fn pick_drawn_clear(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::standing(pool, workers, live);
+        if let Some((table, origin)) = singly
+            .fast_regular_parts()
+            .filter(|_| !live.stamps() && singly.simple)
+        {
+            let singly = &singly;
+            engine.pick_drawn(
+                profile,
+                facts,
+                &pool.fixed,
+                rows,
+                move |fixed, row| {
+                    singly.write_fast_regular::<false, false, false>(table, origin, fixed, row);
+                    row.health.overloaded = false;
+                },
+                (),
+                scratch,
+            )
+        } else {
+            engine.pick_drawn(
+                profile,
+                facts,
+                &pool.fixed,
+                rows,
+                |fixed, row| {
+                    singly.write(fixed, row);
+                    row.health.overloaded = false;
+                },
+                (),
+                scratch,
+            )
+        }
+    })
+}
+
+pub(crate) fn pick_drawn_refused(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    refused: &RefusedSet,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::standing(pool, workers, live);
+        if let Some((table, origin)) = singly
+            .fast_regular_parts()
+            .filter(|_| !live.stamps() && singly.simple)
+        {
+            let singly = &singly;
+            engine.pick_drawn(
+                profile,
+                facts,
+                &pool.fixed,
+                rows,
+                move |fixed, row| {
+                    singly.write_fast_regular::<false, false, false>(table, origin, fixed, row);
+                    row.health.overloaded = refused.is_refused(fixed.position as usize);
+                },
+                refused,
+                scratch,
+            )
+        } else {
+            engine.pick_drawn(
+                profile,
+                facts,
+                &pool.fixed,
+                rows,
+                |fixed, row| {
+                    singly.write(fixed, row);
+                    row.health.overloaded = refused.is_refused(fixed.position as usize);
+                },
+                refused,
+                scratch,
+            )
+        }
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pool, profile, workers, live snapshot, facts, report-overload override, and route rule"
+)]
 pub(crate) fn pick_drawn_ruled(
     engine: &Engine,
     pool: &PoolRecords,
@@ -61,6 +174,7 @@ pub(crate) fn pick_drawn_ruled(
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
+    overload: DrawnOverload<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -71,6 +185,13 @@ pub(crate) fn pick_drawn_ruled(
         }
         let rows = &mut rows[..pool.len()];
         let singly = Singly::new(pool, workers, live);
+        let apply = |fixed: &Candidate, row: &mut Candidate| match overload {
+            DrawnOverload::Leave => {}
+            DrawnOverload::Clear => row.health.overloaded = false,
+            DrawnOverload::Refused(set) => {
+                row.health.overloaded = set.is_refused(fixed.position as usize);
+            }
+        };
         let singly_ref = &singly;
         let mut write_fast;
         let mut write_slow;
@@ -84,6 +205,7 @@ pub(crate) fn pick_drawn_ruled(
                             singly_ref.write_fast_regular::<false, false, true>(
                                 table, origin, fixed, row,
                             );
+                            apply(fixed, row);
                         }
                         taken
                     };
@@ -95,6 +217,7 @@ pub(crate) fn pick_drawn_ruled(
                         let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
                         if taken {
                             singly_ref.write(fixed, row);
+                            apply(fixed, row);
                         }
                         taken
                     };

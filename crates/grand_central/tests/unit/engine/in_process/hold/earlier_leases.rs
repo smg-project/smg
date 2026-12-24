@@ -943,7 +943,7 @@ fn a_dispatch_behind_a_reload_to_report_only_limits_ends_the_earlier_booking() {
     report_only.bindings[0].admission = Some("batch".to_owned());
     engine.apply(validated(&report_only)).expect("applies");
     let current = engine.spec();
-    assert!(current.engine().ends_sends());
+    assert!(!current.engine().ends_sends());
     assert!(!current.engine().admitted().expect("admitted").reads_sends());
 
     first.sent(Side::Single);

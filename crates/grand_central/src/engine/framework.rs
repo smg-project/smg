@@ -5202,6 +5202,31 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
 }
 
 #[cfg(feature = "in-process")]
+pub(crate) trait DrawnRefused: Copy {
+    fn first_word(self) -> Option<u64>;
+}
+
+#[cfg(feature = "in-process")]
+impl DrawnRefused for () {
+    #[inline(always)]
+    fn first_word(self) -> Option<u64> {
+        None
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl DrawnRefused for &super::refused_places::RefusedSet {
+    #[inline(always)]
+    fn first_word(self) -> Option<u64> {
+        Some(super::refused_places::RefusedSet::first_word(self))
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draw's inputs, the host's row halves, the optional report-refusal bitmap, and the scratch buffer"
+)]
 #[inline(never)]
 fn pick_drawn_written(
     engine: &Engine,
@@ -5210,16 +5235,19 @@ fn pick_drawn_written(
     fixed: &[Candidate],
     rows: &mut [Candidate],
     mut write: impl FnMut(&Candidate, &mut Candidate),
+    refused_set: impl DrawnRefused,
     buf: &mut Buffers,
 ) -> Option<Target> {
     use std::cmp::Ordering;
 
     use crate::{
-        policies::power_of_two::{score_order, SMALL_POOL_BOUND},
+        engine::refused_places::nth_set_bit,
+        policies::power_of_two::{score_order, two_below, SMALL_POOL_BOUND},
         stages::pickers::draw_kept,
     };
 
     const _: () = assert!(SMALL_POOL_BOUND == 1);
+    const _: () = assert!(DRAW_FROM <= 64);
 
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
@@ -5245,13 +5273,38 @@ fn pick_drawn_written(
         })
     };
     let small = fixed.len() < DRAW_FROM;
-    let mut refused = if small {
-        DRAW_BOUND - SMALL_POOL_BOUND
+    let (a, b) = if let Some(word) = refused_set.first_word().filter(|_| small) {
+        let open_bits = !word & ((1u64 << fixed.len()) - 1);
+        let open = open_bits.count_ones() as usize;
+        if open < 2 {
+            return None;
+        }
+        let (a, b) = if open == 2 {
+            draw = draw.skip(2);
+            let lo = open_bits.trailing_zeros() as usize;
+            let hi = (open_bits & (open_bits - 1)).trailing_zeros() as usize;
+            (lo, hi)
+        } else {
+            let (ra, rb) = two_below(&mut draw, open);
+            (
+                nth_set_bit(open_bits, ra as u32),
+                nth_set_bit(open_bits, rb as u32),
+            )
+        };
+        if !ask(&fixed[a]) || !ask(&fixed[b]) {
+            return None;
+        }
+        (a, b)
     } else {
-        0
+        let mut refused = if small {
+            DRAW_BOUND - SMALL_POOL_BOUND
+        } else {
+            0
+        };
+        let a = draw_kept(&mut draw, fixed, None, &mut ask, &mut refused)?;
+        let b = draw_kept(&mut draw, fixed, Some(a), &mut ask, &mut refused)?;
+        (a, b)
     };
-    let a = draw_kept(&mut draw, fixed, None, &mut ask, &mut refused)?;
-    let b = draw_kept(&mut draw, fixed, Some(a), &mut ask, &mut refused)?;
     if !small {
         facts.seed = draw.state();
     }
@@ -6147,13 +6200,9 @@ enum Tells {
     Whole = 0,
     Holding = 1,
     #[cfg(feature = "in-process")]
-    Ended = 2,
+    LoadLimits = 2,
     #[cfg(feature = "in-process")]
-    EndedHolding = 3,
-    #[cfg(feature = "in-process")]
-    LoadLimits = 4,
-    #[cfg(feature = "in-process")]
-    LoadLimitsHolding = 5,
+    LoadLimitsHolding = 3,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -8084,7 +8133,7 @@ impl Engine {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
-        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
+        self.owes_sends_unadmitted() && !self.admitted_reads_sends()
     }
 
     #[cfg(feature = "in-process")]
@@ -8160,22 +8209,14 @@ impl Engine {
         let holding = self.sent_credits.iter().any(credits);
         #[cfg(feature = "in-process")]
         {
-            let ends = self.ends_sends();
             let load_limits = self.admitted_reads_sends();
-            debug_assert!(
-                !load_limits || ends,
-                "a load limit that reads sends ends them"
-            );
-            self.tells = match (load_limits, ends, holding) {
-                (true, _, true) => Tells::LoadLimitsHolding,
-                (true, _, false) => Tells::LoadLimits,
-                (false, true, true) => Tells::EndedHolding,
-                (false, true, false) => Tells::Ended,
-                (false, false, true) => Tells::Holding,
-                (false, false, false) => Tells::Whole,
+            self.tells = match (load_limits, holding) {
+                (true, true) => Tells::LoadLimitsHolding,
+                (true, false) => Tells::LoadLimits,
+                (false, true) => Tells::Holding,
+                (false, false) => Tells::Whole,
             };
-            self.one_whole_count =
-                self.sent_credits.len() == 1 && !holding && !ends && !load_limits;
+            self.one_whole_count = self.sent_credits.len() == 1 && !holding && !load_limits;
         }
         #[cfg(not(feature = "in-process"))]
         {
@@ -8209,7 +8250,7 @@ impl Engine {
         let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
-            let hears = if admitted.has_load_limits() {
+            let hears = if admitted.reads_sends() {
                 hears.with(EventKind::Completed)
             } else {
                 hears
@@ -9494,6 +9535,10 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one pick's inputs, the host's two halves of a row, the optional refusal bitmap, and the scratch buffer"
+    )]
     pub(crate) fn pick_drawn(
         &self,
         profile: AloneProfile,
@@ -9501,6 +9546,7 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: impl FnMut(&Candidate, &mut Candidate),
+        refused_set: impl DrawnRefused,
         scratch: &mut Scratch,
     ) -> Option<Target> {
         pick_drawn_written(
@@ -9510,6 +9556,7 @@ impl Engine {
             fixed,
             rows,
             write,
+            refused_set,
             &mut scratch.single,
         )
     }
