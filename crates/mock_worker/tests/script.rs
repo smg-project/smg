@@ -1973,6 +1973,150 @@ async fn http_plays_one_scripted_answer_per_choice() {
     assert_eq!(usage["choices"], json!([]), "{body}");
 }
 
+async fn post_http(url: String, body: &Value) -> anyhow::Result<reqwest::Response> {
+    common::http_client()
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .context("post")
+}
+
+async fn post_json(url: String, body: &Value) -> anyhow::Result<Value> {
+    post_http(url, body).await?.json().await.context("json")
+}
+
+fn enqueue_specs(worker: &str, specs: &[Value]) -> anyhow::Result<()> {
+    script::enqueue(worker, answers(specs)?).context("known worker")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    let specs = [
+        json!({"output_text": "one"}),
+        json!({"output_text": ["two", " more"]}),
+    ];
+    let ask = |stream: bool| {
+        json!({
+            "text": "pick two",
+            "sampling_params": {"n": 2},
+            "stream": stream,
+            "stream_options": {"include_usage": true},
+        })
+    };
+
+    enqueue_specs(&worker, &specs)?;
+    let whole = post_json(format!("{base}/generate"), &ask(false)).await?;
+    let prompt = whole["usage"]["prompt_tokens"].as_u64().context("prompt")?;
+    assert_eq!(whole["choices"].as_array().map(Vec::len), Some(2));
+    assert_eq!(whole["choices"][0]["index"], 0, "{whole}");
+    assert_eq!(whole["choices"][0]["message"]["content"], "one", "{whole}");
+    assert_eq!(whole["choices"][1]["index"], 1, "{whole}");
+    assert_eq!(whole["choices"][1]["message"]["content"], "two more");
+    assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+    assert_eq!(whole["usage"]["total_tokens"], prompt + 3, "{whole}");
+    assert_eq!(script::status(&worker).context("known")?["hits"], 2);
+
+    enqueue_specs(&worker, &specs)?;
+    let body = post_http(format!("{base}/generate"), &ask(true))
+        .await?
+        .text()
+        .await?;
+    let frames: Vec<Value> = sse_data(&body)?
+        .iter()
+        .filter(|d| d.as_str() != "[DONE]")
+        .map(|d| serde_json::from_str(d).context("json frame"))
+        .collect::<anyhow::Result<_>>()?;
+    let got: Vec<(u64, &str, Option<&str>)> = frames
+        .iter()
+        .filter_map(|f| f["choices"].get(0))
+        .map(|c| {
+            Ok((
+                c["index"].as_u64().context("index")?,
+                c["delta"]["content"].as_str().unwrap_or(""),
+                c["finish_reason"].as_str(),
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    assert_eq!(
+        got,
+        vec![
+            (0, "one", None),
+            (0, "", Some("stop")),
+            (1, "two", None),
+            (1, " more", None),
+            (1, "", Some("stop")),
+        ],
+        "{body}"
+    );
+    let usage = frames
+        .iter()
+        .find(|f| !f["usage"].is_null())
+        .context("usage")?;
+    assert_eq!(usage["usage"]["completion_tokens"], 3, "{body}");
+    assert_eq!(usage["usage"]["total_tokens"], prompt + 3, "{body}");
+    assert_eq!(usage["choices"], json!([]), "{body}");
+    assert_eq!(script::status(&worker).context("known")?["hits"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_generate_refuses_a_nested_n_the_script_does_not_cover() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    enqueue_specs(&worker, &[json!({"output_text": "one"})])?;
+    let response = post_http(
+        format!("{base}/generate"),
+        &json!({"text": "pick two of one", "sampling_params": {"n": 2}}),
+    )
+    .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::PRECONDITION_FAILED);
+    let body = response.text().await?;
+    assert!(
+        body.contains("n = 2 choices need 2 scripted answers for this prompt, 1 queued"),
+        "{body}"
+    );
+    assert_eq!(script::status(&worker).context("known")?["queued"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_prefers_top_level_n_over_sampling_params_n() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    let specs = [json!({"output_text": "one"}), json!({"output_text": "two"})];
+    for (top, nested, want, left) in [(2, 1, 2, 0), (1, 2, 1, 1)] {
+        enqueue_specs(&worker, &specs)?;
+        let body = post_json(
+            format!("{base}/generate"),
+            &json!({"text": "top wins", "n": top, "sampling_params": {"n": nested}}),
+        )
+        .await?;
+        assert_eq!(body["choices"].as_array().map(Vec::len), Some(want));
+        assert_eq!(script::status(&worker).context("known")?["queued"], left);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_completions_reads_sampling_params_n_without_top_level_n() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    enqueue_specs(
+        &worker,
+        &[json!({"output_text": "one"}), json!({"output_text": "two"})],
+    )?;
+    let body = post_json(
+        format!("{base}/v1/completions"),
+        &json!({"model": MODEL, "prompt": "pick two", "sampling_params": {"n": 2}}),
+    )
+    .await?;
+    assert_eq!(body["choices"].as_array().map(Vec::len), Some(2), "{body}");
+    assert_eq!(body["choices"][0]["text"], "one", "{body}");
+    assert_eq!(body["choices"][1]["text"], "two", "{body}");
+    assert_eq!(script::status(&worker).context("known")?["hits"], 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn grpc_serves_an_answer_filed_under_a_text_to_the_prompt_that_holds_it() {
     let dir = tempfile::tempdir().expect("temp dir");

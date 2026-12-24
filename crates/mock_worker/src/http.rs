@@ -1831,6 +1831,11 @@ fn fnv1a(h: u32, bytes: &[u8]) -> u32 {
 fn extract_n(v: &Value) -> usize {
     v.get("n")
         .and_then(Value::as_u64)
+        .or_else(|| {
+            v.get("sampling_params")
+                .and_then(|params| params.get("n"))
+                .and_then(Value::as_u64)
+        })
         .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX))
         .max(1)
 }
@@ -2057,6 +2062,45 @@ mod tests {
         for bad in [json!(null), json!(7), json!("7"), json!([7]), json!(true)] {
             let body = json!({ "sampling_params": bad });
             assert_eq!(extract_max_tokens(&body), None, "sampling_params {bad}");
+        }
+    }
+
+    #[test]
+    fn the_choice_count_is_read_from_n_or_sampling_params_n() {
+        let over_limit = script::CHOICES_LIMIT + 1;
+        let over_u64: Value =
+            serde_json::from_str(r#"{"sampling_params":{"n":18446744073709551616}}"#)
+                .expect("json");
+        for (body, want) in [
+            (json!({"text": "hi"}), 1),
+            (json!({"n": 3}), 3),
+            (json!({"sampling_params": {"n": 2}}), 2),
+            (json!({"n": 3, "sampling_params": {"n": 2}}), 3),
+            (json!({"n": 0, "sampling_params": {"n": 2}}), 1),
+            (json!({"sampling_params": {"n": 0}}), 1),
+            (json!({"sampling_params": {"n": over_limit}}), over_limit),
+            (
+                json!({"sampling_params": {"n": u64::MAX}}),
+                usize::try_from(u64::MAX).unwrap_or(usize::MAX),
+            ),
+            (over_u64, 1),
+        ] {
+            assert_eq!(extract_n(&body), want, "{body}");
+        }
+        for bad in [json!(-1), json!("2"), json!(2.5), json!(2.0), json!(null)] {
+            assert_eq!(
+                extract_n(&json!({"n": bad, "sampling_params": {"n": 2}})),
+                2,
+                "top-level {bad} falls through"
+            );
+            assert_eq!(
+                extract_n(&json!({"sampling_params": {"n": bad}})),
+                1,
+                "nested {bad}"
+            );
+        }
+        for bad in [json!(null), json!(7), json!("7"), json!([2]), json!(true)] {
+            assert_eq!(extract_n(&json!({"sampling_params": bad})), 1, "{bad}");
         }
     }
 
