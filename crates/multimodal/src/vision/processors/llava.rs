@@ -22,7 +22,8 @@ use crate::{
             buffer_over_decoder_limit, center_crop, crop_rgb, expand_to_square,
             extend_planes_by_table, mean_to_rgb, paste_rgb, pil_to_filter, resize,
             resize_bicubic_torch_aa, resize_bicubic_torch_aa_cropped,
-            resize_bicubic_torch_aa_squared, rgb_bytes, squared_resize_serves, stack_batch,
+            resize_bicubic_torch_aa_squared, resize_bilinear_torch_aa,
+            resize_bilinear_torch_aa_cropped, rgb_bytes, squared_resize_serves, stack_batch,
             to_tensor_by_table, TransformError, RGB_PIXEL_BYTES, TENSOR_PIXEL_BYTES,
         },
     },
@@ -416,11 +417,13 @@ impl LlavaProcessor {
                     let (new_w, new_h) = self.resized_size(shortest_edge_size((w, h), target_size));
                     // The whole resize is held to the limit on every target: the crop path
                     // builds the kernels of the whole output axis before it keeps the crop's part.
-                    let resize_pixel_bytes = if filter == FilterType::CatmullRom {
-                        RGB_PIXEL_BYTES
-                    } else {
-                        u64::from(color.bytes_per_pixel())
-                    };
+                    // The bicubic and bilinear resizes build RGB.
+                    let resize_pixel_bytes =
+                        if matches!(filter, FilterType::CatmullRom | FilterType::Triangle) {
+                            RGB_PIXEL_BYTES
+                        } else {
+                            u64::from(color.bytes_per_pixel())
+                        };
                     let pixel_bytes = if transforms.do_center_crop {
                         resize_pixel_bytes
                     } else {
@@ -499,17 +502,21 @@ impl LlavaProcessor {
                 let resized = if transforms.do_resize {
                     let (new_w, new_h) = self.resized_size(shortest_edge_size(dims, target_size));
                     if transforms.do_center_crop
-                        && filter == FilterType::CatmullRom
+                        && matches!(filter, FilterType::CatmullRom | FilterType::Triangle)
                         && new_w >= crop_w
                         && new_h >= crop_h
                         && (new_w > crop_w || new_h > crop_h)
                     {
-                        // On x86-64 only the crop's pixels are resampled, elsewhere the whole
-                        // resize is cut; both give the bytes of the resize then `center_crop`.
+                        // On x86-64 only the crop's pixels are resampled, by the bicubic or the
+                        // triangle kernel of `filter`, elsewhere the whole resize is cut; both
+                        // give the bytes of the resize then `center_crop`.
                         let crop = (crop_w, crop_h);
                         let origin = ((new_w - crop_w) / 2, (new_h - crop_h) / 2);
-                        let cropped =
-                            resize_bicubic_torch_aa_cropped(image, new_w, new_h, origin, crop);
+                        let cropped = if filter == FilterType::Triangle {
+                            resize_bilinear_torch_aa_cropped(image, new_w, new_h, origin, crop)
+                        } else {
+                            resize_bicubic_torch_aa_cropped(image, new_w, new_h, origin, crop)
+                        };
                         return Ok(Cow::Owned(cropped));
                     }
                     resize_as_reference(image, new_w, new_h, filter)
@@ -1514,8 +1521,8 @@ fn shortest_edge_size((width, height): (u32, u32), size: u32) -> (u32, u32) {
     }
 }
 
-/// The reference's bicubic is torchvision's `uint8` antialiased kernel, which the SIMD Catmull-Rom
-/// does not reproduce.
+/// The reference's bicubic and bilinear are torchvision's `uint8` antialiased kernels, which the
+/// SIMD resizer does not reproduce.
 fn resize_as_reference(
     image: &DynamicImage,
     width: u32,
@@ -1525,10 +1532,12 @@ fn resize_as_reference(
     if image.dimensions() == (width, height) {
         return Cow::Borrowed(image);
     }
-    Cow::Owned(if filter == FilterType::CatmullRom {
-        resize_bicubic_torch_aa(image, width, height)
-    } else {
-        resize(image, width, height, filter)
+    Cow::Owned(match filter {
+        FilterType::CatmullRom => resize_bicubic_torch_aa(image, width, height),
+        FilterType::Triangle => resize_bilinear_torch_aa(image, width, height),
+        FilterType::Nearest | FilterType::Gaussian | FilterType::Lanczos3 => {
+            resize(image, width, height, filter)
+        }
     })
 }
 
@@ -2212,19 +2221,24 @@ mod tests {
             error.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"),
             "{error}"
         );
-        // The bicubic resize builds RGB from any source: a gray strip is
-        // counted at three bytes a pixel, not at its own one.
+        // The bicubic and bilinear resizes build RGB from any source: a gray
+        // strip is counted at three bytes a pixel, not at its own one.
         assert_eq!(buffer_over_decoder_limit(336, 532_896, 1), None);
         let gray = DynamicImage::new_luma8(1, 1_586);
-        let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
-        assert!(
-            error.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"),
-            "{error}"
-        );
+        for filter in [FilterType::CatmullRom, FilterType::Triangle] {
+            processor.transforms.filter = filter;
+            let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"
+                ),
+                "{filter:?}: {error}"
+            );
+        }
     }
 
-    /// A filter other than the bicubic one resizes in the pixel layout of
-    /// the source, so an image that kept its alpha channel is counted at four
+    /// A filter other than the bicubic and bilinear ones resizes in the pixel
+    /// layout of the source, so an image that kept its alpha channel is counted at four
     /// bytes a pixel: the four-byte line at its two sides, by the plan alone,
     /// and a strip under the RGB line refused past the four-byte one.
     #[test]
@@ -2242,7 +2256,7 @@ mod tests {
         );
         let mut processor = LlavaProcessor::new();
         processor.transforms.do_center_crop = true;
-        processor.transforms.filter = FilterType::Triangle;
+        processor.transforms.filter = FilterType::Lanczos3;
         let thin = DynamicImage::new_rgba8(1, 1_189);
         let error = processor.preprocess(&[&thin]).unwrap_err().to_string();
         assert!(
@@ -3809,6 +3823,112 @@ mod tests {
             wide.to_rgb8().into_raw(),
             [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    /// A bilinear `resample` resizes as the reference does: the width first,
+    /// rounded to bytes, and then the height. Each digest is the SHA-256 of
+    /// the reference processor's f32 tensor on the same bytes: two images
+    /// scaled down and two scaled up to a shortest edge of 336 under the
+    /// crop of 336.
+    #[test]
+    fn a_bilinear_resize_is_the_references_on_the_same_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let mut config = reference_config();
+        config.resampling = Some(2);
+
+        // (width, height, seed, the reference's digest)
+        let rows = [
+            (
+                1000,
+                700,
+                31,
+                "cbd919764f6ee3a62da9a15dfc193d4a609784694cc3ffce03191ad2fcf3ea2f",
+            ),
+            (
+                700,
+                1000,
+                37,
+                "42cd130e67c5b2548ad1dc34cf44b678358e93479e0298a5f1564f8cc828a5e0",
+            ),
+            (
+                200,
+                150,
+                43,
+                "fdf502fc8a57b695af8c3bbaf6a2dd9dafd5c7f7bdc2cdd745433b48e8d702f7",
+            ),
+            (
+                100,
+                60,
+                47,
+                "7c12a708a6059ea57dfaaf2be19795d6e10e6a3b9642db9887bceb54c4181db1",
+            ),
+        ];
+        let processor = LlavaProcessor::new().with_preprocessor_config(&config);
+        let mut wrong = Vec::new();
+        for (width, height, seed, pinned) in rows {
+            let image = lcg_rgb_image(width, height, seed);
+            let result = processor.preprocess(&[&image]).unwrap();
+            let made = (
+                result.encoder_input.shape().to_vec(),
+                result.feature_token_counts.clone(),
+            );
+            let bytes = result.encoder_input.write_as(EncoderDtype::Float32);
+            let digest = hex(&Sha256::digest(&bytes));
+            if made != (vec![1, 3, 336, 336], vec![576]) || digest != pinned {
+                wrong.push(format!("{width}x{height}: {made:?} {digest}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The anyres pipeline under a bilinear `resample` (the base image and
+    /// the cut samples of the best fit) against the reference processor's
+    /// output on the same bytes: two images scaled up and one scaled down.
+    #[test]
+    fn anyres_patches_of_a_bilinear_resize_match_the_reference() {
+        use sha2::{Digest, Sha256};
+
+        let mut config = reference_config();
+        config.resampling = Some(2);
+
+        // (width, height, seed, the samples, the reference's digest)
+        let rows = [
+            (
+                50,
+                80,
+                23,
+                3,
+                "e1c6f6d6a6b689020b7530104f84e01664d248f6e089aafac1a203799331dad3",
+            ),
+            (
+                90,
+                40,
+                29,
+                3,
+                "79eb465bb1060e8256b2cc9b255c257c0c1d4047736a3fcd03a95bca26c9cdf6",
+            ),
+            (
+                1000,
+                700,
+                31,
+                5,
+                "d45a5eb65d83eacb966db30fad312aa0a5e270746ad7f9bb9eaa38efba6b072a",
+            ),
+        ];
+        let processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
+        let mut wrong = Vec::new();
+        for (width, height, seed, samples, pinned) in rows {
+            let image = lcg_rgb_image(width, height, seed);
+            let result = processor.preprocess(&[&image]).unwrap();
+            let shape = result.encoder_input.shape().to_vec();
+            let bytes = result.encoder_input.write_as(EncoderDtype::Float32);
+            let digest = hex(&Sha256::digest(&bytes));
+            if shape != vec![1, samples, 3, 336, 336] || digest != pinned {
+                wrong.push(format!("{width}x{height}: {shape:?} {digest}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Compares `processor.preprocess_wire(batch, dtype)` against
