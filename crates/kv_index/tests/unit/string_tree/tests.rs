@@ -7619,5 +7619,93 @@ fn concurrent_insert_merge_evict_and_purge_match_reachable_chars() {
     assert_tenant_counts_match(&tree);
 }
 
+#[test]
+fn eviction_drops_zero_count_when_tenant_is_absent_from_root() {
+    let t1 = tenant("t1");
+    let t1_key = intern_tenant("t1");
+
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    tree.root.tenant_last_access_time.remove(t1.as_ref());
+    tree.evict_by_tenant(&t1, 0);
+    assert!(!tree.get_tenant_char_count().contains_key("t1"));
+    assert!(!tree.root_tenants.contains(t1_key.slot()));
+
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    tree.root.tenant_last_access_time.remove(t1.as_ref());
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.get_tenant_char_count().contains_key("t1"));
+    assert!(!tree.root_tenants.contains(t1_key.slot()));
+
+    // Concurrent purge finishing between eviction's node removal and count debit.
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let taken = tree.remove_tenant_from_node(&leaf, &t1);
+    tree.remove_tenant_all(&t1);
+    assert!(!tree.root.tenant_last_access_time.contains_key("t1"));
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&taken));
+    tree.sub_tenant_chars(&t1, taken);
+    assert!(!tree.get_tenant_char_count().contains_key("t1"));
+    assert_eq!(tree.total_char_size(), 0);
+
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    tree.insert_text("bravo", "t1");
+    tree.root.tenant_last_access_time.remove(t1.as_ref());
+    let one_node = 5 + NODE_WEIGHT;
+    tree.evict_by_tenant(&t1, one_node);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&one_node));
+    tree.evict_by_tenant(&t1, 0);
+    assert!(!tree.get_tenant_char_count().contains_key("t1"));
+}
+
+#[test]
+fn eviction_keeps_zero_count_while_tenant_stays_on_root() {
+    let t1 = tenant("t1");
+    let t1_key = intern_tenant("t1");
+    let tree = Tree::new();
+
+    tree.insert_text("alpha", "t1");
+    tree.evict_by_tenant(&t1, 0);
+    assert!(tree.root.tenant_last_access_time.contains_key("t1"));
+    assert!(tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+
+    tree.insert_text("alpha", "t1");
+    tree.evict_tenant_by_size(0);
+    assert!(tree.root.tenant_last_access_time.contains_key("t1"));
+    assert!(tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+}
+
+#[test]
+fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
+    let node = |edge: &str, tenant: &str| SnapshotNode {
+        edge: edge.to_string(),
+        tenants: vec![(tenant.to_string(), 1)],
+        child_count: 0,
+    };
+    let snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: Vec::new(),
+                child_count: 3,
+            },
+            node("abc", "worker-1"),
+            node("hello", "worker-1"),
+            node("help", "worker-2"),
+        ],
+    };
+
+    let restored = Tree::from_snapshot(&snap);
+
+    let counts = restored.get_tenant_char_count();
+    assert_eq!(counts.get("worker-1"), Some(&(3 + NODE_WEIGHT)));
+    assert_eq!(counts, restored.get_used_size_per_tenant());
+}
+
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
