@@ -842,8 +842,12 @@ async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
         .as_ref()
         .expect("prefill stats on the first batch");
     assert_eq!(
-        (prefill.num_prompt_tokens, prefill.num_cached_tokens),
-        (3, 1)
+        (
+            prefill.num_prompt_tokens,
+            prefill.num_computed_tokens,
+            prefill.num_cached_tokens,
+        ),
+        (3, 2, 1)
     );
     let logprobs = first
         .new_logprobs
@@ -875,6 +879,7 @@ async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
         .collect();
     assert_eq!(tokens, vec![100, 101, 102]);
     assert!(canned.iter().all(|o| o.new_logprobs.is_none()));
+    assert!(canned.iter().all(|o| o.prefill_stats.is_none()));
     let state = script::status(&format!("zmq:{rank}")).expect("a started rank");
     assert_eq!(
         (state["hits"].as_u64(), state["misses"].as_u64()),
