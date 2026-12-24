@@ -304,7 +304,12 @@ in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
 `num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
 when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and a canned rank sends none outside a scripted answer.
+outputs omit it, and a canned rank sends none outside a scripted answer. A
+scripted answer reports `prefill_stats` on its first output by the same rule:
+`num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
+`num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
+saturating difference (or `0` when it has no output tokens and finishes with
+`abort` or `error`).
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
