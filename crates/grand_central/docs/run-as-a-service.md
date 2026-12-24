@@ -57,7 +57,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 | Listener | Default | Who uses it |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, the worker list, and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
 | `--replication-listen` | `0.0.0.0:30102` | [Standby controllers](#6-run-more-than-one-controller): replicas that copy the leader's state and can take its place. |
 | `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
@@ -78,6 +78,7 @@ A gateway under it does not register, discover or health-check workers.
 There are two ways to fill the list:
 
 - Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
+  Add `--pd-disaggregation` or `--epd-disaggregation` for disaggregated discovery roles.
   [Worker discovery](service.md#worker-discovery) lists each provider's flags.
 - Register each worker: call `RegisterWorker` on the control listener.
   Use a gRPC client of your own for registration with [the controller's contract](../contracts/grand_central.proto).
@@ -361,13 +362,13 @@ The controller and the gateway can both charge a request when the answer arrives
 ## Holds under the controller
 
 A policy spec can also *hold* low-priority requests in a queue while the workers are busy.
-An admission of the spec in the mode `enforce` does that: [Admissions](policy-spec.md#admissions) has its fields.
+An admission of the spec with a written `scheduler` does that: [Admissions](policy-spec.md#admissions) has its fields.
 Holds work in remote mode.
 The controller keeps one queue for all its gateways together, and judges the workers' load once for all of them.
 The gateway sends the [priority number](policy-spec.md#tenants) its request asks for, and the controller applies its own spec's cap and counts the cut.
 
 A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) cannot hold requests for a spec: that scheduler is the gateway's own queue by priority.
-It refuses a spec with an admission in `enforce`, at its start and when the controller sends one.
+It refuses a spec with a written `scheduler`, at its start and when the controller sends one.
 
 - A held request waits at its gateway with a *ticket* from the controller: its place in the queue.
   When the ticket's turn comes, the gateway asks the controller again, with the ticket.
@@ -390,8 +391,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
-| Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
 | Reach a worker over ZMQ | The gateway refuses `--grand-central-address` beside ZMQ settings, and the controller refuses ZMQ workers. That wire is host-local to one gateway. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |

@@ -51,14 +51,7 @@ fn single(key: Key, now: Instant) -> Sides {
 
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
-    table.keep(
-        key,
-        single(key, ended),
-        false,
-        (false, 0, 0, false),
-        ended,
-        (None, 0),
-    )
+    table.keep(key, single(key, ended), false, (false, 0, 0, false), ended)
 }
 
 fn remembers(table: &mut Remembered, id: u64, now: Instant) -> bool {
@@ -135,14 +128,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         keep(&mut table, id, t0);
     }
     let other = key(2, 9);
-    table.keep(
-        other,
-        single(other, t0),
-        true,
-        (true, 7, 16, true),
-        t0,
-        (None, 0),
-    );
+    table.keep(other, single(other, t0), true, (true, 7, 16, true), t0);
     let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
     assert_eq!(
@@ -197,14 +183,7 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     let later = t0 + Duration::from_secs(1);
     keep(&mut table, 1, t0);
     let held = key(1, 1);
-    table.hold(
-        held,
-        single(held, later),
-        true,
-        (true, 7, 32, true),
-        later,
-        None,
-    );
+    table.hold(held, single(held, later), true, (true, 7, 32, true), later);
     for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
         keep(&mut table, id, later);
     }
@@ -224,47 +203,13 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
 
     let mut alone = Remembered::default();
-    alone.hold(
-        held,
-        single(held, t0),
-        false,
-        (false, 0, 0, false),
-        t0,
-        None,
-    );
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
     assert_eq!(alone.held(), (1, 0));
     // A held lease can expire on lookup even though the sweep skips it.
     alone.forget_aged(t0 + REMEMBERED_FOR);
     assert_eq!(alone.held(), (1, 0));
     assert!(alone.take(&held).is_some());
     assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
-
-    let mut pair_table = Remembered::default();
-    let pk = key(1, 42);
-    let mut pair = single(pk, t0);
-    use crate::store::{
-        leases::{DecodeMark, DecodeSide},
-        memory::UNSAID,
-    };
-    pair.record.decode = Some(DecodeMark);
-    pair.decode = Some(DecodeSide {
-        target: WorkerId(9),
-        picked: PickRecord::default(),
-        session: Default::default(),
-        session_verdict: Default::default(),
-        state: LeaseState::ISSUED,
-        tokens: 0,
-        target_index: 0,
-        untold: false,
-    });
-    pair_table.keep(pk, pair, false, UNSAID, t0, (None, 77));
-    pair_table.hold(pk, pair, false, UNSAID, later, None);
-    assert_eq!(
-        pair_table.take_seq(&pk),
-        Some((pk, 77)),
-        "hold must preserve saved submit seq for an expired pair"
-    );
-    assert!(pair_table.take(&pk).is_some());
 }
 
 #[cfg(feature = "controller")]
@@ -313,13 +258,13 @@ fn sparse_offers_allocate_nothing_unused_and_evict_with_their_leases() {
     table.keep_offer(key(1, 6), kept_offer_stub());
     let held = key(1, 6);
     let later = t0 + Duration::from_secs(1);
-    table.hold(held, single(held, later), false, UNSAID, later, None);
+    table.hold(held, single(held, later), false, UNSAID, later);
     assert_eq!(offers_len(&table), 1, "hold preserves existing offer");
     assert!(table.take_offer(&held).is_some());
     assert_eq!(offers_len(&table), 0);
 
     let other = key(2, 1);
-    table.keep(other, single(other, later), false, UNSAID, later, (None, 0));
+    table.keep(other, single(other, later), false, UNSAID, later);
     table.keep_offer(key(1, 7), kept_offer_stub());
     table.keep_offer(other, kept_offer_stub());
     table.forget_gateways(&[GatewayId(1)]);

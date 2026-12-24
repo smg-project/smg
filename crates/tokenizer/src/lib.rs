@@ -21,7 +21,6 @@ pub(crate) mod small_map;
 pub mod stop;
 pub mod stream;
 mod token_text;
-mod tracked_decode;
 pub mod traits;
 mod unigram;
 mod unigram_scores;

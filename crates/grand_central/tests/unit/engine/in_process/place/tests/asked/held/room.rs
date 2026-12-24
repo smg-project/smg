@@ -5,7 +5,7 @@ const NEXT: &str = "\u{2}";
 const OTHER: &str = "\u{9}";
 
 fn patient() -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
     scheduler.queues[0].timeout_ms = Some(5_000);

@@ -1,12 +1,9 @@
-mod audit;
 mod dry_run;
-mod enforce;
 mod follow;
 mod lead;
 mod overload_switch;
 mod read;
 mod ring_warm;
-mod rollback;
 mod start;
 
 pub(super) fn after_outside_warm() {
@@ -14,7 +11,6 @@ pub(super) fn after_outside_warm() {
 }
 
 use std::{
-    path::Path,
     sync::atomic::AtomicU64,
     thread,
     time::{Duration, Instant},
@@ -190,38 +186,12 @@ pub(crate) fn gated<G: Gated>() -> Arc<Generations> {
     Arc::new(Generations::validating(store, stock(), stalling::<G>, None))
 }
 
-fn bind(generations: &Generations, dir: &Path) {
-    let opened = SpecStore::open(dir.to_owned()).expect("the directory opens");
-    generations.bind_store(opened).expect("the store binds");
-}
-
-fn stored() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<Generations>) {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (store, generations) = generations();
-    bind(&generations, dir.path());
-    (dir, store, Arc::new(generations))
-}
-
-fn enforce(
-    generations: &Generations,
-    document: impl Into<Vec<u8>>,
-) -> Result<(u64, Digest), SpecRejected> {
-    generations
-        .enforce("", document.into(), Format::Yaml)
-        .expect("no guard")
-        .ran
-}
-
 fn applied(applied: u64, rejected: u64) -> ApplyCounts {
     ApplyCounts { applied, rejected }
 }
 
-fn roll_back(generations: &Generations, wanted: u64) -> Result<(u64, Digest), SpecRejected> {
-    generations.roll_back(wanted).expect("on file").ran
-}
-
 fn sent(leader: &Generations) -> proto::GenerationEvent {
-    leader.standing_sent().expect("a held document")
+    leader.standing_sent()
 }
 
 fn followed(standby: &Generations, told: &proto::GenerationEvent) -> Result<(), Unfollowed> {

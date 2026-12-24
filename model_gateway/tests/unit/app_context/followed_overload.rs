@@ -192,9 +192,7 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
         let mut readiness = controller.readiness();
         let (store, holder) = (controller.store(), controller.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let served = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let served = controller.serve(controller_shutdown(stopped));
 
         let gateway = async {
             assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -306,9 +304,7 @@ async fn a_pushed_overload_switch_gates_followed_default_overload_during_fallbac
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -438,9 +434,7 @@ bindings:
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -502,9 +496,7 @@ async fn session_loss_clears_followed_overload_so_an_outage_does_not_shed_idle_w
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -576,9 +568,7 @@ async fn quiet_reconnect_restores_followed_overload_without_any_status_event() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

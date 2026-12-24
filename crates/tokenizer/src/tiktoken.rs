@@ -155,6 +155,9 @@ fn parse_skip_token_ids(config: &serde_json::Value) -> HashSet<TokenIdType> {
         .collect()
 }
 
+/// `num_reserved_special_tokens` in upstream `tokenization_qwen4.py`.
+const QWEN4_RESERVED_SPECIAL_TOKENS: usize = 276;
+
 /// Load `tokenizer_config.json` from `dir`, returning both the parsed
 /// `TiktokenConfig` and the raw JSON value (so callers like Kimi detection
 /// can inspect the same parse without re-reading the file).
@@ -636,9 +639,23 @@ impl TiktokenTokenizer {
         // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
-            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
+            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, &ranks);
             Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
+            // `tokenization_qwen4.py` names its 276 reserved slots after the
+            // ranks, so the vocabulary reaches the model's `vocab_size`.
+            let qwen4 = tokenizer_config_value
+                .as_ref()
+                .and_then(|config| config.get("tokenizer_class"))
+                .and_then(serde_json::Value::as_str)
+                == Some("Qwen4Tokenizer");
+            if qwen4 {
+                kimi_k2_tokenizer::fill_reserved_special_tokens(
+                    &mut config.added_tokens,
+                    &ranks,
+                    QWEN4_RESERVED_SPECIAL_TOKENS,
+                );
+            }
             tokenizer_config_value
                 .as_ref()
                 .filter(|_| readings == Readings::Current)
@@ -2121,96 +2138,6 @@ impl Decoder for TiktokenTokenizer {
             skip_special_tokens,
             UnknownId::Reject,
         )))
-    }
-
-    fn decode_window_owners(
-        &self,
-        query: &crate::traits::WindowOwnersQuery<'_>,
-    ) -> Option<crate::traits::WindowOwners> {
-        let ids = query.ids;
-        let held = query.prefix_index.min(ids.len());
-        let skip_special_tokens = query.skip_special_tokens;
-        let finish = query.finish;
-        let emitted = query.emitted;
-        let prefix = query.prefix;
-        let mut pending_dense = Vec::with_capacity(ids.len().saturating_sub(held) + 1);
-        let mut kept: Vec<(u32, TokenIdType)> = Vec::with_capacity(ids.len());
-        let mut dense = 0u32;
-        let mut base_dense = 0u32;
-        for (tok_idx, &id) in ids.iter().enumerate() {
-            if tok_idx == held {
-                base_dense = dense;
-                pending_dense.push(0);
-            }
-            if skip_special_tokens && self.skip_token_ids.contains(&id) {
-                if tok_idx >= held {
-                    pending_dense.push(dense - base_dense);
-                }
-                continue;
-            }
-            kept.push((dense, id));
-            dense += 1;
-            if tok_idx >= held {
-                pending_dense.push(dense - base_dense);
-            }
-        }
-        if pending_dense.is_empty() {
-            base_dense = dense;
-            pending_dense.push(0);
-        }
-        let mut raw_bytes = Vec::new();
-        let mut raw_owners = Vec::new();
-        if let Some(table) = &self.byte_level {
-            for (d, id) in kept {
-                let (bytes, _) = table.token_bytes(id)?;
-                raw_bytes.extend_from_slice(bytes);
-                raw_owners.extend(std::iter::repeat_n((d, d + 1), bytes.len()));
-            }
-        } else {
-            let core = self.tokenizer.get().ok()?;
-            for (d, id) in kept {
-                let chunk = core.decode_bytes(&[id]).ok()?;
-                raw_bytes.extend_from_slice(&chunk);
-                raw_owners.extend(std::iter::repeat_n((d, d + 1), chunk.len()));
-            }
-        }
-        if finish.is_some() {
-            let end = cut_start(&raw_bytes);
-            raw_bytes.truncate(end);
-            raw_owners.truncate(end);
-        }
-        let (full_text, full_owners) =
-            crate::tracked_decode::decode_lossy_utf8_tracked(&raw_bytes, &raw_owners);
-        let seeded_prefix;
-        let prefix = if prefix.is_empty() && held > 0 {
-            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
-            seeded_prefix.as_str()
-        } else {
-            prefix
-        };
-        let skip_bytes = if full_text.starts_with(prefix) {
-            prefix.len()
-        } else if finish.is_some() {
-            let rest = past_emitted(&full_text, prefix).into_text();
-            full_text.len() - rest.len()
-        } else {
-            let mut split_at = prefix.len().min(full_text.len());
-            while !full_text.is_char_boundary(split_at) && split_at > 0 {
-                split_at -= 1;
-            }
-            split_at
-        };
-        if &full_text[skip_bytes..] != emitted {
-            return None;
-        }
-        let byte_owners = full_owners[skip_bytes..]
-            .iter()
-            .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
-            .collect();
-        Some(crate::traits::WindowOwners {
-            byte_owners,
-            pending_dense,
-        })
     }
 }
 

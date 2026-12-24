@@ -974,7 +974,20 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
             (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
             (true, "/v1/responses") => top_level(&["max_output_tokens"]),
             (true, _) => top_level(&["max_tokens"]),
-            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"]),
+            (false, _) => ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+                .iter()
+                .find_map(|key| {
+                    body.get(*key)
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                })
+                .or_else(|| {
+                    body.get("sampling_params")
+                        .and_then(|params| params.get("max_new_tokens"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                })
+                .map(u64::from),
         };
         let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
         if effective_tokens <= 1 {
@@ -1123,6 +1136,87 @@ expect:
     )
     .unwrap();
     assert!(ended_after_token_violations("grpc-generate-query", &grpc_generate_query).is_empty());
+
+    let http_generate_one = parse(
+        "shows: HTTP generate with sampling_params.max_new_tokens of 1 is caught.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("http-generate-one", &http_generate_one),
+        vec!["http-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let http_generate_override = parse(
+        "shows: HTTP generate honors sampling_params.max_new_tokens over worker fallback.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("http-generate-ok", &http_generate_override).is_empty());
+
+    let http_generate_top_level_wins = parse(
+        "shows: HTTP top-level token limit wins over nested sampling_params.max_new_tokens.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, max_tokens: 2, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(
+        ended_after_token_violations("http-generate-top-level", &http_generate_top_level_wins)
+            .is_empty()
+    );
+
+    let http_generate_overflow = parse(
+        "shows: HTTP generate ignores an oversized nested limit and falls back to worker output-tokens.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4294967298 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("http-generate-overflow", &http_generate_overflow),
+        vec!["http-generate-overflow: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
 
     let trtllm_generate = parse(
         "shows: TRT-LLM supplies its own default limit instead of the worker output-tokens fallback.
@@ -3341,6 +3435,8 @@ expect:
         Some(Some(Role::Single))
     );
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{valid}")).is_ok());
+
     for (text, want) in [
         (
             valid.replace("role: prefill", "role: ~"),
@@ -3360,10 +3456,6 @@ expect:
                 "    role: prefill\n    args: [--worker-type, prefill]",
             ),
             "names in its `args` `--worker-type`",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{valid}"),
-            "worker roles under `controller` is not supported yet",
         ),
         // The harness writes no rendezvous, which a pair worker asks of every request.
         (
@@ -3429,6 +3521,8 @@ expect:
 ";
     parse(minimal).unwrap();
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{minimal}")).is_ok());
+
     for (text, want) in [
         (
             minimal.replace("  - name: e1\n    wire: grpc\n", "  - name: e1\n"),
@@ -3458,10 +3552,6 @@ expect:
              script: [{ join: e1 }, { send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
                 .to_string(),
             "must start with at least one `encode` worker",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{minimal}"),
-            "worker roles under `controller` is not supported yet",
         ),
         (
             minimal.replace(

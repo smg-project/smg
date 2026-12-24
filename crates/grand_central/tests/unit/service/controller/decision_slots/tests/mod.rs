@@ -23,7 +23,8 @@ use tokio::{
 
 use super::{
     decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
-    FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS,
+    FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, Shard, ShardBacklog,
+    ADMIT_HORIZON, BASE_QUEUE_DEPTH, INITIAL_SERVICE_NS, LOOK_CAP, LOOK_FLOOR, PARTS, QUEUE_DEPTH,
     TERM_MARK,
 };
 use crate::{
@@ -303,7 +304,6 @@ pub(crate) fn holding_at(
         "share": share,
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -490,7 +490,16 @@ fn bed_over(
     });
     let clock: Clock = {
         let script = Arc::clone(&script);
-        Arc::new(move || script.read())
+        Arc::new(move || {
+            if thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("decide-"))
+            {
+                script.read()
+            } else {
+                script.taken + *script.shown.lock()
+            }
+        })
     };
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (loads, published) = watch::channel(Arc::new(LoadSnapshot::default()));
@@ -526,8 +535,11 @@ fn bed_over(
 }
 
 fn deciding(bed: &Bed) -> Deciding {
+    let script = Arc::clone(&bed.script);
+    let mut reads = bed.reads.clone();
+    reads.clock = Arc::new(move || script.read());
     Deciding {
-        reads: bed.reads.clone(),
+        reads,
         frames: Default::default(),
         loads: FrameLoads::of(bed.reads.loads.clone()),
         block_sizes: FrameBlockSizes::of(bed.reads.objects.kv_tables()),
@@ -537,9 +549,10 @@ fn deciding(bed: &Bed) -> Deciding {
         working: None,
         name: None,
         index: 0,
-        retry_after: Default::default(),
         marked: None,
         shared: Arc::default(),
+        backlog: Arc::default(),
+        service_ns: None,
     }
 }
 
@@ -664,7 +677,8 @@ impl Bed {
     }
 
     fn submit(&self, frame: proto::DecideRequest) -> Option<Refused> {
-        self.submit_at(frame, GATEWAY, Duration::ZERO)
+        let at = *self.script.shown.lock();
+        self.submit_at(frame, GATEWAY, at)
     }
 
     async fn answer(&mut self) -> proto::DecideAnswer {
@@ -676,7 +690,7 @@ impl Bed {
     }
 
     async fn ask(&mut self, frame: proto::DecideRequest) -> proto::DecideAnswer {
-        assert_eq!(self.submit(frame), None);
+        assert_eq!(self.submit_at(frame, GATEWAY, Duration::ZERO), None);
         self.answer().await
     }
 
@@ -700,7 +714,15 @@ impl Bed {
             let decided = front.decide_without_lease(&maker, self.script.taken);
             decided.expect("the engine decides").0
         });
-        wire::decided(frame.request_id.clone(), term, &decision, None, None, None)
+        wire::decided(
+            frame.request_id.clone(),
+            term,
+            &decision,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 }
 
@@ -914,7 +936,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                 }
                 decision
             });
-            let made = wire::decided(vec![id], 1, &made, None, None, None);
+            let made = wire::decided(vec![id], 1, &made, None, None, None, None);
             assert_eq!(said(&served), said(&made), "{name}, request {id}");
         }
     }
@@ -1296,7 +1318,7 @@ pub(crate) fn gone(reads: &Reads) -> DecisionSlots {
     let (queue, jobs) = std_mpsc::sync_channel(1);
     drop(jobs);
     DecisionSlots {
-        queues: Box::new([queue]),
+        queues: Box::new([Shard::new(queue, Arc::default())]),
         told: Arc::new(watch::Sender::new(false)),
         reads: reads.clone(),
         shared: Arc::default(),

@@ -5,7 +5,7 @@ use std::{
     array, io, mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
         Arc, OnceLock,
     },
@@ -433,7 +433,14 @@ impl DecideStats {
     }
 }
 
-pub(crate) const QUEUE_DEPTH: usize = 128;
+pub(crate) const QUEUE_DEPTH: usize = 1_024;
+
+const BASE_QUEUE_DEPTH: usize = 128;
+
+/// Assumed decision time until timed: caps a cold shard near `BASE_QUEUE_DEPTH` at 5 ms budget.
+const INITIAL_SERVICE_NS: u64 = 20_000;
+
+const ADMIT_HORIZON: Duration = Duration::from_millis(5);
 
 const LOOK_FLOOR: Duration = Duration::from_millis(1);
 
@@ -509,8 +516,6 @@ pub(crate) struct Reads {
     pub(crate) counts: Arc<DecideStats>,
 }
 
-const ABANDON_RETRY_AFTER_MICROS: u32 = 2_000;
-
 impl Reads {
     pub(crate) fn busy(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
         self.counts.record_busy(reason);
@@ -531,10 +536,107 @@ pub(crate) enum Refused {
     Gone,
 }
 
-type Queued = (Job, (u64, u64));
+/// Per-shard in-flight count and EWMA service time, shedding non-retry jobs whose wait would
+/// outlast half their remaining budget (capped at `ADMIT_HORIZON` past `BASE_QUEUE_DEPTH`).
+#[repr(align(128))]
+struct ShardBacklog {
+    in_flight: AtomicUsize,
+    service_ns: AtomicU64,
+}
+
+impl Default for ShardBacklog {
+    fn default() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            service_ns: AtomicU64::new(INITIAL_SERVICE_NS),
+        }
+    }
+}
+
+impl ShardBacklog {
+    fn would_outlast(&self, ahead: usize, budget: Duration) -> bool {
+        let per_job_ns = self.service_ns.load(Ordering::Relaxed);
+        let jobs = u128::try_from(ahead).unwrap_or(u128::MAX).saturating_add(1);
+        let effective = if ahead < BASE_QUEUE_DEPTH {
+            budget
+        } else {
+            budget.min(ADMIT_HORIZON)
+        };
+        per_job_ns != 0 && jobs.saturating_mul(u128::from(per_job_ns)) >= (effective / 2).as_nanos()
+    }
+
+    fn try_admit(&self, again: bool, mut budget: impl FnMut() -> Duration) -> bool {
+        self.in_flight
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |ahead| {
+                (again || ahead == 0 || !self.would_outlast(ahead, budget())).then_some(ahead + 1)
+            })
+            .is_ok()
+    }
+
+    fn release(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn record_service(&self, took: Duration, ewma: &mut Option<u64>) {
+        let sample = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let next = match *ewma {
+            None => sample,
+            Some(prev) => {
+                u64::try_from((u128::from(prev) * 7 + u128::from(sample)) / 8).unwrap_or(u64::MAX)
+            }
+        };
+        *ewma = Some(next);
+        self.service_ns.store(next.max(1), Ordering::Relaxed);
+    }
+
+    fn ended(&self) {
+        self.service_ns.store(0, Ordering::Relaxed);
+    }
+}
+
+struct InFlight<'a>(&'a ShardBacklog);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct Shard {
+    queue: SyncSender<Job>,
+    backlog: Arc<ShardBacklog>,
+}
+
+impl Shard {
+    fn new(queue: SyncSender<Job>, backlog: Arc<ShardBacklog>) -> Self {
+        Self { queue, backlog }
+    }
+
+    fn submit(&self, job: Job, clock: &Clock) -> Option<(Refused, Job)> {
+        let admitted = self.backlog.try_admit(job.request.again(), || {
+            job.request
+                .budget()
+                .saturating_sub(clock().saturating_duration_since(job.received))
+        });
+        if !admitted {
+            return Some((Refused::Full, job));
+        }
+        match self.queue.try_send(job) {
+            Ok(()) => None,
+            Err(err) => {
+                self.backlog.release();
+                let (refused, job) = match err {
+                    TrySendError::Full(job) => (Refused::Full, job),
+                    TrySendError::Disconnected(job) => (Refused::Gone, job),
+                };
+                Some((refused, job))
+            }
+        }
+    }
+}
 
 pub(crate) struct DecisionSlots {
-    queues: Box<[SyncSender<Queued>]>,
+    queues: Box<[Shard]>,
     told: Arc<watch::Sender<bool>>,
     reads: Reads,
     shared: Arc<Shared>,
@@ -567,6 +669,7 @@ impl DecisionSlots {
         let queues = (0..deciders)
             .map(|index| {
                 let (queue, jobs) = sync_channel(depth.max(1));
+                let backlog = Arc::new(ShardBacklog::default());
                 let decider = Deciding {
                     reads: reads.clone(),
                     frames: FrameBuffers::default(),
@@ -576,17 +679,17 @@ impl DecisionSlots {
                     faulted: false,
                     caught: false,
                     index,
-                    retry_after: Default::default(),
                     marked: None,
                     shared: Arc::clone(&shared),
                     working: None,
                     name: u8::try_from(index).ok().map(DecisionSlot::new),
+                    backlog: Arc::clone(&backlog),
+                    service_ns: None,
                 };
-                watched(index, &told, move || decider.run(&jobs)).map(|_running| queue)
+                watched(index, &told, move || decider.run(&jobs))
+                    .map(|_running| Shard::new(queue, backlog))
             })
             .collect::<io::Result<_>>()?;
-        let (c, s) = (Arc::clone(&reads.counts), &reads.store);
-        s.count_asked_again(move |e| _ = c.again[usize::from(e)].fetch_add(1, Ordering::Relaxed));
         Ok(Self {
             queues,
             told,
@@ -646,12 +749,8 @@ impl DecisionSlots {
             let file = self.reads.store.file_of(lease);
             self.queues.get(file)
         });
-        let queue = home.unwrap_or_else(|| &self.queues[self.of(job.request.model())]);
-        match queue.try_send((job, self.reads.store.submit_stamp())) {
-            Ok(()) => None,
-            Err(TrySendError::Full((job, _))) => Some((Refused::Full, job)),
-            Err(TrySendError::Disconnected((job, _))) => Some((Refused::Gone, job)),
-        }
+        let shard = home.unwrap_or_else(|| &self.queues[self.of(job.request.model())]);
+        shard.submit(job, &self.reads.clock)
     }
 }
 
@@ -678,17 +777,25 @@ struct Deciding {
     faulted: bool,
     caught: bool,
     index: usize,
-    retry_after: std::cell::Cell<u32>,
     marked: Option<u64>,
     shared: Arc<Shared>,
     working: Option<AtWork>,
     name: Option<DecisionSlot>,
+    backlog: Arc<ShardBacklog>,
+    service_ns: Option<u64>,
+}
+
+impl Drop for Deciding {
+    fn drop(&mut self) {
+        self.backlog.ended();
+    }
 }
 
 impl Deciding {
-    fn run(mut self, jobs: &Receiver<Queued>) {
+    fn run(mut self, jobs: &Receiver<Job>) {
+        let backlog = Arc::clone(&self.backlog);
         loop {
-            let (job, stamp) = match jobs.try_recv() {
+            let job = match jobs.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
@@ -696,6 +803,7 @@ impl Deciding {
                     job
                 }
             };
+            let in_flight = InFlight(&backlog);
             // The thread acts as its decider for this job: a local, so the
             // name is let go where the job ends.
             let _acting = self.name.map(DecisionSlot::enter);
@@ -709,8 +817,8 @@ impl Deciding {
                 received,
                 answers,
             } = job;
-            let _ = MemoryStore::set_submit_stamp(stamp);
             let answer = self.answer(request, gateway, received);
+            drop(in_flight);
             if let Err(refused) = answers.try_send(answer) {
                 self.reads.counts.record_unsent(&refused);
                 self.unsent(gateway, refused.into_inner());
@@ -722,7 +830,7 @@ impl Deciding {
         self.rest();
     }
 
-    fn wait(&mut self, jobs: &Receiver<Queued>) -> Option<Queued> {
+    fn wait(&mut self, jobs: &Receiver<Job>) -> Option<Job> {
         // A store's files are laid where it is built, so this count never changes under a decider.
         if self.reads.store.decision_slots() == 1 {
             self.rest();
@@ -736,8 +844,8 @@ impl Deciding {
 
     fn wait_by(
         &mut self,
-        mut receive: impl FnMut(Option<Duration>) -> Result<Queued, RecvTimeoutError>,
-    ) -> Option<Queued> {
+        mut receive: impl FnMut(Option<Duration>) -> Result<Job, RecvTimeoutError>,
+    ) -> Option<Job> {
         let mut found = self.look();
         let mut period = LOOK_FLOOR;
         loop {
@@ -836,6 +944,7 @@ impl Deciding {
         // Taken behind every frame, so the next frame finds none; for a `Busy` or a panic it ends
         // here.
         let would_refuse = in_process::take_would_refuse();
+        let refusal = in_process::take_asked_refusal();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
@@ -855,6 +964,7 @@ impl Deciding {
                 } else {
                     (request.into_id(), None)
                 };
+                let refusal = refusal.filter(|_| decision.pick().is_none());
                 wire::Decided::Decision {
                     id,
                     term,
@@ -863,17 +973,14 @@ impl Deciding {
                     encode,
                     minted,
                     would_refuse,
+                    refusal,
                 }
             }
             Ok(Err(reason)) => {
                 if caught {
                     self.fault_said();
                 }
-                let mut frame = self.reads.busy(request.into_id(), reason);
-                if let Some(proto::decide_answer::Answer::Busy(busy)) = &mut frame.answer {
-                    busy.retry_after_micros = self.retry_after.take();
-                }
-                wire::Decided::Frame(frame)
+                wire::Decided::Frame(self.reads.busy(request.into_id(), reason))
             }
             Err(payload) => {
                 // A payload's own drop can panic and would unwind this thread with the request
@@ -928,7 +1035,6 @@ impl Deciding {
             ..
         } = &self.reads;
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
-        let mut may_decide = true;
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -939,7 +1045,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => may_decide = store.asked_again(gateway, fingerprint(request.id())),
+                    None => self.asked_again(request, gateway),
                 }
             }
         }
@@ -947,9 +1053,23 @@ impl Deciding {
             return Err(Reason::Unspecified);
         }
         let taken = DecisionCall::at(request, gateway, term, received, now);
-        let answer = (term, taken.ok_or(Reason::BudgetGoneOnArrival)?);
-        let _ = (!may_decide).then(|| self.retry_after.set(ABANDON_RETRY_AFTER_MICROS));
-        may_decide.then_some(answer).ok_or(Reason::Unspecified)
+        Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))
+    }
+
+    #[cold]
+    fn asked_again(&self, request: &Checked, gateway: GatewayId) {
+        use crate::store::memory::CountAskedAgain;
+
+        struct DeciderAgain<'a>(&'a DecideStats);
+
+        impl CountAskedAgain for DeciderAgain<'_> {
+            fn record(&self, ended: bool) {
+                self.0.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let Reads { store, counts, .. } = &self.reads;
+        store.asked_again_counted(gateway, fingerprint(request.id()), DeciderAgain(counts));
     }
 
     #[cold]
@@ -1001,12 +1121,10 @@ impl Deciding {
         let taken = taken.placed(self.working.as_ref());
         let (frames, own) = (&mut self.frames, counts.part(self.index));
         let caught = &mut self.caught;
+        let backlog = &self.backlog;
+        let service_ns = &mut self.service_ns;
         let loads = self.loads.newest();
         let mut order = |world: &StoreSnapshot| {
-            if request.decode_of().is_none() && store.abandon_pending(gateway, request.id()) {
-                self.retry_after.set(ABANDON_RETRY_AFTER_MICROS);
-                return Err(Reason::Unspecified);
-            }
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
             let engine = match entry {
@@ -1035,6 +1153,8 @@ impl Deciding {
             // The answer leaves under the term it was made under, or `Busy` does. Read before
             // propagating an engine refusal so its time includes the engine.
             let handed = clock();
+            let since = taken.since(handed);
+            backlog.record_service(since, service_ns);
             let (decision, filed, beside) = engine?;
             if matches!(filed, Ok(None)) && world.spec().digest().is_none() {
                 counts.awaited.fetch_add(1, Ordering::Relaxed);
@@ -1042,7 +1162,6 @@ impl Deciding {
             }
             // The dispatch span counts from the first read, and under a millisecond left is none to
             // hand over.
-            let since = taken.since(handed);
             let left = DISPATCH_TTL.saturating_sub(since);
             let spent = matches!(filed, Ok(Some(_))) && left < wire::Leased::LEAST;
             let failed = if lead.leading(handed) != Some(term) {
@@ -1062,6 +1181,7 @@ impl Deciding {
                             }
                             world.front().count_answered(&decision);
                         }
+                        world.spec().refusals().note_asked_overload(&decision);
                         Ok((term, decision, None))
                     }
                     Ok(Some(lease)) => Ok((

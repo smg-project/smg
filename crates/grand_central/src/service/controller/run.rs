@@ -62,7 +62,7 @@ struct Cli {
     #[arg(long, env = "HOSTNAME", help_heading = "Identity")]
     controller_id: String,
 
-    /// The gateways' listener: Session, Decide and WatchWorkers
+    /// The gateways' listener: Session, Decide, WatchWorkers and FlushWorkerCache
     #[arg(long, default_value = DEFAULT_GATEWAY_LISTEN, help_heading = "Listeners")]
     gateway_listen: SocketAddr,
 
@@ -234,7 +234,7 @@ struct Cli {
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4096), help_heading = "Runtime")]
     runtime_worker_threads: Option<u16>,
 
-    /// Deciding threads, from 1 to 256, each behind a queue of 128
+    /// Deciding threads, from 1 to 256, each behind a queue of 1,024
     /// requests. A model's decisions all run on one of them, so a fleet
     /// that serves one model decides on one thread. Default: one a CPU
     /// available to the process, eight at most

@@ -89,6 +89,92 @@ fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
         (500..=520).contains(&a_lease),
         "a file holds {held} bytes for {LEASES} live leases, {a_lease} a lease"
     );
+
+    let (store2, ids2) = store_of(8);
+    let store2 = store2.with_decision_slots(2);
+    let term2 = MemoryStore::term(&store2);
+    let before2 = bytes_held();
+    for (request, &worker) in (0..LEASES).zip(ids2.iter().cycle()) {
+        let filed = store2.issue(LeaseRecord {
+            lease: {
+                let mut held_lease = Lease::default();
+                held_lease.id = LeaseId(1 << 63 | request);
+                held_lease
+            },
+            gateway,
+            request,
+            target: worker,
+            picked: PickRecord::default(),
+            decode: None,
+            untold: false,
+            term: term2,
+            issued_at: began,
+            dispatch_deadline: began + SPAN,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()), "the two-decider store files the lease");
+    }
+    let held2 = bytes_held() - before2;
+    assert_eq!(u64::try_from(store2.live(gateway)), Ok(LEASES));
+    let a_lease2 = u64::try_from(held2).expect("a count of bytes") / LEASES;
+    println!(
+        "RESULT metric=gc_two_decider_live_lease_bytes value={a_lease2} unit=bytes spread=0 total={held2}"
+    );
+    assert!(
+        (500..=520).contains(&a_lease2),
+        "a two-decider store holds {held2} bytes for {LEASES} live leases, {a_lease2} a lease"
+    );
+    let (warm, ids3) = store_of(8);
+    let warm = warm.with_decision_slots(2);
+    let term3 = MemoryStore::term(&warm);
+    let step = |at: Instant, req: u64| {
+        let id = LeaseId(1 << 63 | req);
+        assert_eq!(
+            warm.issue(LeaseRecord {
+                lease: {
+                    let mut held_lease = Lease::default();
+                    held_lease.id = id;
+                    held_lease
+                },
+                gateway,
+                request: req,
+                target: ids3[0],
+                picked: PickRecord::default(),
+                decode: None,
+                untold: false,
+                term: term3,
+                issued_at: at,
+                dispatch_deadline: at + SPAN,
+                state: LeaseState::ISSUED,
+            }),
+            Ok(())
+        );
+        assert!(warm.dispatched(
+            gateway,
+            id,
+            smg_grand_central::tracking::Dispatch::default(),
+            at
+        ));
+        assert!(warm.released(
+            gateway,
+            id,
+            None,
+            smg_grand_central::tracking::ReleaseReason::ClientGone
+        ));
+    };
+    for req in 0..64_u64 {
+        step(began, req);
+    }
+    let _ = warm.expire(began + SPAN);
+    let ((), allocs) = super::allocations_during(|| {
+        for req in 0..64_u64 {
+            step(began + SPAN, req);
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state issue/dispatch/release on a two-decider store allocates nothing"
+    );
 }
 
 #[test]

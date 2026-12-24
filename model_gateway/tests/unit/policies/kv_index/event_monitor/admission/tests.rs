@@ -75,6 +75,8 @@ fn batch(seq: u64, rank: Option<i32>, events: Vec<KvCacheEvent>) -> KvEventBatch
         dp_rank: rank,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -256,6 +258,108 @@ fn a_relay_snapshot_does_not_observe_event_lag() {
     });
 }
 
+#[test]
+fn a_replayed_batch_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut replayed = batch(1, None, vec![stored(None, &[1, 2, 3])]);
+        replayed.timestamp = STAMPED_AT;
+        replayed.replayed = true;
+        assert_eq!(sim.feed(&replayed), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "replayed batches must not observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(
+            series(
+                "smg_kv_event_batches_total{",
+                &[worker, "disposition=\"applied\""]
+            ),
+            Some(1.0)
+        );
+
+        let mut live = batch(2, None, vec![stored(Some(3), &[4, 5])]);
+        live.timestamp = STAMPED_AT;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 5);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0),
+            "only live batches should observe smg_kv_event_lag_seconds"
+        );
+    });
+}
+
+#[test]
+fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_observes_no_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut old_life = batch(5, None, vec![stored(None, &[1, 2, 3])]);
+        old_life.publisher_incarnation = 7;
+        assert_eq!(sim.feed(&old_life), BatchOutcome::Applied);
+
+        let mut replayed = batch(6, None, vec![stored(None, &[4, 5])]);
+        replayed.timestamp = STAMPED_AT;
+        replayed.publisher_incarnation = 8;
+        replayed.replayed = true;
+        assert_eq!(sim.feed(&replayed), BatchOutcome::Applied);
+        assert_eq!(
+            sim.indexer.worker_block_count(sim.worker),
+            2,
+            "the new life's two blocks: the old life's three are gone"
+        );
+        let restarts = &[worker, "reason=\"publisher_restart\""];
+        assert_eq!(series("smg_kv_event_resyncs_total{", restarts), Some(1.0));
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "a replayed batch of a new life must not observe smg_kv_event_lag_seconds"
+        );
+
+        let mut live = batch(7, None, vec![stored(Some(5), &[6])]);
+        live.timestamp = STAMPED_AT;
+        live.publisher_incarnation = 8;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0)
+        );
+    });
+}
+
 struct Sim {
     indexer: KvIndex,
     worker: u32,
@@ -307,15 +411,7 @@ impl Sim {
                         .map(|block| convert_kv_block(block, seed))
                         .collect();
                     let parent = st.parent_block_hash.map(SequenceHash::from);
-                    if self
-                        .reference
-                        .apply_stored(self.worker, &blocks, parent)
-                        .is_err()
-                    {
-                        self.reference
-                            .apply_stored(self.worker, &blocks, None)
-                            .unwrap();
-                    }
+                    let _ = self.reference.apply_stored(self.worker, &blocks, parent);
                 }
                 kv_cache_event::Data::Removed(rm) => {
                     let hashes: Vec<SequenceHash> = rm
@@ -973,6 +1069,8 @@ fn snapshot_chunks(
                     unknown_before: 0,
                 }),
                 load: None,
+                publisher_incarnation: 0,
+                replayed: false,
             }
         })
         .collect()
@@ -1426,17 +1524,19 @@ fn parentless_stores_are_counted_per_worker() {
             Some(3.0)
         );
         assert_eq!(sim.state.index.counters.parentless_stores, 1);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
         sim.deliver(&batch(3, None, vec![stored(Some(2), &[6])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
         );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
         sim.assert_matches_reference();
     });
 }
 
 #[test]
-fn cap_refusals_are_counted_per_worker_on_either_attempt() {
+fn cap_refusals_are_counted_per_worker_and_orphans_are_not_retried() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
     fn counter(handle: &PrometheusHandle, name: &str) -> Option<f64> {
@@ -1478,7 +1578,16 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         );
         assert_eq!(sim.state.index.counters.cap_refused_stores, 1);
         assert_eq!(sim.state.index.counters.cap_refused_blocks, 1);
-        sim.feed(&batch(3, None, vec![stored(Some(99), &[1, 2_000_001])]));
+        sim.feed(&batch(3, None, vec![stored(Some(1), &[2_000_001])]));
+        assert_eq!(
+            counter(&handle, "smg_kv_event_cap_refused_stores_total"),
+            Some(2.0)
+        );
+        assert_eq!(
+            counter(&handle, "smg_kv_event_cap_refused_blocks_total"),
+            Some(2.0)
+        );
+        sim.feed(&batch(4, None, vec![stored(Some(99), &[1, 2_000_002])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_cap_refused_stores_total"),
             Some(2.0)
@@ -1490,6 +1599,10 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
+        );
+        assert_eq!(
+            counter(&handle, "smg_kv_event_parentless_blocks_total"),
+            Some(2.0)
         );
         assert_eq!(
             sim.indexer.worker_block_count(sim.worker),

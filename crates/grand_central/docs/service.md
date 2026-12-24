@@ -75,7 +75,7 @@ Pass `--spec-file` on every start.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | The gateway scope: gateways' sessions, decisions and worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | The gateway scope: gateways' sessions, decisions, worker list and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | The control scope: worker registration, snapshots, explain, the spec's calls and a step-down, for operators. |
 | `--replication-listen` | `0.0.0.0:30102` | The replication scope: standby controllers. |
 | `--admin-listen` | `0.0.0.0:30103` | Probes and `/metrics`, over HTTP. |
@@ -173,14 +173,17 @@ Pass `--spec-file` on every start.
 |---|---|---|
 | `--shutdown-settle-secs` | 5 | The settle window, in seconds. At most half of the grace period. |
 | `--shutdown-grace-period-secs` | 30 | The grace period, in seconds. It is positive and includes the settle window. |
-| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for 128 jobs. |
+| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for up to 1,024 jobs, bounded by each request's budget. |
 | `--runtime-worker-threads` | the async runtime's default | From 1 to 4096 when set. |
 | `--log-level` | `info` | Also accepts `debug`, `warn` and `error`. |
 | `--log-json` | off | Write logs as JSON. Text output is the default. |
 
 - At a shutdown `/readiness` answers 503 at once; the listeners take calls for `--shutdown-settle-secs` more, then close within the grace period.
 
-- A full shard of `--decide-shards` answers `Busy` (`queue_depth`), and the gateway decides the request, or holds it and asks again.
+- A shard of `--decide-shards` answers `Busy` (`queue_depth`) when its 1,024-job queue is full, or when backlog reaches half the request's remaining budget at measured decision time.
+  The gateway then decides the request, or holds it and asks again.
+
+- Past 128 jobs in the shard that half is at most 2.5 ms, and a request that repeats an unanswered ask (`again`) is refused only by a full queue.
 
 - `RUST_LOG` can set the log filter.
 
@@ -241,10 +244,10 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--worker-startup-check-interval` | 30 | Seconds between two startup checks of a found worker, positive and at most 31,536,000: one year. |
 | `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
 | `--client-cert-path`, `--client-key-path`, `--ca-cert-paths` | none | A client certificate, its key and CA certificates, as PEM files, for the dial of discovered workers: see [the client identity](#the-client-identity). |
-| `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
+| `--pd-disaggregation`, `--epd-disaggregation` | off | Enable prefill-decode or encode-prefill-decode worker roles for discovery. Give one of the two, not both. |
 
 - The check interval is refused with no provider.
-  So is a key flag, so is a flag of the client identity, and so is each of the three startup flags.
+  So are the role flags, a key flag, a flag of the client identity and each of the three startup flags.
 
 - The file and Consul providers refuse a record outside the selected roles.
   Slurm refuses job names that do not fit them.
@@ -254,6 +257,7 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | Flag | Default | Effect |
 |---|---|---|
 | `--selector` | none | The label selector of regular worker pods, as `key=value`. |
+| `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | The label selectors of encode, prefill and decode pods, as `key=value`. |
 | `--service-discovery-port` | 80 | The port of a discovered pod that has no `smg.ai/worker-ports` annotation. |
 | `--service-discovery-namespace` | every namespace | The namespace to watch. |
 | `--model-id-from` | none | A source of a worker's model id in pod metadata: `namespace`, `label:<key>` or `annotation:<key>`. |
@@ -301,18 +305,20 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 ### How the settings are checked
 
-- A Slurm or Consul flag, or `--discovery-file`, given with another provider or with none, is refused at the start.
-  The Kubernetes flags are not.
+- A Slurm or Consul flag, `--discovery-file`, or a Kubernetes selector flag given with another provider or with none is refused at the start.
+  Refusals of `--encode-selector`, `--prefill-selector`, and `--decode-selector` outside Kubernetes point to `--pd-disaggregation` or `--epd-disaggregation`.
+  The other Kubernetes flags are not, and do nothing under another provider.
 
-- Under another provider the role selectors select the roles, and the other Kubernetes flags, `--selector` among them, do nothing.
+- Under Kubernetes, `--selector` is refused beside `--pd-disaggregation`, `--epd-disaggregation`, `--prefill-selector`, or `--decode-selector`.
+  `--encode-selector` is refused beside `--pd-disaggregation`, or alone (without `--epd-disaggregation`, `--prefill-selector`, or `--decode-selector`), with or without `--selector`.
 
-- A selector that is not `key=value` is still refused, and so is a malformed `--model-id-from`.
+- A selector that is not `key=value` is refused under Kubernetes, and a malformed `--model-id-from` is refused under any start.
 
-- The controller checks discovery settings with the gateway's own checks, for the roles its selectors and job names select.
+- The controller checks discovery settings with the gateway's own checks, for the roles its flags, selectors and job names select.
   It refuses bad settings at the start.
 
 - A refusal of settings that do not fit the roles names `--discovery-provider`.
-  It says that the roles follow the selectors and job names given.
+  It says that the roles follow `--pd-disaggregation`, `--epd-disaggregation`, or the selectors and job names given.
 
 - A Slurm bootstrap port with no encode or prefill job name is refused that way.
   So is a Slurm job name given for two roles.
@@ -502,8 +508,8 @@ The stock image holds neither command, so the provider cannot start there: run i
 ### Roles
 
 - The controller has no routing mode.
-  A prefill or decode selector or job name selects the prefill and decode pair.
-  An encode one beside them selects all three roles.
+  `--pd-disaggregation` selects prefill and decode discovery roles, and `--epd-disaggregation` selects all three.
+  Under Kubernetes or Slurm, prefill, decode and encode selectors or job names also select them.
 
 - Under Slurm a job's role comes from the job-name list that names it, and the names must fit the selected roles.
 
@@ -799,6 +805,9 @@ It builds the protocol and the clients, and no part of the controller.
   Each frame then goes by the profile that decides its request.
   A key ring's frame states its key's place, and a prefix ring's frame states its heads' places at that profile's depth.
 
+- A `single` binding's canary may read a hash ring by a place of its own.
+  Its frame carries those places in `DecideRequest.canary_ring_positions`, and an older gateway that omits them falls back to the canary stage's own ring.
+
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.
@@ -957,6 +966,7 @@ It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
+| Gateway, Control | `FlushWorkerCache` | Purges controller sent-prefix trees and predictor records for named workers or every registered worker, optionally scoped to one model. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read and preview a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). Enforce, audit and rollback return `UNIMPLEMENTED`. |
@@ -1063,6 +1073,13 @@ The call takes no principal.
 
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`.
   No lease is issued for an encoder.
+
+- A custom `refusal` block on a rate limit, scheduler or `has-capacity` filter crosses on `Decision.refusal` beside a `Shed` or `Queue`.
+  Picks and default refusals omit the field.
+
+- The gateway checks the block's status (400 to 599) and header bounds.
+  A malformed block, or one on a pick, is dropped with a warning while keeping the decision.
+  Missing or dropped blocks use default status and headers, and gateway-reserved headers are stripped.
 
 - A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.
@@ -1241,6 +1258,8 @@ The controller also records it on the served worker's circuit breaker, under a l
   The stream stays open and silent.
   Its watcher keeps the list it holds.
 
+- A position under a term reused by a restore from another take, an unverified restore or a rollback counts as another run's too.
+
 - A watch that resumes from a position that leader's own log passed and no longer holds follows this run.
   It gets `SnapshotRequired` at once, as ever, and turns nothing: the leader goes on deciding.
 
@@ -1281,7 +1300,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
 
 - A watch that resumes from a position its standby has not applied yet is held until the standby applies it.
-  A position that standby's log cannot reach gets `SnapshotRequired`.
+  Under a term reused by a restore from another take, an unverified restore or a rollback, it gets `SnapshotRequired` instead.
+  A position that standby's log cannot reach also gets `SnapshotRequired`.
 
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
@@ -1289,7 +1309,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
   The watcher can resume from its position at any synced replica.
 
-- If the standby has already restored and caught up, a watch whose position the log lost gets `SnapshotRequired`.
+- A watch open across any restore gets `SnapshotRequired` at its next read of the log, even at a place the new history holds.
+  If the standby has already restored and caught up, a watch whose position the log lost also gets `SnapshotRequired`.
 
 - A change of leader ends a watch on a standby, and that standby's own take can end it too.
   A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does.
@@ -1304,8 +1325,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A patch sets and removes labels and can replace overload thresholds.
 
-- A deregistration can mark draining, or remove.
-  A drain needs a later remove.
+- A deregistration with `drain` marks the row draining, or removes it at once when `drain_settle_secs` is zero.
+  With counted leases it leaves when the last ends or the drain window (`drain_settle_secs`, default 5 s) elapses; otherwise it waits the window.
+
+- A leader re-arms control-owned draining rows under its new term after a leadership change.
+  Re-registering the URL cancels pending removal, and a call without `drain` removes the row immediately.
 
 - A patch or a deregistration of a row that another maker holds is refused with `PERMISSION_DENIED`, whatever revision it names.
   A row that discovery wrote is one such.
@@ -1874,7 +1898,7 @@ let placement = asked.place(&request)?;
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
-- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+- One more request waits: a first ask with no answer, of a band the host's own spec holds.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits its band's longest wait at most.
 
 - That first frame states the band's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.

@@ -8,11 +8,11 @@
 //! big-endian, msgpack batch]`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{hash_map::RandomState, BTreeMap, BTreeSet, VecDeque},
     future::poll_fn,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::Poll,
@@ -162,6 +162,8 @@ impl RelayConfig {
     }
 
     /// Build a relay config from a base publisher endpoint and contiguous rank count.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
     #[cfg(feature = "test-util")]
     pub fn for_publisher(endpoint: &str, replay: Option<&str>, topic: &str, ranks: u32) -> Self {
         Self::from_sources(rank_sources(endpoint, replay, ranks), topic)
@@ -187,6 +189,8 @@ impl RelayConfig {
     }
 
     /// Build a relay config from explicit per-rank publisher and replay sources.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
     #[cfg(feature = "test-util")]
     pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self::build_from_sources(sources, topic)
@@ -618,6 +622,57 @@ pub(crate) use load_source::{LoadSample, LoadSource};
 #[cfg(feature = "test-util")]
 pub use load_source::{LoadSample, LoadSource};
 
+#[cfg(any(test, feature = "test-util"))]
+mod frame_transport {
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use tonic::Status;
+
+    /// Raw multipart ZMQ message frames for live PUB/SUB or DEALER replay hops.
+    pub type FrameMessage = Vec<Bytes>;
+
+    /// Live PUB/SUB frame stream backed by an in-process [`ZmqFrameTransport`].
+    pub trait SubFrameStream: Send {
+        /// Receive `[topic, sequence (8 bytes, big-endian), payload]`; must be cancel-safe
+        /// (dropped when replay priming wins `select!`) and pend, never err, once exhausted
+        /// (the relay treats `Err` as transient and retries every 100 ms).
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
+    }
+
+    /// Per-page DEALER replay frame stream backed by an in-process [`ZmqFrameTransport`].
+    pub trait ReplayFrameStream: Send {
+        /// Receive 3 frames (SGLang) or 4 (vLLM), whose last two frames are 8-byte big-endian
+        /// sequence and payload; sequence `[0xff; 8]` ends the page.
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
+    }
+
+    /// In-process seam replacing `KvEventRelay`'s ZMQ SUB and DEALER replay sockets.
+    pub trait ZmqFrameTransport: Send + Sync + 'static {
+        /// Subscribe applying the `topic` prefix filter (`split_frames` never reads frame 0);
+        /// `Err` is permanent.
+        fn subscribe(
+            &self,
+            endpoint: &str,
+            topic: &str,
+        ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>>;
+
+        /// Open one replay page asked from `from`; pending past the page timeout fails the page.
+        fn open_replay(
+            &self,
+            endpoint: &str,
+            from: u64,
+        ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>>;
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub use frame_transport::{FrameMessage, ReplayFrameStream, SubFrameStream, ZmqFrameTransport};
+
+#[cfg(any(test, feature = "test-util"))]
+tokio::task_local! {
+    static TASK_TRANSPORT: Arc<dyn ZmqFrameTransport>;
+}
+
 impl LoadSample {
     /// Build a load sample stamped as measured now on Tokio's clock.
     pub fn measured_now(record: common::EngineLoad) -> Self {
@@ -628,8 +683,10 @@ impl LoadSample {
         }
     }
 
-    /// Build an unmeasured placeholder load sample that accrues no queue age.
-    pub fn unmeasured(record: common::EngineLoad) -> Self {
+    /// Build an unmeasured placeholder load sample (`dp_rank_count = Some(0)`) that accrues no queue
+    /// age.
+    pub fn unmeasured(mut record: common::EngineLoad) -> Self {
+        record.dp_rank_count = Some(0);
         Self::new(record, None, None)
     }
 
@@ -970,8 +1027,10 @@ impl RelayCounts {
         self.undecodable_batches += other.undecodable_batches;
         self.publisher_gaps += other.publisher_gaps;
         self.gap_batches_recovered += other.gap_batches_recovered;
-        self.gap_batches_lost += other.gap_batches_lost;
-        self.unknown_before_start += other.unknown_before_start;
+        self.gap_batches_lost = self.gap_batches_lost.saturating_add(other.gap_batches_lost);
+        self.unknown_before_start = self
+            .unknown_before_start
+            .saturating_add(other.unknown_before_start);
         self.primed_batches += other.primed_batches;
         self.publisher_restarts += other.publisher_restarts;
         self.live_duplicates += other.live_duplicates;
@@ -1056,11 +1115,25 @@ impl PayloadDigest {
     }
 }
 
+fn next_incarnation(previous: u64) -> u64 {
+    use std::hash::BuildHasher;
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = RandomState::new().hash_one((seq, previous));
+        if id != 0 && id != previous {
+            return id;
+        }
+    }
+}
+
 #[derive(Default)]
 struct GlobalState {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
+    /// Non-zero publisher incarnation stamped on batches; changes on relay start or restart.
+    incarnation: u64,
     counts: RelayCounts,
     failed: Option<String>,
     subscribed: usize,
@@ -1128,13 +1201,15 @@ impl RankRecord {
         let Some(last) = self.cursor else {
             return Admission::Accept;
         };
-        if seq == last + 1 {
-            return Admission::Accept;
-        }
-        if seq > last + 1 {
-            return Admission::Gap {
-                from: last + 1,
-                to: seq - 1,
+        if seq > last {
+            let next = last + 1;
+            return if seq == next {
+                Admission::Accept
+            } else {
+                Admission::Gap {
+                    from: next,
+                    to: seq - 1,
+                }
             };
         }
         let restart = |reason| Admission::Restart { reason, last };
@@ -1192,7 +1267,10 @@ impl RelayCore {
             )))
         };
         Self {
-            global: CachePadded(parking_lot::Mutex::new(GlobalState::default())),
+            global: CachePadded(parking_lot::Mutex::new(GlobalState {
+                incarnation: next_incarnation(0),
+                ..Default::default()
+            })),
             ranks: (0..ranks).map(make).collect(),
             event_id: CachePadded(AtomicU64::new(0)),
         }
@@ -1227,6 +1305,7 @@ impl RelayCore {
         let mut global = self.global();
         let mut record = self.rank(index);
         global.generation += 1;
+        global.incarnation = next_incarnation(global.incarnation);
         let generation = global.generation;
         record.history.clear();
         record.cursor = None;
@@ -1288,7 +1367,7 @@ impl GlobalState {
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
-        record.counts.gap_batches_lost += lost;
+        record.counts.gap_batches_lost = record.counts.gap_batches_lost.saturating_add(lost);
         let cleared = lost > GAP_CLEAR_THRESHOLD;
         if cleared {
             self.state.clear_rank(dp_rank);
@@ -1351,7 +1430,9 @@ impl AllRanks<'_> {
     }
 
     fn unknown_before(&self) -> u64 {
-        self.ranks.iter().map(|r| r.unknown_before()).sum()
+        self.ranks
+            .iter()
+            .fold(0, |total, rank| total.saturating_add(rank.unknown_before()))
     }
 
     fn oldest(&self) -> Option<u64> {
@@ -1467,9 +1548,29 @@ impl LoadSourceSlot {
         let at = tokio::time::Instant::now();
         let ok = self.source.set((source, at)).is_ok();
         if ok {
-            let _ = self.installed.send(());
+            self.installed.send_replace(());
         }
         ok
+    }
+}
+
+struct RevocableLoadSource(Arc<dyn LoadSource>, Arc<AtomicBool>);
+
+impl LoadSource for RevocableLoadSource {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load(dp_rank))?
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_sample(dp_rank))?
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn note_engine_progress(&self) {
+        let _ = (!self.1.load(Ordering::Acquire)).then(|| self.0.note_engine_progress());
     }
 }
 
@@ -1482,6 +1583,9 @@ pub struct KvEventRelay {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
+    load_revoked: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-util"))]
+    transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
 
 impl Drop for KvEventRelay {
@@ -1525,7 +1629,35 @@ impl KvEventRelay {
         Self::new_with_capacity(config, capacity)
     }
 
+    /// Create a relay backed by an in-process [`ZmqFrameTransport`] instead of ZMQ sockets.
+    /// `None` keeps the default live channel capacity; `Some(0)` panics.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_transport(
+        config: RelayConfig,
+        live_capacity: Option<usize>,
+        transport: Arc<dyn ZmqFrameTransport>,
+    ) -> Arc<Self> {
+        Self::build(
+            config,
+            live_capacity.unwrap_or_else(live_channel_capacity),
+            Some(transport),
+        )
+    }
+
     fn new_with_capacity(config: RelayConfig, live_capacity: usize) -> Arc<Self> {
+        Self::build(
+            config,
+            live_capacity,
+            #[cfg(any(test, feature = "test-util"))]
+            None,
+        )
+    }
+
+    fn build(
+        config: RelayConfig,
+        live_capacity: usize,
+        #[cfg(any(test, feature = "test-util"))] transport: Option<Arc<dyn ZmqFrameTransport>>,
+    ) -> Arc<Self> {
         assert!(
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
@@ -1548,10 +1680,13 @@ impl KvEventRelay {
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
+            load_revoked: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-util"))]
+            transport,
         })
     }
 
-    #[cfg(not(feature = "test-util"))]
+    #[cfg(all(test, not(feature = "test-util")))]
     pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
     }
@@ -1560,6 +1695,20 @@ impl KvEventRelay {
     #[cfg(feature = "test-util")]
     pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
         self.load_source.set(source)
+    }
+
+    pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
+    }
+
+    pub(crate) fn revoke_load_source(&self) {
+        self.load_revoked.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_source.get()?.load(dp_rank)
     }
 
     pub(crate) fn for_publisher(
@@ -1584,6 +1733,10 @@ impl KvEventRelay {
 
     pub fn counts(&self) -> RelayCounts {
         self.shared.counts()
+    }
+
+    pub fn incarnation(&self) -> u64 {
+        self.shared.global().incarnation
     }
 
     #[cfg(test)]
@@ -1662,11 +1815,21 @@ impl KvEventRelay {
             let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
+            let task = run(config, index, shared, live, prime_request, load_source);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
             )]
-            let handle = tokio::spawn(run(config, index, shared, live, prime_request, load_source));
+            let handle = {
+                #[cfg(any(test, feature = "test-util"))]
+                if let Some(transport) = self.transport.clone() {
+                    tokio::spawn(TASK_TRANSPORT.scope(transport, task))
+                } else {
+                    tokio::spawn(task)
+                }
+                #[cfg(not(any(test, feature = "test-util")))]
+                tokio::spawn(task)
+            };
             tasks.push(handle);
         }
     }
@@ -1685,19 +1848,37 @@ impl KvEventRelay {
         }
         self.start();
         let cursor = request.start_sequence_number;
+        let requested_incarnation = request.publisher_incarnation;
         let records_before_first_batch = request.load_records_before_first_batch;
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, generation, serve) = {
+        let (rx, generation, incarnation, serve) = {
             let mut shared = self.shared.lock_all();
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
+            }
+            if requested_incarnation != 0 && requested_incarnation != shared.incarnation {
+                shared.counts.out_of_range += 1;
+                let message = format!(
+                    "SubscribeKvEvents: publisher incarnation {requested_incarnation} does not \
+                     match current incarnation {} at {label}: the publisher restarted; \
+                     resubscribe from zero",
+                    shared.incarnation
+                );
+                info!(
+                    counts = ?shared.total_counts(),
+                    window = shared.window(),
+                    holes = shared.holes(),
+                    "{message}"
+                );
+                return Err(Status::out_of_range(message));
             }
             // Subscribed under the lock that relays: no batch lands between the history read below
             // and the live stream, and every later batch counts this receiver.
             let rx = self.live.subscribe();
             let generation = shared.generation;
+            let incarnation = shared.incarnation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
                     shared.counts.served_from_history += 1;
@@ -1836,7 +2017,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, generation, serve)
+            (rx, generation, incarnation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1874,8 +2055,10 @@ impl KvEventRelay {
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
+            refilled: false,
             rx,
             generation,
+            incarnation,
             sent,
             ranks: self
                 .config
@@ -2126,10 +2309,14 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
+    /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so the
+    /// refill adds no mark of its own (a batch taken from the engine's replay keeps its mark).
+    refilled: bool,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
     generation: u64,
+    incarnation: u64,
     sent: BTreeMap<Option<i32>, u64>,
     ranks: Vec<i32>,
     shared: Arc<RelayCore>,
@@ -2187,6 +2374,7 @@ impl Subscriber {
         let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
             (sample.sampled_at, sample.measured_at)
         });
+        batch.publisher_incarnation = self.incarnation;
         batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
@@ -2266,6 +2454,8 @@ impl Subscriber {
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
+                publisher_incarnation: self.incarnation,
+                replayed: false,
             };
             self.due.push_back((batch, sample.measured_at));
         }
@@ -2369,9 +2559,12 @@ impl Subscriber {
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let Some(batch) = encoded.decode() else {
+                let Some(mut batch) = encoded.decode() else {
                     continue;
                 };
+                if !self.refilled {
+                    batch.replayed = true;
+                }
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 self.prefer_live = false;
                 return Some(self.emit(batch));
@@ -2482,6 +2675,7 @@ impl Subscriber {
                                 "SubscribeKvEvents: subscriber fell behind; refilled from history"
                             );
                             self.replay = batches.into();
+                            self.refilled = true;
                         }
                         Err(RefillRefused::Failed(error)) => {
                             self.done = true;
@@ -2532,7 +2726,7 @@ async fn run(
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
-    let mut socket = match connect(&source.endpoint, topic).await {
+    let mut socket = match LiveSub::connect(&source.endpoint, topic).await {
         Ok(socket) => {
             shared.global().subscribed += 1;
             socket
@@ -2717,7 +2911,10 @@ impl Relaying<'_> {
     fn record_start(&self, unknown_before: u64, primed: u64) -> RelayCounts {
         {
             let mut record = self.rank();
-            record.counts.unknown_before_start += unknown_before;
+            record.counts.unknown_before_start = record
+                .counts
+                .unknown_before_start
+                .saturating_add(unknown_before);
             record.counts.primed_batches += primed;
         }
         self.shared.counts()
@@ -2744,7 +2941,7 @@ impl Relaying<'_> {
     /// The socket's rank wins over the payload's, as in the Python relay: it is what the gateway
     /// keys its cursors by.
     fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let (batch, undecodable) = match decoded {
+        let (mut batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
                 let mut event_id = self
@@ -2765,6 +2962,7 @@ impl Relaying<'_> {
                 true,
             ),
         };
+        batch.replayed = replayed.is_some();
         // Encoded off the lock, so the hold is only the push, the state's apply and the send.
         let encoded = EncodedBatch::new(&batch);
         let log_summary = {
@@ -3064,7 +3262,7 @@ impl Relaying<'_> {
                         first_known = Some(sequence);
                     }
                     if expected < sequence {
-                        filled.lost += sequence - expected;
+                        filled.lost = filled.lost.saturating_add(sequence - expected);
                         self.lose(expected, sequence - 1);
                     }
                     self.relay(sequence, &payload);
@@ -3073,9 +3271,12 @@ impl Relaying<'_> {
                 }
             }
         }
-        filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
+        filled.unknown_before =
+            first_known.map_or_else(|| (to - from).saturating_add(1), |first| first - from);
         if expected <= to {
-            filled.lost += to + 1 - expected;
+            filled.lost = filled
+                .lost
+                .saturating_add((to - expected).saturating_add(1));
             self.lose(expected, to);
         }
         self.rank().counts.gap_batches_recovered += filled.recovered;
@@ -3280,27 +3481,7 @@ async fn replay_page(
     idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut dealer = DealerSocket::new();
-    match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(format!("could not connect to replay {endpoint}: {error}")),
-        Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
-    }
-    let mut request = ZmqMessage::from(Vec::new());
-    request.push_back(from.to_be_bytes().to_vec().into());
-    match tokio::time::timeout(left(), dealer.send(request)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return Err(format!(
-                "could not send the replay request to {endpoint}: {error}"
-            ))
-        }
-        Err(_) => {
-            return Err(format!(
-                "could not send the replay request to {endpoint} in time"
-            ))
-        }
-    }
+    let mut session = ReplaySession::open(endpoint, from, timeout, deadline).await?;
     let mut batches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut expected = from;
     loop {
@@ -3308,7 +3489,7 @@ async fn replay_page(
         if wait.is_zero() {
             return Ok((batches, PageEnd::Open));
         }
-        let reply = match tokio::time::timeout(wait, dealer.recv()).await {
+        let reply = match tokio::time::timeout(wait, session.recv()).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => return Err(format!("replay from {endpoint} failed: {error}")),
             Err(_) => return Ok((batches, PageEnd::Open)),
@@ -3325,13 +3506,13 @@ async fn replay_page(
         let (Some(sequence), Some(payload)) = (sequence, payload) else {
             return Err(format!("malformed replay reply from {endpoint}"));
         };
-        if sequence.as_ref() == &END_SEQUENCE[..] {
+        if sequence == &END_SEQUENCE[..] {
             return Ok((batches, PageEnd::Marker));
         }
         if sequence.len() != 8 {
             return Err(format!("malformed replay sequence from {endpoint}"));
         }
-        let sequence = low64_big_endian(sequence.as_ref());
+        let sequence = low64_big_endian(sequence);
         if sequence < expected {
             continue;
         }
@@ -3348,6 +3529,128 @@ async fn replay_page(
         expected = sequence + 1;
         if until.is_some_and(|until| sequence >= until) {
             return Ok((batches, PageEnd::Until));
+        }
+    }
+}
+
+enum RawFrames {
+    Zmq(ZmqMessage),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(FrameMessage),
+}
+
+impl RawFrames {
+    fn len(&self) -> usize {
+        match self {
+            Self::Zmq(message) => message.len(),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(frames) => frames.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Zmq(message) => message.get(index).map(AsRef::as_ref),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(frames) => frames.get(index).map(AsRef::as_ref),
+        }
+    }
+}
+
+enum LiveSub {
+    Zmq(SubSocket),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(Box<dyn SubFrameStream>),
+}
+
+impl LiveSub {
+    async fn connect(endpoint: &str, topic: &str) -> Result<Self, Status> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
+            return transport
+                .subscribe(endpoint, topic)
+                .await
+                .map(Self::Custom)
+                .map_err(|status| {
+                    Status::failed_precondition(format!(
+                        "SubscribeKvEvents: could not subscribe to {endpoint}: {}",
+                        status.message()
+                    ))
+                });
+        }
+        connect(endpoint, topic).await.map(Self::Zmq)
+    }
+
+    async fn recv(&mut self) -> Result<RawFrames, String> {
+        match self {
+            Self::Zmq(socket) => socket
+                .recv()
+                .await
+                .map(RawFrames::Zmq)
+                .map_err(|error| error.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(stream) => stream.recv().await.map(RawFrames::Custom),
+        }
+    }
+}
+
+enum ReplaySession {
+    Zmq(DealerSocket),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(Box<dyn ReplayFrameStream>),
+}
+
+impl ReplaySession {
+    async fn open(
+        endpoint: &str,
+        from: u64,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, String> {
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
+            return match tokio::time::timeout(
+                timeout.min(left()),
+                transport.open_replay(endpoint, from),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => Ok(Self::Custom(stream)),
+                Ok(Err(error)) => Err(format!("could not open replay {endpoint}: {error}")),
+                Err(_) => Err(format!("could not open replay {endpoint} in time")),
+            };
+        }
+        let mut dealer = DealerSocket::new();
+        match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(format!("could not connect to replay {endpoint}: {error}"))
+            }
+            Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
+        }
+        let mut request = ZmqMessage::from(Vec::new());
+        request.push_back(from.to_be_bytes().to_vec().into());
+        match tokio::time::timeout(left(), dealer.send(request)).await {
+            Ok(Ok(())) => Ok(Self::Zmq(dealer)),
+            Ok(Err(error)) => Err(format!(
+                "could not send the replay request to {endpoint}: {error}"
+            )),
+            Err(_) => Err(format!(
+                "could not send the replay request to {endpoint} in time"
+            )),
+        }
+    }
+
+    async fn recv(&mut self) -> Result<RawFrames, String> {
+        match self {
+            Self::Zmq(dealer) => dealer
+                .recv()
+                .await
+                .map(RawFrames::Zmq)
+                .map_err(|error| error.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(stream) => stream.recv().await.map(RawFrames::Custom),
         }
     }
 }
@@ -3426,13 +3729,10 @@ async fn connect(endpoint: &str, topic: &str) -> Result<SubSocket, Status> {
     }
 }
 
-fn split_frames(message: &ZmqMessage) -> Option<(u64, &[u8])> {
-    if message.len() < 3 {
-        return None;
-    }
+fn split_frames(message: &RawFrames) -> Option<(u64, &[u8])> {
     let sequence = message.get(1)?;
     let payload = message.get(2)?;
-    Some((low64_big_endian(sequence), payload.as_ref()))
+    Some((low64_big_endian(sequence), payload))
 }
 
 #[cfg(test)]
@@ -3442,3 +3742,7 @@ pub(crate) mod golden;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/sequence_overflow_tests.rs"]
+mod sequence_overflow_tests;
