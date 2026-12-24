@@ -413,6 +413,22 @@ struct Removal {
     offsets: Vec<u32>,
 }
 
+struct RemovalWork {
+    forwarded: Vec<Removal>,
+    deferred: Vec<Removal>,
+    allow_defer: bool,
+}
+
+impl RemovalWork {
+    fn new(allow_defer: bool) -> Self {
+        Self {
+            forwarded: Vec::new(),
+            deferred: Vec::new(),
+            allow_defer,
+        }
+    }
+}
+
 impl ChainIndex {
     /// An index for up to 256 workers.
     pub fn new() -> Self {
@@ -726,20 +742,22 @@ impl ChainIndex {
             {
                 return Hop::Gone;
             }
+            if at.offset < window.len {
+                return Hop::Here(generation);
+            }
             let hop = self.arena.forwards_find(window.forwards, at.offset);
             if !run.confirm(version) {
                 continue;
             }
             match hop {
                 Some((next, next_generation)) => return Hop::Next(next, next_generation),
-                None if !is_root(at.run) && at.offset >= window.len => {
+                None => {
                     if waited {
                         return Hop::Gone;
                     }
                     drop(writer.meta.lock());
                     waited = true;
                 }
-                None => return Hop::Here(generation),
             }
         }
     }
@@ -2064,45 +2082,67 @@ impl ChainIndex {
             return false;
         }
         refs.sort_unstable_by_key(|at| at.run);
-        let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
+        let mut groups: InlineTwo<(BlockRef, u32, &[BlockRef])> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
         while let Some((first, tail)) = rest.split_first() {
             let run = first.run;
-            if run != GONE {
-                prefetch_read(std::ptr::from_ref(self.slab.run(run)));
-            }
+            // Snapshot each run's generation before any removal can kill and recycle a run id.
+            let generation = if run == GONE {
+                0
+            } else {
+                let target = self.slab.run(run);
+                prefetch_read(std::ptr::from_ref(target));
+                target.generation()
+            };
             let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
                 (tail, &[][..])
             } else {
                 let count = tail.iter().take_while(|at| at.run == run).count();
                 tail.split_at(count)
             };
-            groups.push((*first, same));
+            groups.push((*first, generation, same));
             rest = next;
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
-        let mut work: Vec<Removal> = Vec::new();
+        let mut work = RemovalWork::new(true);
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
-        for &(first, same) in groups.as_slice().iter().rev() {
+        for &(first, generation, same) in groups.as_slice().iter().rev() {
             offsets.clear();
             offsets.push(first.offset);
             offsets.extend(same.iter().map(|at| at.offset));
-            forgot |=
-                self.remove_from_run(worker, first.run, None, &mut offsets, &mut work, &mut freed);
+            forgot |= self.remove_from_run(
+                worker,
+                first.run,
+                Some(generation),
+                &mut offsets,
+                &mut work,
+                &mut freed,
+            );
             self.recycle(&mut freed);
-            if !work.is_empty() {
+            if !work.forwarded.is_empty() {
                 forgot |= self.drain_forwarded(worker, &mut work, &mut freed);
             }
+        }
+        if !work.deferred.is_empty() {
+            forgot |= self.drain_deferred(worker, &mut work, &mut freed);
         }
         forgot
     }
 
     #[cold]
     #[inline(never)]
-    fn drain_forwarded(&self, worker: u32, work: &mut Vec<Removal>, freed: &mut FreedRuns) -> bool {
+    fn drain_deferred(&self, worker: u32, work: &mut RemovalWork, freed: &mut FreedRuns) -> bool {
+        work.allow_defer = false;
+        work.forwarded = std::mem::take(&mut work.deferred);
+        self.drain_forwarded(worker, work, freed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_forwarded(&self, worker: u32, work: &mut RemovalWork, freed: &mut FreedRuns) -> bool {
         let mut forgot = false;
-        while let Some(mut removal) = work.pop() {
+        while let Some(mut removal) = work.forwarded.pop() {
             forgot |= self.remove_from_run(
                 worker,
                 removal.run,
@@ -2122,7 +2162,7 @@ impl ChainIndex {
         run_id: u32,
         generation: Option<u32>,
         offsets: &mut Vec<u32>,
-        work: &mut Vec<Removal>,
+        work: &mut RemovalWork,
         freed: &mut FreedRuns,
     ) -> bool {
         if run_id == GONE {
@@ -2135,7 +2175,13 @@ impl ChainIndex {
         }
         let forwards = writer.forwards.load(Ordering::Relaxed);
         if forwards != NONE {
-            reforward(&self.arena, forwards, offsets, work);
+            reforward(
+                &self.arena,
+                forwards,
+                run.len() as u32,
+                offsets,
+                &mut work.forwarded,
+            );
         }
         if offsets.is_empty() {
             return false;
@@ -2145,14 +2191,16 @@ impl ChainIndex {
         if current.held(state.len) == 0 {
             return false;
         }
-        let (forgot, has_holders) =
-            self.remove_ranges(worker, run_id, state, current, &mut meta, offsets);
+        let (forgot, has_holders) = self.remove_ranges(
+            worker, run_id, state, current, &mut meta, offsets, generation, work,
+        );
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(worker, run_id, meta, freed);
         }
         forgot
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn remove_ranges(
         &self,
         worker: u32,
@@ -2160,7 +2208,9 @@ impl ChainIndex {
         state: RunState<'_>,
         current: Holding,
         meta: &mut RunMeta,
-        offsets: &mut [u32],
+        offsets: &mut Vec<u32>,
+        generation: Option<u32>,
+        work: &mut RemovalWork,
     ) -> (bool, bool) {
         offsets.sort_unstable();
         let mut held = current.held(state.len);
@@ -2188,6 +2238,9 @@ impl ChainIndex {
                 if self.split_locked(run_id, meta, end).is_ok() {
                     self.count_split(SplitCause::Hole);
                     known = None;
+                } else if work.allow_defer {
+                    defer_removal(&mut work.deferred, run_id, generation, offsets);
+                    return (forgot, true);
                 } else {
                     end = held;
                     forgot = true;
@@ -2457,19 +2510,42 @@ impl ChainIndex {
 
 #[cold]
 #[inline(never)]
-fn reforward(arena: &WordArena, forwards: u32, offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
+fn defer_removal(
+    deferred: &mut Vec<Removal>,
+    run: u32,
+    generation: Option<u32>,
+    offsets: &mut Vec<u32>,
+) {
+    deferred.push(Removal {
+        run,
+        generation,
+        offsets: std::mem::take(offsets),
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn reforward(
+    arena: &WordArena,
+    forwards: u32,
+    len: u32,
+    offsets: &mut Vec<u32>,
+    work: &mut Vec<Removal>,
+) {
     let mut forwarded: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
-    offsets.retain(|&offset| match arena.forwards_find(forwards, offset) {
-        Some((next, generation)) => {
+    offsets.retain(|&offset| {
+        if offset < len {
+            return true;
+        }
+        if let Some((next, generation)) = arena.forwards_find(forwards, offset) {
             if next.run != GONE {
                 forwarded
                     .entry((next.run, generation))
                     .or_default()
                     .push(next.offset);
             }
-            false
         }
-        None => true,
+        false
     });
     work.extend(
         forwarded

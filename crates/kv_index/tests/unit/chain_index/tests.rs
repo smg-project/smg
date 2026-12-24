@@ -4083,7 +4083,7 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut work = Vec::new();
+    let mut work = RemovalWork::new(false);
     let mut freed = FreedRuns::Empty;
     let mut wrong_gen_offsets = vec![0];
     assert!(!index.remove_from_run(
@@ -6164,6 +6164,7 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 
 mod arena_and_slab_invariants;
 mod internal_invariants;
+mod removal_and_hop_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {
