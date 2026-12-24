@@ -1095,6 +1095,7 @@ pub struct ChatTemplateParams<'a> {
 pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
 
 /// Output format of a native tool-schema text slot on [`PreparedTools`].
+/// All variants share one [`TojsonBudget`] (`4 * compact_json_len` minus key reserve).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeToolsFormat {
     /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
@@ -1273,6 +1274,7 @@ impl PreparedTools {
         slot: &'a OnceLock<Option<String>>,
         build: NativeToolsBuilder,
     ) -> Result<Cow<'a, str>> {
+        debug_assert!(!tools.is_empty() && self.is_of(tools));
         let resolved = {
             let guard = self
                 .budget
@@ -1311,7 +1313,7 @@ impl PreparedTools {
         };
         match resolved {
             Some(text) => Ok(text),
-            None => build(tools).map(Cow::Owned),
+            None => build(self.tools()).map(Cow::Owned),
         }
     }
 

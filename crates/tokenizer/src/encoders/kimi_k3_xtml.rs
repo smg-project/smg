@@ -52,7 +52,7 @@ use crate::{
     chat_template::{
         developer_messages_as_system, serialize_with_python_json, serialize_with_python_json_plain,
         ChatTemplateContentFormat, ChatTemplateParams, JsonSeparators, NativeToolsFormat,
-        PreparedTools, SystemRewrites, ThinkingKeyName, ThinkingToggle,
+        SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
     json_dumps, small_map,
     traits::RendererCapabilities,
@@ -450,15 +450,12 @@ fn render_xtml_cow(
         None => messages,
     };
 
-    // Top-level tools declaration, written with sorted keys by `push_request_tool_declare`.
-    let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
-
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
     let mut out: Vec<PromptSegment> = Vec::new();
 
-    if let Some(tools) = tools {
-        push_request_tool_declare(&mut out, tools, params.prepared_tools)?;
+    if params.tools.is_some_and(|t| !t.is_empty()) {
+        push_request_tool_declare(&mut out, params)?;
     }
 
     // Effort directive (`thinking-effort` internal system message). Only emitted
@@ -489,7 +486,7 @@ fn render_xtml_cow(
                     MessageFields::Role(role, name, content) => {
                         push_role_message(&mut out, role, name, content);
                     }
-                    MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
+                    MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools)?,
                     MessageFields::Tool(name, content) => {
                         push_tool_message(&mut out, &msgs[..idx], name, content, &mut cursor)?;
                     }
@@ -773,7 +770,7 @@ fn emit_messages_owned(
                 push_content_ref(out, content);
             }
             OwnedFields::SystemTools(tools) => {
-                push_tool_declare(out, tools, true)?;
+                push_tool_declare(out, tools)?;
                 continue;
             }
             OwnedFields::Tool(name, content) => {
@@ -1248,20 +1245,19 @@ const DYNAMIC_TOOL_DECLARE_HEAD: &str = "## New Tools Available\n\
      ```json\n";
 const TOOL_DECLARE_TAIL: &str = "\n```";
 
-/// Renders Kimi K3's compact sorted-key JSON tool list for [`PreparedTools`],
-/// independent of thread-local `PRESERVE_MARKS`.
-pub(crate) fn render_tool_declare_json(tools: &[Value]) -> Result<String> {
+fn render_tool_declare_json_with(tools: &[Value], preserve_marks: bool) -> Result<String> {
     let spelled_apart = Cell::new(false);
     let sorted: Vec<SortedKeys<'_>> = tools
         .iter()
         .map(|tool| SortedKeys::new(tool, &spelled_apart))
         .collect();
-    let text = serde_json::to_string(&sorted)?;
-    if spelled_apart.get() {
-        return serialize_with_python_json_plain(&sorted, None, JsonSeparators::compact(), false)
-            .map_err(Into::into);
-    }
-    Ok(text)
+    json_compact(&sorted, &spelled_apart, preserve_marks)
+}
+
+/// Renders Kimi K3's compact sorted-key JSON tool list for [`crate::chat_template::PreparedTools`],
+/// independent of thread-local `PRESERVE_MARKS`.
+pub(crate) fn render_tool_declare_json(tools: &[Value]) -> Result<String> {
+    render_tool_declare_json_with(tools, false)
 }
 
 fn push_tool_declare_body(out: &mut Vec<PromptSegment>, head: &str, compact: &str) {
@@ -1275,10 +1271,12 @@ fn push_tool_declare_body(out: &mut Vec<PromptSegment>, head: &str, compact: &st
 #[inline(never)]
 fn push_request_tool_declare(
     out: &mut Vec<PromptSegment>,
-    tools: &[Value],
-    prepared_tools: Option<&PreparedTools>,
+    params: &ChatTemplateParams<'_>,
 ) -> Result<()> {
-    let compact = match prepared_tools {
+    let Some(tools) = params.tools.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let compact = match params.prepared_tools {
         Some(prepared) => prepared.native_tools_text(tools, NativeToolsFormat::KimiK3Declare)?,
         None => Cow::Owned(render_tool_declare_json(tools)?),
     };
@@ -1286,19 +1284,9 @@ fn push_request_tool_declare(
     Ok(())
 }
 
-fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: bool) -> Result<()> {
-    let spelled_apart = Cell::new(false);
-    let sorted: Vec<SortedKeys<'_>> = tools
-        .iter()
-        .map(|tool| SortedKeys::new(tool, &spelled_apart))
-        .collect();
-    let compact = json_compact(&sorted, &spelled_apart)?;
-    let head = if dynamic {
-        DYNAMIC_TOOL_DECLARE_HEAD
-    } else {
-        STATIC_TOOL_DECLARE_HEAD
-    };
-    push_tool_declare_body(out, head, &compact);
+fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value]) -> Result<()> {
+    let compact = render_tool_declare_json_with(tools, true)?;
+    push_tool_declare_body(out, DYNAMIC_TOOL_DECLARE_HEAD, &compact);
     Ok(())
 }
 
@@ -1355,7 +1343,11 @@ fn push_response_format(
             let schema = response_schema
                 .map(|schema| {
                     let spelled_apart = Cell::new(false);
-                    json_compact(&SortedKeys::new(schema, &spelled_apart), &spelled_apart)
+                    json_compact(
+                        &SortedKeys::new(schema, &spelled_apart),
+                        &spelled_apart,
+                        true,
+                    )
                 })
                 .transpose()?
                 .unwrap_or_else(|| "null".to_string());
@@ -1579,11 +1571,19 @@ fn scalar_str(value: &Value) -> Cow<'_, str> {
 /// (`0.00001` and `1e-6` where Python writes `1e-05` and `1e-06`): where the
 /// view met one, `spelled_apart` reads true and the value is written again by
 /// the shared Python writer.
-fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<String> {
+fn json_compact(
+    value: &impl Serialize,
+    spelled_apart: &Cell<bool>,
+    preserve_marks: bool,
+) -> Result<String> {
     let text = serde_json::to_string(value)?;
     if spelled_apart.get() {
-        return serialize_with_python_json(value, None, JsonSeparators::compact(), false)
-            .map_err(Into::into);
+        return if preserve_marks {
+            serialize_with_python_json(value, None, JsonSeparators::compact(), false)
+        } else {
+            serialize_with_python_json_plain(value, None, JsonSeparators::compact(), false)
+        }
+        .map_err(Into::into);
     }
     Ok(text)
 }
@@ -1910,6 +1910,8 @@ mod tests {
     };
 
     use serde_json::json;
+
+    use crate::chat_template::PreparedTools;
 
     thread_local! {
         pub(super) static BORROWED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -2305,7 +2307,12 @@ mod tests {
 
     fn compact(value: &Value) -> String {
         let spelled_apart = Cell::new(false);
-        json_compact(&SortedKeys::new(value, &spelled_apart), &spelled_apart).unwrap()
+        json_compact(
+            &SortedKeys::new(value, &spelled_apart),
+            &spelled_apart,
+            true,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2748,10 +2755,10 @@ mod tests {
         ];
 
         for (tlabel, list) in &tool_lists {
+            let prep = PreparedTools::new(list.clone());
             for model in [KimiXtml::K3, KimiXtml::K31] {
                 for thinking in [Some(true), Some(false)] {
                     for (mlabel, msgs) in &msgs_table {
-                        let prep = PreparedTools::new(list.clone());
                         let raw_p = ChatTemplateParams {
                             add_generation_prompt: true,
                             tools: Some(list),
@@ -2786,6 +2793,11 @@ mod tests {
                             prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
                             !list.is_empty(),
                             "slot fill {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            prep.native_builds(),
+                            usize::from(!list.is_empty()),
+                            "shared PreparedTools rebuilt across {tlabel}/{mlabel}/{model:?}/{thinking:?}"
                         );
                         let flat_want = apply_kimi_k3_xtml(msgs, &raw_p).unwrap();
                         let flat_warm = apply_kimi_k3_xtml(msgs, &prep_p).unwrap();
