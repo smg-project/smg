@@ -24,7 +24,8 @@ use crate::service::{
     },
     protocol::{
         frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
-        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
+        HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW, PRINCIPAL_ENTRY,
+        PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
     },
 };
 
@@ -550,6 +551,9 @@ fn kept_alive(endpoint: Endpoint) -> Endpoint {
         .http2_keep_alive_interval(KEEPALIVE)
         .keep_alive_timeout(ANSWER_WAIT)
         .keep_alive_while_idle(true)
+        .initial_stream_window_size(Some(HTTP2_STREAM_WINDOW))
+        .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW))
+        .max_frame_size(Some(HTTP2_MAX_FRAME_SIZE))
 }
 
 fn clean_end() -> Error {

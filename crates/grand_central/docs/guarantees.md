@@ -174,7 +174,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 
-- The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
+- The five cover a full or over-budget shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
 
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 

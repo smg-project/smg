@@ -1036,6 +1036,26 @@ impl Store {
         })
     }
 
+    fn has_any_for(&self, worker: &str) -> bool {
+        [worker, ALL].iter().any(|scope| {
+            self.queues.get(*scope).is_some_and(|q| !q.is_empty())
+                || self.marked.get(*scope).is_some_and(|m| !m.is_empty())
+        }) || self
+            .keyed
+            .iter()
+            .any(|(key, (listed, _))| !names_an_ask(key) && !listed.is_empty())
+    }
+
+    fn refuses_batch_or_misses(&mut self, worker: &str) -> bool {
+        if self.has_any_for(worker) {
+            return true;
+        }
+        if self.active {
+            *self.misses.entry(worker.to_string()).or_insert(0) += 1;
+        }
+        false
+    }
+
     fn marked_for(&self, worker: &str, prompt_text: &str) -> Option<(String, usize)> {
         [worker, ALL].iter().find_map(|scope| {
             self.marked
@@ -1250,6 +1270,10 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn refuses_batch_or_misses(worker: &str) -> bool {
+    store().refuses_batch_or_misses(worker)
 }
 
 pub(crate) fn recorded() -> bool {
@@ -1472,12 +1496,17 @@ fn encode_for_wire(cfg: &Config, worker: &str, mut answer: Answer) -> Result<Ans
         answer.synthesize_logprobs();
         return Ok(answer);
     }
-    tokenizer(cfg)
+    answer = tokenizer(cfg)
         .and_then(|tokenizer| answer.encoded_with(tokenizer.as_ref()))
         .map_err(|e| {
             tracing::error!("{worker}: a scripted text cannot go on this wire: {e}");
             format!("the scripted answer cannot go on this wire: {e}")
-        })
+        })?;
+    // No ids to send: an empty text, or its pieces would be counted as tokens.
+    if answer.output_ids.is_empty() {
+        answer.output_text = Some(Vec::new());
+    }
+    Ok(answer)
 }
 
 pub const CHOICES_LIMIT: usize = 128;
@@ -1830,6 +1859,105 @@ mod tests {
             store.take(worker, &script_key(&[9]), None).is_none(),
             "cleared"
         );
+    }
+
+    #[test]
+    fn store_refuses_batch_for_each_source_and_misses_when_empty() {
+        let mut store = Store::default();
+        let worker = "http:18001";
+        let other = "http:18002";
+        store.start(worker);
+        store.start(other);
+        let misses = |s: &Store| s.status(worker)["misses"].as_u64();
+
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(0), "inactive store records no miss");
+
+        store.enqueue(worker, Vec::new());
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(1), "empty enqueue still misses");
+
+        store.enqueue(worker, vec![parse(r#"{"output_text": "own"}"#).unwrap()]);
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(worker)["queued"], 1);
+        assert_eq!(misses(&store), Some(1));
+        store.clear(worker);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(2));
+
+        store.enqueue(worker, vec![parse(r#"{"output_text": "drain"}"#).unwrap()]);
+        assert!(store.take(worker, &script_key(&[1]), None).is_some());
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(3));
+
+        store.enqueue(ALL, vec![parse(r#"{"output_text": "shared"}"#).unwrap()]);
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(ALL)["queued"], 1);
+        assert_eq!(misses(&store), Some(3));
+        store.clear(ALL);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(4));
+
+        store.enqueue(
+            worker,
+            vec![parse(r#"{"prompt_contains": "apricot", "output_text": "m"}"#).unwrap()],
+        );
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(worker)["marked"], 1);
+        assert_eq!(misses(&store), Some(4));
+        store.clear(worker);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(5));
+
+        store.enqueue(
+            ALL,
+            vec![parse(r#"{"prompt_contains": "bramble", "output_text": "sm"}"#).unwrap()],
+        );
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(ALL)["marked"], 1);
+        assert_eq!(misses(&store), Some(5));
+        store.clear(ALL);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(6));
+
+        store.enqueue(
+            other,
+            vec![
+                parse(r#"{"output_text": "other-q"}"#).unwrap(),
+                parse(r#"{"prompt_contains": "quince", "output_text": "other-m"}"#).unwrap(),
+            ],
+        );
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(7));
+        assert_eq!(
+            (
+                store.status(other)["queued"].as_u64(),
+                store.status(other)["marked"].as_u64()
+            ),
+            (Some(1), Some(1))
+        );
+
+        store.enqueue(
+            worker,
+            vec![parse(
+                r#"{"input_ids": [9, 9], "output_ids": [1], "recorded": {"asked": {"stream": false}}}"#,
+            )
+            .unwrap()],
+        );
+        assert!(
+            !store.refuses_batch_or_misses(worker),
+            "an ask-named recording cannot be taken without an ask"
+        );
+        assert_eq!(store.status(worker)["keyed"], 1);
+        assert_eq!(misses(&store), Some(8));
+
+        store.enqueue(
+            worker,
+            vec![parse(r#"{"input_ids": [9, 9], "output_text": "keyed"}"#).unwrap()],
+        );
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(worker)["keyed"], 2);
+        assert_eq!(misses(&store), Some(8));
     }
 
     #[test]
@@ -2508,6 +2636,50 @@ mod tests {
             ids_only.clone().encoded_with(&tokenizer).expect("kept"),
             ids_only
         );
+    }
+
+    #[test]
+    fn encode_for_wire_stores_zero_id_text_as_an_empty_answer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"one":1,"two":2},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+        )
+        .expect("write tokenizer");
+        let cfg = Config {
+            tokenizer_path: dir.path().display().to_string(),
+            ..Config::default()
+        };
+        let try_encode = |raw| encode_for_wire(&cfg, "w", parse(raw).expect("answer").answer);
+        let empty = try_encode(r#"{"output_text": ""}"#).expect("empty");
+        for raw in [
+            r#"{"output_text": "   "}"#,
+            r#"{"output_text": [" ", " "]}"#,
+        ] {
+            let encoded = try_encode(raw).expect("encoded");
+            assert!(encoded.output_ids.is_empty(), "{raw}");
+            assert_eq!(encoded.completion_tokens(), 0, "{raw}");
+            assert_eq!(encoded, empty, "{raw}");
+            for limit in [0, 1] {
+                let cut = encoded.clone().cut_to(Some(limit));
+                assert_eq!(cut.completion_tokens(), 0, "{raw} limit={limit}");
+                assert_eq!(cut.finish_reason, "stop", "{raw} limit={limit}");
+            }
+        }
+        assert!(try_encode(r#"{"output_text": "   ", "logprobs": [-0.5]}"#).is_err());
+        let stated = try_encode(r#"{"output_text": "   ", "completion_tokens": 3}"#).expect("ok");
+        assert_eq!(stated.output_text.as_deref(), Some(&[][..]));
+        assert_eq!(stated.completion_tokens(), 3);
+        let ids = try_encode(r#"{"output_text": "one two"}"#).expect("encoded");
+        assert_eq!(ids.output_ids, [1, 2]);
+        assert_eq!(ids.text(), "one two");
+        let kept = parse(r#"{"output_text": "   "}"#)
+            .expect("answer")
+            .answer
+            .encoded_with(tokenizer(&cfg).expect("tokenizer").as_ref())
+            .expect("encoded");
+        assert!(kept.output_ids.is_empty());
+        assert_eq!(kept.text(), "   ");
     }
 
     #[test]

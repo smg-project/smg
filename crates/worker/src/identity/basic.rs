@@ -2091,15 +2091,15 @@ impl Worker for BasicWorker {
     }
 
     fn prefill_answered_ago(&self) -> Option<Duration> {
-        self.runtime.load().prefill_answered_ago()
+        self.engine_activity.load().prefill_answered_ago()
     }
 
     fn note_prefill_handoff(&self) {
-        self.runtime.load().note_prefill_handoff();
+        self.engine_activity.load().note_prefill_handoff();
     }
 
     fn prefill_handed_off_ago(&self) -> Option<Duration> {
-        self.runtime.load().prefill_handed_off_ago()
+        self.engine_activity.load().prefill_handed_off_ago()
     }
 
     fn output_silence(&self) -> Option<Duration> {

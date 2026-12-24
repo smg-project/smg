@@ -215,6 +215,7 @@ struct ReqResult {
     worker: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    completion_tokens_stated: bool,
     cached_tokens: u32,
     oracle_tokens: Option<u32>,
     queued_ms: Option<f64>,
@@ -636,7 +637,7 @@ async fn run_one(job: Job) -> ReqResult {
         .unwrap_or_default()
         .to_string();
     let mut stream = response.bytes_stream();
-    let mut buf: Vec<u8> = Vec::new();
+    let mut reader = SseReader::default();
     let mut observer = StreamObserver::default();
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
@@ -646,24 +647,7 @@ async fn run_one(job: Job) -> ReqResult {
                 break;
             }
         };
-        buf.extend_from_slice(&chunk);
-        while let Some(pos) = find_double_newline(&buf) {
-            let event: Vec<u8> = buf.drain(..pos + 2).collect();
-            let text = String::from_utf8_lossy(&event);
-            for line in text.lines() {
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                observer.observe(&v, Instant::now());
-            }
-        }
+        reader.feed(&chunk, |v| observer.observe(&v, Instant::now()));
     }
     result.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     observer.finish(started, &mut result);
@@ -684,13 +668,32 @@ struct StreamObserver {
     tokens_seen: u32,
     reasoning_tokens: u32,
     prompt_tokens: u32,
-    completion_tokens: u32,
+    stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
-    saw_usage: bool,
+    sse_error: Option<String>,
+}
+
+fn sse_error_status(err: &Value) -> String {
+    let detail = ["code", "type"].into_iter().find_map(|key| {
+        err.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    });
+    match detail {
+        Some(detail) => format!("sse-error: {detail}"),
+        None => "sse-error".to_string(),
+    }
 }
 
 impl StreamObserver {
     fn observe(&mut self, v: &Value, now: Instant) {
+        if self.sse_error.is_some() {
+            return;
+        }
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            self.sse_error = Some(sse_error_status(err));
+            return;
+        }
         if self.request_id.is_empty() {
             if let Some(id) = v.get("id").and_then(Value::as_str) {
                 self.request_id = id.to_string();
@@ -730,37 +733,40 @@ impl StreamObserver {
             }
             self.first_signal.get_or_insert(now);
             self.last_token = Some(now);
+            // A count that output follows is a running count, not the answer's.
+            self.stated_completion_tokens = None;
         } else if finished {
             self.first_signal.get_or_insert(now);
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
-            self.saw_usage = true;
-            self.prompt_tokens = usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            self.completion_tokens = usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            self.cached_tokens = usage
+            let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+            let prompt = usage.get("prompt_tokens").and_then(as_u32);
+            if let Some(n) = prompt.filter(|&n| n > 0) {
+                self.prompt_tokens = n;
+            }
+            if let Some(n) = usage.get("completion_tokens").and_then(as_u32) {
+                self.stated_completion_tokens = Some(n);
+            }
+            if let Some(n) = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
-                .or_else(|| usage.get("cached_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+                .and_then(as_u32)
+                .or_else(|| usage.get("cached_tokens").and_then(as_u32))
+                .filter(|_| prompt != Some(0))
+            {
+                self.cached_tokens = n;
+            }
         }
     }
 
-    /// Fold the observations into the result. A stream that showed neither
-    /// text nor reasoning but finished with a counted output token is a
-    /// served request whose token was invisible; one with no token at all is
-    /// `no-tokens`.
+    /// Fold the observations into the result. An SSE error frame marks an `ok`
+    /// stream `sse-error` ahead of `no-tokens` while keeping everything seen
+    /// before it; otherwise a finish-only stream with a counted token is
+    /// served with invisible output and one with no token at all is `no-tokens`.
     fn finish(self, started: Instant, result: &mut ReqResult) {
         result.request_id = self.request_id;
         result.worker = self.worker;
         result.prompt_tokens = self.prompt_tokens;
-        result.completion_tokens = self.completion_tokens;
         result.cached_tokens = self.cached_tokens;
         result.tokens_seen = self.tokens_seen;
         result.reasoning_tokens = self.reasoning_tokens;
@@ -774,14 +780,25 @@ impl StreamObserver {
             result.itl_mean_ms = Some(mean(&self.itls));
             result.itl_p99_ms = Some(percentile(&sorted, 0.99));
         }
-        if result.completion_tokens < shown {
-            result.completion_tokens = shown;
+        match self.stated_completion_tokens {
+            Some(n) => {
+                result.completion_tokens = n;
+                result.completion_tokens_stated = true;
+            }
+            None => {
+                result.completion_tokens = shown;
+                result.completion_tokens_stated = false;
+            }
         }
-        if shown == 0 && self.completion_tokens > 0 && result.ttft_ms.is_some() {
-            result.invisible_tokens = self.completion_tokens;
+        if shown == 0 && result.completion_tokens > 0 && result.ttft_ms.is_some() {
+            result.invisible_tokens = result.completion_tokens;
         }
-        if result.status == "ok" && (result.ttft_ms.is_none() || result.completion_tokens == 0) {
-            result.status = "no-tokens".to_string();
+        if result.status == "ok" {
+            if let Some(status) = self.sse_error {
+                result.status = status;
+            } else if result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0) {
+                result.status = "no-tokens".to_string();
+            }
         }
     }
 }
@@ -987,6 +1004,21 @@ fn warn_sanitized(file: &str, altered: usize) {
     }
 }
 
+fn unstated_completion_token_requests<'a>(rows: impl IntoIterator<Item = &'a ReqResult>) -> usize {
+    rows.into_iter()
+        .filter(|r| r.status == "ok" && !r.completion_tokens_stated)
+        .count()
+}
+
+fn warn_unstated_completion_tokens(count: usize) {
+    if count > 0 {
+        let noun = if count == 1 { "request" } else { "requests" };
+        eprintln!(
+            "requests.csv: {count} ok {noun} stated no final usage.completion_tokens; wrote the count of chunks seen"
+        );
+    }
+}
+
 /// The per-request decision table (`t4.md`): `implied overlap` is the
 /// gateway's stated credit when its log carries one, `-` otherwise (then
 /// `agree` compares the branch's claim of an overlap with the engine).
@@ -1028,8 +1060,69 @@ agreement: {agree}/{} (gateway credit vs engine truth; {} rows shown)
     (out, altered)
 }
 
-fn find_double_newline(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\n\n")
+#[derive(Default)]
+struct SseReader {
+    line_buf: Vec<u8>,
+    skip_lf: bool,
+    data_lines: Vec<String>,
+}
+
+impl SseReader {
+    fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) {
+        for &b in bytes {
+            if std::mem::take(&mut self.skip_lf) && b == b'\n' {
+                continue;
+            }
+            if b == b'\r' || b == b'\n' {
+                self.skip_lf = b == b'\r';
+                if self.line_buf.is_empty() {
+                    self.flush_frame(&mut on_value);
+                } else {
+                    if let Some(rest) =
+                        String::from_utf8_lossy(&self.line_buf).strip_prefix("data:")
+                    {
+                        self.data_lines.push(rest.trim().to_string());
+                    }
+                    self.line_buf.clear();
+                }
+            } else {
+                self.line_buf.push(b);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn feed_vec(&mut self, bytes: &[u8]) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.feed(bytes, |v| out.push(v));
+        out
+    }
+
+    fn flush_frame(&mut self, on_value: &mut impl FnMut(Value)) {
+        if self.data_lines.is_empty() {
+            return;
+        }
+        if self.data_lines.len() == 1 {
+            if let Some(v) = parse_sse_json(&self.data_lines[0]) {
+                on_value(v);
+            }
+        } else if let Some(v) = parse_sse_json(&self.data_lines.join("\n")) {
+            on_value(v);
+        } else {
+            for line in &self.data_lines {
+                if let Some(v) = parse_sse_json(line) {
+                    on_value(v);
+                }
+            }
+        }
+        self.data_lines.clear();
+    }
+}
+
+fn parse_sse_json(data: &str) -> Option<Value> {
+    (data != "[DONE]")
+        .then(|| serde_json::from_str::<Value>(data).ok())
+        .flatten()
 }
 
 #[derive(Deserialize, Debug)]
@@ -1421,6 +1514,7 @@ async fn main() -> Result<()> {
         "ok": ok.len(),
         "errors": scored.len() - ok.len(),
         "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
+        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
         "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
         "speedup": args.speedup,
         "wall_s": wall_s,
@@ -1450,6 +1544,7 @@ async fn main() -> Result<()> {
     let (csv, altered_csv) = requests_csv(&results);
     fs::write(args.out.join("requests.csv"), csv)?;
     warn_sanitized("requests.csv", altered_csv);
+    warn_unstated_completion_tokens(unstated_completion_token_requests(&results));
     let (table, altered_t4) = decision_table(&results, args.t4_rows);
     fs::write(args.out.join("t4.md"), table)?;
     warn_sanitized("t4.md", altered_t4);
@@ -1685,6 +1780,148 @@ mod tests {
     }
 
     #[test]
+    fn sse_error_after_output_marks_status_and_keeps_seen_columns() {
+        let started = Instant::now();
+        let mut observer = StreamObserver::default();
+        let first = json!({
+            "id": "chatcmpl-err",
+            "system_fingerprint": "grpc:19600",
+            "choices": [{"index": 0, "delta": {"reasoning_content": "think"}, "finish_reason": null}]
+        });
+        let err =
+            json!({"error": {"message": "Stream error: broken pipe", "type": "stream_error"}});
+        observer.observe(&first, started + Duration::from_millis(40));
+        observer.observe(
+            &delta_chunk("content", "hi"),
+            started + Duration::from_millis(60),
+        );
+        observer.observe(
+            &delta_chunk("content", "!"),
+            started + Duration::from_millis(90),
+        );
+        observer.observe(&err, started + Duration::from_millis(95));
+        observer.observe(
+            &delta_chunk("content", "ignored"),
+            started + Duration::from_millis(120),
+        );
+        let mut result = ReqResult {
+            status: "ok".to_string(),
+            ..Default::default()
+        };
+        observer.finish(started, &mut result);
+        assert_eq!(result.status, "sse-error: stream_error");
+        assert_eq!(result.request_id, "chatcmpl-err");
+        assert_eq!(result.worker, "grpc:19600");
+        assert_eq!(result.tokens_seen, 2);
+        assert_eq!(result.reasoning_tokens, 1);
+        assert_eq!(result.completion_tokens, 3);
+        assert!(!result.completion_tokens_stated);
+        assert!((result.ttft_ms.unwrap() - 40.0).abs() < 1.0);
+        assert!((result.itl_mean_ms.unwrap() - 25.0).abs() < 1.0);
+        assert!((result.itl_p99_ms.unwrap() - 30.0).abs() < 1.0);
+
+        let usage = json!({
+            "id": "chatcmpl-err2",
+            "system_fingerprint": "http:8000",
+            "choices": [],
+            "usage": {"prompt_tokens": 32, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 16}}
+        });
+        let with_usage = observe_ok(&[delta_chunk("content", "a"), usage, err]);
+        assert_eq!(with_usage.status, "sse-error: stream_error");
+        assert_eq!(
+            (
+                with_usage.prompt_tokens,
+                with_usage.cached_tokens,
+                with_usage.completion_tokens,
+                with_usage.completion_tokens_stated,
+                with_usage.tokens_seen,
+            ),
+            (32, 16, 5, true, 1)
+        );
+    }
+
+    #[test]
+    fn sse_error_before_output_beats_no_tokens() {
+        let err =
+            json!({"error": {"message": "Stream error: upstream closed", "type": "stream_error"}});
+        let r = observe_ok(&[err]);
+        assert_eq!(r.status, "sse-error: stream_error");
+        assert!(r.ttft_ms.is_none());
+        assert_eq!(
+            token_summary(&r),
+            ("sse-error: stream_error", 0, false, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sse_error_status_prefers_code_then_type_else_bare() {
+        let c = || delta_chunk("content", "a");
+        let cases = [
+            (
+                json!({"error": {"message": "timed out", "type": "stream_error", "code": "call_upstream_timeout"}}),
+                "sse-error: call_upstream_timeout",
+            ),
+            (
+                json!({"error": {"message": "reset", "type": "stream_error"}}),
+                "sse-error: stream_error",
+            ),
+            (json!({"error": "serialization_failed"}), "sse-error"),
+            (
+                json!({"error": {"code": 500, "type": "internal_error", "message": "boom"}}),
+                "sse-error: internal_error",
+            ),
+            (
+                json!({"error": {"code": "", "type": "stream_error", "message": "boom"}}),
+                "sse-error: stream_error",
+            ),
+            (
+                json!({"error": {"code": 500, "message": "boom"}}),
+                "sse-error",
+            ),
+            (
+                json!({"error": {"code": "", "type": "", "message": "boom"}}),
+                "sse-error",
+            ),
+            (json!({"error": {"message": "only message"}}), "sse-error"),
+        ];
+        for (frame, expected) in cases {
+            let r = observe_ok(&[c(), frame.clone()]);
+            assert_eq!(r.status, expected, "frame: {frame}");
+        }
+    }
+
+    #[test]
+    fn sse_error_null_in_ordinary_chunk_stays_ok() {
+        let chunk = json!({
+            "id": "chatcmpl-n",
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}],
+            "error": null
+        });
+        let usage = json!({
+            "id": "chatcmpl-n",
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 4}},
+            "error": null
+        });
+        let r = observe_ok(&[chunk, usage]);
+        assert_eq!(token_summary(&r), ("ok", 1, true, 1, 0, 0));
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (10, 4));
+    }
+
+    #[test]
+    fn sse_error_first_frame_decides_status() {
+        let c = delta_chunk("content", "a");
+        let first = json!({"error": {"code": "call_upstream_timeout", "type": "stream_error"}});
+        let second = json!({"error": {"code": "reader_panicked", "type": "internal_error"}});
+        let r = observe_ok(&[c.clone(), first, second.clone()]);
+        assert_eq!(r.status, "sse-error: call_upstream_timeout");
+
+        let bare_first = json!({"error": "serialization_failed"});
+        let r_bare = observe_ok(&[c, bare_first, second]);
+        assert_eq!(r_bare.status, "sse-error");
+    }
+
+    #[test]
     fn visible_tokens_give_ttft_and_itl() {
         let tok = |s: &str| -> Value {
             serde_json::from_str(&format!(
@@ -1791,6 +2028,445 @@ mod tests {
         assert_eq!(result.reasoning_tokens, 2);
         assert_eq!(result.tokens_seen, 0);
         assert_eq!(result.invisible_tokens, 0);
+    }
+
+    fn observe_stream(chunks: &[Value], status: &str) -> ReqResult {
+        let started = Instant::now();
+        let mut observer = StreamObserver::default();
+        for (i, chunk) in chunks.iter().enumerate() {
+            observer.observe(chunk, started + Duration::from_millis((i as u64 + 1) * 10));
+        }
+        let mut result = ReqResult {
+            status: status.to_string(),
+            ..Default::default()
+        };
+        observer.finish(started, &mut result);
+        result
+    }
+
+    fn observe_ok(chunks: &[Value]) -> ReqResult {
+        observe_stream(chunks, "ok")
+    }
+
+    fn token_summary(r: &ReqResult) -> (&str, u32, bool, u32, u32, u32) {
+        (
+            r.status.as_str(),
+            r.completion_tokens,
+            r.completion_tokens_stated,
+            r.tokens_seen,
+            r.reasoning_tokens,
+            r.invisible_tokens,
+        )
+    }
+
+    fn finish_stop() -> Value {
+        json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    }
+
+    fn usage_ct(n: u32) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": n}})
+    }
+
+    fn usage_chunk(usage: Value) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [], "usage": usage})
+    }
+
+    fn usage_full(prompt: u32, cached: u32, completion: u32) -> Value {
+        usage_chunk(json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "prompt_tokens_details": {"cached_tokens": cached}
+        }))
+    }
+
+    fn content_usage(text: &str, finish: Option<&str>, completion: u32) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}], "usage": {"prompt_tokens": 10, "completion_tokens": completion}})
+    }
+
+    #[test]
+    fn stated_completion_tokens_below_chunk_count_is_not_inflated() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let mixed = observe_ok(&[
+            r("r1"),
+            r("r2"),
+            c("c1"),
+            c("c2"),
+            finish_stop(),
+            usage_ct(2),
+        ]);
+        assert_eq!(token_summary(&mixed), ("ok", 2, true, 2, 2, 0));
+
+        let split = observe_ok(&[c("hel"), c("lo"), finish_stop(), usage_ct(1)]);
+        assert_eq!(token_summary(&split), ("ok", 1, true, 2, 0, 0));
+    }
+
+    #[test]
+    fn stated_completion_tokens_above_chunk_count_is_preserved() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[c("hello world today"), finish_stop(), usage_ct(5)]);
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn missing_or_partial_usage_falls_back_to_chunk_count() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let no_usage = observe_ok(&[r("r1"), c("c1"), c("c2"), finish_stop()]);
+        assert_eq!(token_summary(&no_usage), ("ok", 3, false, 2, 1, 0));
+
+        let partial_u = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10}});
+        let partial = observe_ok(&[c("a"), c("b"), finish_stop(), partial_u]);
+        assert_eq!(partial.prompt_tokens, 10);
+        assert_eq!(token_summary(&partial), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn a_usage_block_without_the_count_keeps_an_earlier_stated_count() {
+        let c = |s| delta_chunk("content", s);
+        let partial = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 7}});
+        let kept = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(1), partial.clone()]);
+        assert_eq!(kept.prompt_tokens, 7);
+        assert_eq!(token_summary(&kept), ("ok", 1, true, 2, 0, 0));
+
+        let null_count =
+            json!({"id": "chatcmpl-t", "choices": [], "usage": {"completion_tokens": null}});
+        let kept = observe_ok(&[c("a"), c("b"), usage_ct(1), null_count]);
+        assert_eq!(token_summary(&kept), ("ok", 1, true, 2, 0, 0));
+
+        let dropped = observe_ok(&[c("a"), usage_ct(1), c("b"), partial]);
+        assert_eq!(token_summary(&dropped), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn partial_usage_with_only_completion_tokens_keeps_prompt_and_cached() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"completion_tokens": 5})),
+        ]);
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (32, 16));
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn partial_usage_with_prompt_tokens_updates_prompt_and_keeps_cached() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 40, "completion_tokens": 5})),
+        ]);
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (40, 16));
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn non_count_usage_fields_keep_earlier_counts() {
+        let c = |s| delta_chunk("content", s);
+        let cases = [
+            json!({"prompt_tokens": null, "prompt_tokens_details": {"cached_tokens": null}}),
+            json!({"prompt_tokens": "40", "cached_tokens": "8"}),
+            json!({"prompt_tokens": -1, "prompt_tokens_details": {"cached_tokens": 1.5}}),
+            json!({"prompt_tokens": true, "cached_tokens": false}),
+        ];
+        for bad in cases {
+            let r = observe_ok(&[c("a"), usage_full(32, 16, 1), usage_chunk(bad.clone())]);
+            assert_eq!((r.prompt_tokens, r.cached_tokens), (32, 16), "usage: {bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_details_cached_tokens_falls_back_to_top_level_cached_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let over = u64::from(u32::MAX) + 1;
+        let cases = [
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": null}, "cached_tokens": 8}),
+                8,
+            ),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": "bad"}, "cached_tokens": 4}),
+                4,
+            ),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": over}, "cached_tokens": 6}),
+                6,
+            ),
+        ];
+        for (later, expected_cached) in cases {
+            let r = observe_ok(&[c("a"), usage_full(32, 16, 1), usage_chunk(later.clone())]);
+            assert_eq!(
+                (r.prompt_tokens, r.cached_tokens),
+                (32, expected_cached),
+                "usage: {later}"
+            );
+        }
+    }
+
+    #[test]
+    fn details_cached_tokens_wins_over_top_level_cached_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let both = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({
+                "prompt_tokens": 32,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 16},
+                "cached_tokens": 8
+            })),
+        ]);
+        assert_eq!((both.prompt_tokens, both.cached_tokens), (32, 16));
+
+        let explicit_zero = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({
+                "prompt_tokens": 32,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "cached_tokens": 8
+            })),
+        ]);
+        assert_eq!(
+            (explicit_zero.prompt_tokens, explicit_zero.cached_tokens),
+            (32, 0)
+        );
+    }
+
+    #[test]
+    fn zero_prompt_tokens_changes_neither_count_while_explicit_zero_replaces_cached() {
+        let c = |s| delta_chunk("content", s);
+        let details_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}})),
+        ]);
+        assert_eq!(
+            (details_zero.prompt_tokens, details_zero.cached_tokens),
+            (32, 16)
+        );
+
+        let top_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 0})),
+        ]);
+        assert_eq!((top_zero.prompt_tokens, top_zero.cached_tokens), (32, 16));
+
+        let prompt_zero_cached_five = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 5}})),
+        ]);
+        assert_eq!(
+            (
+                prompt_zero_cached_five.prompt_tokens,
+                prompt_zero_cached_five.cached_tokens
+            ),
+            (32, 16)
+        );
+
+        let no_prompt_cached_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens_details": {"cached_tokens": 0}})),
+        ]);
+        assert_eq!(
+            (
+                no_prompt_cached_zero.prompt_tokens,
+                no_prompt_cached_zero.cached_tokens
+            ),
+            (32, 0)
+        );
+
+        let positive_prompt_cached_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(
+                json!({"prompt_tokens": 32, "prompt_tokens_details": {"cached_tokens": 0}}),
+            ),
+        ]);
+        assert_eq!(
+            (
+                positive_prompt_cached_zero.prompt_tokens,
+                positive_prompt_cached_zero.cached_tokens
+            ),
+            (32, 0)
+        );
+
+        let prompt_zero_only = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "completion_tokens": 5})),
+        ]);
+        assert_eq!(
+            (
+                prompt_zero_only.prompt_tokens,
+                prompt_zero_only.cached_tokens
+            ),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&prompt_zero_only), ("ok", 5, true, 1, 0, 0));
+
+        let single_zero_with_cached = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 5, "completion_tokens": 3})),
+        ]);
+        assert_eq!(
+            (
+                single_zero_with_cached.prompt_tokens,
+                single_zero_with_cached.cached_tokens
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            token_summary(&single_zero_with_cached),
+            ("ok", 3, true, 1, 0, 0)
+        );
+
+        let single_zero = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": 0, "completion_tokens": 3})),
+        ]);
+        assert_eq!(
+            (single_zero.prompt_tokens, single_zero.cached_tokens),
+            (0, 0)
+        );
+        assert_eq!(token_summary(&single_zero), ("ok", 3, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn output_between_usage_blocks_keeps_prompt_and_cached_and_updates_completion() {
+        let c = |s| delta_chunk("content", s);
+        let with_later = observe_ok(&[
+            usage_full(32, 16, 1),
+            c("a"),
+            finish_stop(),
+            usage_chunk(json!({"completion_tokens": 2})),
+        ]);
+        assert_eq!(
+            (with_later.prompt_tokens, with_later.cached_tokens),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&with_later), ("ok", 2, true, 1, 0, 0));
+
+        let without_later = observe_ok(&[usage_full(32, 16, 1), c("a"), c("b"), finish_stop()]);
+        assert_eq!(
+            (without_later.prompt_tokens, without_later.cached_tokens),
+            (32, 16)
+        );
+        assert_eq!(token_summary(&without_later), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn usage_fields_above_u32_max_are_ignored() {
+        let c = |s| delta_chunk("content", s);
+        let over = u64::from(u32::MAX) + 1;
+        let kept = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({
+                "prompt_tokens": over + 7,
+                "prompt_tokens_details": {"cached_tokens": over + 3}
+            })),
+        ]);
+        assert_eq!((kept.prompt_tokens, kept.cached_tokens), (32, 16));
+
+        let first_over = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({"prompt_tokens": over + 7, "cached_tokens": over + 3})),
+        ]);
+        assert_eq!((first_over.prompt_tokens, first_over.cached_tokens), (0, 0));
+
+        let max_valid = observe_ok(&[
+            c("a"),
+            usage_chunk(json!({
+                "prompt_tokens": u32::MAX,
+                "prompt_tokens_details": {"cached_tokens": u32::MAX}
+            })),
+        ]);
+        assert_eq!(
+            (max_valid.prompt_tokens, max_valid.cached_tokens),
+            (u32::MAX, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn single_usage_block_without_prompt_or_cached_writes_zeros() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[c("a"), usage_chunk(json!({"completion_tokens": 3}))]);
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (0, 0));
+        assert_eq!(token_summary(&r), ("ok", 3, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn usage_followed_by_output_uses_chunk_count_unless_later_usage_arrives() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let trailing = observe_ok(&[content_usage("a", None, 1), c("b"), c("c"), finish_stop()]);
+        assert_eq!(token_summary(&trailing), ("ok", 3, false, 3, 0, 0));
+
+        let stale = observe_ok(&[content_usage("a", None, 10), r("r"), finish_stop()]);
+        assert_eq!(token_summary(&stale), ("ok", 2, false, 1, 1, 0));
+
+        let with_final = observe_ok(&[
+            content_usage("a", None, 1),
+            c("b"),
+            c("c"),
+            finish_stop(),
+            usage_ct(2),
+        ]);
+        assert_eq!(token_summary(&with_final), ("ok", 2, true, 3, 0, 0));
+    }
+
+    #[test]
+    fn stated_zero_with_shown_output_stays_ok_and_without_output_is_no_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let shown = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(0)]);
+        assert_eq!(token_summary(&shown), ("ok", 0, true, 2, 0, 0));
+
+        let empty = observe_ok(&[finish_stop(), usage_ct(0)]);
+        assert_eq!(token_summary(&empty), ("no-tokens", 0, true, 0, 0, 0));
+    }
+
+    #[test]
+    fn usage_inside_last_content_chunk_matches_separate_usage_chunk() {
+        let c = |s| delta_chunk("content", s);
+        let inline = observe_ok(&[c("a"), content_usage("b", Some("stop"), 1)]);
+        let separate = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(1)]);
+        assert_eq!(inline.prompt_tokens, separate.prompt_tokens);
+        assert_eq!(token_summary(&inline), token_summary(&separate));
+        assert_eq!(token_summary(&inline), ("ok", 1, true, 2, 0, 0));
+    }
+
+    #[test]
+    fn unstated_completion_token_requests_counts_only_ok_fallback_rows() {
+        let c = |s| delta_chunk("content", s);
+        let partial = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 5}});
+        let rows = [
+            observe_ok(&[c("a"), c("b"), usage_ct(1)]),
+            observe_ok(&[c("a"), usage_ct(0)]),
+            observe_ok(&[c("a"), finish_stop()]),
+            observe_ok(&[c("a"), partial]),
+            observe_ok(&[usage_ct(1), c("a")]),
+            observe_ok(&[finish_stop()]),
+            observe_stream(&[c("a")], "stream-error: eof"),
+        ];
+        assert_eq!(rows[5].status, "no-tokens");
+        assert_eq!(unstated_completion_token_requests(&rows), 3);
+        assert_eq!(unstated_completion_token_requests(&rows[..2]), 0);
+    }
+
+    #[test]
+    fn unstated_completion_token_requests_excludes_sse_error_rows() {
+        let c = |s| delta_chunk("content", s);
+        let err = json!({"error": {"type": "stream_error", "message": "Stream error: cut"}});
+        let row = observe_ok(&[c("a"), c("b"), err]);
+        assert_eq!(row.status, "sse-error: stream_error");
+        assert!(!row.completion_tokens_stated);
+        assert_eq!(row.completion_tokens, 2);
+        assert_eq!(unstated_completion_token_requests(&[row]), 0);
     }
 
     #[test]
@@ -2020,9 +2696,155 @@ mod tests {
     }
 
     #[test]
-    fn sse_event_boundary() {
-        assert_eq!(find_double_newline(b"data: x\n\ndata: y"), Some(7));
-        assert_eq!(find_double_newline(b"data: x\n"), None);
+    fn sse_reader_splits_lf_crlf_cr_and_mixed_at_every_byte_offset() {
+        let lines = [
+            ": keep-alive",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}",
+            "",
+            "data: {\"choices\":[{\"delta\":",
+            "data: {\"content\":\"!\"}}]}",
+            "",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2}}",
+            "",
+            "data: [DONE]",
+            "",
+            "data: {\"trailing\":true}",
+        ];
+        let expected = vec![
+            json!({"choices": [{"delta": {"content": "hi"}}]}),
+            json!({"choices": [{"delta": {"content": "!"}}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 2}}),
+        ];
+
+        let mixed = {
+            let eols = [
+                "\r\n", "\n", "\r", "\r", "\n", "\n", "\r", "\r\n", "\n", "\r\n", "",
+            ];
+            let mut s = String::new();
+            for (line, eol) in lines.iter().zip(eols) {
+                s.push_str(line);
+                s.push_str(eol);
+            }
+            s
+        };
+        let variants = [
+            ("lf", lines.join("\n")),
+            ("crlf", lines.join("\r\n")),
+            ("cr", lines.join("\r")),
+            ("mixed", mixed),
+        ];
+
+        for (label, raw) in variants {
+            let bytes = raw.as_bytes();
+            let mut whole = SseReader::default();
+            assert_eq!(whole.feed_vec(bytes), expected, "{label} whole");
+
+            for split in 0..=bytes.len() {
+                let mut reader = SseReader::default();
+                let mut got = reader.feed_vec(&bytes[..split]);
+                got.extend(reader.feed_vec(&bytes[split..]));
+                assert_eq!(got, expected, "{label} split at {split}");
+            }
+
+            let mut byte_reader = SseReader::default();
+            let mut byte_got = Vec::new();
+            for b in bytes.chunks(1) {
+                byte_got.extend(byte_reader.feed_vec(b));
+            }
+            assert_eq!(byte_got, expected, "{label} 1-byte chunks");
+        }
+    }
+
+    #[test]
+    fn sse_reader_treats_split_crlf_across_chunks_as_one_line_end() {
+        let mut reader = SseReader::default();
+        assert!(reader.feed_vec(b"data: {\"a\":1,\r").is_empty());
+        assert!(reader.feed_vec(b"\n").is_empty());
+        assert_eq!(
+            reader.feed_vec(b"data: \"b\":2}\r\n\r"),
+            vec![json!({"a": 1, "b": 2})]
+        );
+        assert!(reader.feed_vec(b"\n").is_empty());
+
+        let mut two = SseReader::default();
+        assert!(two.feed_vec(b"data: {\"x\":1}\r").is_empty());
+        assert!(two.feed_vec(b"\n").is_empty());
+        assert_eq!(
+            two.feed_vec(b"data: {\"y\":2}\r\n\r\n"),
+            vec![json!({"x": 1}), json!({"y": 2})]
+        );
+    }
+
+    #[test]
+    fn sse_reader_joins_multiline_data_and_falls_back_per_line() {
+        let mut reader = SseReader::default();
+        let split_json = b"data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"hi\"}}]}\n\n";
+        assert_eq!(
+            reader.feed_vec(split_json),
+            vec![json!({"choices": [{"delta": {"content": "hi"}}]})]
+        );
+
+        let two_values = b"data: {\"n\":1}\ndata: {\"n\":2}\n\n";
+        assert_eq!(
+            reader.feed_vec(two_values),
+            vec![json!({"n": 1}), json!({"n": 2})]
+        );
+
+        let with_done = b"data: {\"n\":3}\ndata: [DONE]\n\n";
+        assert_eq!(reader.feed_vec(with_done), vec![json!({"n": 3})]);
+
+        let nested = b"data: {\"usage\":\ndata: {\"prompt_tokens\":8}\ndata: }\n\n";
+        assert_eq!(
+            reader.feed_vec(nested),
+            vec![json!({"usage": {"prompt_tokens": 8}})]
+        );
+    }
+
+    #[test]
+    fn sse_reader_handles_empty_data_nospace_colon_comments_and_non_data_fields() {
+        let mut reader = SseReader::default();
+        assert!(reader.feed_vec(b"data:\n\ndata:   \n\n").is_empty());
+        assert_eq!(
+            reader.feed_vec(b"data:{\"n\":1}\n\n"),
+            vec![json!({"n": 1})]
+        );
+
+        let frame = concat!(
+            ": ping\n",
+            "event: message\n",
+            "id: 7\n",
+            "retry: 500\n",
+            "data: {\n",
+            ": ping\n",
+            "data:\n",
+            "data:\"n\":2}\n",
+            "\n",
+        );
+        assert_eq!(reader.feed_vec(frame.as_bytes()), vec![json!({"n": 2})]);
+    }
+
+    #[test]
+    fn sse_reader_ignores_consecutive_empty_lines_and_unterminated_tail() {
+        let mut reader = SseReader::default();
+        let stream = b"\n\n\r\n\r\n\r\rdata: {\"n\":1}\n\n\n\ndata: {\"n\":2}\r\n\r\n\r\n\r\rdata: {\"n\":3}\n";
+        assert_eq!(
+            reader.feed_vec(stream),
+            vec![json!({"n": 1}), json!({"n": 2})]
+        );
+        assert!(reader.feed_vec(b"data: {\"n\":4}").is_empty());
+    }
+
+    #[test]
+    fn sse_reader_ends_line_at_bare_cr_inside_lf_data_value_and_reads_next_frame() {
+        let mut reader = SseReader::default();
+        let stream = concat!(
+            "data: {\"id\":\"x\",\r\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+        );
+        assert_eq!(
+            reader.feed_vec(stream.as_bytes()),
+            vec![json!({"id": "x", "choices": [{"delta": {"content": "b"}}]})]
+        );
     }
 
     #[test]
@@ -2149,6 +2971,252 @@ mod tests {
             clean_csv.lines().nth(1),
             Some("1,500,128,3.5,ok,req-1,grpc:19500,128,16,64,,,10.0,42.5,2.10,,0,0,0,gw-1,event_hit,,,99")
         );
+    }
+
+    #[test]
+    fn requests_csv_sanitizes_sse_error_code_with_comma_or_quote() {
+        let err = json!({"error": {"code": "bad,code\"v1", "type": "stream_error"}});
+        let mut row = observe_ok(&[delta_chunk("content", "a"), err]);
+        row.row = 4;
+        assert_eq!(row.status, "sse-error: bad,code\"v1");
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 1);
+        let lines: Vec<&str> = csv.lines().collect();
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols.len(), lines[0].split(',').count());
+        assert_eq!(cols[4], "sse-error: bad;code'v1");
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv")
+            .expect("sanitized csv parses");
+        assert_eq!(parsed[&4].ok, Some(false));
+    }
+
+    #[test]
+    fn requests_csv_preserves_prompt_tokens_across_partial_usage_for_fidelity() {
+        let mut row = observe_ok(&[
+            delta_chunk("content", "a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"completion_tokens": 5})),
+        ]);
+        row.row = 0;
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 0);
+        let parsed =
+            mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv").expect("csv parses");
+        assert_eq!(parsed[&0].ok, Some(true));
+        assert_eq!(parsed[&0].u32s, [Some(32), Some(5), Some(16)]);
+    }
+
+    /// A one-shot HTTP/1.1 listener that drains the request (headers + body)
+    /// and writes raw response bytes before closing the socket.
+    async fn serve_raw_http(response: Vec<u8>) -> (String, JoinSet<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<()> = JoinSet::new();
+        server.spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
+                let Ok(n) = sock.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let head = String::from_utf8_lossy(&req[..pos]);
+                        content_len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| val.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        header_end = Some(end);
+                    }
+                }
+            }
+            let _ = sock.write_all(&response).await;
+            let _ = sock.shutdown().await;
+        });
+        (format!("http://{addr}/v1/chat/completions"), server)
+    }
+
+    #[tokio::test]
+    async fn run_one_marks_sse_error_frame_and_lets_transport_error_win() {
+        let sse_body = concat!(
+            "data: {\"id\":\"chatcmpl-sse\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-sse\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\",\"code\":\"call_upstream_timeout\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let complete_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        )
+        .into_bytes();
+        let (url_ok_end, _srv1) = serve_raw_http(complete_resp).await;
+
+        let cut_body = concat!(
+            "data: {\"id\":\"chatcmpl-cut\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-cut\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\"}}\n\n",
+        );
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{}\r\n",
+            cut_body.len(),
+            cut_body
+        )
+        .into_bytes();
+        let (url_cut, _srv2) = serve_raw_http(cut_resp).await;
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let make_job = |url: String, row_index: usize| Job {
+            client: client.clone(),
+            url,
+            model: "mock-model".to_string(),
+            row_index,
+            trace_row: row_index,
+            row: TraceRow {
+                timestamp: 0,
+                input_length: 16,
+                output_length: 4,
+                hash_ids: vec![1],
+            },
+            body_prompt: "hello".to_string(),
+            max_output: 4,
+            sent_at_ms: 0.0,
+            chat_template_kwargs: None,
+        };
+
+        let sse_row = run_one(make_job(url_ok_end, 0)).await;
+        assert_eq!(sse_row.status, "sse-error: call_upstream_timeout");
+        assert_eq!(sse_row.request_id, "chatcmpl-sse");
+        assert_eq!(sse_row.worker, "http:mock");
+        assert_eq!(sse_row.tokens_seen, 2);
+        assert_eq!(sse_row.completion_tokens, 2);
+        assert!(!sse_row.completion_tokens_stated);
+        assert!(sse_row.ttft_ms.is_some());
+        assert!(sse_row.itl_mean_ms.is_some());
+
+        let cut_row = run_one(make_job(url_cut, 1)).await;
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "expected transport failure to win over sse-error, got: {}",
+            cut_row.status
+        );
+        assert_eq!(cut_row.request_id, "chatcmpl-cut");
+        assert_eq!(cut_row.tokens_seen, 2);
+        assert_eq!(cut_row.completion_tokens, 2);
+        assert!(cut_row.ttft_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_one_reads_crlf_and_cr_streams_like_lf_and_catches_crlf_sse_error() {
+        let ok_lines = [
+            "data: {\"id\":\"chatcmpl-eol\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}",
+            "",
+            "data: {\"id\":\"chatcmpl-eol\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}",
+            "",
+            "data: {\"id\":\"chatcmpl-eol\",\"system_fingerprint\":\"http:mock\",\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":4}}}",
+            "",
+            "data: [DONE]",
+            "",
+            "",
+        ];
+        let http_200 = |body: String| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+        let (url_lf, _srv_lf) = serve_raw_http(http_200(ok_lines.join("\n"))).await;
+        let (url_crlf, _srv_crlf) = serve_raw_http(http_200(ok_lines.join("\r\n"))).await;
+        let (url_cr, _srv_cr) = serve_raw_http(http_200(ok_lines.join("\r"))).await;
+
+        let err_lines = [
+            "data: {\"id\":\"chatcmpl-err\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}",
+            "",
+            "data: {\"id\":\"chatcmpl-err\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}",
+            "",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\",\"code\":\"call_upstream_timeout\"}}",
+            "",
+            "data: [DONE]",
+            "",
+            "",
+        ];
+        let (url_err_crlf, _srv_err) = serve_raw_http(http_200(err_lines.join("\r\n"))).await;
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let make_job = |url: String, row_index: usize| Job {
+            client: client.clone(),
+            url,
+            model: "mock-model".to_string(),
+            row_index,
+            trace_row: row_index,
+            row: TraceRow {
+                timestamp: 0,
+                input_length: 16,
+                output_length: 4,
+                hash_ids: vec![1],
+            },
+            body_prompt: "hello".to_string(),
+            max_output: 4,
+            sent_at_ms: 0.0,
+            chat_template_kwargs: None,
+        };
+
+        fn row_summary(r: &ReqResult) -> (&str, &str, &str, u32, u32, bool, u32, u32, u32, u32) {
+            (
+                r.status.as_str(),
+                r.request_id.as_str(),
+                r.worker.as_str(),
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.completion_tokens_stated,
+                r.cached_tokens,
+                r.tokens_seen,
+                r.reasoning_tokens,
+                r.invisible_tokens,
+            )
+        }
+
+        let lf = run_one(make_job(url_lf, 0)).await;
+        let crlf = run_one(make_job(url_crlf, 1)).await;
+        let cr = run_one(make_job(url_cr, 2)).await;
+        assert_eq!(
+            row_summary(&lf),
+            ("ok", "chatcmpl-eol", "http:mock", 16, 2, true, 4, 2, 0, 0)
+        );
+        assert_eq!(row_summary(&crlf), row_summary(&lf));
+        assert_eq!(row_summary(&cr), row_summary(&lf));
+        assert!(lf.ttft_ms.is_some() && lf.itl_mean_ms.is_some());
+        assert!(crlf.ttft_ms.is_some() && crlf.itl_mean_ms.is_some());
+        assert!(cr.ttft_ms.is_some() && cr.itl_mean_ms.is_some());
+
+        let err = run_one(make_job(url_err_crlf, 3)).await;
+        assert_eq!(err.status, "sse-error: call_upstream_timeout");
+        assert_eq!(err.request_id, "chatcmpl-err");
+        assert_eq!(err.worker, "http:mock");
+        assert_eq!(err.tokens_seen, 2);
+        assert_eq!(err.completion_tokens, 2);
+        assert!(!err.completion_tokens_stated);
+        assert!(err.ttft_ms.is_some() && err.itl_mean_ms.is_some());
     }
 
     #[tokio::test]
