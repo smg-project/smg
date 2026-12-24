@@ -25,22 +25,28 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
             let Ok(mut stream) = stream else { break };
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
+            let mut span = None;
             while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 raw.extend_from_slice(&buf[..n]);
-                if let Some(split) = find(&raw, b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&raw[..split]).to_string();
-                    let length: usize = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= split + 4 + length {
+                if span.is_none() {
+                    if let Some(split) = find(&raw, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        span = Some((split + 4, length));
+                    }
+                }
+                if let Some((start, length)) = span {
+                    if raw.len() >= start + length {
                         break;
                     }
                 }
@@ -53,19 +59,10 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
                 parts.next().unwrap_or_default(),
                 parts.next().unwrap_or_default()
             );
-            let req_body = find(&raw, b"\r\n\r\n")
-                .map(|split| {
-                    let req_head = String::from_utf8_lossy(&raw[..split]);
-                    let length: usize = req_head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    let end = (split + 4 + length).min(raw.len());
-                    String::from_utf8_lossy(&raw[split + 4..end]).into_owned()
+            let req_body = span
+                .map(|(start, length)| {
+                    String::from_utf8_lossy(&raw[start..(start + length).min(raw.len())])
+                        .into_owned()
                 })
                 .unwrap_or_default();
             seen_in.lock().unwrap().push(key.clone());
