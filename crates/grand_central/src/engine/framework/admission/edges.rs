@@ -35,7 +35,7 @@ impl LoadLimits {
             if self.counts_nothing(rule) {
                 continue;
             }
-            let stale = self.workers_counted(at, rule.pool) == 0;
+            let stale = self.workers_counted(at) == 0;
             said.counted_once |= !stale;
             let idle = stale && rule.pool == Self::ENCODERS && self.encoders_absent();
             let unlisted = self.members[rule.pool].load(Relaxed) & !UNLISTED < 2;

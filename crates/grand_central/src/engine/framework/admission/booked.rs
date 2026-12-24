@@ -346,11 +346,12 @@ impl LoadLimits {
         &self,
         load: &WorkerLoad,
         pool: usize,
+        mask: u64,
         (level, part): (usize, Part),
         rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(self.pool_word(pool, load.over.load(SeqCst)), level) {
+        if !has_room(load.over.load(SeqCst) & mask, level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -452,8 +453,9 @@ impl LoadLimits {
                 (a.max(s), b.max(q), most, at)
             }));
         };
+        let mask = self.pool_mask(rule.pool);
         for member in members.iter() {
-            if !has_room(self.pool_word(rule.pool, member.over.load(SeqCst)), level) {
+            if !has_room(member.over.load(SeqCst) & mask, level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
@@ -529,10 +531,11 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
+        let mask = self.pool_mask(pool);
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+            .any(|member| self.takes(member, pool, mask, asked, rejudge))
     }
 }
 

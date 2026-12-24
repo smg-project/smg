@@ -1187,3 +1187,67 @@ async fn a_panicking_ticket_waker_on_decide_decode_under_completes_the_guard_han
     drop((first, second, third));
     assert_eq!(kept_records(engine), 0);
 }
+
+#[test]
+fn decode_replay_under_shed_when_all_vetoed_does_not_admit_stalled_overload_vetoed_partner() {
+    use smg_worker::runtime::StallReason;
+
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, load_limits(2), 8);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    let engine = hosted(&document);
+    let sides = Sides {
+        published: [
+            PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 3)),
+        ],
+        classes: PartnerClasses::number_first(3, [(&[0_u32, 1, 2][..], &[0_u32][..])]),
+    };
+    let p0 = worker_id(sides.published[0].workers()[0].as_ref());
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d2 = worker_id(sides.published[1].workers()[2].as_ref());
+    let request_for = |later: bool| PlaceRequest {
+        priority: 0,
+        ..sides.request(later)
+    };
+    let only_d0 = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        id == p0 || id == d0
+    };
+    let only_d2 = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        id == p0 || id == d2
+    };
+
+    let mut pair = engine
+        .place(&PlaceRequest {
+            admits: Some(&only_d0),
+            ..request_for(true)
+        })
+        .expect("initial pair chooses preferred decode d0");
+    pair.sent(Side::Prefill);
+
+    let fill_req = PlaceRequest {
+        admits: Some(&only_d2),
+        ..request_for(false)
+    };
+    let fill_1 = engine.place(&fill_req).expect("fill d2 first slot");
+    let fill_2 = engine.place(&fill_req).expect("fill d2 second slot");
+
+    let decodes = sides.published[1].workers();
+    assert!(decodes[0].set_overloaded(true));
+    assert!(decodes[1].set_overloaded(true));
+    assert!(decodes[1].set_stall(Some(StallReason::Unreachable)));
+    engine.sweep(Instant::now());
+
+    let replayed = pair.decode_again(&request_for(true));
+    assert!(
+        matches!(replayed, Err(Unplaced::Shed { .. })),
+        "decode replay under shed_when_all_vetoed must shed instead of admitting stalled+vetoed d1: {replayed:?}"
+    );
+    drop((pair, fill_1, fill_2));
+}

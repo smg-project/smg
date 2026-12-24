@@ -2480,63 +2480,6 @@ mod in_process {
             }
         }
     }
-
-    #[test]
-    fn an_all_vetoed_load_limit_decision_allocates_nothing_for_fallback_tracing() {
-        use std::cell::Cell;
-
-        use serde_json::json;
-        use smg_grand_central::{document::Admission, engine::LiftedVeto};
-
-        let mut document = PolicySpec::preset("round_robin").expect("preset");
-        let admission: Admission = serde_json::from_value(json!({
-            "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
-            "scheduler": {
-                "mode": "enforce",
-                "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
-            },
-        }))
-        .expect("admission");
-        document.admissions.insert("batch".to_owned(), admission);
-        document.bindings[0].admission = Some("batch".to_owned());
-        let catalog = StageRegistry::builtin().holding_requests();
-        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
-        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
-
-        let run = |model: &str, vetoed: bool| {
-            let list: Arc<[Arc<dyn Worker>]> = Arc::from(
-                (0..16)
-                    .map(|i| {
-                        let w = ready_worker(&format!("http://{model}-w{i}:8000"), model);
-                        if vetoed {
-                            assert!(w.set_overloaded(true));
-                        }
-                        w
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            let cell = ListCell::default();
-            let lifted = Cell::new(LiftedVeto::None);
-            let mut req = PlaceRequest::of(model, WorkerLists::Single(LentList::of(&list, &cell)));
-            req.priority = 200;
-            req.lifted_veto_kept = Some(&lifted);
-            drop(engine.place(&req).expect("warmup places"));
-            lifted.set(LiftedVeto::None);
-            let (placed, allocs) = allocations_during(|| engine.place(&req));
-            drop(placed.expect("steady decision places"));
-            (allocs, req.lifted_veto())
-        };
-
-        let (unvetoed_allocs, unvetoed_lifted) = run("alloc-unvetoed", false);
-        assert_eq!(unvetoed_lifted, LiftedVeto::None);
-        let (vetoed_allocs, vetoed_lifted) = run("alloc-vetoed", true);
-        assert_eq!(vetoed_lifted, LiftedVeto::Overload);
-        assert_eq!(
-            vetoed_allocs, unvetoed_allocs,
-            "all-vetoed fallback tracing must not allocate beyond the unvetoed path"
-        );
-    }
 }
 
 #[cfg(feature = "worker-host")]

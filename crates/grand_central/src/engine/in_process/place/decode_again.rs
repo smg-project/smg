@@ -110,7 +110,7 @@ impl InProcess {
                 pair::release_decode(engine.under(decided_doc(&doc, binding, named)), unsent);
             }
         };
-        let first = held.lifted();
+        let first = held.decision().trace().lifted;
         let placed = held.decode_placed_under(decide, walk, stands_again);
         // If the route rule panicked during the decision, let the walk reject every decode
         // and the guard recover before propagating the panic.
@@ -125,7 +125,7 @@ impl InProcess {
                     let at = engine.clock.micros(now);
                     pair::commit_decode(own, &answer, (&first_dec, &first_lease), at);
                 }
-                request.note_decode(first, encode_overload, held.lifted());
+                request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((decode, made.key()))
             }
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),

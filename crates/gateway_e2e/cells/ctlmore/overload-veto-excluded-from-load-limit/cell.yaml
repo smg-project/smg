@@ -1,8 +1,8 @@
 shows: Under a controller a worker vetoed as overloaded leaves a load limit's worker count and capacity, holding a new request while the other worker is full, and clearing the veto restores its count and capacity.
 
 not_under:
-  - file: not-under-count-only.yaml
-    why: Under count-only no request is held, so `behind` answers 200 immediately instead of timing out with 429.
+  - file: not-under-unqueued.yaml
+    why: Under a scheduler whose queue only holds priority -100, band 0 is never held, so `behind` answers 200 immediately instead of timing out with 429.
 
 controller: { replicas: [lead] }
 

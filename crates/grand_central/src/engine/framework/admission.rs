@@ -517,12 +517,10 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
-    /// Vetoed workers with room per level; signed for the same reason as [`Self::free`].
-    vetoed_free: [AtomicI32; BandEntries::LEVELS],
-    /// Packed `(vetoed_liftable << 32) | unvetoed_ready`; all-vetoed iff unvetoed <= 0 && vetoed > 0.
-    ready_counts: AtomicU64,
-    /// Unvetoed workers counted by send-counting rules; `<= 0` reads [`Self::vetoed_free`].
-    queue_unvetoed: AtomicI32,
+    /// [`Self::free`] with the overload-vetoed workers counted too, signed for the same reason.
+    lifted_free: [AtomicI32; BandEntries::LEVELS],
+    /// Workers that [`LoadLimits::counts`] counts; signed as [`Self::free`] is.
+    unvetoed: AtomicI32,
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
@@ -531,20 +529,19 @@ struct PoolRoom {
 }
 
 impl PoolRoom {
+    /// The one switch of the queue and of placement: with no unvetoed worker counted, the
+    /// overload-vetoed workers count again and only the load limits judge them.
     #[inline(always)]
-    fn all_vetoed(&self) -> bool {
-        let b = self.ready_counts.load(SeqCst);
-        (b as i32) <= 0 && ((b >> 32) as i32) > 0
+    fn lifts_vetoes(&self) -> bool {
+        self.unvetoed.load(SeqCst) <= 0
     }
 
-    fn queue_all_vetoed(&self) -> bool {
-        self.queue_unvetoed.load(SeqCst) <= 0
-    }
-
-    fn add_ready(&self, u: i32, v: i32) {
-        let z = |x: i32| x as u32 as u64;
-        let f = |b: u64| z(b as i32 + u) | (z((b >> 32) as i32 + v) << 32);
-        let _ = self.ready_counts.try_update(SeqCst, SeqCst, |b| Some(f(b)));
+    fn frees(&self, lifted: bool) -> &[AtomicI32; BandEntries::LEVELS] {
+        if lifted {
+            &self.lifted_free
+        } else {
+            &self.free
+        }
     }
 
     #[inline(always)]
@@ -552,13 +549,13 @@ impl PoolRoom {
         let Some(free) = self.free.get(level) else {
             return 0;
         };
-        if !self.queue_all_vetoed() {
+        if !self.lifts_vetoes() {
             return free.load(SeqCst);
         }
-        let vetoed = self.vetoed_free[level].load(SeqCst);
-        // Read again: a switch between the two loads leaves `vetoed` from the old mode.
-        if self.queue_all_vetoed() {
-            vetoed
+        let lifted = self.lifted_free[level].load(SeqCst);
+        // Read again: a switch between the two loads leaves `lifted` from the old mode.
+        if self.lifts_vetoes() {
+            lifted
         } else {
             free.load(SeqCst)
         }
@@ -1028,30 +1025,31 @@ impl LoadLimits {
         )
     }
 
-    pub(super) fn ready_bucket(&self, pool: usize, word: u64) -> (i32, i32) {
-        let q = self.queue_pools & (1 << pool) != 0 && word & UNREPORTED != 0;
-        let bits = self.pool_uncounted[pool] & if q { self.queue_rules } else { u64::MAX };
-        let (ok, v) = (word & (NOT_READY | RETIRED | bits) == 0, word & VETOED != 0);
-        (i32::from(ok && !v), i32::from(ok && v))
+    /// Whether the worker is ready, unvetoed and counted by every rule of its pool. With no
+    /// load record, a queue pool's worker needs only the rules that count sends.
+    pub(super) fn counts(&self, pool: usize, word: u64) -> bool {
+        let sends_only = self.queue_pools & (1 << pool) != 0 && word & UNREPORTED != 0;
+        let rules = if sends_only {
+            self.queue_rules
+        } else {
+            u64::MAX
+        };
+        word & (NOT_READY | VETOED | RETIRED | (self.pool_uncounted[pool] & rules)) == 0
     }
 
-    pub(super) fn queue_unvetoed(&self, pool: usize, word: u64) -> i32 {
-        let b = NOT_READY | RETIRED | VETOED | (self.pool_uncounted[pool] & self.queue_rules);
-        i32::from(self.queue_pools & (1 << pool) != 0 && word & b == 0)
+    pub(super) fn workers_counted(&self, at: usize) -> u32 {
+        let lifted = self.pools[self.rules[at].pool].lifts_vetoes();
+        self.counted[at].load(Relaxed) + u32::from(lifted) * self.vetoed_counted[at].load(Relaxed)
     }
 
-    fn rule_all_vetoed(&self, rule: &LoadLimitRule) -> bool {
-        let p = &self.pools[rule.pool];
-        (rule.reads_sends() && p.queue_all_vetoed()) || (!rule.reads_sends() && p.all_vetoed())
+    #[inline(always)]
+    pub(super) fn pool_mask(&self, pool: usize) -> u64 {
+        self.queue_rules & !(u64::from(self.pools[pool].lifts_vetoes()) * VETOED)
     }
 
-    pub(super) fn workers_counted(&self, at: usize, _pool: usize) -> u32 {
-        let av = self.rule_all_vetoed(&self.rules[at]);
-        self.counted[at].load(Relaxed) + u32::from(av) * self.vetoed_counted[at].load(Relaxed)
-    }
-
+    #[inline(always)]
     pub(super) fn pool_word(&self, pool: usize, word: u64) -> u64 {
-        word & (self.queue_rules & !(u64::from(self.pools[pool].queue_all_vetoed()) * VETOED))
+        word & self.pool_mask(pool)
     }
 
     /// Call after taking room or starting a turn.
@@ -1871,10 +1869,10 @@ pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayload
 
 fn worker_readiness(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<u64> {
     caught(
-        || match object_stated(worker).0 {
-            h if !h.routable_ignoring_overload() => NOT_READY,
-            h if !h.routable() => VETOED,
-            _ => 0,
+        || {
+            let health = object_stated(worker).0;
+            let unready = u64::from(!health.routable_ignoring_overload()) * NOT_READY;
+            unready | (u64::from(health.overloaded) * VETOED)
         },
         payloads,
     )
@@ -2063,7 +2061,7 @@ impl Held {
     /// Read the old marks before removing sends from the tally. Then read and publish the
     /// parts before rereading the tally and replacing the verdict. A send between removal
     /// and the part read can count twice until the next restate, but cannot slip between them.
-    /// Unready workers have no room; vetoed ones count only when all ready are vetoed. See
+    /// Unready workers have no room; vetoed ones count only when no unvetoed worker is counted. See
     /// [`LoadLimitRule::part`] and [`LoadLimits::counts_nothing`].
     fn restate(
         &mut self,
@@ -2325,7 +2323,7 @@ impl Held {
                 cleared = late_cleared || (cleared && was & !over & OVER_MASK != 0);
                 let lim = &load_limits;
                 let (w, o) = (lim.pool_word(pool, was), lim.pool_word(pool, over));
-                let flip = lim.queue_unvetoed(pool, was) != lim.queue_unvetoed(pool, over);
+                let flip = lim.counts(pool, was) != lim.counts(pool, over);
                 gained = gained
                     && (0..entries.levels()).any(|level| {
                         (!has_room(w, level) && has_room(o, level))
@@ -2550,7 +2548,8 @@ impl Held {
             member.since.stands_in(limits, rule.pool)
                 && (!needs_report || member.since.load.over.load(Relaxed) & UNREPORTED == 0)
         }) {
-            if member.since.load.over.load(Relaxed) & VETOED != 0 && !limits.rule_all_vetoed(rule) {
+            let vetoed = member.since.load.over.load(Relaxed) & VETOED != 0;
+            if vetoed && !limits.pools[rule.pool].lifts_vetoes() {
                 continue;
             }
             if let Some(Some((used, cap, _, _))) = member.parts.get(at) {
@@ -4860,7 +4859,7 @@ impl Admitted {
                     continue;
                 }
                 let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);
-                let workers = load_limits.workers_counted(load_limit, rule.pool);
+                let workers = load_limits.workers_counted(load_limit);
                 let idle = workers == 0
                     && rule.pool == LoadLimits::ENCODERS
                     && load_limits.encoders_absent();

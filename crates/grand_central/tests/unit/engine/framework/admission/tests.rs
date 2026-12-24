@@ -5734,104 +5734,106 @@ fn transitioning_to_all_vetoed_reopens_and_leaving_last_unvetoed_wakes_waiters()
 fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
     use super::edges::Said;
 
-    let enforce = Hold {
-        enforce: true,
-        ..COUNT_ONLY
-    };
-    let mut room = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 2);
+    let mut report_only = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
     let start = Instant::now();
-    assert!(room.workers[0].set_overloaded(true));
-    assert!(room.workers[1].set_overloaded(true));
-    let loads = room.loads(&[(0, 1), (1, 4)], start);
-    room.staffed(&loads, start);
-    assert!(room.load_limits.pools[0].all_vetoed());
-    assert_eq!(room.first(), (5.0, 8.0, 2));
-    assert_eq!(room.load_limits.workers_counted(0, 0), 2);
-    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
-    assert!(room.load_limits.open());
+    assert!(report_only.workers[0].set_overloaded(true));
+    assert!(report_only.workers[1].set_overloaded(true));
+    let loads = report_only.loads(&[(0, 1), (1, 4)], start);
+    report_only.staffed(&loads, start);
+    assert!(report_only.load_limits.pools[0].lifts_vetoes());
+    assert_eq!(report_only.first(), (5.0, 8.0, 2));
+    assert_eq!(report_only.load_limits.workers_counted(0), 2);
     let mut said = [Said::default()];
     let mut edges_seen = Vec::new();
-    room.load_limits
+    report_only
+        .load_limits
         .edges(&mut said, |_, edge| edges_seen.push(edge));
     assert!(edges_seen.is_empty());
 
     let joining = ready_worker("http://worker-2:8000", MODEL);
     let joining_id = worker_id(&*joining);
-    room.workers = Arc::from([
-        Arc::clone(&room.workers[0]),
-        Arc::clone(&room.workers[1]),
+    report_only.workers = Arc::from([
+        Arc::clone(&report_only.workers[0]),
+        Arc::clone(&report_only.workers[1]),
         Arc::clone(&joining),
     ]);
-    room.ids.push(joining_id);
+    report_only.ids.push(joining_id);
     let t1 = start + Duration::from_millis(10);
-    room.staffed(&loads, t1);
+    report_only.staffed(&loads, t1);
     assert!(
-        room.load_limits.pools[0].all_vetoed(),
-        "unreported joining worker must not end all_vetoed before its first report"
+        report_only.load_limits.pools[0].lifts_vetoes(),
+        "uncounted unreported joining worker must not end lifted mode before its first report"
     );
-    assert_eq!(room.first(), (5.0, 8.0, 2));
-    assert_eq!(room.load_limits.workers_counted(0, 0), 2);
-    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
-    assert!(room.load_limits.open());
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::Passed)
-    );
-    room.load_limits
+    assert_eq!(report_only.first(), (5.0, 8.0, 2));
+    assert_eq!(report_only.load_limits.workers_counted(0), 2);
+    report_only
+        .load_limits
         .edges(&mut said, |_, edge| edges_seen.push(edge));
     assert!(
         edges_seen.is_empty(),
-        "unreported joining worker must not trigger a stale-worker edge"
+        "uncounted unreported joining worker must not trigger a stale-worker edge"
     );
 
     let t2 = t1 + Duration::from_millis(10);
-    let reported = room.loads(&[(0, 1), (1, 4), (2, 0)], t2);
-    room.admitted.reported(&reported, &room.clock, t2);
+    let reported = report_only.loads(&[(0, 1), (1, 4), (2, 0)], t2);
+    report_only
+        .admitted
+        .reported(&reported, &report_only.clock, t2);
     assert!(
-        !room.load_limits.pools[0].all_vetoed(),
-        "pool must leave all_vetoed once the joining worker's first report makes it counted"
+        !report_only.load_limits.pools[0].lifts_vetoes(),
+        "pool must leave lifted mode once the joining worker's first report makes it counted"
     );
-    assert_eq!(room.first(), (0.0, 4.0, 1));
-    assert_eq!(room.load_limits.workers_counted(0, 0), 1);
-    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
-    assert!(room.load_limits.open());
-    assert!(room.overloaded(0));
-    assert!(room.overloaded(1));
-    assert!(!room.overloaded(2));
-    room.load_limits
-        .edges(&mut said, |_, edge| edges_seen.push(edge));
-    assert!(edges_seen.is_empty());
+    assert_eq!(report_only.first(), (0.0, 4.0, 1));
+    assert_eq!(report_only.load_limits.workers_counted(0), 1);
+    assert!(report_only.overloaded(0));
+    assert!(report_only.overloaded(1));
+    assert!(!report_only.overloaded(2));
 
-    let transient = ready_worker("http://worker-3:8000", MODEL);
-    let transient_id = worker_id(&*transient);
-    let t3 = t2 + Duration::from_millis(10);
-    assert!(room.workers[2].set_overloaded(true));
-    room.admitted.swept(&room.clock, t3);
-    assert!(room.load_limits.pools[0].all_vetoed());
-    room.workers = Arc::from([
-        Arc::clone(&room.workers[0]),
-        Arc::clone(&room.workers[1]),
-        Arc::clone(&room.workers[2]),
-        Arc::clone(&transient),
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut queue = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 2);
+    assert!(queue.workers[0].set_overloaded(true));
+    assert!(queue.workers[1].set_overloaded(true));
+    let q_loads = queue.loads(&[(0, 1), (1, 4)], start);
+    queue.staffed(&q_loads, start);
+    assert!(queue.load_limits.pools[0].lifts_vetoes());
+    assert_eq!(queue.load_limits.pools[0].free_at(0), 1);
+    assert_eq!(queue.load_limits.workers_counted(0), 2);
+
+    let q_join = ready_worker("http://worker-2:8000", MODEL);
+    let q_join_id = worker_id(&*q_join);
+    queue.workers = Arc::from([
+        Arc::clone(&queue.workers[0]),
+        Arc::clone(&queue.workers[1]),
+        Arc::clone(&q_join),
     ]);
-    room.ids.push(transient_id);
-    let t4 = t3 + Duration::from_millis(10);
-    room.staffed(&reported, t4);
-    assert!(room.load_limits.pools[0].all_vetoed());
-    room.workers = Arc::from([
-        Arc::clone(&room.workers[0]),
-        Arc::clone(&room.workers[1]),
-        Arc::clone(&room.workers[2]),
-    ]);
-    room.ids.truncate(3);
-    let t5 = t4 + Duration::from_millis(10);
-    room.staffed(&reported, t5);
+    queue.ids.push(q_join_id);
+    queue.staffed(&q_loads, t1);
     assert!(
-        room.load_limits.pools[0].all_vetoed(),
-        "removing an unreported joining worker must leave unvetoed_ready at zero"
+        !queue.load_limits.pools[0].lifts_vetoes(),
+        "send-counting idle-missing joining worker takes traffic immediately and ends lifted mode"
     );
-    assert_eq!(room.load_limits.workers_counted(0, 0), 3);
-    assert_eq!(room.load_limits.pools[0].free_at(0), 2);
+    assert_eq!(queue.load_limits.pools[0].free_at(0), 1);
+    assert!(queue.load_limits.open());
+    assert_eq!(
+        judge(&queue.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    assert!(queue.overloaded(0));
+    assert!(queue.overloaded(1));
+    assert!(!queue.overloaded(2));
+
+    queue.workers = Arc::from([Arc::clone(&queue.workers[0]), Arc::clone(&queue.workers[1])]);
+    queue.ids.truncate(2);
+    queue.staffed(&q_loads, t2);
+    assert!(
+        queue.load_limits.pools[0].lifts_vetoes(),
+        "removing the unreported joining worker must restore lifted mode"
+    );
+    assert_eq!(queue.load_limits.workers_counted(0), 2);
+    assert_eq!(queue.load_limits.pools[0].free_at(0), 1);
 }
 
 #[test]
@@ -5882,7 +5884,7 @@ fn partial_rule_count_on_joining_worker_does_not_end_all_vetoed() {
             report_with(&room.workers[1], 4, true, start),
         ]);
         room.staffed(&initial, start);
-        assert!(room.load_limits.pools[0].all_vetoed());
+        assert!(room.load_limits.pools[0].lifts_vetoes());
         assert!(!room.overloaded(0));
         assert!(room.overloaded(1));
 
@@ -5902,7 +5904,7 @@ fn partial_rule_count_on_joining_worker_does_not_end_all_vetoed() {
         ]);
         room.staffed(&idle_join, t1);
         assert!(
-            room.load_limits.pools[0].all_vetoed(),
+            room.load_limits.pools[0].lifts_vetoes(),
             "partially counted joining worker must not end all_vetoed (queue_pool={queue_pool})"
         );
         assert!(
@@ -5923,7 +5925,7 @@ fn partial_rule_count_on_joining_worker_does_not_end_all_vetoed() {
         ]);
         room.admitted.reported(&full_join, &room.clock, t2);
         assert!(
-            !room.load_limits.pools[0].all_vetoed(),
+            !room.load_limits.pools[0].lifts_vetoes(),
             "pool must leave all_vetoed once every rule counts the joining worker"
         );
         assert!(room.overloaded(0));
@@ -6081,11 +6083,11 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
         );
         room.staffed(&no_signal, t0);
         assert!(
-            !room.load_limits.pools[0].all_vetoed(),
-            "missing placement-only signal without any veto must not engage all_vetoed (count={count})"
+            room.load_limits.pools[0].lifts_vetoes(),
+            "missing placement-only signal leaves no worker counted by all rules (count={count})"
         );
         assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
-        assert_eq!(room.load_limits.workers_counted(0, 0), count as u32);
+        assert_eq!(room.load_limits.workers_counted(0), count as u32);
         assert!(room.load_limits.open());
         assert_eq!(
             judge(&room.load_limits, &request(-100)),
@@ -6100,7 +6102,7 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
                 .collect(),
         );
         room.admitted.reported(&stale, &room.clock, t1);
-        assert!(!room.load_limits.pools[0].all_vetoed());
+        assert!(room.load_limits.pools[0].lifts_vetoes());
         assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
         assert!(room.load_limits.open());
 
@@ -6115,7 +6117,7 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
                 .collect(),
         );
         room.admitted.reported(&fresh, &room.clock, t2);
-        assert!(room.load_limits.pools[0].all_vetoed());
+        assert!(room.load_limits.pools[0].lifts_vetoes());
         assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
 
         let t3 = t2 + Duration::from_millis(10);
@@ -6131,7 +6133,7 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
             count as i32,
             "all-vetoed pool missing placement-only signal must keep send-limit queue room (count={count})"
         );
-        assert_eq!(room.load_limits.workers_counted(0, 0), count as u32);
+        assert_eq!(room.load_limits.workers_counted(0), count as u32);
         assert!(room.load_limits.open());
         assert_eq!(
             judge(&room.load_limits, &request(-100)),
@@ -6152,7 +6154,7 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
             count as i32,
             "all-vetoed pool with stale placement-only signal must keep send-limit queue room (count={count})"
         );
-        assert_eq!(room.load_limits.workers_counted(0, 0), count as u32);
+        assert_eq!(room.load_limits.workers_counted(0), count as u32);
         assert!(room.load_limits.open());
         assert_eq!(
             judge(&room.load_limits, &request(-100)),
@@ -6175,7 +6177,7 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
                     1,
                     "unvetoed send room must keep queue open even when vetoed peer is full"
                 );
-                assert_eq!(room.load_limits.workers_counted(0, 0), 1);
+                assert_eq!(room.load_limits.workers_counted(0), 2);
                 assert!(room.load_limits.open());
                 assert_eq!(
                     judge(&room.load_limits, &request(-100)),
@@ -6195,60 +6197,133 @@ fn missing_placement_only_signal_without_veto_keeps_queue_open() {
                 .collect(),
         );
         room.admitted.reported(&dropped_signal, &room.clock, t5);
-        assert!(!room.load_limits.pools[0].all_vetoed());
+        assert!(room.load_limits.pools[0].lifts_vetoes());
         assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
         assert!(room.load_limits.open());
     }
 }
 
 #[test]
-fn note_lifted_marks_only_liftable_targets_per_slot_without_per_request_table() {
-    use super::WorkerVerdicts;
-    use crate::engine::decision::{Decision, LiftedVeto, Pick, Targets};
+fn full_unvetoed_worker_missing_signal_keeps_gate_open_for_lifted_vetoed_peer() {
+    use crate::load::signals::SignalColumn;
 
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let running_and_sent = |limit: f64| {
+        let terms = [
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ];
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        load_limit(&terms, limit, Some(&tally))
+    };
+    let report =
+        |worker: &Arc<dyn Worker>, running: i32, held: Option<(f64, Option<u32>)>, at: Instant| {
+            let mut r = one_rank_load_reqs_only(0, 0.0, 0.0);
+            r.loads[0].num_running_reqs = running;
+            r.sampled_at = Some(at);
+            if let Some((value, age_ms)) = held {
+                r.loads[0].values = vec![NamedValue {
+                    name: "held".into(),
+                    unit: "tokens".into(),
+                    value,
+                    age_ms,
+                }];
+            }
+            (worker.url().to_owned(), r)
+        };
+
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(
+        enforce,
+        |admitted| {
+            let held = SignalColumn::new("held", "tokens", 0, Some(1_000));
+            admitted.name_signals(std::slice::from_ref(&held));
+            let mut second = load_limit(&[], 4.0, None);
+            second.index = 1;
+            second.signals = [(held, 1.0)].into_iter().collect();
+            vec![running_and_sent(4.0), second]
+        },
+        2,
+    );
     let t0 = Instant::now();
-    // Worker 0 is unreported (unvetoed), worker 1 is reported and vetoed -> all_vetoed lifts only worker 1.
     assert!(room.workers[1].set_overloaded(true));
-    let mut r1 = one_rank_load_reqs_only(0, 0.0, 0.0);
-    r1.sampled_at = Some(t0);
-    let loads = LoadSnapshot::from_loads_for_test(vec![(room.workers[1].url().to_owned(), r1)]);
+    let missing_signal = LoadSnapshot::from_loads_for_test(vec![
+        report(&room.workers[0], 4, None, t0),
+        report(&room.workers[1], 0, Some((0.0, None)), t0),
+    ]);
+    room.staffed(&missing_signal, t0);
+    assert_eq!(
+        room.load_limits.pools[0].free_at(0),
+        1,
+        "gate must agree with placement and count lifted vetoed peer when unvetoed peer lacks signal"
+    );
+    assert!(room.load_limits.open());
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    assert!(room.overloaded(0));
+    assert!(!room.overloaded(1));
+    assert_eq!(room.first(), (4.0, 8.0, 2));
+
+    let t1 = t0 + Duration::from_millis(10);
+    let fresh_signal = LoadSnapshot::from_loads_for_test(vec![
+        report(&room.workers[0], 4, Some((0.0, None)), t1),
+        report(&room.workers[1], 0, Some((0.0, None)), t1),
+    ]);
+    room.admitted.reported(&fresh_signal, &room.clock, t1);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 0);
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+    assert!(room.overloaded(1));
+    assert_eq!(room.first(), (4.0, 4.0, 1));
+
+    room.load_limits.waits(true);
+    let t2 = t1 + Duration::from_millis(10);
+    let stale_signal = LoadSnapshot::from_loads_for_test(vec![
+        report(&room.workers[0], 4, Some((0.0, Some(5_000))), t2),
+        report(&room.workers[1], 0, Some((0.0, None)), t2),
+    ]);
+    let reopened = room.admitted.staffed(
+        &room.load_limits,
+        0,
+        (&room.workers, &room.ids, None),
+        Some(&stale_signal),
+        &room.clock,
+        t2,
+    );
+    assert!(reopened, "re-entering lifted mode must wake waiters");
+    room.load_limits.waits(false);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
+    assert!(room.load_limits.open());
+    assert!(!room.overloaded(1));
+}
+
+#[test]
+fn stalled_and_overload_vetoed_worker_keeps_veto_in_verdicts() {
+    use smg_worker::runtime::StallReason;
+
+    let room = room(vec![queued_and_sent(4.0)], 2);
+    let t0 = Instant::now();
+    let loads = room.loads(&[(0, 4), (1, 0)], t0);
     room.staffed(&loads, t0);
-    assert!(room.load_limits.pools[0].all_vetoed());
-
-    let verdicts = WorkerVerdicts::Plain(room.admitted.verdicts(&room.load_limits, Some(-100)));
-    assert_eq!(
-        verdicts.as_dyn().overloaded(Role::Single, (room.ids[0], 0)),
-        Some(false)
+    assert!(room.workers[1].set_overloaded(true));
+    assert!(room.workers[1].set_stall(Some(StallReason::Unreachable)));
+    room.admitted
+        .swept(&room.clock, t0 + Duration::from_millis(10));
+    assert!(
+        room.overloaded(1),
+        "stalled and overload-vetoed worker under its limit must stay overloaded in verdicts"
     );
-    assert_eq!(
-        verdicts.as_dyn().overloaded(Role::Single, (room.ids[1], 0)),
-        Some(false)
+    assert!(room.workers[0].set_overloaded(true));
+    room.admitted
+        .swept(&room.clock, t0 + Duration::from_millis(20));
+    assert!(
+        room.overloaded(1),
+        "stalled and overload-vetoed worker must stay overloaded even when pool lifts vetoes"
     );
-
-    let mut targets = Targets::new();
-    targets.push(Target {
-        position: 0,
-        id: room.ids[0],
-        dp_rank: 0,
-        pair: None,
-    });
-    targets.push(Target {
-        position: 1,
-        id: room.ids[1],
-        dp_rank: 0,
-        pair: None,
-    });
-    let mut decision = Decision::Pick(Pick {
-        targets,
-        ..Pick::default()
-    });
-    verdicts.note_lifted(&mut decision, None, 1);
-    let pick = decision.pick().expect("pick");
-    assert_eq!(pick.lifted_at(0), LiftedVeto::None);
-    assert_eq!(pick.lifted_at(1), LiftedVeto::Overload);
-    assert_eq!(pick.trace.lifted, LiftedVeto::None);
-    assert_eq!(pick.targets.len(), 2);
 }
 
 #[test]
