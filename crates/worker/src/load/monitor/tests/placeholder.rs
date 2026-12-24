@@ -1407,7 +1407,7 @@ async fn flushed_busy_placeholder_does_not_inherit_excluded_rank_freshness_on_fa
 
 #[tokio::test]
 async fn overlap_table_bounds_observe_at_by_sent_by_and_replaces_on_newer_report() {
-    use std::num::NonZeroU32;
+    use crate::load::state::LoadKey;
 
     let (registry, monitor) = build_monitor();
     let worker = worker_with_mode(
@@ -1423,7 +1423,8 @@ async fn overlap_table_bounds_observe_at_by_sent_by_and_replaces_on_newer_report
     registry.register(Arc::clone(&worker)).expect("register");
     registry.register(Arc::clone(&plain)).expect("register");
 
-    let vacant = NonZeroU32::new(10_000).expect("non-zero");
+    let vacant_key = LoadKey::for_url("grpc://ov-vacant.invalid:50051");
+    let vacant = vacant_key.slot().expect("vacant slot");
     assert!(monitor
         .load_snapshot()
         .overlap_table()
@@ -1432,10 +1433,11 @@ async fn overlap_table_bounds_observe_at_by_sent_by_and_replaces_on_newer_report
 
     let t_wake = Instant::now();
     let t_read = t_wake + Duration::from_millis(300);
+    let age = Duration::from_millis(100);
     let ph_4k = common::EngineLoad {
         waiting_uncached_tokens: Some(4_000),
         dp_rank_count: Some(0),
-        age_ms: 0,
+        age_ms: 100,
         ..Default::default()
     };
     let reported = common::EngineLoad {
@@ -1454,13 +1456,12 @@ async fn overlap_table_bounds_observe_at_by_sent_by_and_replaces_on_newer_report
     let (row1, slot1) = snap1
         .scored_row_with_slot_for(worker.as_ref())
         .expect("scored row and slot");
-    assert_eq!(
-        snap1.scored_row_for(worker.as_ref()).map(|r| r.publication),
-        Some(row1.publication)
-    );
-    let (_, plain_slot) = snap1
+    let (plain_row, plain_slot) = snap1
         .scored_row_with_slot_for(plain.as_ref())
         .expect("plain worker scored slot");
+    assert_eq!(row1.summary.waiting_uncached_tokens, 4_000);
+    assert_eq!(plain_row.summary.waiting_uncached_tokens, 1_000);
+    assert_ne!(slot1, plain_slot);
     let table1 = snap1.overlap_table();
     assert!(table1.get(plain_slot).is_none());
     assert!(table1.get(vacant).is_none());
@@ -1473,14 +1474,25 @@ async fn overlap_table_bounds_observe_at_by_sent_by_and_replaces_on_newer_report
     assert!(snap1
         .scored_row_with_slot_for(replacement.as_ref())
         .is_none());
+    assert!(snap1
+        .scored_rows()
+        .get(
+            replacement.runtime_state().expect("runtime").load_key(),
+            replacement.as_ref()
+        )
+        .is_none());
+    assert!(snap1.overlap_ranks_for(replacement.as_ref()).is_none());
     let table_ranks1 = table1.get(slot1).expect("overlap table entry");
     let sample_ranks1 = snap1
         .overlap_ranks_for(worker.as_ref())
         .expect("sample overlap");
     assert!(std::ptr::eq(table_ranks1, sample_ranks1));
     assert_eq!(table_ranks1.len(), 1);
-    assert_eq!(table_ranks1[0].observe_at, t_wake);
-    assert_eq!(table_ranks1[0].sampled_at, t_wake - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(table_ranks1[0].observe_at, t_wake - age);
+    assert_eq!(
+        table_ranks1[0].sampled_at,
+        t_wake - age - PUSHED_ONE_WAY_MARGIN
+    );
     assert_eq!(table_ranks1[0].waiting_tokens, 4_000);
 
     let ph_2500 = common::EngineLoad {
@@ -1583,7 +1595,6 @@ async fn overlap_table_clears_on_demotion_withdrawal_and_clear() {
     assert!(!demoted_failed.has_placeholder_waiting());
     assert!(demoted_failed.overlap_table().get(slot).is_none());
 
-    // Empty outcome withdraws the sample and clears the table.
     monitor.apply_pushed_load(&worker, 0, &ph_4k, t0 + Duration::from_millis(100));
     monitor.flush_pushed();
     assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());
@@ -1594,7 +1605,6 @@ async fn overlap_table_clears_on_demotion_withdrawal_and_clear() {
     assert!(!withdrawn.has_placeholder_waiting());
     assert!(withdrawn.overlap_table().get(slot).is_none());
 
-    // Clear resets the snapshot and empties the table.
     monitor.apply_pushed_load(&worker, 0, &ph_4k, t0 + Duration::from_millis(150));
     monitor.flush_pushed();
     assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());

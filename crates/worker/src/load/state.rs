@@ -759,8 +759,8 @@ pub struct LoadSample<'a> {
 pub struct OverlapRank {
     /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).
     pub dp_rank: i32,
-    /// Gateway-clock observation instant: un-margined `min(received_at, sent_by) - age` for
-    /// pushed non-ZMQ placeholders, and `sampled_at` for reported, ZMQ, and polled ranks.
+    /// Conservative gateway-clock observation anchor: un-margined `min(received_at, sent_by) - age`
+    /// for pushed non-ZMQ placeholders (may precede a burst sample), and `sampled_at` otherwise.
     pub observe_at: Instant,
     /// Row sample instant on the gateway clock (`SchedulerLoadSnapshot::sampled_at`), margin included.
     pub sampled_at: Instant,
