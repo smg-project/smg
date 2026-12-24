@@ -848,17 +848,21 @@ pub async fn serve_until(
                     continue;
                 }
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
+                let cache_salt = request.cache_salt;
                 let start = {
                     let (engine, request_id) = (engine.clone(), request_id.clone());
                     let (gen_delay, prefix) = (cfg.gen_delay, cfg.engine.output_prefix.clone());
                     move || match &engine {
-                        Some(engine) => engine.submit(NewRequest {
-                            request_id,
-                            prompt_token_ids: prompt,
-                            max_new,
-                            choice: 0,
-                            events: gen_tx,
-                        }),
+                        Some(engine) => engine.submit_salted(
+                            NewRequest {
+                                request_id,
+                                prompt_token_ids: prompt,
+                                max_new,
+                                choice: 0,
+                                events: gen_tx,
+                            },
+                            cache_salt,
+                        ),
                         None => {
                             #[expect(
                                 clippy::disallowed_methods,
@@ -1859,6 +1863,16 @@ mod tests {
         }
 
         async fn submit(&self, id: &str, prompt: &[u32], max: u32) -> EngineCoreStream {
+            self.submit_with_salt(id, prompt, max, None).await
+        }
+
+        async fn submit_with_salt(
+            &self,
+            id: &str,
+            prompt: &[u32],
+            max: u32,
+            cache_salt: Option<&str>,
+        ) -> EngineCoreStream {
             let sampling_params = (max > 0).then(|| EngineCoreSamplingParams {
                 max_tokens: max,
                 ..Default::default()
@@ -1868,6 +1882,7 @@ mod tests {
                     request_id: id.to_string(),
                     prompt_token_ids: Some(prompt.to_vec()),
                     sampling_params,
+                    cache_salt: cache_salt.map(str::to_string),
                     ..Default::default()
                 })
                 .await
@@ -1942,6 +1957,88 @@ mod tests {
         let canned = RunningRank::start(cfg, 4_303).await;
         let out = drain_outputs(&mut canned.submit("c1", &prompt, 3).await).await;
         assert!(out.iter().all(|o| o.prefill_stats.is_none()), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_realistic_zmq_rank_partitions_prefix_cache_and_kv_events_by_cache_salt() {
+        use engine_servicer::kv_wire::{Normalizer, WireBatch};
+        use smg_grpc_client::common_proto::kv_cache_event::Data;
+
+        let index = 4_341;
+        let rank = RunningRank::start(prefill_cfg(true), index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let mut kv = engine.subscribe_kv(0);
+        let prompt: Vec<u32> = (1..=40).collect();
+
+        let long_salt = "s".repeat(128);
+        let non_ascii = "tenant-αβγ-🔑";
+        let mm_salt = format!("mm:{}", "ab".repeat(32));
+        let sequence = [
+            ("s-a1", Some("tenant-a"), want_prefill(40, 40, 0)),
+            ("s-a2", Some("tenant-a"), want_prefill(40, 8, 32)),
+            ("s-b1", Some("tenant-b"), want_prefill(40, 40, 0)),
+            ("s-u1", None, want_prefill(40, 40, 0)),
+            ("s-u2", None, want_prefill(40, 8, 32)),
+            ("s-empty", Some(""), want_prefill(40, 8, 32)),
+            (
+                "s-long-1",
+                Some(long_salt.as_str()),
+                want_prefill(40, 40, 0),
+            ),
+            (
+                "s-long-2",
+                Some(long_salt.as_str()),
+                want_prefill(40, 8, 32),
+            ),
+            ("s-utf8-1", Some(non_ascii), want_prefill(40, 40, 0)),
+            ("s-utf8-2", Some(non_ascii), want_prefill(40, 8, 32)),
+            ("s-mm-1", Some(mm_salt.as_str()), want_prefill(40, 40, 0)),
+            ("s-mm-2", Some(mm_salt.as_str()), want_prefill(40, 8, 32)),
+            ("s-u3", None, want_prefill(40, 8, 32)),
+        ];
+        for (id, salt, want) in sequence {
+            let out = drain_outputs(&mut rank.submit_with_salt(id, &prompt, 3, salt).await).await;
+            assert_eq!(
+                (out.len(), out[0].prefill_stats.as_ref()),
+                (4, Some(&want)),
+                "{id}"
+            );
+            assert!(out[1..].iter().all(|o| o.prefill_stats.is_none()), "{id}");
+        }
+
+        let target_batches = u64::try_from(engine.load().num_kv_batches).unwrap_or(0);
+        let mut relay = Normalizer::new();
+        let mut event_id = 0;
+        let mut relayed_salts = Vec::new();
+        let mut seen = 0;
+        while seen < target_batches {
+            let batch = tokio::time::timeout(Duration::from_secs(10), kv.next())
+                .await
+                .expect("kv batch arrives")
+                .expect("stream open")
+                .expect("batch ok");
+            seen = batch.sequence_number;
+            let payload = kv_zmq::encode_batch(&batch, Some(0), kv_zmq::Wire::Vllm, &[]);
+            let wire: WireBatch = rmp_serde::from_slice(&payload).expect("relay decodes");
+            let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
+            for ev in norm.events {
+                if let Some(Data::Stored(stored)) = ev.data {
+                    relayed_salts.push(stored.cache_salt);
+                }
+            }
+        }
+        assert_eq!(
+            relayed_salts,
+            vec![
+                Some("tenant-a".to_string()),
+                Some("tenant-b".to_string()),
+                None,
+                Some(long_salt),
+                Some(non_ascii.to_string()),
+                Some(mm_salt),
+            ],
+            "each cold store relays its request's cache_salt"
+        );
     }
 
     #[tokio::test]
@@ -2838,6 +2935,31 @@ mod tests {
             .map(|record| record.cached_tokens)
             .collect();
         assert_eq!(recorded, [0, 32]);
+    }
+
+    #[tokio::test]
+    async fn a_prefill_engine_zmq_rank_partitions_prefix_cache_by_cache_salt() {
+        let index = 4_342;
+        let name = format!("zmq:{index}");
+        let rank = RunningRank::start(prefill_engine_cfg(true, 8_000.0), index).await;
+        let prompt: Vec<u32> = (1..=40).collect();
+        for (id, salt, want) in [
+            ("pe-s-a1", Some("tenant-a"), want_prefill(40, 40, 0)),
+            ("pe-s-a2", Some("tenant-a"), want_prefill(40, 8, 32)),
+            ("pe-s-b1", Some("tenant-b"), want_prefill(40, 40, 0)),
+            ("pe-s-u1", None, want_prefill(40, 40, 0)),
+            ("pe-s-u2", None, want_prefill(40, 8, 32)),
+            ("pe-s-empty", Some(""), want_prefill(40, 8, 32)),
+        ] {
+            let out = drain_outputs(&mut rank.submit_with_salt(id, &prompt, 1, salt).await).await;
+            assert_prefill_stop(&out, want, id);
+        }
+        let recorded: Vec<u32> = crate::engine::records_since(0, usize::MAX)
+            .into_iter()
+            .filter(|record| record.worker == name)
+            .map(|record| record.cached_tokens)
+            .collect();
+        assert_eq!(recorded, [0, 32, 0, 0, 32, 32]);
     }
 
     #[tokio::test]

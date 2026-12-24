@@ -809,7 +809,7 @@ pub(crate) enum Place {
 }
 
 enum EngineMsg {
-    Request(NewRequest, Option<Vec<u32>>),
+    Request(NewRequest, Option<Vec<u32>>, Option<String>),
     Abort(String),
     Reset,
     RestartPublisher(oneshot::Sender<()>),
@@ -1093,11 +1093,28 @@ impl Engine {
     }
 
     pub fn submit(&self, req: NewRequest) {
-        self.submit_keyed(req, None);
+        self.submit_keyed_salted(req, None, None);
+    }
+
+    pub fn submit_salted(&self, req: NewRequest, cache_salt: Option<String>) {
+        self.submit_keyed_salted(req, None, cache_salt);
     }
 
     pub(crate) fn submit_keyed(&self, req: NewRequest, key_token_ids: Option<Vec<u32>>) {
-        let _ = self.tx.send(EngineMsg::Request(req, key_token_ids));
+        self.submit_keyed_salted(req, key_token_ids, None);
+    }
+
+    pub(crate) fn submit_keyed_salted(
+        &self,
+        req: NewRequest,
+        key_token_ids: Option<Vec<u32>>,
+        cache_salt: Option<String>,
+    ) {
+        let _ = self.tx.send(EngineMsg::Request(
+            req,
+            key_token_ids,
+            normalize_salt(cache_salt),
+        ));
     }
 
     pub(crate) fn abort(&self, request_id: String) {
@@ -1849,6 +1866,7 @@ fn arrival_oracle_tokens(
     params: &EngineParams,
     ids: &[u32],
     keys: &[u64],
+    seed: u64,
     prompt_len: u32,
 ) -> u32 {
     if !params.prefix_cache {
@@ -1875,7 +1893,7 @@ fn arrival_oracle_tokens(
         let engine_keys = if engine.block_size == params.block_size {
             keys
         } else {
-            owned = prompt_blocks(ids, engine.block_size as usize).0;
+            owned = prompt_blocks_with_seed(ids, engine.block_size as usize, seed).0;
             &owned
         };
         let (local, aligned) = engine.match_prefix_aligned(engine_keys, None);
@@ -1901,7 +1919,7 @@ fn arrival_oracle_tokens(
         let class_keys = if bs == params.block_size {
             keys
         } else {
-            owned = prompt_blocks(ids, bs as usize).0;
+            owned = prompt_blocks_with_seed(ids, bs as usize, seed).0;
             &owned
         };
         let total = max_local + l3_match_prefix(class_keys, max_local, l3_on);
@@ -1924,20 +1942,31 @@ fn handle_msg(
     msg: EngineMsg,
 ) {
     match msg {
-        EngineMsg::Request(req, key_ids) => {
+        EngineMsg::Request(req, key_ids, cache_salt) => {
+            let cache_salt = normalize_salt(cache_salt);
+            let seed = salt_seed(cache_salt.as_deref());
             let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-            let (keys, rolling_hash) = prompt_blocks(ids, params.block_size as usize);
+            let (keys, rolling_hash) =
+                prompt_blocks_with_seed(ids, params.block_size as usize, seed);
             let oracle_tokens = arrival_oracle_tokens(
                 shared,
                 params,
                 ids,
                 &keys,
+                seed,
                 req.prompt_token_ids.len() as u32,
             );
             if state.is_idle() {
                 shared.note_output();
             }
-            state.enqueue_with_oracle(req, key_ids, (keys, rolling_hash), params, oracle_tokens);
+            state.enqueue_with_oracle(
+                req,
+                key_ids,
+                cache_salt,
+                (keys, rolling_hash),
+                params,
+                oracle_tokens,
+            );
             shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         }
         EngineMsg::Abort(request_id) => {
@@ -1981,6 +2010,7 @@ struct RunningReq {
     events: mpsc::UnboundedSender<GenEvent>,
     seq_prompt: Vec<u32>,
     seq_key: Option<Vec<u32>>,
+    cache_salt: Option<String>,
     seq_keys: Vec<u64>,
     prompt_tokens: u32,
     cached_tokens: u32,
@@ -2030,6 +2060,7 @@ struct Resume {
 struct WaitingReq {
     req: NewRequest,
     key_ids: Option<Vec<u32>>,
+    cache_salt: Option<String>,
     keys: Vec<u64>,
     rolling_hash: u64,
     prompt_tokens: u32,
@@ -2431,7 +2462,22 @@ impl SchedulerState {
     #[cfg(test)]
     fn enqueue_hashed(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
         let (keys, rolling_hash) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
-        self.enqueue_with_oracle(req, None, (keys, rolling_hash), p, oracle_tokens);
+        self.enqueue_with_oracle(req, None, None, (keys, rolling_hash), p, oracle_tokens);
+    }
+
+    #[cfg(test)]
+    fn enqueue_salted(
+        &mut self,
+        req: NewRequest,
+        key_ids: Option<Vec<u32>>,
+        cache_salt: Option<String>,
+        p: &EngineParams,
+    ) {
+        let cache_salt = normalize_salt(cache_salt);
+        let seed = salt_seed(cache_salt.as_deref());
+        let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
+        let blocks = prompt_blocks_with_seed(ids, p.block_size as usize, seed);
+        self.enqueue_with_oracle(req, key_ids, cache_salt, blocks, p, 0);
     }
 
     fn match_reusable(&self, keys: &[u64], prompt_len: u32, p: &EngineParams) -> (usize, usize) {
@@ -2456,6 +2502,7 @@ impl SchedulerState {
         &mut self,
         req: NewRequest,
         key_ids: Option<Vec<u32>>,
+        cache_salt: Option<String>,
         blocks: (Vec<u64>, u64),
         p: &EngineParams,
         oracle_tokens: u32,
@@ -2474,6 +2521,7 @@ impl SchedulerState {
         self.waiting.push_back(WaitingReq {
             req,
             key_ids,
+            cache_salt,
             keys,
             rolling_hash,
             prompt_tokens,
@@ -2760,6 +2808,7 @@ impl SchedulerState {
                 seq_keys: w.keys,
                 seq_prompt: prompt_token_ids,
                 seq_key: w.key_ids,
+                cache_salt: w.cache_salt,
                 prompt_tokens: w.prompt_tokens,
                 cached_tokens: reported_cached,
                 computed: cached,
@@ -2984,9 +3033,11 @@ impl SchedulerState {
             ids.extend_from_slice(output);
             ids
         });
-        let (keys, rolling_hash) = prompt_blocks(
+        let seed = salt_seed(r.cache_salt.as_deref());
+        let (keys, rolling_hash) = prompt_blocks_with_seed(
             seq_key.as_deref().unwrap_or(&seq),
             p.block_size.max(1) as usize,
+            seed,
         );
         let len = seq.len() as u32;
         let (cached_blocks, restored_blocks) = self.match_reusable(&keys, len, p);
@@ -3000,6 +3051,7 @@ impl SchedulerState {
                 events: r.events,
             },
             key_ids: seq_key,
+            cache_salt: r.cache_salt,
             keys,
             rolling_hash,
             prompt_tokens: r.prompt_tokens,
@@ -3155,6 +3207,7 @@ impl SchedulerState {
         }
         let block_size = p.block_size.max(1) as usize;
         let request = &self.running[idx];
+        let cache_salt = request.cache_salt.clone();
         let held = &request.held;
         let boundary_block = (request.prompt_tokens.max(1) as usize - 1) / block_size;
         let mut runs: Vec<CompletedRun> = Vec::new();
@@ -3215,6 +3268,7 @@ impl SchedulerState {
                             kv_cache_spec_kind: Some(group.kind.clone()),
                             kv_cache_spec_sliding_window: (group.sliding_window > 0)
                                 .then_some(group.sliding_window),
+                            cache_salt: cache_salt.clone(),
                             ..Default::default()
                         },
                     )),
@@ -3280,6 +3334,23 @@ impl LoadSnapshot {
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const CACHE_SALT_DOMAIN: &[u8] = b"mock_worker.cache_salt.v1\0";
+
+fn normalize_salt(salt: Option<String>) -> Option<String> {
+    salt.filter(|s| !s.is_empty())
+}
+
+fn salt_seed(salt: Option<&str>) -> u64 {
+    let Some(salt) = salt.filter(|s| !s.is_empty()) else {
+        return FNV_OFFSET;
+    };
+    let mut h = FNV_OFFSET;
+    for &b in CACHE_SALT_DOMAIN.iter().chain(salt.as_bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
 
 fn fnv_step(mut h: u64, token: u32) -> u64 {
     for b in token.to_le_bytes() {
@@ -3441,14 +3512,18 @@ fn hit_over_groups_step(
 }
 
 fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
+    prompt_blocks_with_seed(ids, block_size, FNV_OFFSET)
+}
+
+fn prompt_blocks_with_seed(ids: &[u32], block_size: usize, seed: u64) -> (Vec<u64>, u64) {
     let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
     if block_size == 0 {
-        return (Vec::new(), hash(FNV_OFFSET, ids));
+        return (Vec::new(), hash(seed, ids));
     }
     let blocks = ids.chunks_exact(block_size);
     let tail = blocks.remainder();
     let mut keys = Vec::with_capacity(ids.len() / block_size);
-    let mut h = FNV_OFFSET;
+    let mut h = seed;
     for block in blocks {
         h = hash(h, block);
         keys.push(h);
@@ -3633,7 +3708,7 @@ mod tests {
                 &mut state,
                 &engines[0].shared,
                 &params,
-                EngineMsg::Request(request, None),
+                EngineMsg::Request(request, None, None),
             );
             assert_eq!(state.in_flight(), 1, "the arrival is queued");
             cloned.push(FLEET_HANDLES_CLONED.get());
@@ -4782,6 +4857,527 @@ mod tests {
     }
 
     #[test]
+    fn cache_salt_partitions_prefix_cache_and_normalizes_empty_to_unsalted() {
+        let p = EngineParams {
+            block_size: 4,
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (0..14).collect();
+        let plain_keys = Engine::block_keys(&prompt, 4);
+        assert_eq!(salt_seed(None), FNV_OFFSET);
+        assert_eq!(salt_seed(Some("")), FNV_OFFSET);
+        assert_eq!(
+            prompt_blocks_with_seed(&prompt, 4, salt_seed(None)),
+            prompt_blocks(&prompt, 4)
+        );
+        assert_eq!(
+            prompt_blocks_with_seed(&prompt, 4, salt_seed(Some(""))),
+            prompt_blocks(&prompt, 4)
+        );
+
+        let run =
+            |st: &mut SchedulerState, id: &str, key_ids: Option<Vec<u32>>, salt: Option<&str>| {
+                let (r, _rx) = req(id, prompt.clone(), 1);
+                st.enqueue_salted(r, key_ids, salt.map(str::to_string), &p);
+                let step = st.step(&p);
+                let cached = step.admitted[0].cached_tokens;
+                let stored = step
+                    .batch
+                    .as_ref()
+                    .map(|b| stored_events(b).into_iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (cached, stored)
+            };
+
+        let mut st = SchedulerState::new();
+        let (c, ev) = run(&mut st, "a1", None, Some("tenant-a"));
+        assert_eq!(c, 0);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].cache_salt.as_deref(), Some("tenant-a"));
+        assert!(ev[0].blocks.iter().all(|b| b.extra_keys.is_empty()));
+        let a_hashes: Vec<u64> = ev[0].blocks.iter().map(|b| b.block_hash as u64).collect();
+        assert_ne!(a_hashes, plain_keys);
+        assert_eq!(run(&mut st, "a2", None, Some("tenant-a")).0, 12);
+        let (c, ev) = run(&mut st, "b1", None, Some("tenant-b"));
+        assert_eq!(c, 0);
+        assert_eq!(ev[0].cache_salt.as_deref(), Some("tenant-b"));
+        let (c, ev) = run(&mut st, "u1", None, None);
+        assert_eq!(c, 0, "unsalted misses salted blocks");
+        assert_eq!(ev[0].cache_salt, None);
+        let u_hashes: Vec<u64> = ev[0].blocks.iter().map(|b| b.block_hash as u64).collect();
+        assert_eq!(
+            u_hashes, plain_keys,
+            "unsalted keys match Engine::block_keys"
+        );
+        assert_eq!(
+            run(&mut st, "e1", None, Some("")).0,
+            12,
+            "empty hits unsalted"
+        );
+        assert_eq!(run(&mut st, "u2", None, None).0, 12);
+
+        let mut rev = SchedulerState::new();
+        let (c, ev) = rev_run(&mut rev, &p, &prompt, "empty-first", Some(""));
+        assert_eq!(c, 0);
+        assert_eq!(ev[0].cache_salt, None, "empty salt stores no salt");
+        let empty_hashes: Vec<u64> = ev[0].blocks.iter().map(|b| b.block_hash as u64).collect();
+        assert_eq!(empty_hashes, plain_keys);
+        assert_eq!(rev_run(&mut rev, &p, &prompt, "none-after", None).0, 12);
+        assert_eq!(
+            rev_run(&mut rev, &p, &prompt, "salt-after", Some("tenant-a")).0,
+            0,
+            "salted misses unsalted blocks"
+        );
+
+        let long_salt = "s".repeat(128);
+        let non_ascii = "tenant-αβγ-🔑";
+        let mm_salt = format!("mm:{}", "ab".repeat(32));
+        for (tag, salt) in [
+            ("long", long_salt.as_str()),
+            ("utf8", non_ascii),
+            ("mm", mm_salt.as_str()),
+        ] {
+            let (c, ev) = run(&mut st, &format!("{tag}-1"), None, Some(salt));
+            assert_eq!(c, 0, "{tag} cold");
+            assert_eq!(ev[0].cache_salt.as_deref(), Some(salt), "{tag} event salt");
+            assert_eq!(
+                run(&mut st, &format!("{tag}-2"), None, Some(salt)).0,
+                12,
+                "{tag} warm"
+            );
+        }
+
+        let mut key_a = prompt.clone();
+        key_a[0] = 900;
+        let mut key_b = prompt.clone();
+        key_b[0] = 901;
+        let (c, ev) = run(&mut st, "mk1", Some(key_a.clone()), Some("m-salt"));
+        assert_eq!(c, 0);
+        assert_eq!(ev[0].cache_salt.as_deref(), Some("m-salt"));
+        assert_eq!(ev[0].blocks[0].token_ids, [0, 1, 2, 3]);
+        assert_eq!(
+            run(&mut st, "mk2", Some(key_a.clone()), Some("m-salt")).0,
+            12
+        );
+        assert_eq!(run(&mut st, "mk3", Some(key_a), Some("m-other")).0, 0);
+        assert_eq!(run(&mut st, "mk4", Some(key_b), Some("m-salt")).0, 0);
+        assert_eq!(run(&mut st, "mk5", None, Some("m-salt")).0, 0);
+    }
+
+    fn rev_run(
+        st: &mut SchedulerState,
+        p: &EngineParams,
+        prompt: &[u32],
+        id: &str,
+        salt: Option<&str>,
+    ) -> (u32, Vec<common::KvBlocksStored>) {
+        let (r, _rx) = req(id, prompt.to_vec(), 1);
+        st.enqueue_salted(r, None, salt.map(str::to_string), p);
+        let step = st.step(p);
+        let stored = step
+            .batch
+            .as_ref()
+            .map(|b| stored_events(b).into_iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (step.admitted[0].cached_tokens, stored)
+    }
+
+    #[test]
+    fn cache_salt_survives_preemption_and_resume_without_hitting_unsalted_blocks() {
+        let out_prefix: Vec<u32> = (200..210).collect();
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 8,
+            output_prefix: out_prefix.clone(),
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (50..66).collect();
+        let mut st = SchedulerState::new();
+        let (warm, _warm_rx) = req("plain-warm", prompt.clone(), 1);
+        st.enqueue(warm, &p);
+        for _ in 0..8 {
+            st.step(&p);
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+
+        let (salted, mut rx) = req("salted-pre", prompt.clone(), 10);
+        st.enqueue_salted(salted, None, Some("pre-s".into()), &p);
+        let first = st.step(&p);
+        assert_eq!(first.admitted[0].cached_tokens, 0, "misses plain blocks");
+        for _ in 0..4 {
+            let step = st.step(&p);
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+        }
+        assert_eq!(st.running[0].generated, 4);
+        st.preempt_last(&p);
+
+        let mut seq_after_preempt = prompt.clone();
+        seq_after_preempt.extend_from_slice(&out_prefix[..4]);
+        let want_keys = prompt_blocks_with_seed(&seq_after_preempt, 4, salt_seed(Some("pre-s"))).0;
+        assert_eq!(st.waiting[0].cache_salt.as_deref(), Some("pre-s"));
+        assert_eq!(st.waiting[0].keys, want_keys);
+        assert_eq!(
+            st.waiting[0].uncached_tokens, 4,
+            "reuses its own 4 salted blocks, recomputing only the last block"
+        );
+
+        let mut resume_stores = Vec::new();
+        for _ in 0..32 {
+            let step = st.step(&p);
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+            if let Some(batch) = &step.batch {
+                resume_stores.extend(stored_events(batch).into_iter().cloned());
+            }
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+        assert_eq!(
+            resume_stores.len(),
+            1,
+            "only the post-resume decode block is new"
+        );
+        assert_eq!(resume_stores[0].cache_salt.as_deref(), Some("pre-s"));
+        assert_eq!(
+            resume_stores[0].parent_block_hash,
+            Some(want_keys[4] as i64)
+        );
+        let mut emitted = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let GenEvent::Token { token_id, .. } = ev {
+                emitted.push(token_id);
+            }
+        }
+        assert_eq!(emitted, out_prefix);
+
+        let tight = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 16,
+            max_batched_tokens: 4,
+            ..Default::default()
+        };
+        let mut st2 = SchedulerState::new();
+        let (r_salt, _rx_salt) = req("evict-salt", prompt.clone(), 1);
+        st2.enqueue_salted(r_salt, None, Some("pre-evict".into()), &tight);
+        st2.step(&tight);
+        assert_eq!(st2.running[0].computed, 4);
+        st2.preempt_last(&tight);
+
+        let (r_plain, _rx_plain) = req("evict-plain", prompt.clone(), 1);
+        st2.enqueue(r_plain, &tight);
+        st2.waiting.rotate_left(1);
+        for _ in 0..8 {
+            st2.step(&tight);
+            if st2.running.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(st2.waiting.len(), 1);
+        assert_eq!(st2.waiting[0].req.request_id, "evict-salt");
+        let admit = st2.step(&tight);
+        assert_eq!(
+            st2.running[0].computed, 4,
+            "evicted salted request must not hit unsalted blocks in the pool"
+        );
+        let stored = stored_events(admit.batch.as_ref().expect("re-stored salted block"));
+        assert_eq!(stored[0].cache_salt.as_deref(), Some("pre-evict"));
+        assert_eq!(
+            stored[0].blocks[0].block_hash as u64,
+            prompt_blocks_with_seed(&prompt, 4, salt_seed(Some("pre-evict"))).0[0]
+        );
+    }
+
+    #[test]
+    fn empty_salted_prompt_stores_salted_decode_blocks_for_same_salt_continuation() {
+        let p = EngineParams {
+            block_size: 4,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, mut rx) = req("empty-salted", Vec::new(), 9);
+        st.enqueue_salted(r, None, Some("empty-s".into()), &p);
+        let mut tokens = Vec::new();
+        let mut done = None;
+        let mut stores = Vec::new();
+        for _ in 0..32 {
+            let step = st.step(&p);
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+            if let Some(batch) = &step.batch {
+                stores.extend(stored_events(batch).into_iter().cloned());
+            }
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    GenEvent::Token { token_id, .. } => tokens.push(token_id),
+                    GenEvent::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        ..
+                    } => done = Some((prompt_tokens, completion_tokens, cached_tokens)),
+                }
+            }
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+        assert_eq!(done, Some((0, 9, 0)));
+        assert_eq!(tokens.len(), 9);
+        assert_eq!(stores.len(), 2, "two full decode blocks");
+        let want_keys = prompt_blocks_with_seed(&tokens, 4, salt_seed(Some("empty-s"))).0;
+        assert_ne!(want_keys, Engine::block_keys(&tokens, 4));
+        assert_eq!(stores[0].cache_salt.as_deref(), Some("empty-s"));
+        assert_eq!(stores[0].parent_block_hash, None);
+        assert_eq!(stores[0].blocks[0].block_hash as u64, want_keys[0]);
+        assert_eq!(stores[0].blocks[0].token_ids, tokens[..4]);
+        assert_eq!(stores[1].cache_salt.as_deref(), Some("empty-s"));
+        assert_eq!(stores[1].parent_block_hash, Some(want_keys[0] as i64));
+        assert_eq!(stores[1].blocks[0].block_hash as u64, want_keys[1]);
+        assert_eq!(stores[1].blocks[0].token_ids, tokens[4..8]);
+
+        assert_eq!(
+            rev_run(&mut st, &p, &tokens, "cont-same", Some("empty-s")).0,
+            8,
+            "same salt hits both decode blocks"
+        );
+        assert_eq!(
+            rev_run(&mut st, &p, &tokens[..8], "cont-exact", Some("empty-s")).0,
+            4,
+            "exact-block prompt hits one block under the last-block rule"
+        );
+        assert_eq!(
+            rev_run(&mut st, &p, &tokens, "cont-other", Some("other-s")).0,
+            0
+        );
+        assert_eq!(rev_run(&mut st, &p, &tokens, "cont-none", None).0, 0);
+    }
+
+    #[test]
+    fn output_seed_prompt_varies_by_cache_salt_while_request_id_does_not() {
+        let prompt: Vec<u32> = (1..=20).collect();
+        let draw = |seed: OutputSeed, id: &str, salt: Option<&str>| -> Vec<u32> {
+            let p = EngineParams {
+                block_size: 4,
+                output_seed: seed,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let (r, mut rx) = req(id, prompt.clone(), 8);
+            st.enqueue_salted(r, None, salt.map(str::to_string), &p);
+            let mut out = Vec::new();
+            for _ in 0..32 {
+                let step = st.step(&p);
+                for (tx, ev) in step.sends {
+                    let _ = tx.send(ev);
+                }
+                while let Ok(ev) = rx.try_recv() {
+                    if let GenEvent::Token { token_id, .. } = ev {
+                        out.push(token_id);
+                    }
+                }
+                if st.is_idle() {
+                    break;
+                }
+            }
+            out
+        };
+
+        let p_a1 = draw(OutputSeed::Prompt, "r1", Some("salt-a"));
+        let p_a2 = draw(OutputSeed::Prompt, "r2", Some("salt-a"));
+        let p_b = draw(OutputSeed::Prompt, "r3", Some("salt-b"));
+        let p_none = draw(OutputSeed::Prompt, "r4", None);
+        let p_empty = draw(OutputSeed::Prompt, "r5", Some(""));
+        assert_eq!(
+            p_a1, p_a2,
+            "same salt keeps OutputSeed::Prompt deterministic"
+        );
+        assert_ne!(
+            p_a1, p_b,
+            "distinct salts yield distinct OutputSeed::Prompt tokens"
+        );
+        assert_ne!(
+            p_a1, p_none,
+            "salted differs from unsalted under OutputSeed::Prompt"
+        );
+        assert_eq!(
+            p_none, p_empty,
+            "empty salt matches unsalted OutputSeed::Prompt"
+        );
+
+        let id_a = draw(OutputSeed::RequestId, "same-id", Some("salt-a"));
+        let id_b = draw(OutputSeed::RequestId, "same-id", Some("salt-b"));
+        let id_none = draw(OutputSeed::RequestId, "same-id", None);
+        let id_empty = draw(OutputSeed::RequestId, "same-id", Some(""));
+        assert_eq!(id_a, id_b);
+        assert_eq!(id_a, id_none);
+        assert_eq!(id_a, id_empty);
+    }
+
+    #[tokio::test]
+    async fn cache_salt_partitions_fleet_l3_and_arrival_oracle_across_block_sizes() {
+        async fn run_one(
+            engine: &Engine,
+            id: &str,
+            prompt: Vec<u32>,
+            salt: Option<&str>,
+        ) -> (u32, RequestRecord) {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            engine.submit_salted(
+                NewRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: prompt,
+                    max_new: 1,
+                    choice: 0,
+                    events: tx,
+                },
+                salt.map(str::to_string),
+            );
+            let mut cached = 0;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("request completes")
+            {
+                if let GenEvent::Done { cached_tokens, .. } = ev {
+                    cached = cached_tokens;
+                    break;
+                }
+            }
+            let rec = records_since(0, usize::MAX)
+                .into_iter()
+                .find(|r| r.request_id == id)
+                .expect("request record");
+            (cached, rec)
+        }
+
+        let fast = TimingModel::Linear {
+            prefill_tps: 1e9,
+            decode_base_ms: 0.0,
+            decode_per_req_ms: 0.0,
+        };
+        let l3_params = EngineParams {
+            block_size: 4,
+            global_l3_blocks: 1024,
+            global_l3_ms_per_token: 0.0,
+            timing: fast.clone(),
+            ..Default::default()
+        };
+        let l3_a = Engine::spawn_named(l3_params.clone(), "salt-l3-a".into(), true);
+        let l3_b = Engine::spawn_named(l3_params, "salt-l3-b".into(), true);
+        let p1: Vec<u32> = (99_100..99_134).collect();
+        let (c, _) = run_one(&l3_a, "salt-l3-warm", p1.clone(), Some("l3-s1")).await;
+        assert_eq!(c, 0);
+        let (c, rec) = run_one(&l3_b, "salt-l3-hit", p1.clone(), Some("l3-s1")).await;
+        assert_eq!(
+            (c, rec.cached_tokens, rec.restored_tokens, rec.oracle_tokens),
+            (32, 32, 32, 32)
+        );
+        let (c, rec) = run_one(&l3_b, "salt-l3-other", p1.clone(), Some("l3-s2")).await;
+        assert_eq!(
+            (c, rec.cached_tokens, rec.restored_tokens, rec.oracle_tokens),
+            (0, 0, 0, 0)
+        );
+        let (c, rec) = run_one(&l3_b, "salt-l3-none", p1, None).await;
+        assert_eq!(
+            (c, rec.cached_tokens, rec.restored_tokens, rec.oracle_tokens),
+            (0, 0, 0, 0)
+        );
+
+        let peer4 = Engine::spawn_named(
+            EngineParams {
+                block_size: 4,
+                timing: fast.clone(),
+                ..Default::default()
+            },
+            "salt-oracle-bs4".into(),
+            true,
+        );
+        let recv8 = Engine::spawn_named(
+            EngineParams {
+                block_size: 8,
+                timing: fast.clone(),
+                ..Default::default()
+            },
+            "salt-oracle-bs8".into(),
+            true,
+        );
+        let p2: Vec<u32> = (99_200..99_234).collect();
+        run_one(&peer4, "salt-bs-warm", p2.clone(), Some("fl-s1")).await;
+        let (c, rec) = run_one(&recv8, "salt-bs-hit", p2.clone(), Some("fl-s1")).await;
+        assert_eq!(
+            (c, rec.oracle_tokens),
+            (0, 32),
+            "other-block-size peer contributes salted oracle tokens"
+        );
+        let (c, rec) = run_one(&recv8, "salt-bs-other", p2.clone(), Some("fl-s2")).await;
+        assert_eq!((c, rec.oracle_tokens), (0, 0));
+        let (c, rec) = run_one(&recv8, "salt-bs-none", p2, None).await;
+        assert_eq!((c, rec.oracle_tokens), (0, 0));
+
+        let p3: Vec<u32> = (99_300..99_334).collect();
+        run_one(&peer4, "salt-plain-warm", p3.clone(), None).await;
+        let (c, rec) = run_one(&recv8, "salt-plain-salted", p3.clone(), Some("fl-s1")).await;
+        assert_eq!(
+            (c, rec.oracle_tokens),
+            (0, 0),
+            "salted arrival ignores unsalted other-block-size peer"
+        );
+        let (c, rec) = run_one(&recv8, "salt-plain-hit", p3, None).await;
+        assert_eq!((c, rec.oracle_tokens), (0, 32));
+
+        let l3_peer4 = Engine::spawn_named(
+            EngineParams {
+                block_size: 4,
+                global_l3_blocks: 1024,
+                global_l3_ms_per_token: 0.0,
+                timing: fast.clone(),
+                ..Default::default()
+            },
+            "salt-oracle-l3-bs4".into(),
+            true,
+        );
+        let l3_recv6 = Engine::spawn_named(
+            EngineParams {
+                block_size: 6,
+                global_l3_blocks: 0,
+                timing: fast,
+                ..Default::default()
+            },
+            "salt-oracle-l3-bs6".into(),
+            true,
+        );
+        let p4: Vec<u32> = (99_400..99_434).collect();
+        run_one(
+            &l3_peer4,
+            "salt-l3bs-warm",
+            p4[..8].to_vec(),
+            Some("fl-l3-s1"),
+        )
+        .await;
+        let salted_p4 = prompt_blocks_with_seed(&p4, 4, salt_seed(Some("fl-l3-s1"))).0;
+        global_l3()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(&salted_p4[2..6], 1024);
+        let (_, rec) = run_one(&l3_recv6, "salt-l3bs-hit", p4.clone(), Some("fl-l3-s1")).await;
+        assert_eq!(
+            rec.oracle_tokens, 24,
+            "other-block-size score_class extends local match with salted L3 blocks"
+        );
+        let (_, rec) = run_one(&l3_recv6, "salt-l3bs-none", p4, None).await;
+        assert_eq!(rec.oracle_tokens, 0);
+    }
+
+    #[test]
     fn ttft_scales_with_uncached_prompt_length() {
         let p = EngineParams {
             prefix_cache: false,
@@ -5276,7 +5872,8 @@ mod tests {
             }
             let receiver = &l3_engines[count - 1].shared;
             L3_PREFIX_SCANS.set(0);
-            let oracle = arrival_oracle_tokens(receiver, &l3_params, &l3_ids, &l3_keys, 32);
+            let oracle =
+                arrival_oracle_tokens(receiver, &l3_params, &l3_ids, &l3_keys, FNV_OFFSET, 32);
             assert_eq!(
                 oracle, 16,
                 "warm peer's 2 local blocks extend with L3 blocks 2..4 to 16 oracle tokens"
@@ -6216,6 +6813,192 @@ mod tests {
         assert_eq!(stored[0].blocks.len(), 1, "only the third block is new");
         let second_key = Engine::block_keys(&(0..8).collect::<Vec<_>>(), 4)[1];
         assert_eq!(stored[0].parent_block_hash, Some(second_key as i64));
+    }
+
+    #[test]
+    fn salted_prompt_blocks_emit_salted_chained_stores_and_removals() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 16,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let prompt8: Vec<u32> = (0..8).collect();
+        let prompt12: Vec<u32> = (0..12).collect();
+        let keys_a = prompt_blocks_with_seed(&prompt12, 4, salt_seed(Some("ev-a"))).0;
+        let keys_b = prompt_blocks_with_seed(&prompt12, 4, salt_seed(Some("ev-b"))).0;
+        assert_ne!(keys_a, keys_b);
+        assert_ne!(keys_a, Engine::block_keys(&prompt12, 4));
+
+        let (r1, _rx1) = req("s1", prompt8, 1);
+        st.enqueue_salted(r1, None, Some("ev-a".into()), &p);
+        let batch1 = st.step(&p).batch.expect("first salted batch");
+        let s1 = stored_events(&batch1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].cache_salt.as_deref(), Some("ev-a"));
+        assert_eq!(s1[0].parent_block_hash, None);
+        assert_eq!(
+            s1[0]
+                .blocks
+                .iter()
+                .map(|b| b.block_hash as u64)
+                .collect::<Vec<_>>(),
+            keys_a[..2]
+        );
+        assert!(s1[0].blocks.iter().all(|b| b.extra_keys.is_empty()));
+
+        let (r2, _rx2) = req("s2", prompt12.clone(), 1);
+        st.enqueue_salted(r2, None, Some("ev-a".into()), &p);
+        let batch2 = st.step(&p).batch.expect("second salted batch");
+        let s2 = stored_events(&batch2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].cache_salt.as_deref(), Some("ev-a"));
+        assert_eq!(
+            s2[0].parent_block_hash,
+            Some(keys_a[1] as i64),
+            "parent link stays inside one salt"
+        );
+        assert_eq!(s2[0].blocks[0].block_hash as u64, keys_a[2]);
+
+        let (r3, _rx3) = req("s3", prompt12, 1);
+        st.enqueue_salted(r3, None, Some("ev-b".into()), &p);
+        let step3 = st.step(&p);
+        assert_eq!(step3.admitted[0].cached_tokens, 0);
+        let batch3 = step3.batch.expect("third salted batch with evictions");
+        let removed: Vec<u64> = batch3
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Removed(r)) => Some(&r.block_hashes),
+                _ => None,
+            })
+            .flatten()
+            .map(|&h| h as u64)
+            .collect();
+        assert!(!removed.is_empty(), "eviction emitted removals");
+        assert!(
+            removed.iter().all(|h| keys_a.contains(h)),
+            "removals carry the salted ev-a keys: {removed:?}"
+        );
+        let s3 = stored_events(&batch3);
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].cache_salt.as_deref(), Some("ev-b"));
+        assert_eq!(s3[0].parent_block_hash, None);
+        assert_eq!(
+            s3[0]
+                .blocks
+                .iter()
+                .map(|b| b.block_hash as u64)
+                .collect::<Vec<_>>(),
+            keys_b
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_with_distinct_salts_tag_each_stored_event_with_its_own_salt() {
+        let p = EngineParams {
+            block_size: 4,
+            max_running: 4,
+            max_batched_tokens: 64,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let prompt_a: Vec<u32> = (1_000..1_009).collect();
+        let prompt_b: Vec<u32> = (2_000..2_009).collect();
+        let prompt_plain: Vec<u32> = (3_000..3_009).collect();
+        let (ra, mut rxa) = req("conc-a", prompt_a.clone(), 4);
+        let (rb, mut rxb) = req("conc-b", prompt_b.clone(), 4);
+        let (rp, mut rxp) = req("conc-plain", prompt_plain.clone(), 4);
+        st.enqueue_salted(ra, None, Some("salt-a".into()), &p);
+        st.enqueue_salted(rb, None, Some("salt-b".into()), &p);
+        st.enqueue_salted(rp, None, None, &p);
+
+        let mut stores = Vec::new();
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+        let mut out_plain = Vec::new();
+        let mut max_running_seen = 0usize;
+        for _ in 0..32 {
+            let step = st.step(&p);
+            max_running_seen = max_running_seen.max(step.snapshot.num_running_reqs as usize);
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+            if let Some(batch) = &step.batch {
+                stores.extend(stored_events(batch).into_iter().cloned());
+            }
+            for (rx, out) in [
+                (&mut rxa, &mut out_a),
+                (&mut rxb, &mut out_b),
+                (&mut rxp, &mut out_plain),
+            ] {
+                while let Ok(ev) = rx.try_recv() {
+                    if let GenEvent::Token { token_id, .. } = ev {
+                        out.push(token_id);
+                    }
+                }
+            }
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+        assert_eq!(max_running_seen, 3, "all three requests ran concurrently");
+        assert_eq!(stores.len(), 6, "prompt and decode store per request");
+
+        for (tag, prompt, out, want_salt) in [
+            ("a", &prompt_a, &out_a, Some("salt-a")),
+            ("b", &prompt_b, &out_b, Some("salt-b")),
+            ("plain", &prompt_plain, &out_plain, None),
+        ] {
+            assert_eq!(out.len(), 4, "{tag}");
+            let mut full = prompt.clone();
+            full.extend_from_slice(out);
+            let want_keys = prompt_blocks_with_seed(&full, 4, salt_seed(want_salt)).0;
+            assert_eq!(want_keys.len(), 3, "{tag}");
+
+            let prompt_store = stores
+                .iter()
+                .find(|s| s.blocks[0].token_ids == full[..4])
+                .unwrap_or_else(|| panic!("{tag}: missing prompt store"));
+            assert_eq!(
+                prompt_store.cache_salt.as_deref(),
+                want_salt,
+                "{tag} prompt"
+            );
+            assert_eq!(prompt_store.parent_block_hash, None, "{tag} prompt parent");
+            assert_eq!(prompt_store.blocks.len(), 2, "{tag} prompt blocks");
+            assert_eq!(prompt_store.blocks[1].token_ids, full[4..8], "{tag}");
+            assert_eq!(
+                prompt_store
+                    .blocks
+                    .iter()
+                    .map(|b| b.block_hash as u64)
+                    .collect::<Vec<_>>(),
+                want_keys[..2],
+                "{tag} prompt hashes"
+            );
+
+            let decode_store = stores
+                .iter()
+                .find(|s| s.blocks[0].token_ids == full[8..12])
+                .unwrap_or_else(|| panic!("{tag}: missing decode store"));
+            assert_eq!(
+                decode_store.cache_salt.as_deref(),
+                want_salt,
+                "{tag} decode"
+            );
+            assert_eq!(
+                decode_store.parent_block_hash,
+                Some(want_keys[1] as i64),
+                "{tag} decode parent"
+            );
+            assert_eq!(decode_store.blocks.len(), 1, "{tag} decode blocks");
+            assert_eq!(
+                decode_store.blocks[0].block_hash as u64, want_keys[2],
+                "{tag} decode hash"
+            );
+        }
     }
 
     #[test]
