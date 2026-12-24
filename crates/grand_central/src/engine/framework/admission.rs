@@ -4136,15 +4136,15 @@ impl Admitted {
                 index_listed(by_key, known_idx, pool, pushed);
             }
         }
-        let dead = k.lists[pool]
-            .iter()
-            .filter(|e| !e.live())
-            .fold(0, |acc, e| acc | e.slot);
-        if added || dead != 0 {
-            k.refresh[pool] |= slot | dead;
-            k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
-        }
         if lists.is_some() {
+            let dead = k.lists[pool]
+                .iter()
+                .filter(|e| !e.live())
+                .fold(0, |acc, e| acc | e.slot);
+            if added || dead != 0 {
+                k.refresh[pool] |= slot | dead;
+                k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
+            }
             let number = k.load_limits.number();
             compact_provisional(&mut k.lists[pool], by_key, known_idx, pool, |removed| {
                 record_expired(expired_lists, number, pool, removed);
@@ -4217,6 +4217,7 @@ impl Admitted {
             let proven = entered
                 .as_ref()
                 .is_some_and(|(_, model)| model.as_deref() == Some(names.1.unwrap_or(names.0)));
+            let mut at_deferred = false;
             for pool in 0..POOLS {
                 if k.slots[pool] != 0 {
                     k.refresh[pool] |= k.slots[pool];
@@ -4230,6 +4231,68 @@ impl Admitted {
                 for old in old_lists {
                     if placeholder_meta.is_none() {
                         placeholder_meta = Some((old.slot, old.source, old.labels, old.cut_id));
+                    }
+                    // On the request path, keep a still-live listing of another retargeted alias
+                    // until the refresh this pass marks, so unchanged dual-target workers stay
+                    // counted while any eligible key this join entered rejoins immediately.
+                    if placed.is_some_and(|p| p.0 != at) && cur.is_some() && old.live() {
+                        at_deferred = true;
+                        all_checked = false;
+                        if let (Some((own, _)), Some(role), Some(mask)) =
+                            (entered.as_ref(), slot_role(old.slot), old.labels)
+                        {
+                            let listed_here = |e: &KeyListing| {
+                                e.known == at
+                                    && e.pool == pool
+                                    && e.slot == old.slot
+                                    && e.labels == old.labels
+                                    && e.cut_id == old.cut_id
+                                    && e.list.ptr_eq(&old.list)
+                                    && same_token(e.token.as_ref(), old.token.as_ref())
+                            };
+                            for &key in own {
+                                if !by_key
+                                    .get(&key)
+                                    .is_some_and(|entries| entries.iter().any(listed_here))
+                                {
+                                    continue;
+                                }
+                                let Some(held) = workers.get_mut(&key).filter(|h| h.role == role)
+                                else {
+                                    continue;
+                                };
+                                let labels = || &held.worker.metadata().spec.labels;
+                                let fits =
+                                    || mask == 0 || self.view_lists.matches_mask(labels(), mask);
+                                let serves = match caught(fits, payloads) {
+                                    Some(true) if !proven => {
+                                        worker_serves(names, &held.worker, Some(lists), payloads)
+                                    }
+                                    read => read,
+                                };
+                                if serves != Some(true) {
+                                    continue;
+                                }
+                                let of = member_of.entry(key).or_insert_with(|| {
+                                    let of = held.of.iter();
+                                    of.map(|m| (m.load_limits.number(), m.pool)).collect()
+                                });
+                                if of.insert((number, pool)) {
+                                    let join =
+                                        || held.join(&k.load_limits, pool, key, wake, false, None);
+                                    if caught(join, payloads).is_none() {
+                                        of.remove(&(number, pool));
+                                        continue;
+                                    }
+                                    mark_dirty(dirty, key, held.ranks);
+                                    if let Some(m) = held.of.last() {
+                                        index_unobservable_member(unobservable, key, m);
+                                    }
+                                }
+                            }
+                        }
+                        k.lists[pool].push(old);
+                        continue;
                     }
                     // Every read comes first, under `caught`: a listing whose read panics stays
                     // listed and indexed as it is, until the refresh this pass owes its slot.
@@ -4288,7 +4351,10 @@ impl Admitted {
                     let keys = match stay {
                         Some(Some(keys)) => keys,
                         whole => {
-                            all_checked &= whole.is_some();
+                            if whole.is_none() {
+                                all_checked = false;
+                                at_deferred = true;
+                            }
                             k.lists[pool].push(old);
                             continue;
                         }
@@ -4351,7 +4417,9 @@ impl Admitted {
                     }
                 }
             }
-            set_alias_target(at, k, aliased_known, cur);
+            if !at_deferred {
+                set_alias_target(at, k, aliased_known, cur);
+            }
         }
         if all_checked {
             kept.alias_generation = alias_gen;
@@ -5348,7 +5416,10 @@ impl Admitted {
         self.latched(known, payloads);
         if let Some((_, _, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(
-                (known, known_by_number, aliased_known, by_key),
+                known,
+                known_by_number,
+                aliased_known,
+                by_key,
                 deferred_rooms,
             );
         }
@@ -5369,12 +5440,10 @@ impl Admitted {
     /// room whose refcount or state moved before releasing `Admitted::kept`.
     fn retire_quiescent(
         &self,
-        (known, known_by_number, aliased_known, by_key): (
-            &mut Vec<Known>,
-            &mut FxHashMap<u64, usize>,
-            &mut FxHashSet<usize>,
-            &mut FxHashMap<Key, Vec<KeyListing>>,
-        ),
+        known: &mut Vec<Known>,
+        known_by_number: &mut FxHashMap<u64, usize>,
+        aliased_known: &mut FxHashSet<usize>,
+        by_key: &mut FxHashMap<Key, Vec<KeyListing>>,
         deferred_rooms: &mut Vec<RetiredRoom>,
     ) {
         let mut candidates = Vec::new();

@@ -2380,7 +2380,9 @@ async fn persistent_provider_failure_bounds_retained_expired_listings() {
         engine.set_lists(Arc::clone(&provider) as Arc<dyn ModelLists>);
 
         let now = Instant::now();
-        let (_feed, ch) = monitor(&queued_report(&[(0, 1)]));
+        let mut full_loads = vec![(0, 1)];
+        full_loads.extend((11..=50).map(|i| (i, 1)));
+        let (_feed, ch) = monitor(&queued_report(&full_loads));
         let snap = Arc::clone(&ch.borrow());
         engine.admitted_loads(&snap, now);
 
@@ -3933,7 +3935,12 @@ fn bulk_replacement_confirms_each_worker_by_its_published_models() {
     let workers = |model: &str| gauge_for(engine, model, "single").0;
     let all = (workers(MODEL), workers("model-b"), *asks.lock());
 
-    // Half now serve model-b alone, one of them with a refreshed card that names model-a again.
+    // Replace all N again: the first half still serve both models; the second half serve model-b
+    // alone, one of them with a refreshed card that names model-a again.
+    for i in 0..N / 2 {
+        let both = vec![ModelCard::new(MODEL), ModelCard::new("model-b")];
+        registry.register_or_replace(serving(i, both));
+    }
     for i in N / 2..N {
         let b_only = serving(i, vec![ModelCard::new("model-b")]);
         registry.register_or_replace(Arc::clone(&b_only));
@@ -4182,5 +4189,71 @@ fn retargeted_alias_keeps_the_placed_list_without_a_host_membership_index() {
         [kept(MODEL), kept("model-c")],
         [("1".into(), "0".into()), ("1".into(), "0".into())],
         "the alias must keep counting the worker this pass was handed, whether the alias or its new target was placed"
+    );
+}
+
+#[test]
+fn retargeted_live_alias_keeps_unchanged_dual_target_worker_across_unrelated_join() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry
+        .register(serving(
+            0,
+            vec![ModelCard::new("model-b"), ModelCard::new("model-c")],
+        ))
+        .expect("register unchanged dual-target w0");
+    registry
+        .register(serving(
+            1,
+            vec![ModelCard::new("model-b").with_alias(MODEL)],
+        ))
+        .expect("register model-b alias claimant w1");
+    registry
+        .register(ready_worker(&url(2), "model-u"))
+        .expect("register unrelated model-u");
+
+    let asks = Arc::new(Mutex::new((0, 0)));
+    let engine = enforced(&single_enforce_spec(1));
+    let host = HostLists(Arc::clone(&registry));
+    engine.set_lists(Arc::new(CountedHost(host, Arc::clone(&asks))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 1), (2, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Hold gen_a live across the retargeting and unrelated placement, matching an in-flight request.
+    let gen_a = registry.generation(MODEL);
+    assert!(place_single(engine, MODEL, &gen_a.single));
+
+    registry.register_or_replace(serving(
+        1,
+        vec![ModelCard::new("model-c").with_alias(MODEL)],
+    ));
+    assert_eq!(
+        registry.resolve_model_alias(MODEL).as_deref(),
+        Some("model-c")
+    );
+
+    *asks.lock() = (0, 0);
+    assert!(place_single(
+        engine,
+        "model-u",
+        &registry.generation("model-u").single
+    ));
+
+    let gauge_before_upkeep = gauge_for(engine, MODEL, "single");
+    let placed_before_upkeep = place_single(engine, MODEL, &gen_a.single);
+    let worker_asks = asks.lock().1;
+    assert_eq!(
+        (gauge_before_upkeep, placed_before_upkeep, worker_asks),
+        (("2".into(), "0.5".into()), true, 0),
+        "an unrelated join must not drop a live retargeted alias's unchanged dual-target worker or shrink its room before upkeep"
+    );
+
+    // Upkeep reconciles the live alias off the request path to [w0, w1_c] and settles alias_target.
+    engine.upkeep(now + Duration::from_secs(1));
+    drop(gen_a);
+    assert_eq!(
+        gauge_for(engine, MODEL, "single"),
+        ("2".into(), "0.5".into())
     );
 }

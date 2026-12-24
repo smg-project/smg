@@ -8879,3 +8879,53 @@ fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promo
         "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
     );
 }
+
+#[test]
+fn atomic_batch_stages_published_under_and_bumps_alias_generation_on_flush() {
+    let registry = WorkerRegistry::new();
+    let w0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://atom-pub-0:8080")
+            .model(ModelCard::new("model-b").with_alias("alias-atom"))
+            .build(),
+    );
+    let id0 = registry.register(Arc::clone(&w0)).unwrap();
+    let g_before = registry.model_alias_generation();
+    assert_eq!(w0.published_under("model-b"), Some(true));
+
+    let w0_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://atom-pub-0:8080")
+            .model(ModelCard::new("model-c").with_alias("alias-atom"))
+            .build(),
+    );
+    let w_drop: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://atom-pub-drop:8080")
+            .model(ModelCard::new("model-c"))
+            .build(),
+    );
+
+    registry.batch_membership_atomic(3, || {
+        assert!(registry.replace(&id0, Arc::clone(&w0_new)));
+        // Mid-batch, model_index still publishes the old snapshot: published_under and
+        // alias_generation must not flip ahead of flush.
+        assert_eq!(w0.published_under("model-b"), Some(true));
+        assert_eq!(w0_new.published_under("model-c"), None);
+        assert_eq!(registry.model_alias_generation(), g_before);
+
+        // A worker staged and removed inside the same atomic batch never enters model_index.
+        let id_drop = registry.register(Arc::clone(&w_drop)).unwrap();
+        assert_eq!(w_drop.published_under("model-c"), None);
+        assert!(registry.remove(&id_drop).is_some());
+        assert_eq!(w_drop.published_under("model-c"), Some(false));
+    });
+
+    assert!(
+        registry.model_alias_generation() > g_before,
+        "atomic alias retargeting must bump model_alias_generation on flush"
+    );
+    assert_eq!(w0.published_under("model-b"), Some(false));
+    assert_eq!(w0_new.published_under("model-c"), Some(true));
+    assert_eq!(w_drop.published_under("model-c"), Some(false));
+    assert!(registry.contains_model_worker("alias-atom", &w0_new));
+    assert!(!registry.contains_model_worker("alias-atom", &w0));
+    assert!(!registry.contains_model_worker("alias-atom", &w_drop));
+}
