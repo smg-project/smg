@@ -1845,6 +1845,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_tool_is_written_as_its_function_object() {
+        use super::super::deepseek_common::tool_lines_through;
+        assert_eq!(
+            tool_lines_through(|msgs| encode_messages(
+                msgs,
+                ThinkingMode::Chat,
+                &EncodeParams::default()
+            )),
+            [
+                r#"{"parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "strict": true, "description": "Get the weather.", "response": {"type": "object"}, "name": "get_weather"}"#,
+                r#"{"name": "get_time", "strict": false}"#,
+                r#"{"name": "ping", "description": null, "parameters": null}"#,
+            ]
+        );
+    }
+
+    #[test]
     fn unknown_role_errors() {
         let msgs = [json!({ "role": "moderator", "content": "hi" })];
         let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();

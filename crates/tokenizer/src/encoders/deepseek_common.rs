@@ -818,8 +818,8 @@ pub(super) fn text<'m>(msg: &'m Value, key: &str) -> &'m str {
     field(msg, key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// The tool schemas as the tools templates take them: each tool's JSON, one
-/// per line.
+/// The tool schemas as V3.2's tools template takes them: each tool's JSON, one
+/// per line, as its `encoding.py` writes them (DeepSeek's API serves no V3.2).
 pub(super) fn tool_schemas(tools: &[&Value]) -> String {
     let schemas: Vec<String> = tools.iter().copied().map(to_json).collect();
     schemas.join("\n")
@@ -834,8 +834,17 @@ pub(super) fn has_tools(msg: &Value) -> bool {
 
 /// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
 /// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
-/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
-pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+/// `tags` the invoke and parameter tags, around one `push_tool_line` per tool.
+/// A system message's own tools get it too, as in `encoding.py`; the API writes
+/// them under `### Updated Tool Schemas` on V4.1 and refuses the request on V4.
+pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tools: &[&Value]) -> String {
+    let mut tool_schemas = String::new();
+    for (index, function) in tools.iter().enumerate() {
+        if index > 0 {
+            tool_schemas.push('\n');
+        }
+        push_tool_line(&mut tool_schemas, function);
+    }
     let dsml = DSML;
     let invoke = tags.invoke;
     let parameter = tags.parameter;
@@ -869,6 +878,32 @@ Otherwise, output directly after {tend} with tool calls or final response.
 You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 "
     )
+}
+
+/// One tool's line in a V4 or V4.1 tools section, as DeepSeek's API writes it
+/// (<https://github.com/sgl-project/deepseek-recipe/blob/c925f6e495dde0e76cf098c4db5b76626da01e55/deepseek-recipe-encoding/src/v4/mod.rs#L45-L52>):
+/// `name`, `description` (`""` when absent or null), `parameters` (`{}` when
+/// absent or null; a strict tool's as declared, not normalized), nothing else.
+/// `encoding.py` and V3.2 (`tool_schemas`) write the whole function object.
+fn push_tool_line(out: &mut String, function: &Value) {
+    /// The line's fields in the API's order, borrowed from the function.
+    #[derive(serde::Serialize)]
+    struct ToolLine<'a> {
+        name: &'a Value,
+        description: &'a Value,
+        parameters: &'a Value,
+    }
+    let (null, no_description, no_parameters) = (
+        Value::Null,
+        Value::String(String::new()),
+        Value::Object(serde_json::Map::new()),
+    );
+    let present = |key: &str| field(function, key).filter(|value| !value.is_null());
+    out.push_str(&json_dumps::to_string(&ToolLine {
+        name: field(function, "name").unwrap_or(&null),
+        description: present("description").unwrap_or(&no_description),
+        parameters: present("parameters").unwrap_or(&no_parameters),
+    }));
 }
 
 /// The response-format block shared by all DeepSeek dialects.
@@ -1014,6 +1049,41 @@ pub(super) fn kept_prompt_scratch_capacity() -> usize {
         cap
     })
 }
+
+/// The tool lines `encode` writes for tools that differ from the API's line.
+#[cfg(test)]
+pub(super) fn tool_lines_through<F, E>(encode: F) -> Vec<String>
+where
+    F: FnOnce(&[Value]) -> Result<String, E>,
+    E: std::fmt::Debug,
+{
+    let msgs = [
+        json!({ "role": "system", "content": "", "tools": [
+            { "type": "function", "function": {
+                "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+                "strict": true,
+                "description": "Get the weather.",
+                "response": { "type": "object" },
+                "name": "get_weather" } },
+            { "type": "function", "function": { "name": "get_time", "strict": false } },
+            { "type": "function", "function": {
+                "name": "ping", "description": null, "parameters": null } },
+        ] }),
+        json!({ "role": "user", "content": "hi" }),
+    ];
+    let out = encode(&msgs).unwrap();
+    out.lines()
+        .filter(|line| line.starts_with('{'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) const TOOL_LINES_AS_THE_API_WRITES_THEM: [&str; 3] = [
+    r#"{"name": "get_weather", "description": "Get the weather.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}"#,
+    r#"{"name": "get_time", "description": "", "parameters": {}}"#,
+    r#"{"name": "ping", "description": "", "parameters": {}}"#,
+];
 
 #[cfg(test)]
 mod tests {

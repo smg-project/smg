@@ -71,6 +71,12 @@ impl From<String> for SegmentText {
     }
 }
 
+#[cfg(test)]
+#[path = "../../tests/common/deepseek_tool_lines.rs"]
+mod deepseek_tool_lines;
+#[cfg(test)]
+pub(crate) use deepseek_tool_lines::with_the_apis_tool_lines;
+
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
 /// allow_special }`; the DeepSeek reference's special ranges). Each backend
