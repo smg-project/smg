@@ -1099,18 +1099,11 @@ pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
 pub(crate) enum NativeToolsFormat {
     /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
     DeepseekSchemas,
+    /// Compact sorted-key tool-declaration JSON for Kimi K3 XTML.
+    KimiK3Declare,
 }
 
-impl NativeToolsFormat {
-    fn build(self, tools: &[JsonValue]) -> Result<String> {
-        let builder: fn(&[JsonValue]) -> Result<String> = match self {
-            Self::DeepseekSchemas => {
-                |slice| Ok(crate::encoders::render_request_tools_schemas(slice))
-            }
-        };
-        builder(tools)
-    }
-}
+type NativeToolsBuilder = fn(&[JsonValue]) -> Result<String>;
 
 /// The tools of a request converted for the render once, so a caller can keep
 /// the conversion per distinct tool set and hand it to every request that
@@ -1128,6 +1121,9 @@ pub struct PreparedTools {
     /// Lazily cached DeepSeek tool-schema text, capped at
     /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
     deepseek_schemas: OnceLock<Option<String>>,
+    /// Lazily cached compact sorted-key Kimi K3 tool-declaration JSON, capped
+    /// at [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
+    kimi_k3_declare: OnceLock<Option<String>>,
 }
 
 impl PreparedTools {
@@ -1174,6 +1170,7 @@ impl PreparedTools {
             value,
             key_sorted: OnceLock::new(),
             deepseek_schemas: OnceLock::new(),
+            kimi_k3_declare: OnceLock::new(),
         }
     }
 
@@ -1203,9 +1200,19 @@ impl PreparedTools {
         std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
     }
 
-    fn native_slot(&self, format: NativeToolsFormat) -> &OnceLock<Option<String>> {
+    #[inline]
+    fn native_slot_and_builder(
+        &self,
+        format: NativeToolsFormat,
+    ) -> (&OnceLock<Option<String>>, NativeToolsBuilder) {
+        use crate::encoders::{
+            kimi_k3_xtml::render_tool_declare_json, render_request_tools_schemas,
+        };
         match format {
-            NativeToolsFormat::DeepseekSchemas => &self.deepseek_schemas,
+            NativeToolsFormat::DeepseekSchemas => (&self.deepseek_schemas, |slice| {
+                Ok(render_request_tools_schemas(slice))
+            }),
+            NativeToolsFormat::KimiK3Declare => (&self.kimi_k3_declare, render_tool_declare_json),
         }
     }
 
@@ -1214,24 +1221,58 @@ impl PreparedTools {
     /// stay uncached; smaller ones charge `TojsonBudget` first. A kept text is
     /// returned borrowed from its first fill on; other non-empty slices and
     /// uncached renders return `Cow::Owned`; errors leave the slot unset.
+    #[inline]
     pub(crate) fn native_tools_text(
         &self,
         tools: &[JsonValue],
         format: NativeToolsFormat,
     ) -> Result<Cow<'_, str>> {
+        let (slot, build) = self.native_slot_and_builder(format);
+        self.native_tools_text_in(tools, slot, build)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_tools_text_with_for_test(
+        &self,
+        tools: &[JsonValue],
+        format: NativeToolsFormat,
+        build: NativeToolsBuilder,
+    ) -> Result<Cow<'_, str>> {
+        let (slot, _) = self.native_slot_and_builder(format);
+        self.native_tools_text_in(tools, slot, build)
+    }
+
+    #[inline]
+    fn native_tools_text_in<'a>(
+        &self,
+        tools: &[JsonValue],
+        slot: &'a OnceLock<Option<String>>,
+        build: NativeToolsBuilder,
+    ) -> Result<Cow<'a, str>> {
         if tools.is_empty() {
             return Ok(Cow::Borrowed(""));
         }
         if !self.is_of(tools) {
-            return format.build(tools).map(Cow::Owned);
+            return build(tools).map(Cow::Owned);
         }
-        let slot = self.native_slot(format);
         if let Some(cached) = slot.get() {
             return match cached {
                 Some(text) => Ok(Cow::Borrowed(text.as_str())),
-                None => format.build(tools).map(Cow::Owned),
+                None => build(tools).map(Cow::Owned),
             };
         }
+        self.fill_native_tools_text(tools, slot, build)
+    }
+
+    /// Caller must verify `!tools.is_empty()` and `self.is_of(tools)`.
+    #[cold]
+    #[inline(never)]
+    fn fill_native_tools_text<'a>(
+        &self,
+        tools: &[JsonValue],
+        slot: &'a OnceLock<Option<String>>,
+        build: NativeToolsBuilder,
+    ) -> Result<Cow<'a, str>> {
         let resolved = {
             let guard = self
                 .budget
@@ -1250,7 +1291,7 @@ impl PreparedTools {
                         .entry(Arc::as_ptr(&self.budget) as usize)
                         .or_insert(0) += 1;
                 }
-                let text = format.build(self.tools())?;
+                let text = build(self.tools())?;
                 if text.len() <= MAX_NATIVE_TOOLS_TEXT_BYTES
                     && self.budget.try_charge_with(
                         CacheKind::Native,
@@ -1270,13 +1311,16 @@ impl PreparedTools {
         };
         match resolved {
             Some(text) => Ok(text),
-            None => format.build(tools).map(Cow::Owned),
+            None => build(tools).map(Cow::Owned),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn has_native_tools_text(&self, format: NativeToolsFormat) -> bool {
-        self.native_slot(format).get().is_some_and(Option::is_some)
+        self.native_slot_and_builder(format)
+            .0
+            .get()
+            .is_some_and(Option::is_some)
     }
 
     #[cfg(test)]
@@ -2368,6 +2412,23 @@ pub(crate) fn serialize_with_python_json<T: Serialize>(
         ensure_ascii,
         PRESERVE_MARKS.with(std::cell::Cell::get),
     )
+}
+
+/// Like [`serialize_with_python_json`], ignoring thread-local `PRESERVE_MARKS`
+/// so cross-thread cached native tool text never depends on render-thread state.
+pub(crate) fn serialize_with_python_json_plain<T: Serialize>(
+    value: &T,
+    indent: Option<&[u8]>,
+    separators: JsonSeparators,
+    ensure_ascii: bool,
+) -> std::result::Result<String, MinijinjaError> {
+    serialize_with_python_json_marks(value, indent, separators, ensure_ascii, false)
+}
+
+#[cfg(test)]
+pub(crate) fn with_preserve_marks_for_test<R>(val: bool, f: impl FnOnce() -> R) -> R {
+    let _guard = PreserveMarks(PRESERVE_MARKS.with(|cell| cell.replace(val)));
+    f()
 }
 
 fn serialize_with_python_json_marks<T: Serialize>(
