@@ -1041,6 +1041,47 @@ async fn grpc_answers_an_empty_scripted_text_with_the_completion_alone() {
 }
 
 #[tokio::test]
+async fn grpc_answers_a_zero_id_encoded_text_as_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("worker");
+    let spec = [
+        json!({"output_text": "   ", "finish_reason": "stop"}),
+        json!({"output_text": [" ", " "], "finish_reason": "stop"}),
+        json!({"output_text": [" ", " "], "finish_reason": "stop"}),
+    ];
+    script::enqueue(&worker, answers(&spec).expect("answers")).expect("started worker");
+    for (id, limit) in [
+        ("one-piece", None),
+        ("two-pieces", None),
+        ("limit-1", Some(1)),
+    ] {
+        let mut req = grpc_request(id, &[7, 7], true, false);
+        req.sampling_params = limit.map(|n| ts::SamplingParams {
+            max_new_tokens: Some(n),
+            ..Default::default()
+        });
+        let frames = generate(&client, req).await.expect("answer");
+        assert!(
+            frames.len() == 1
+                && matches!(
+                    frames[0].response.as_ref(),
+                    Some(GenResp::Complete(c)) if c.output_ids.is_empty() && c.completion_tokens == 0 && c.finish_reason == "stop"
+                ),
+            "{id}: {frames:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn http_cuts_a_scripted_text_at_the_requests_max_tokens() {
     let dir = tempfile::tempdir().expect("temp dir");
     let prompt = "count for me";
@@ -1381,6 +1422,58 @@ async fn zmq_cuts_a_scripted_answer_at_the_requests_max_tokens() {
     let last = outputs.last().expect("a finishing batch");
     assert_eq!(last.finish_reason, Some(EngineCoreFinishReason::Length));
     assert_eq!(last.stop_reason, None, "no matched stop on a cut answer");
+}
+
+#[tokio::test]
+async fn zmq_answers_a_zero_id_encoded_text_as_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write tokenizer");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        ..config(None)
+    };
+    let rank = 11;
+    #[expect(clippy::disallowed_methods, reason = "serve loops until handles drop")]
+    let _engine = tokio::spawn(zmq::serve(Arc::new(cfg), hs.clone(), rank));
+    let transport = connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
+        .await
+        .expect("handshake");
+    let client = EngineCoreClient::new(transport);
+    let spec = [
+        json!({"output_text": "   ", "finish_reason": "stop"}),
+        json!({"output_text": [" ", " "], "finish_reason": "stop"}),
+    ];
+    script::enqueue(&format!("zmq:{rank}"), answers(&spec).expect("answers")).expect("rank");
+    for (id, limit) in [("uncut", None), ("limit-1", Some(1))] {
+        let mut stream = client
+            .submit(EngineCoreRequest {
+                request_id: id.into(),
+                prompt_token_ids: Some(vec![17, 18, 19]),
+                sampling_params: limit.map(|max_tokens| EngineCoreSamplingParams {
+                    max_tokens,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        let out = stream.next().await.expect("batch").expect("output ok");
+        assert!(
+            out.finished() && out.new_token_ids.is_empty(),
+            "{id}: {out:?}"
+        );
+        assert_eq!(
+            out.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "{id}"
+        );
+    }
 }
 
 #[test]

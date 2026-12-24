@@ -406,9 +406,8 @@ fn a_lookup_sizes_its_score_map_once() {
 }
 
 #[test]
-fn removing_many_unknown_hashes_stays_bounded_by_map_and_cap() {
+fn removing_many_unknown_hashes_stays_bounded_by_map() {
     const UNKNOWN: usize = 65_536;
-    const CAP_BYTES: u64 = 1024 * 8;
     let index = ChainIndex::new();
     let worker = index.intern_worker("http://w1:8000").unwrap();
     let mut map = ChainBlockMap::new();
@@ -436,13 +435,13 @@ fn removing_many_unknown_hashes_stays_bounded_by_map_and_cap() {
     index.apply_stored(worker, &large, None, &mut map).unwrap();
     let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
     assert!(
-        bytes <= CAP_BYTES,
+        calls <= 1 && bytes <= 2_052 * 8,
         "removing {UNKNOWN} unknown hashes from a 2052-block map allocated {bytes} bytes ({calls} calls)"
     );
     let (small_calls, small_bytes) =
         counted_bytes(|| index.apply_removed(worker, &unknown[..4], &mut map));
     assert!(
-        small_bytes <= 4 * 8,
+        small_calls <= 1 && small_bytes <= 4 * 8,
         "removing 4 unknown hashes from a 2052-block map allocated {small_bytes} bytes ({small_calls} calls)"
     );
     assert_eq!(map.len(), 2_052);

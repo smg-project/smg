@@ -106,7 +106,7 @@ fn group_remove(group: u32, hashes: &[i64]) -> KvCacheEvent {
 }
 
 #[test]
-fn warmed_group_store_and_large_group_removal_make_zero_heap_allocations() {
+fn warmed_group_events_reuse_and_bound_scratch_allocations() {
     let index = TestIndex {
         chain: ChainIndex::with_max_workers(16),
         groups: GroupViews::new(),
@@ -138,9 +138,14 @@ fn warmed_group_store_and_large_group_removal_make_zero_heap_allocations() {
             ..Default::default()
         })),
     };
-    let warm_store = group_store(1, "sliding_window", Some(16), &all_hashes);
+    let large_store = group_store(1, "sliding_window", Some(16), &all_hashes);
     let large_remove = group_remove(1, &all_hashes);
-    apply_events(&[root_main, rest_main, warm_store], w1, &index, &mut wb);
+    apply_events(
+        &[root_main, rest_main, large_store.clone()],
+        w1,
+        &index,
+        &mut wb,
+    );
     apply_event(&large_remove, w1, &index, &mut wb);
 
     let Some(view) = index.groups.get(w1) else {
@@ -150,6 +155,18 @@ fn warmed_group_store_and_large_group_removal_make_zero_heap_allocations() {
     assert_eq!(view.retained_blocks(), 0);
 
     let cap_store = group_store(1, "sliding_window", Some(16), &all_hashes[..SCRATCH_CAP]);
+    let cap_remove = group_remove(1, &all_hashes[..SCRATCH_CAP]);
+    let over_cap_store = group_store(
+        1,
+        "sliding_window",
+        Some(16),
+        &all_hashes[..SCRATCH_CAP + 1],
+    );
+    let over_cap_remove = group_remove(1, &all_hashes[..SCRATCH_CAP + 1]);
+    apply_event(&cap_store, w1, &index, &mut wb);
+    apply_event(&cap_remove, w1, &index, &mut wb);
+    assert_eq!(view.retained_blocks(), 0);
+
     let store_calls = calls_of(|| apply_event(&cap_store, w1, &index, &mut wb));
     assert_eq!(
         store_calls, 0,
@@ -157,14 +174,60 @@ fn warmed_group_store_and_large_group_removal_make_zero_heap_allocations() {
     );
     assert_eq!(view.retained_blocks(), SCRATCH_CAP);
 
-    let rest_store = group_store(1, "sliding_window", Some(16), &all_hashes[SCRATCH_CAP..]);
-    apply_event(&rest_store, w1, &index, &mut wb);
-    assert_eq!(view.retained_blocks(), LARGE + 1);
-
-    let remove_calls = calls_of(|| apply_event(&large_remove, w1, &index, &mut wb));
+    let remove_calls = calls_of(|| apply_event(&cap_remove, w1, &index, &mut wb));
     assert_eq!(
         remove_calls, 0,
-        "warmed {LARGE}-block group removal allocated {remove_calls} times"
+        "warmed {SCRATCH_CAP}-block group removal allocated {remove_calls} times"
+    );
+    assert_eq!(view.retained_blocks(), 0);
+
+    let over_cap_store_calls = calls_of(|| apply_event(&over_cap_store, w1, &index, &mut wb));
+    assert_eq!(
+        over_cap_store_calls,
+        1,
+        "oversized {}-block group store allocated {over_cap_store_calls} times",
+        SCRATCH_CAP + 1
+    );
+    assert_eq!(view.retained_blocks(), SCRATCH_CAP + 1);
+
+    let over_cap_remove_calls = calls_of(|| apply_event(&over_cap_remove, w1, &index, &mut wb));
+    assert_eq!(
+        over_cap_remove_calls,
+        1,
+        "oversized {}-block group removal allocated {over_cap_remove_calls} times",
+        SCRATCH_CAP + 1
+    );
+    assert_eq!(view.retained_blocks(), 0);
+
+    let oversized_store_calls = calls_of(|| apply_event(&large_store, w1, &index, &mut wb));
+    assert_eq!(
+        oversized_store_calls,
+        1,
+        "oversized {}-block group store allocated {oversized_store_calls} times",
+        LARGE + 1
+    );
+    assert_eq!(view.retained_blocks(), LARGE + 1);
+
+    let oversized_remove_calls = calls_of(|| apply_event(&large_remove, w1, &index, &mut wb));
+    assert_eq!(
+        oversized_remove_calls,
+        1,
+        "oversized {}-block group removal allocated {oversized_remove_calls} times",
+        LARGE + 1
+    );
+    assert_eq!(view.retained_blocks(), 0);
+
+    let settled_store_calls = calls_of(|| apply_event(&cap_store, w1, &index, &mut wb));
+    assert_eq!(
+        settled_store_calls, 0,
+        "post-oversized {SCRATCH_CAP}-block group store allocated {settled_store_calls} times"
+    );
+    assert_eq!(view.retained_blocks(), SCRATCH_CAP);
+
+    let settled_remove_calls = calls_of(|| apply_event(&cap_remove, w1, &index, &mut wb));
+    assert_eq!(
+        settled_remove_calls, 0,
+        "post-oversized {SCRATCH_CAP}-block group removal allocated {settled_remove_calls} times"
     );
     assert_eq!(view.retained_blocks(), 0);
     assert_eq!(view.named_blocks(), LARGE + 1);
