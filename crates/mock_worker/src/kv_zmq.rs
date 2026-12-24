@@ -55,7 +55,7 @@ mod bind;
 #[cfg(test)]
 pub(crate) use bind::alloc_non_ephemeral_port;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
-pub(crate) use bind::{close_all, KvPublisherGuard};
+pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
 
 use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 
@@ -130,9 +130,12 @@ type OptCfg = Result<Option<KvZmqConfig>, String>;
 
 pub(crate) async fn bind_checked(p: &EngineParams, cfg: OptCfg) -> Result<Option<Bound>, String> {
     let Some(c) = cfg? else { return Ok(None) };
-    check_compat(p.prefix_cache, p.block_size, &p.kv_cache_groups, c.wire)
-        .map_err(|e| e.to_string())?;
+    check_params(p, c.wire)?;
     bind(&c).await.map(|b| Some((c, b)))
+}
+
+pub(crate) fn check_params(p: &EngineParams, wire: Wire) -> Result<(), String> {
+    check_compat(p.prefix_cache, p.block_size, &p.kv_cache_groups, wire).map_err(|e| e.to_string())
 }
 
 pub(crate) fn check_compat(
@@ -159,6 +162,10 @@ pub(crate) type Sub = (
     std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
     u64,
 );
+
+pub(crate) fn subscribe(e: &Engine) -> Sub {
+    (e.subscribe_published(), e.fault_status().generation)
+}
 
 pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
     let res = run_sub(e, sub, b, s).await;
@@ -187,10 +194,7 @@ pub async fn run_until(
     bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let sub = (
-        engine.subscribe_published(),
-        engine.fault_status().generation,
-    );
+    let sub = subscribe(&engine);
     run_sub(engine, sub, (cfg, bound), shutdown).await
 }
 
@@ -200,12 +204,8 @@ async fn run_sub(
     (cfg, mut bound): Bound,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Err(e) = check_compat(
-        engine.kv_enabled(),
-        engine.block_size(),
-        engine.kv_groups(),
-        cfg.wire,
-    ) {
+    let (on, bs, gs) = (engine.kv_enabled(), engine.block_size(), engine.kv_groups());
+    if let Err(e) = check_compat(on, bs, gs, cfg.wire) {
         bound.close().await;
         return Err(e);
     }

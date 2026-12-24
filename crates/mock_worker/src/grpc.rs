@@ -227,11 +227,8 @@ impl FromRequestParts<CallCounter> for CountedCall {
     }
 }
 
-async fn bind_kv_ranks(
-    cfg: &Config,
-    worker_index: Option<u16>,
-) -> Result<Vec<kv_zmq::Bound>, String> {
-    let Some(worker_index) = worker_index else {
+async fn bind_kv_ranks(cfg: &Config, worker: Option<u16>) -> Result<Vec<kv_zmq::Bound>, String> {
+    let Some(worker) = worker else {
         if cfg.check_kv_zmq_ports(1)?.is_some() && cfg.realistic {
             return Err("kv-events ZMQ requires listener port >= --grpc-base-port".into());
         }
@@ -240,7 +237,7 @@ async fn bind_kv_ranks(
     let dp_size = cfg.grpc_dp_size.max(1);
     let mut bounds = Vec::with_capacity(usize::from(dp_size));
     for dp_rank in 0..u32::from(dp_size) {
-        let kv_cfg = cfg.try_kv_zmq_for_grpc(u32::from(worker_index), dp_rank);
+        let kv_cfg = cfg.try_kv_zmq_for_grpc(u32::from(worker), dp_rank);
         match kv_zmq::bind_checked(&cfg.engine, kv_cfg).await {
             Ok(Some(bound)) => bounds.push(bound),
             Ok(None) => {}
@@ -322,12 +319,11 @@ async fn serve_on(
     let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
-    let kv_guard = kv_zmq::KvPublisherGuard::spawn(
-        ranks
-            .iter()
-            .zip(kv_bounds)
-            .map(|(r, kv)| (r.engine.clone(), kv)),
-    );
+    let kv_pairs = ranks
+        .iter()
+        .zip(kv_bounds)
+        .map(|(r, kv)| (r.engine.clone(), kv));
+    let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.

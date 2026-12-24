@@ -679,13 +679,12 @@ impl Config {
         if cfg.prefill_engine
             && !(cfg.realistic
                 && cfg.role == Some(Role::Prefill)
-                && cfg.grpc_count > 0
-                && cfg.zmq_count == 0)
+                && (cfg.grpc_count > 0 || cfg.zmq_count > 0))
         {
             return Err(
                 "--prefill-engine true needs --engine realistic and --worker-type prefill on \
-                 gRPC workers, with no ZMQ rank: an HTTP worker and a ZMQ rank in the prefill \
-                 role answer the prompt side without the engine"
+                 gRPC workers or ZMQ ranks: an HTTP worker in the prefill role answers the prompt \
+                 side without the engine"
                     .to_string(),
             );
         }
@@ -772,7 +771,9 @@ impl Config {
                     "{flag} sets a realistic engine's parameters: it needs --engine realistic"
                 ));
             }
-            let on_engine = self.role == Some(Role::Decode) || worker.starts_with("grpc:");
+            let on_engine = self.role == Some(Role::Decode)
+                || worker.starts_with("grpc:")
+                || worker.starts_with("zmq:");
             if let Some(role) = self
                 .role
                 .filter(|role| !(self.runs_passes(*role) && on_engine))
@@ -939,10 +940,7 @@ impl Config {
             .then(|| i32::try_from(engine_index).unwrap_or(i32::MAX))
     }
 
-    pub(crate) fn check_kv_zmq_ports(
-        &self,
-        min_slots: u64,
-    ) -> Result<Option<(u16, Option<u16>)>, String> {
+    pub(crate) fn check_kv_zmq_ports(&self, n: u64) -> Result<Option<(u16, Option<u16>)>, String> {
         let rb = self.kv_events_zmq_replay_base_port;
         let Some(pub_base) = self.kv_events_zmq_base_port else {
             let e = "--kv-events-zmq-replay-base-port requires --kv-events-zmq-base-port";
@@ -960,7 +958,7 @@ impl Config {
         let g_slots = u64::from(g.max(u16::from(z == 0))) * dp;
         let z_slots = u64::from(z > 0) * (u64::from(self.zmq_start_index) + u64::from(z));
         // Reserve 0..zmq_start_index for lower sibling ranks sharing the same host/bases.
-        let slots = (g_slots + z_slots).max(min_slots);
+        let slots = (g_slots + z_slots).max(n);
         let (ps, last, max) = (u64::from(pub_base), slots - 1, u64::from(u16::MAX));
         let (pe, rr) = match rb.map(u64::from) {
             None => (ps + last * 2 + u64::from(self.kv_events_replay), None),
@@ -997,12 +995,14 @@ impl Config {
 
     /// ZMQ KV-event publisher config for flat slot `index` (gRPC workers first, then ZMQ ranks).
     pub fn try_kv_zmq_for(&self, index: u32, dp_rank: i32) -> Result<Option<KvZmqConfig>, String> {
-        let several_ranks = if self.zmq_count == 0 || u64::from(index) < self.grpc_kv_zmq_slots() {
-            self.grpc_dp_size > 1 || dp_rank > 0
-        } else {
-            dp_rank > 0 || self.zmq_count > 1
-        };
-        self.kv_zmq_at(index, several_ranks.then_some(dp_rank))
+        let grpc = self.zmq_count == 0 || u64::from(index) < self.grpc_kv_zmq_slots();
+        let multi = dp_rank > 0
+            || if grpc {
+                self.grpc_dp_size > 1
+            } else {
+                self.zmq_count > 1
+            };
+        self.kv_zmq_at(index, multi.then_some(dp_rank))
     }
 
     /// ZMQ KV-event publisher config for gRPC worker `worker_index` and data-parallel rank `dp_rank`.
@@ -1014,24 +1014,18 @@ impl Config {
         self.check_kv_zmq_ports(1)?;
         let dp = u32::from(self.grpc_dp_size.max(1));
         if dp_rank >= dp {
-            return Err(format!(
-                "gRPC DP rank {dp_rank} out of range for --grpc-dp-size {dp}"
-            ));
+            return Err(format!("gRPC DP rank {dp_rank} out of range (dp={dp})"));
         }
         let slot = u64::from(worker_index) * u64::from(dp) + u64::from(dp_rank);
-        let slot =
-            u32::try_from(slot).map_err(|_| "kv-events ZMQ slot overflows u32".to_string())?;
+        let slot = u32::try_from(slot).map_err(|_| "kv-events ZMQ slot overflows u32")?;
         self.kv_zmq_at(slot, (self.grpc_dp_size > 1).then_some(dp_rank as i32))
     }
 
     /// ZMQ KV-event publisher config for ZMQ EngineCore rank `engine_index`.
     pub fn try_kv_zmq_for_zmq(&self, engine_index: u32) -> Result<Option<KvZmqConfig>, String> {
         self.check_kv_zmq_ports(1)?;
-        let slot = self
-            .grpc_kv_zmq_slots()
-            .checked_add(u64::from(engine_index))
-            .and_then(|s| u32::try_from(s).ok())
-            .ok_or_else(|| "kv-events ZMQ slot overflows u32".to_string())?;
+        let slot = self.grpc_kv_zmq_slots() + u64::from(engine_index);
+        let slot = u32::try_from(slot).map_err(|_| "kv-events ZMQ slot overflows u32")?;
         self.kv_zmq_at(slot, self.zmq_kv_dp_rank(engine_index))
     }
 
@@ -1233,7 +1227,7 @@ pub fn usage() -> String {
        --kv-blocks <n>          KV cache capacity in blocks (overrides --kv-tokens)\n\
        --worker-kv-tokens <worker=n,..>  the named workers' KV capacity in tokens instead, at\n\
                                 most the fleet's or a calibration's pool (grpc:<port>,\n\
-                                http:<port> or zmq:<index>; a generating worker, or a gRPC\n\
+                                http:<port> or zmq:<index>; a generating worker, or a gRPC or ZMQ\n\
                                 prefill worker under --prefill-engine true); their decode\n\
                                 keeps the fleet's step time: a pool's size is room, not speed\n\
        --worker-pass-time-scale <worker=f,..>  the named workers' passes take f times the\n\
@@ -1244,7 +1238,7 @@ pub fn usage() -> String {
                                 more, and grpc:<port>:r<k> names one rank's own list\n\
        --global-l3-blocks <n>   process-wide shared KV tier every engine writes to and restores\n\
                                 prefixes from, in blocks (default 0: off; a generating worker's\n\
-                                realistic engine or a gRPC prefill worker's under\n\
+                                realistic engine or a gRPC or ZMQ prefill worker's under\n\
                                 --prefill-engine true, --prefix-cache true and one main-attention\n\
                                 cache group only)\n\
        --global-l3-ms-per-token <f>  pass time per token restored from the shared tier (default 0;\n\
@@ -1314,12 +1308,14 @@ pub fn usage() -> String {
                                 gRPC workers), accepts and closes each connection (the gateway's\n\
                                 probe) and advertises it (disaggregation_bootstrap_port)\n\
                                 (default none; a ZMQ prefill rank needs one)\n\
-       --prefill-engine <bool>  a gRPC prefill worker runs each prompt on its realistic engine as\n\
-                                a request of no output, so its prefix cache, its request records,\n\
-                                its KV events and its load record see the prompt, and answers the\n\
-                                prompt side with the engine's cached count once the prompt is\n\
-                                prefilled (default false: answered without the engine); needs\n\
-                                --engine realistic and gRPC workers with no ZMQ rank\n\
+       --prefill-engine <bool>  a gRPC prefill worker or ZMQ prefill rank runs each prompt on its\n\
+                                realistic engine as a request of no output, so its prefix cache,\n\
+                                its request records, its KV events and its load record see the\n\
+                                prompt, and answers the prompt side once the prompt is prefilled\n\
+                                (on gRPC with cached_tokens; on ZMQ with one terminal output\n\
+                                carrying prefill_stats and scheduling events; default false:\n\
+                                answered without the engine); needs --engine realistic and\n\
+                                --worker-type prefill on gRPC workers or ZMQ ranks\n\
        --drain-timeout-secs <s> on SIGTERM or SIGINT, how long the requests in flight may\n\
                                 finish before the process exits regardless (default 5)\n\
      \n\
@@ -2779,7 +2775,7 @@ mod tests {
             .expect("ephemeral bind");
         assert_eq!(
             bound
-                .handshake_config(&kv)
+                .handshake_config(&kv, true)
                 .expect("concrete loopback endpoint")
                 .buffer_steps,
             1
@@ -3313,11 +3309,14 @@ mod tests {
     }
 
     #[test]
-    fn prefill_engine_is_a_realistic_grpc_prefill_workers_flag() {
+    fn prefill_engine_is_a_realistic_grpc_or_zmq_prefill_flag() {
         let grpc: &[&str] = &["--grpc-base-port", "19000", "--grpc-count", "1"];
         let http: &[&str] = &["--http-base-port", "18000", "--http-count", "1"];
+        let zmq: &[&str] = &["--zmq-count", "1", "--zmq-handshake", "ipc://unused"];
+        let bootstrap: &[&str] = &["--bootstrap-base-port", "8998"];
         let realistic: &[&str] = &["--engine", "realistic"];
         let prefill: &[&str] = &["--worker-type", "prefill"];
+        let decode: &[&str] = &["--worker-type", "decode"];
         let on: &[&str] = &["--prefill-engine", "true"];
         let refused = |flags: &[&[&str]], why: &str| {
             let error = parse(&flags.concat()).expect_err(why);
@@ -3326,27 +3325,16 @@ mod tests {
                 "{why}: {error}"
             );
         };
-        refused(&[grpc, prefill, on], "the canned engine");
-        refused(&[grpc, realistic, on], "no worker type");
-        refused(
-            &[grpc, realistic, &["--worker-type", "decode"], on],
-            "a decode worker",
-        );
+        refused(&[grpc, prefill, on], "the canned engine on gRPC");
+        refused(&[grpc, realistic, on], "no worker type on gRPC");
+        refused(&[grpc, realistic, decode, on], "a gRPC decode worker");
         refused(
             &[http, realistic, prefill, on],
             "HTTP workers alone in the prefill role",
         );
-        refused(
-            &[
-                grpc,
-                realistic,
-                prefill,
-                on,
-                &["--zmq-count", "1", "--zmq-handshake", "ipc://unused"],
-                &["--bootstrap-base-port", "8998"],
-            ],
-            "a ZMQ prefill rank",
-        );
+        refused(&[zmq, bootstrap, prefill, on], "the canned engine on ZMQ");
+        refused(&[zmq, realistic, on], "no worker type on ZMQ");
+        refused(&[zmq, realistic, decode, on], "a ZMQ decode rank");
         let off = parse(&[grpc, &["--prefill-engine", "false"]].concat())
             .expect("false on a regular worker");
         assert!(!off.prefill_engine);
@@ -3354,6 +3342,17 @@ mod tests {
         assert!(
             parse(&start)
                 .expect("a realistic gRPC prefill worker")
+                .prefill_engine
+        );
+        let zmq_start = [zmq, bootstrap, realistic, prefill, on].concat();
+        assert!(
+            parse(&zmq_start)
+                .expect("a realistic ZMQ prefill rank")
+                .prefill_engine
+        );
+        assert!(
+            parse(&[grpc, zmq, bootstrap, realistic, prefill, on].concat())
+                .expect("realistic gRPC and ZMQ prefill workers together")
                 .prefill_engine
         );
 
@@ -3369,6 +3368,19 @@ mod tests {
         for flag in [scale, pool, tier] {
             let error = parse(&[&without[..], flag].concat())
                 .expect_err("a prefill worker without its engine runs no passes");
+            assert!(error.contains("workers answer without running"), "{error}");
+        }
+        let zmq_scale: &[&str] = &["--worker-pass-time-scale", "zmq:0=2"];
+        let zmq_pool: &[&str] = &["--worker-kv-tokens", "zmq:0=4096"];
+        let zmq_cfg = parse(&[&zmq_start[..], zmq_scale, zmq_pool, tier].concat())
+            .expect("ZMQ overrides and the tier beside --prefill-engine true");
+        assert_eq!(zmq_cfg.worker_pass_time_scale.get("zmq:0"), Some(&2.0));
+        assert_eq!(zmq_cfg.worker_kv_tokens.get("zmq:0"), Some(&4096));
+        assert_eq!(zmq_cfg.engine.global_l3_blocks, 64);
+        let zmq_without = [zmq, bootstrap, realistic, prefill].concat();
+        for flag in [zmq_scale, zmq_pool, tier] {
+            let error = parse(&[&zmq_without[..], flag].concat())
+                .expect_err("a ZMQ prefill rank without its engine runs no passes");
             assert!(error.contains("workers answer without running"), "{error}");
         }
         let error = parse(

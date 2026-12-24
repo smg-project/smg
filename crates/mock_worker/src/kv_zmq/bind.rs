@@ -15,13 +15,31 @@ pub struct BoundPublisher {
     pub(super) replay: Option<RouterSocket>,
 }
 
-fn is_wildcard(ep: &str) -> bool {
-    let host = ep.strip_prefix("tcp://").and_then(|r| {
-        r.strip_prefix('[')
-            .and_then(|v| v.split_once(']'))
-            .or_else(|| r.rsplit_once(':'))
-    });
-    host.is_some_and(|(h, _)| h == "*" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()))
+fn tcp_host_port(ep: &str) -> Option<(&str, &str)> {
+    let r = ep.strip_prefix("tcp://")?;
+    r.strip_prefix('[')
+        .map_or_else(|| r.rsplit_once(':'), |v| v.split_once("]:"))
+}
+
+pub(crate) fn is_loopback_handshake(addr: &str) -> bool {
+    addr.starts_with("ipc://")
+        || tcp_host_port(addr).is_some_and(|(h, _)| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+fn advertised(ep: &str, to_lo: bool) -> Option<String> {
+    let Some((h, p)) = tcp_host_port(ep) else {
+        return Some(ep.to_string());
+    };
+    let lo = match h.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1",
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => "[::1]",
+        Err(_) if h == "*" => "127.0.0.1",
+        _ => return Some(ep.to_string()),
+    };
+    to_lo.then(|| format!("tcp://{lo}:{p}"))
 }
 
 impl BoundPublisher {
@@ -33,15 +51,23 @@ impl BoundPublisher {
         self.replay_endpoint.as_deref()
     }
 
-    /// Build the handshake [`KvEventsConfig`], omitting wildcard bind hosts (`0.0.0.0`, `::`, `*`).
-    pub fn handshake_config(&self, cfg: &KvZmqConfig) -> Option<KvEventsConfig> {
-        let ok = !is_wildcard(&self.endpoint)
-            && !self.replay_endpoint.as_deref().is_some_and(is_wildcard);
-        ok.then(|| KvEventsConfig {
+    /// Build handshake [`KvEventsConfig`], rewriting wildcards to loopback or omitting (`None`).
+    pub fn handshake_config(
+        &self,
+        cfg: &KvZmqConfig,
+        rewrite_wildcard_to_loopback: bool,
+    ) -> Option<KvEventsConfig> {
+        let rw = rewrite_wildcard_to_loopback;
+        let endpoint = advertised(&self.endpoint, rw)?;
+        let replay_endpoint = match self.replay_endpoint.as_deref() {
+            Some(ep) => Some(advertised(ep, rw)?),
+            None => None,
+        };
+        Some(KvEventsConfig {
             enable_kv_cache_events: true,
             publisher: "zmq".to_string(),
-            endpoint: self.endpoint.clone(),
-            replay_endpoint: self.replay_endpoint.clone(),
+            endpoint,
+            replay_endpoint,
             buffer_steps: u32::try_from(cfg.buffer_steps.max(1)).unwrap_or(u32::MAX),
             hwm: 0,
             max_queue_size: 0,
@@ -113,11 +139,7 @@ impl KvPublisherGuard {
         let stop = Arc::new(Semaphore::new(0));
         let mut tasks = JoinSet::new();
         for (engine, kv) in pairs {
-            let sub = (
-                engine.subscribe_published(),
-                engine.fault_status().generation,
-            );
-            let stop = Arc::clone(&stop);
+            let (sub, stop) = (super::subscribe(&engine), Arc::clone(&stop));
             tasks.spawn(super::run_logged(engine, sub, kv, async move {
                 let _ = stop.acquire().await;
             }));
@@ -298,7 +320,7 @@ mod tests {
             ..KvZmqConfig::default()
         };
         let hs = first
-            .handshake_config(&cfg)
+            .handshake_config(&cfg, true)
             .expect("explicit loopback advertises config");
         assert!(hs.enable_kv_cache_events);
         assert_eq!(hs.publisher, "zmq");
@@ -313,7 +335,7 @@ mod tests {
         };
         assert_eq!(
             first
-                .handshake_config(&zero_cfg)
+                .handshake_config(&zero_cfg, true)
                 .expect("explicit loopback advertises config")
                 .buffer_steps,
             1
@@ -324,7 +346,7 @@ mod tests {
         assert_eq!(no_replay.replay_endpoint(), None);
         assert_eq!(
             no_replay
-                .handshake_config(&cfg)
+                .handshake_config(&cfg, true)
                 .expect("explicit loopback advertises config")
                 .replay_endpoint,
             None
@@ -332,30 +354,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_config_omits_wildcard_and_advertises_concrete_endpoints() {
+    async fn handshake_config_handles_wildcards_by_handshake_locality() {
+        for addr in [
+            "ipc:///tmp/vllm-hs.sock",
+            "tcp://127.0.0.1:5555",
+            "tcp://127.0.1.5:5555",
+            "tcp://[::1]:5555",
+            "tcp://[0:0:0:0:0:0:0:1]:5555",
+            "tcp://localhost:5555",
+            "tcp://LOCALHOST:5555",
+        ] {
+            assert!(
+                is_loopback_handshake(addr),
+                "{addr} must be treated as loopback/IPC handshake"
+            );
+        }
+        for addr in [
+            "tcp://0.0.0.0:5555",
+            "tcp://[::]:5555",
+            "tcp://*:5555",
+            "tcp://10.0.0.5:5555",
+            "tcp://[fd00::1]:5555",
+            "tcp://worker-0.internal:5555",
+            "tcp://[::1]",
+            "",
+        ] {
+            assert!(
+                !is_loopback_handshake(addr),
+                "{addr} must not be treated as loopback/IPC handshake"
+            );
+        }
+
         let cfg = KvZmqConfig {
             host: "0.0.0.0".to_string(),
             ..KvZmqConfig::default()
         };
         let bound_v4 = bind(&cfg).await.expect("ipv4 wildcard bind");
-        assert!(bound_v4.endpoint().starts_with("tcp://0.0.0.0:"));
-        assert!(bound_v4
+        let pub_port_v4 = bound_v4
+            .endpoint()
+            .strip_prefix("tcp://0.0.0.0:")
+            .expect("bound ipv4 wildcard endpoint")
+            .to_string();
+        let replay_port_v4 = bound_v4
             .replay_endpoint()
             .expect("bound ipv4 replay")
-            .starts_with("tcp://0.0.0.0:"));
+            .strip_prefix("tcp://0.0.0.0:")
+            .expect("bound ipv4 wildcard replay endpoint")
+            .to_string();
+        let hs_v4 = bound_v4
+            .handshake_config(&cfg, true)
+            .expect("loopback handshake rewrites 0.0.0.0 to 127.0.0.1");
+        assert_eq!(hs_v4.endpoint, format!("tcp://127.0.0.1:{pub_port_v4}"));
+        assert_eq!(
+            hs_v4.replay_endpoint.as_deref(),
+            Some(format!("tcp://127.0.0.1:{replay_port_v4}").as_str())
+        );
         assert!(
-            bound_v4.handshake_config(&cfg).is_none(),
-            "wildcard 0.0.0.0 must omit handshake config"
+            bound_v4.handshake_config(&cfg, false).is_none(),
+            "remote/wildcard handshake must omit 0.0.0.0"
         );
         bound_v4.close().await;
 
-        for (endpoint, replay) in [
-            ("tcp://0.0.0.0:19100", None),
-            ("tcp://[::]:19100", Some("tcp://[::]:19110")),
-            ("tcp://[0:0:0:0:0:0:0:0]:19100", None),
-            ("tcp://*:19100", Some("tcp://*:19110")),
-            ("tcp://127.0.0.1:19100", Some("tcp://0.0.0.0:19110")),
-            ("tcp://10.0.0.5:19100", Some("tcp://[::]:19110")),
+        for (endpoint, replay, expected_ep, expected_rep) in [
+            ("tcp://0.0.0.0:19100", None, "tcp://127.0.0.1:19100", None),
+            (
+                "tcp://[::]:19100",
+                Some("tcp://[::]:19110"),
+                "tcp://[::1]:19100",
+                Some("tcp://[::1]:19110"),
+            ),
+            (
+                "tcp://[0:0:0:0:0:0:0:0]:19100",
+                None,
+                "tcp://[::1]:19100",
+                None,
+            ),
+            (
+                "tcp://*:19100",
+                Some("tcp://*:19110"),
+                "tcp://127.0.0.1:19100",
+                Some("tcp://127.0.0.1:19110"),
+            ),
+            (
+                "tcp://127.0.0.1:19100",
+                Some("tcp://0.0.0.0:19110"),
+                "tcp://127.0.0.1:19100",
+                Some("tcp://127.0.0.1:19110"),
+            ),
+            (
+                "tcp://10.0.0.5:19100",
+                Some("tcp://[::]:19110"),
+                "tcp://10.0.0.5:19100",
+                Some("tcp://[::1]:19110"),
+            ),
         ] {
             let synth = BoundPublisher {
                 endpoint: endpoint.to_string(),
@@ -363,9 +454,14 @@ mod tests {
                 publisher: PubSocket::new(),
                 replay: None,
             };
+            let hs = synth
+                .handshake_config(&cfg, true)
+                .unwrap_or_else(|| panic!("loopback rewrite failed for ({endpoint}, {replay:?})"));
+            assert_eq!(hs.endpoint, expected_ep);
+            assert_eq!(hs.replay_endpoint.as_deref(), expected_rep);
             assert!(
-                synth.handshake_config(&cfg).is_none(),
-                "wildcard endpoint ({endpoint}, {replay:?}) must return None"
+                synth.handshake_config(&cfg, false).is_none(),
+                "remote handshake must omit wildcard ({endpoint}, {replay:?})"
             );
         }
 
@@ -374,6 +470,10 @@ mod tests {
             ("tcp://[::1]:19100", Some("tcp://[::1]:19110")),
             ("tcp://10.0.0.5:19100", Some("tcp://10.0.0.5:19110")),
             ("tcp://[fd00::1]:19100", Some("tcp://[fd00::1]:19110")),
+            (
+                "tcp://worker-0.local:19100",
+                Some("tcp://worker-0.local:19110"),
+            ),
             ("ipc:///tmp/kv-pub.sock", Some("ipc:///tmp/kv-replay.sock")),
             ("ipc:///tmp/kv-pub.sock", None),
         ] {
@@ -383,11 +483,13 @@ mod tests {
                 publisher: PubSocket::new(),
                 replay: None,
             };
-            let hs = synth.handshake_config(&cfg).unwrap_or_else(|| {
-                panic!("concrete endpoint ({endpoint}, {replay:?}) must advertise")
-            });
-            assert_eq!(hs.endpoint, endpoint);
-            assert_eq!(hs.replay_endpoint.as_deref(), replay);
+            for rewrite in [true, false] {
+                let hs = synth.handshake_config(&cfg, rewrite).unwrap_or_else(|| {
+                    panic!("concrete ({endpoint}, {replay:?}) rewrite={rewrite} must advertise")
+                });
+                assert_eq!(hs.endpoint, endpoint);
+                assert_eq!(hs.replay_endpoint.as_deref(), replay);
+            }
         }
 
         if std::net::TcpListener::bind("[::]:0").is_ok() {
@@ -396,10 +498,28 @@ mod tests {
                 ..KvZmqConfig::default()
             };
             let bound_v6 = bind(&cfg_v6).await.expect("ipv6 wildcard bind");
-            assert!(bound_v6.endpoint().starts_with("tcp://[::]:"));
+            let pub_port_v6 = bound_v6
+                .endpoint()
+                .strip_prefix("tcp://[::]:")
+                .expect("bound ipv6 wildcard endpoint")
+                .to_string();
+            let replay_port_v6 = bound_v6
+                .replay_endpoint()
+                .expect("bound ipv6 replay")
+                .strip_prefix("tcp://[::]:")
+                .expect("bound ipv6 wildcard replay endpoint")
+                .to_string();
+            let hs_v6 = bound_v6
+                .handshake_config(&cfg_v6, true)
+                .expect("loopback handshake rewrites :: to [::1]");
+            assert_eq!(hs_v6.endpoint, format!("tcp://[::1]:{pub_port_v6}"));
+            assert_eq!(
+                hs_v6.replay_endpoint.as_deref(),
+                Some(format!("tcp://[::1]:{replay_port_v6}").as_str())
+            );
             assert!(
-                bound_v6.handshake_config(&cfg_v6).is_none(),
-                "wildcard :: must omit handshake config"
+                bound_v6.handshake_config(&cfg_v6, false).is_none(),
+                "remote/wildcard handshake must omit ::"
             );
             bound_v6.close().await;
         }
