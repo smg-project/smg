@@ -2601,8 +2601,9 @@ struct Kept {
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
+    /// The upkeep queue: an entry may lag `Held::valid_through` until a pass repairs it.
     expiries: BTreeSet<(u64, Key)>,
-    /// Finite `Held::valid_through` deadlines; kept in lockstep with `workers` by `track_deadline`.
+    /// Every finite `Held::valid_through`, exact (unlike `expiries`); kept in lockstep with `workers`.
     live_deadlines: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
     /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
@@ -2610,8 +2611,12 @@ struct Kept {
     /// leaves only when a pass that reread and restated it ends, so an unwind keeps it (retire
     /// and a join's rebind remove it).
     retry: RetryMap,
-    /// Room numbers (`LoadLimits::number`) needing a latch pass; drained on refresh, cleared on full latch.
-    pending_latches: FxHashSet<u64>,
+    /// Scratch due `(deadline, key)` pairs for refresh; cleared on entry and exit.
+    due_keys: Vec<(u64, Key)>,
+    /// Scratch touched room numbers (`LoadLimits::number`) for refresh; cleared after latching.
+    pending_latches: Vec<u64>,
+    /// Set by non-refresh passes before mutating memberships or rooms; cleared after full `latched`.
+    latch_all: bool,
     share_changed: bool,
 }
 
@@ -3574,6 +3579,7 @@ impl Admitted {
             if !should_join(pool) {
                 continue;
             }
+            kept.latch_all = true;
             let step = || {
                 self.join_pool(
                     &mut kept,
@@ -3934,11 +3940,16 @@ impl Admitted {
             live_deadlines,
             parked,
             retry,
+            due_keys,
             pending_latches,
+            latch_all,
             share_changed,
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
+        if !refresh {
+            *latch_all = true;
+        }
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
         let (given, published, is_sweep, mut first_panic) = match update {
@@ -4160,29 +4171,88 @@ impl Admitted {
             );
             next_live_expiry(workers, expiries)
         } else if refresh {
-            let due: Vec<Key> = live_deadlines
-                .iter()
-                .take_while(|&&(at, _)| at == 0 || now_micros > at)
-                .map(|&(_, key)| key)
-                .collect();
-            for key in due {
-                let Some(held) = workers.get_mut(&key) else {
-                    continue;
-                };
-                for m in &held.of {
-                    pending_latches.insert(m.load_limits.number());
+            let half = workers.len() / 2;
+            let mut bulk = workers.len() > 1
+                && live_deadlines.len() > half
+                && live_deadlines
+                    .last()
+                    .is_some_and(|&(at, _)| at == 0 || now_micros > at);
+            if !bulk {
+                due_keys.clear();
+                for &(at, key) in live_deadlines.iter() {
+                    if at != 0 && now_micros <= at {
+                        break;
+                    }
+                    due_keys.push((at, key));
+                    if workers.len() > 1 && due_keys.len() > half {
+                        bulk = true;
+                        break;
+                    }
                 }
-                let old = held.valid_through;
-                let out = (&mut *retry, &mut cleared, &mut *payloads);
-                let (until, woke, ok) =
-                    held.step_update(key, (None, None, None), ctx, (false, false, false), out);
-                track_deadline(live_deadlines, key, old, until);
-                if !ok {
-                    update_expiry(expiries, key, old, until);
-                }
-                reopened |= woke;
             }
-            min_live_deadline(live_deadlines)
+            if bulk {
+                due_keys.clear();
+                *latch_all = true;
+                let mut through = u64::MAX;
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    for (&key, held) in workers.iter_mut() {
+                        let old = held.valid_through;
+                        let out = (&mut *retry, &mut cleared, &mut *payloads);
+                        let (until, woke, ok) = held.step_update(
+                            key,
+                            (None, None, None),
+                            ctx,
+                            (false, false, false),
+                            out,
+                        );
+                        if until != u64::MAX {
+                            due_keys.push((until, key));
+                        }
+                        if !ok {
+                            update_expiry(expiries, key, old, until);
+                        }
+                        through = through.min(until);
+                        reopened |= woke;
+                    }
+                }));
+                if res.is_err() {
+                    due_keys.clear();
+                    due_keys.extend(
+                        workers
+                            .iter()
+                            .filter(|(_, h)| h.valid_through != u64::MAX)
+                            .map(|(&k, h)| (h.valid_through, k)),
+                    );
+                }
+                due_keys.sort_unstable();
+                *live_deadlines = due_keys.drain(..).collect();
+                if let Err(panic) = res {
+                    resume_unwind(panic);
+                }
+                through
+            } else {
+                for &(at, key) in &*due_keys {
+                    let Some(held) = workers.get_mut(&key) else {
+                        debug_assert!(false, "live_deadlines names unbound {key:?}");
+                        live_deadlines.remove(&(at, key));
+                        continue;
+                    };
+                    for m in &held.of {
+                        pending_latches.push(m.load_limits.number());
+                    }
+                    let old = held.valid_through;
+                    let out = (&mut *retry, &mut cleared, &mut *payloads);
+                    let (until, woke, ok) =
+                        held.step_update(key, (None, None, None), ctx, (false, false, false), out);
+                    track_deadline(live_deadlines, key, old, until);
+                    if !ok {
+                        update_expiry(expiries, key, old, until);
+                    }
+                    reopened |= woke;
+                }
+                due_keys.clear();
+                min_live_deadline(live_deadlines)
+            }
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -4255,8 +4325,10 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
-        if refresh {
-            for num in pending_latches.drain() {
+        if refresh && !*latch_all {
+            pending_latches.sort_unstable();
+            pending_latches.dedup();
+            for num in pending_latches.drain(..) {
                 if let Some(&idx) = known_by_number.get(&num) {
                     self.latched(&mut known[idx..=idx], payloads);
                 }
@@ -4264,6 +4336,7 @@ impl Admitted {
         } else {
             self.latched(known, payloads);
             pending_latches.clear();
+            *latch_all = false;
         }
         if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
@@ -4479,8 +4552,11 @@ impl Admitted {
             known,
             workers,
             retry,
+            pending_latches,
+            latch_all,
             ..
         } = &mut *kept;
+        *latch_all = true;
         let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
@@ -4501,6 +4577,8 @@ impl Admitted {
             }
         }
         self.latched(known, defer.sink());
+        pending_latches.clear();
+        *latch_all = false;
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
