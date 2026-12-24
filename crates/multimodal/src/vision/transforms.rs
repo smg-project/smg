@@ -9084,12 +9084,18 @@ fn torch_aa_sums_to_window_try_avx2(_sums: &[[[f32; 4]; 8]], _dst: &mut [f32]) -
 #[cfg(target_arch = "x86_64")]
 const TORCH_AA_VERT_TILE: usize = 32;
 
-/// Register-tiled 4-tap vertical accumulation for `torch_aa` (`360p -> 384` uses `4` taps on
-/// `380/384` rows): accumulates 32-float tiles in registers with `w0 * r0` followed by three
-/// fused `mul_add` taps (`torch_aa_plain_until(4) == 0`), matching the generic road bit-for-bit.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-fn torch_aa_vert_4_fma(
+#[inline(always)]
+fn eval_vert_4([r0, r1, r2, r3]: [f32; 4], [w0, w1, w2, w3]: [f32; 4]) -> f32 {
+    let v = w0 * r0;
+    w3.mul_add(r3, w2.mul_add(r2, w1.mul_add(r1, v)))
+}
+
+/// Register-tiled 4-tap vertical accumulation for `torch_aa`: accumulates 32-float tiles with
+/// `w0 * r0` followed by three fused `mul_add` taps (`torch_aa_plain_until(4) == 0`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn torch_aa_vert_4_body(
     dst: &mut [f32],
     rows: &[f32],
     row: usize,
@@ -9104,35 +9110,26 @@ fn torch_aa_vert_4_fma(
     let tile_rows: [&[[f32; TORCH_AA_VERT_TILE]]; 4] =
         std::array::from_fn(|k| &srows[k].as_chunks::<TORCH_AA_VERT_TILE>().0[..n_tiles]);
     for ti in 0..n_tiles {
-        let mut acc = [0.0_f32; TORCH_AA_VERT_TILE];
-        let r0 = &tile_rows[0][ti];
-        for k in 0..TORCH_AA_VERT_TILE {
-            acc[k] = ws[0] * r0[k];
-        }
-        for t in 1..4 {
-            let rt = &tile_rows[t][ti];
-            for k in 0..TORCH_AA_VERT_TILE {
-                acc[k] = ws[t].mul_add(rt[k], acc[k]);
-            }
-        }
-        dst_tiles[ti] = acc;
+        let [r0, r1, r2, r3] = [
+            &tile_rows[0][ti],
+            &tile_rows[1][ti],
+            &tile_rows[2][ti],
+            &tile_rows[3][ti],
+        ];
+        dst_tiles[ti] = std::array::from_fn(|k| eval_vert_4([r0[k], r1[k], r2[k], r3[k]], ws));
     }
     if !dst_rem.is_empty() {
         let off = n_tiles * TORCH_AA_VERT_TILE;
         let rem = dst_rem.len();
-        let rem_rows: [&[f32]; 4] = std::array::from_fn(|k| &srows[k][off..off + rem]);
+        let [r0, r1, r2, r3]: [&[f32]; 4] = std::array::from_fn(|k| &srows[k][off..off + rem]);
         for i in 0..rem {
-            let mut v = ws[0] * rem_rows[0][i];
-            for t in 1..4 {
-                v = ws[t].mul_add(rem_rows[t][i], v);
-            }
-            dst_rem[i] = v;
+            dst_rem[i] = eval_vert_4([r0[i], r1[i], r2[i], r3[i]], ws);
         }
     }
 }
 
 /// Dispatches the 4-tap register-tiled vertical pass on `x86_64+fma`; returns `false` on non-FMA
-/// and non-`x86_64` targets so the generic loop runs without emitting a scalar FMA clone.
+/// and non-`x86_64` targets so no scalar FMA clone is emitted.
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+fma"))]
 #[inline(never)]
@@ -9146,7 +9143,7 @@ fn torch_aa_vert_4(
 ) -> bool {
     multiversion::target::match_target! {
         "x86_64+fma" => {
-            torch_aa_vert_4_fma(dst, rows, row, first, kept, weights);
+            torch_aa_vert_4_body(dst, rows, row, first, kept, weights);
             true
         }
         _ => {
@@ -9171,6 +9168,17 @@ fn torch_aa_vert_4(
 
 #[inline(always)]
 fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    torch_aa_passes_impl::<F, WIDTH_KEPT, false>(data, in_w, x, y, sample)
+}
+
+#[inline(always)]
+fn torch_aa_passes_impl<F: FnMut(&[f32]), const WIDTH_KEPT: bool, const USE_VERT_4: bool>(
     data: &[u8],
     in_w: usize,
     x: &TorchAaAxis<'_>,
@@ -9333,7 +9341,7 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
             }
             let first = start % kept;
             let base = in_strip * row;
-            let ran_vert_4 = if count == 4 {
+            let ran_vert_4 = if USE_VERT_4 && count == 4 {
                 if out.len() == base {
                     out.resize(base + row, 0.0);
                 }
@@ -9426,7 +9434,7 @@ fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
-    torch_aa_passes(data, in_w, x, y, sample)
+    torch_aa_passes_impl::<F, false, true>(data, in_w, x, y, sample)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9439,7 +9447,7 @@ fn torch_aa_passes_fma_kept_width<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
-    torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
+    torch_aa_passes_impl::<F, true, true>(data, in_w, x, y, sample)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -10962,12 +10970,12 @@ mod torch_aa_test {
         (VERT_CONST_4.replace(0), VERT_GENERIC.replace(0))
     }
 
-    /// True when `torch_aa_vert_4` dispatches to its FMA clone (no AVX-512 float `torch_aa`
-    /// arm exists, so AVX-512 hosts also run `x86_64+fma`; non-x86 takes the generic road).
+    /// True when `torch_aa_passes_with_fma` enters the FMA road and runs `torch_aa_vert_4` (no
+    /// AVX-512 float `torch_aa` arm exists, so AVX-512 hosts also run it; non-x86 runs generic).
     pub(super) fn vert_4_available() -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            std::arch::is_x86_feature_detected!("fma")
+            !FMA_HIDDEN.get() && std::arch::is_x86_feature_detected!("fma")
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
