@@ -2794,17 +2794,25 @@ mod tests {
         );
 
         let prompt: Vec<u32> = (1..=40).collect();
+        let mut prev_load_at = None;
         for (id, want) in [
             ("pe-1", want_prefill(40, 40, 0)),
             ("pe-2", want_prefill(40, 8, 32)),
         ] {
             let out = drain_outputs(&mut rank.submit(id, &prompt, 1).await).await;
             assert_prefill_stop(&out, want, id);
+            let (_, observed_at) = rank
+                .client
+                .engine_load_observation(index)
+                .unwrap_or_else(|| panic!("{id}: prefill-engine terminal carries scheduler_stats"));
+            if let Some(prev) = prev_load_at {
+                assert!(
+                    observed_at > prev,
+                    "{id}: cached prefill terminal must refresh scheduler_stats"
+                );
+            }
+            prev_load_at = Some(observed_at);
         }
-        assert!(
-            rank.client.engine_load(index).is_some(),
-            "a prefill-engine terminal carries the engine's scheduler_stats"
-        );
         let mut off_cfg = prefill_engine_cfg(true, 8_000.0);
         off_cfg.prefill_engine = false;
         let off_rank = RunningRank::start(off_cfg, 4_337).await;
