@@ -19,9 +19,9 @@ use engine_zmq_client::{
         vllm::{
             logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
             output::{
-                DpControlMessage, DpControlOutput, EngineCoreFinishReason, EngineCoreOutput,
-                EngineCoreOutputs, RequestBatchOutputs, StopReason, UtilityCallOutput,
-                UtilityOutput,
+                DpControlMessage, DpControlOutput, EngineCoreEvent, EngineCoreEventType,
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+                StopReason, UtilityCallOutput, UtilityOutput,
             },
             stats::{PrefillStats, SchedulerStats},
         },
@@ -41,7 +41,7 @@ use crate::{
     bootstrap::{accept_and_close, bind},
     config::{Config, Role},
     drain::InFlight,
-    engine::{Engine, GenEvent, LoadSnapshot, NewRequest},
+    engine::{Engine, GenEvent, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
     kv_zmq,
     script::{self, Answer, MatchedStop},
     stated_load,
@@ -577,6 +577,7 @@ pub async fn serve_until_with_kv(
     let engine = cfg
         .realistic
         .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
+    let clock = engine.as_ref().map_or_else(Instant::now, Engine::clock);
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(
         engine.as_ref().zip(kv_bound).map(|(e, kv)| (e.clone(), kv)),
     );
@@ -593,7 +594,9 @@ pub async fn serve_until_with_kv(
     let open = OpenRequests::of(engine.is_none());
     let going_out = {
         let (name, engine, open) = (name.clone(), engine.clone(), open.clone());
-        move |message: &mut EngineCoreOutputs| state_out(message, &name, engine.as_ref(), &open)
+        move |message: &mut EngineCoreOutputs| {
+            state_out(message, &name, engine.as_ref(), &open, clock);
+        }
     };
     let next_step = {
         let going_out = going_out.clone();
@@ -997,6 +1000,7 @@ async fn forward_request(
     _in_flight: InFlight,
 ) {
     let mut prefill_reported = engine.is_none();
+    let clock = engine.as_ref().map(Engine::clock);
     while let Some(event) = gen_rx.recv().await {
         let load = engine
             .as_ref()
@@ -1007,10 +1011,12 @@ async fn forward_request(
                 token_id,
                 prompt_tokens,
                 cached_tokens,
+                scheduling,
             } => {
                 let prefill =
                     (!prefill_reported).then(|| prefill_stats(prompt_tokens, cached_tokens, true));
                 prefill_reported = true;
+                let events = clock.and_then(|clock| wire_events(scheduling, clock));
                 let batch = token_batch(
                     engine_index,
                     request_id.clone(),
@@ -1018,6 +1024,7 @@ async fn forward_request(
                     None,
                     load,
                     prefill,
+                    events,
                 );
                 if out_tx.send(batch).is_err() {
                     return;
@@ -1027,12 +1034,14 @@ async fn forward_request(
                 finish_reason,
                 prompt_tokens,
                 cached_tokens,
+                scheduling,
                 ..
             } => {
                 let finish = map_finish(finish_reason);
                 let prefill = (!prefill_reported).then(|| {
                     prefill_stats(prompt_tokens, cached_tokens, prefill_completed(finish))
                 });
+                let events = clock.and_then(|clock| wire_events(scheduling, clock));
                 let batch = token_batch(
                     engine_index,
                     request_id,
@@ -1040,6 +1049,7 @@ async fn forward_request(
                     Some(finish),
                     load,
                     prefill,
+                    events,
                 );
                 let _ = out_tx.send(batch);
                 return;
@@ -1196,6 +1206,7 @@ async fn canned_generate(
             token_id: output_prefix.get(i as usize).copied().unwrap_or(100 + i),
             prompt_tokens: 1,
             cached_tokens: 0,
+            scheduling: Vec::new(),
         };
         if gen_tx.send(event).is_err() {
             return;
@@ -1206,6 +1217,7 @@ async fn canned_generate(
         prompt_tokens: 1,
         completion_tokens: output_tokens,
         cached_tokens: 0,
+        scheduling: Vec::new(),
     });
 }
 
@@ -1216,6 +1228,7 @@ fn token_batch(
     finish_reason: Option<EngineCoreFinishReason>,
     scheduler_stats: Option<SchedulerStats>,
     prefill_stats: Option<PrefillStats>,
+    events: Option<Vec<EngineCoreEvent>>,
 ) -> EngineCoreOutputs {
     let finished_requests = finish_reason.map(|_| BTreeSet::from([request_id.clone()]));
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
@@ -1224,6 +1237,7 @@ fn token_batch(
             request_id: request_id.into(),
             new_token_ids,
             finish_reason,
+            events,
             prefill_stats,
             ..Default::default()
         }],
@@ -1284,7 +1298,6 @@ impl StepQueue {
         if batch.kv_transfer.is_some() {
             self.header.kv_transfer = batch.kv_transfer;
         }
-        self.header.timestamp = batch.timestamp;
     }
 
     fn is_empty(&self) -> bool {
@@ -1339,7 +1352,6 @@ impl StepQueue {
         });
         let header = std::mem::take(&mut self.header);
         self.header.engine_index = header.engine_index;
-        self.header.timestamp = header.timestamp;
         Some(EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             outputs,
             finished_requests: (!finished.is_empty()).then_some(finished),
@@ -1360,6 +1372,7 @@ fn terminal_batch(
         Some(finish_reason),
         None,
         None,
+        None,
     )
 }
 
@@ -1372,15 +1385,37 @@ fn to_scheduler_stats(snapshot: &LoadSnapshot) -> SchedulerStats {
     }
 }
 
+fn since(clock: Instant, at: Instant) -> f64 {
+    at.saturating_duration_since(clock).as_secs_f64()
+}
+
+fn wire_events(events: Vec<SchedEvent>, clock: Instant) -> Option<Vec<EngineCoreEvent>> {
+    (!events.is_empty()).then(|| {
+        events
+            .into_iter()
+            .map(|event| EngineCoreEvent {
+                r#type: match event.kind {
+                    SchedKind::Queued => EngineCoreEventType::Queued,
+                    SchedKind::Scheduled => EngineCoreEventType::Scheduled,
+                    SchedKind::Preempted => EngineCoreEventType::Preempted,
+                },
+                timestamp: since(clock, event.at),
+            })
+            .collect()
+    })
+}
+
 fn state_out(
     message: &mut EngineCoreOutputs,
     name: &str,
     engine: Option<&Engine>,
     open: &OpenRequests,
+    clock: Instant,
 ) {
     let EngineCoreOutputs::RequestBatch(batch) = message else {
         return;
     };
+    batch.timestamp = since(clock, Instant::now());
     if let Some(stated) = stated_stats(name, engine, open) {
         batch.scheduler_stats = Some(stated);
     }
@@ -1416,6 +1451,7 @@ fn map_finish(reason: &str) -> EngineCoreFinishReason {
 mod tests {
     use std::collections::BTreeMap;
 
+    use engine_servicer::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
     use engine_zmq_client::{
         connect_handshake,
         connector::EngineCoreStream,
@@ -1432,7 +1468,9 @@ mod tests {
         EngineCoreClient,
     };
     use futures::StreamExt;
+    use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient};
     use tokio::io::AsyncReadExt;
+    use tonic::transport::Channel;
 
     use super::*;
     use crate::{
@@ -1440,6 +1478,8 @@ mod tests {
         engine::{fleet_engines, EngineParams, TimingModel},
         grpc,
     };
+
+    type VllmClient = VllmEngineClient<Channel>;
 
     fn test_config() -> Config {
         Config {
@@ -1471,7 +1511,7 @@ mod tests {
             num_running_reqs: running,
             ..Default::default()
         });
-        token_batch(0, request_id.to_string(), ids, finish, stats, None)
+        token_batch(0, request_id.to_string(), ids, finish, stats, None, None)
             .as_request_batch()
             .cloned()
             .expect("a batch")
@@ -1577,9 +1617,10 @@ mod tests {
         let name = "zmq:a-step-states";
         let _serving = stated_load::register(name, 1);
         let open = OpenRequests::of(true);
+        let clock = Instant::now();
         let step = |queue: &mut StepQueue| {
             let mut out = queue.next_step().expect("a step");
-            state_out(&mut out, name, None, &open);
+            state_out(&mut out, name, None, &open, clock);
             let stats = out.as_request_batch().expect("a batch").scheduler_stats;
             stats.map(|stats| (stats.num_running_reqs, stats.kv_cache_usage))
         };
@@ -1635,6 +1676,53 @@ mod tests {
         let none = OpenRequests::of(false);
         none.take_in("e", now);
         assert_eq!(none.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stepped_rank_batches_carry_monotonic_positive_timestamps() {
+        let mut queue = StepQueue::default();
+        let mut first = batch("a", vec![1], None, None);
+        first.timestamp = 12.5;
+        let mut second = batch("a", vec![2], None, None);
+        second.timestamp = 25.0;
+        queue.push(first);
+        queue.push(second);
+        assert_eq!(step_of(&mut queue).timestamp, 0.0);
+        assert_eq!(step_of(&mut queue).timestamp, 0.0);
+
+        let mut cfg = test_config();
+        cfg.zmq_step_ms = 15;
+        cfg.engine.timing = TimingModel::Linear {
+            prefill_tps: 100_000.0,
+            decode_base_ms: 1.0,
+            decode_per_req_ms: 0.0,
+        };
+        let rank = RunningRank::start(cfg, 4_320).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+        let (mut s1, mut s2, mut s3) = (
+            rank.submit("step-1", &prompt, 3).await,
+            rank.submit("step-2", &prompt, 3).await,
+            rank.submit("step-3", &prompt, 3).await,
+        );
+        let (o1, o2, o3) = tokio::join!(
+            drain_outputs(&mut s1),
+            drain_outputs(&mut s2),
+            drain_outputs(&mut s3),
+        );
+        for (name, out) in [("step-1", o1), ("step-2", o2), ("step-3", o3)] {
+            assert_eq!(out.len(), 4, "{name}");
+            let stamps = assert_positive_monotonic_stamps(&out, name);
+            assert!(
+                stamps.last().unwrap() > &stamps[0],
+                "{name}: step timestamps did not advance: {stamps:?}"
+            );
+            assert_events(
+                &out[0],
+                &[EngineCoreEventType::Queued, EngineCoreEventType::Scheduled],
+                name,
+            );
+            assert!(out[1..].iter().all(|o| o.events.is_none()), "{name}");
+        }
     }
 
     #[test]
@@ -1704,7 +1792,15 @@ mod tests {
         queue.push(batch("b", vec![2], None, None));
         queue.push(batch("c", vec![3], None, None));
         counts.pushed(&queue.next_step().expect("a step of three"));
-        counts.pushed(&token_batch(0, "a".to_string(), vec![4], None, None, None));
+        counts.pushed(&token_batch(
+            0,
+            "a".to_string(),
+            vec![4],
+            None,
+            None,
+            None,
+            None,
+        ));
         counts.pushed(&EngineCoreOutputs::Utility(UtilityCallOutput {
             engine_index: 0,
             timestamp: 0.0,
@@ -1882,13 +1978,7 @@ mod tests {
 
     #[tokio::test]
     async fn realistic_zmq_prefill_stats_match_engine_events_and_grpc_wire() {
-        use engine_servicer::{
-            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
-        };
-        use smg_grpc_client::vllm_proto::{
-            self as vllm, generate_response::Response as GenResp,
-            vllm_engine_client::VllmEngineClient,
-        };
+        use vllm::generate_response::Response as GenResp;
 
         async fn grpc_pair(uri: String, tag: &str, prompt: &[u32]) -> Vec<(u32, u32)> {
             let mut client = VllmEngineClient::connect(uri).await.expect("connect");
@@ -1978,32 +2068,9 @@ mod tests {
         }
         assert_eq!(engine_counts, vec![(40, 0), (40, 32)]);
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ipc = format!("ipc://{}", dir.path().join("engine").display());
-        let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
-        let server = VllmServicerServer::start(VllmServicerConfig {
-            servicer: ServicerConfig::new("127.0.0.1:0", &ipc, &hs),
-            model: VllmModelInfo {
-                model_path: "mock-model".into(),
-                is_generation: true,
-                max_context_length: 32_768,
-                vocab_size: 32_000,
-                ..Default::default()
-            },
-            parallel_config: Default::default(),
-            media_processor: None,
-        })
-        .expect("vllm servicer starts");
-        let (stop, tasks) = spawn_ranks(Arc::new(cfg.clone()), &hs, &[4_305]);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !server.engine_ready() {
-            assert!(Instant::now() < deadline, "{:?}", server.last_error());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let zmq_counts = grpc_pair(format!("http://{}", server.address()), "z", &prompt).await;
-        let _ = stop.send(true);
-        tasks.iter().for_each(tokio::task::JoinHandle::abort);
-        server.stop(Duration::from_secs(5)).expect("clean stop");
+        let servicer = ServicerRank::start(cfg.clone(), 4_305).await;
+        let zmq_counts = grpc_pair(format!("http://{}", servicer.address()), "z", &prompt).await;
+        servicer.shutdown().await;
         assert_eq!(zmq_counts, engine_counts);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2017,6 +2084,353 @@ mod tests {
         let grpc_counts = grpc_pair(format!("http://{addr}"), "g", &prompt).await;
         grpc_task.abort();
         assert_eq!(grpc_counts, engine_counts);
+    }
+
+    fn assert_positive_monotonic_stamps(outputs: &[EngineCoreOutput], tag: &str) -> Vec<f64> {
+        let stamps: Vec<f64> = outputs
+            .iter()
+            .map(|o| {
+                let ts = o.batch_timestamp.expect("decoded batch_timestamp");
+                assert!(ts.is_finite() && ts > 0.0, "{tag}: bad timestamp {ts}");
+                ts
+            })
+            .collect();
+        assert!(
+            stamps.windows(2).all(|w| w[0] <= w[1]),
+            "{tag}: non-monotonic timestamps {stamps:?}"
+        );
+        stamps
+    }
+
+    fn assert_events(
+        output: &EngineCoreOutput,
+        want: &[EngineCoreEventType],
+        tag: &str,
+    ) -> Vec<f64> {
+        let events = output.events.as_ref().expect("scheduling events");
+        let kinds: Vec<_> = events.iter().map(|e| e.r#type).collect();
+        assert_eq!(kinds, want, "{tag}");
+        let batch_ts = output.batch_timestamp.expect("decoded batch_timestamp");
+        let times: Vec<f64> = events
+            .iter()
+            .map(|e| {
+                assert!(
+                    e.timestamp.is_finite() && e.timestamp >= 0.0,
+                    "{tag}: {e:?}"
+                );
+                e.timestamp
+            })
+            .collect();
+        assert!(
+            times.windows(2).all(|w| w[0] <= w[1]) && *times.last().unwrap() <= batch_ts,
+            "{tag}: events {times:?} vs batch {batch_ts}"
+        );
+        times
+    }
+
+    async fn find_rank_engine(name: &str) -> Engine {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(e) = fleet_engines().into_iter().find(|e| e.name() == name) {
+                    return e;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} engine did not register"))
+    }
+
+    async fn wait_in_flight(engine: &Engine, want: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.in_flight() < want {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("engine did not reach {want} in-flight requests"));
+    }
+
+    struct ServicerRank {
+        _dir: tempfile::TempDir,
+        server: VllmServicerServer,
+        stop: watch::Sender<bool>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        client: VllmClient,
+    }
+
+    impl ServicerRank {
+        async fn start(cfg: Config, index: u32) -> Self {
+            Self::start_ranks(
+                cfg,
+                &[index],
+                VllmModelInfo {
+                    model_path: "mock-model".into(),
+                    is_generation: true,
+                    max_context_length: 32_768,
+                    vocab_size: 32_000,
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+
+        async fn start_ranks(cfg: Config, indices: &[u32], model: VllmModelInfo) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ipc = format!("ipc://{}", dir.path().join("engine").display());
+            let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
+            let mut servicer = ServicerConfig::new("127.0.0.1:0", &ipc, &hs);
+            servicer.engine_count = indices.len();
+            let server = VllmServicerServer::start(VllmServicerConfig {
+                servicer,
+                model,
+                parallel_config: Default::default(),
+                media_processor: None,
+            })
+            .expect("vllm servicer starts");
+            let (stop, tasks) = spawn_ranks(Arc::new(cfg), &hs, indices);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !server.engine_ready() {
+                assert!(Instant::now() < deadline, "{:?}", server.last_error());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let channel = Channel::from_shared(format!("http://{}", server.address()))
+                .expect("grpc uri")
+                .timeout(Duration::from_secs(10))
+                .connect()
+                .await
+                .expect("grpc connect");
+            let client = VllmClient::new(channel);
+            Self {
+                _dir: dir,
+                server,
+                stop,
+                tasks,
+                client,
+            }
+        }
+
+        fn address(&self) -> String {
+            self.server.address()
+        }
+
+        async fn shutdown(self) {
+            let Self {
+                _dir,
+                server,
+                stop,
+                tasks,
+                client,
+            } = self;
+            drop(client);
+            let _ = stop.send(true);
+            tasks.iter().for_each(tokio::task::JoinHandle::abort);
+            tokio::task::spawn_blocking(move || server.stop(Duration::from_secs(5)))
+                .await
+                .expect("servicer stop task")
+                .expect("clean stop");
+            drop(_dir);
+        }
+
+        async fn send(client: &mut VllmClient, id: &str, prompt: &[u32], max_tokens: u32) {
+            let req = vllm::GenerateRequest {
+                request_id: id.to_string(),
+                input: Some(vllm::generate_request::Input::Tokenized(
+                    vllm::TokenizedInput {
+                        input_ids: prompt.to_vec(),
+                        ..Default::default()
+                    },
+                )),
+                sampling_params: Some(vllm::SamplingParams {
+                    max_tokens: Some(max_tokens),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            };
+            let mut stream = client.generate(req).await.expect("generate").into_inner();
+            while stream.message().await.expect("frame").is_some() {}
+        }
+
+        async fn generate(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
+            Self::send(&mut self.client, id, prompt, max_tokens).await;
+        }
+
+        async fn prefill_throughput(&mut self) -> Option<f64> {
+            let loads = self
+                .client
+                .get_loads(vllm::GetLoadsRequest::default())
+                .await
+                .expect("get_loads")
+                .into_inner();
+            assert_eq!(loads.loads.len(), 1);
+            loads.loads[0].prefill_throughput
+        }
+    }
+
+    #[tokio::test]
+    async fn a_realistic_rank_emits_scheduling_events_and_monotonic_batch_timestamps() {
+        use EngineCoreEventType as E;
+
+        let mut cfg = prefill_cfg(true);
+        cfg.engine.timing = TimingModel::Linear {
+            prefill_tps: 4_000.0,
+            decode_base_ms: 5.0,
+            decode_per_req_ms: 0.0,
+        };
+        let prompt: Vec<u32> = (1..=40).collect();
+        let rank = RunningRank::start(cfg.clone(), 4_310).await;
+        let out = drain_outputs(&mut rank.submit("ev-1", &prompt, 3).await).await;
+        assert_eq!(out.len(), 4);
+        assert_positive_monotonic_stamps(&out, "ev-1");
+        assert_events(&out[0], &[E::Queued, E::Scheduled], "ev-1");
+        assert!(out[1..].iter().all(|o| o.events.is_none()));
+
+        cfg.output_tokens = 0;
+        let zero_rank = RunningRank::start(cfg, 4_311).await;
+        let zero = drain_outputs(&mut zero_rank.submit("ev-zero", &prompt, 0).await).await;
+        assert_eq!(zero.len(), 1);
+        assert!(zero[0].new_token_ids.is_empty());
+        assert_eq!(zero[0].finish_reason, Some(EngineCoreFinishReason::Length));
+        assert_positive_monotonic_stamps(&zero, "ev-zero");
+        assert_events(&zero[0], &[E::Queued, E::Scheduled], "ev-zero");
+    }
+
+    #[tokio::test]
+    async fn preempted_realistic_requests_emit_preempted_and_scheduled_and_skip_prefill_sampling() {
+        use EngineCoreEventType as E;
+
+        async fn run_pair(
+            cfg: Config,
+            index: u32,
+            a: (&str, &[u32], u32),
+            b: (&str, &[u32], u32),
+        ) -> (Vec<EngineCoreOutput>, Vec<EngineCoreOutput>) {
+            let rank = RunningRank::start(cfg, index).await;
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
+            engine.pause();
+            let mut s1 = rank.submit(a.0, a.1, a.2).await;
+            wait_in_flight(&engine, 1).await;
+            let mut s2 = rank.submit(b.0, b.1, b.2).await;
+            wait_in_flight(&engine, 2).await;
+            engine.resume();
+            tokio::join!(drain_outputs(&mut s1), drain_outputs(&mut s2))
+        }
+
+        let mut decode_cfg = test_config();
+        decode_cfg.engine = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 64,
+            max_running: 64,
+            prefix_cache: false,
+            timing: TimingModel::Linear {
+                prefill_tps: 100_000.0,
+                decode_base_ms: 1.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let p1: Vec<u32> = (0..24).collect();
+        let p2: Vec<u32> = (100..124).collect();
+        let (out1, out2) =
+            run_pair(decode_cfg, 4_312, ("dec-1", &p1, 40), ("dec-2", &p2, 40)).await;
+        assert_eq!((out1.len(), out2.len()), (41, 41));
+        assert_positive_monotonic_stamps(&out2, "dec-2");
+        let first_times = assert_events(&out2[0], &[E::Queued, E::Scheduled], "dec-2");
+        let resumed: Vec<_> = out2[1..].iter().filter(|o| o.events.is_some()).collect();
+        assert_eq!(resumed.len(), 1);
+        let resumed_times = assert_events(resumed[0], &[E::Preempted, E::Scheduled], "dec-2-res");
+        assert!(first_times[1] < resumed_times[0]);
+
+        let mut pre_cfg = test_config();
+        pre_cfg.engine = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 20,
+            max_batched_tokens: 12,
+            reserve_full_isl: false,
+            prefix_cache: false,
+            timing: TimingModel::Linear {
+                prefill_tps: 400.0,
+                decode_base_ms: 2.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let f1: Vec<u32> = (1..=8).collect();
+        let f2: Vec<u32> = (101..=112).collect();
+        let (_, pre2) = run_pair(
+            pre_cfg.clone(),
+            4_313,
+            ("pre-1", &f1, 12),
+            ("pre-2", &f2, 2),
+        )
+        .await;
+        assert_eq!(pre2.len(), 3);
+        assert_positive_monotonic_stamps(&pre2, "pre-2");
+        assert_events(
+            &pre2[0],
+            &[E::Queued, E::Scheduled, E::Preempted, E::Scheduled],
+            "pre-2",
+        );
+        assert!(pre2[1..].iter().all(|o| o.events.is_none()));
+
+        let mut servicer = ServicerRank::start(pre_cfg, 4_314).await;
+        let srv_engine = find_rank_engine("zmq:4314").await;
+        srv_engine.pause();
+        let (mut c1, mut c2) = (servicer.client.clone(), servicer.client.clone());
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let t1 = tokio::spawn(async move { ServicerRank::send(&mut c1, "sf-1", &f1, 12).await });
+        wait_in_flight(&srv_engine, 1).await;
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let t2 = tokio::spawn(async move { ServicerRank::send(&mut c2, "sf-2", &f2, 2).await });
+        wait_in_flight(&srv_engine, 2).await;
+        srv_engine.resume();
+        t1.await.expect("sf-1");
+        t2.await.expect("sf-2");
+        assert_eq!(servicer.prefill_throughput().await, None);
+        let f3: Vec<u32> = (201..=212).collect();
+        servicer.generate("sf-3", &f3, 2).await;
+        assert!(servicer.prefill_throughput().await.is_some());
+        servicer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_servicer_publishes_modeled_prefill_throughput_with_and_without_request_overhead() {
+        let prompt: Vec<u32> = (1..=800).collect();
+        for (index, overhead_ms) in [(4_315, 0.0), (4_316, 400.0)] {
+            let mut cfg = test_config();
+            cfg.engine = EngineParams {
+                prefix_cache: false,
+                request_overhead_ms: overhead_ms,
+                timing: TimingModel::Linear {
+                    prefill_tps: 8_000.0,
+                    decode_base_ms: 5.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..Default::default()
+            };
+            let mut servicer = ServicerRank::start(cfg, index).await;
+            servicer
+                .generate(&format!("ov-{index}-1"), &prompt, 2)
+                .await;
+            assert_eq!(
+                servicer.prefill_throughput().await,
+                None,
+                "overhead={overhead_ms}: one sample must not publish prefill_throughput"
+            );
+            servicer
+                .generate(&format!("ov-{index}-2"), &prompt, 2)
+                .await;
+            let rate = servicer
+                .prefill_throughput()
+                .await
+                .unwrap_or_else(|| panic!("overhead={overhead_ms}: expected prefill_throughput"));
+            servicer.shutdown().await;
+            assert!(
+                (4_000.0..=12_000.0).contains(&rate),
+                "overhead={overhead_ms}: rate {rate} outside [4000, 12000] around modeled 8000"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2046,16 +2460,7 @@ mod tests {
             decode_per_req_ms: 0.0,
         };
         let rank = RunningRank::start(cfg, 4_307).await;
-        let engine = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(e) = fleet_engines().into_iter().find(|e| e.name() == "zmq:4307") {
-                    return e;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("zmq:4307 started");
+        let engine = find_rank_engine("zmq:4307").await;
         let prompt: Vec<u32> = (301..=340).collect();
 
         engine.pause();
@@ -2075,6 +2480,7 @@ mod tests {
             Some(EngineCoreFinishReason::Abort)
         );
         assert_eq!(aborted[0].prefill_stats, Some(want_prefill(40, 0, 0)));
+        assert!(aborted[0].events.is_none());
 
         let _ = drain_outputs(&mut rank.submit("warm", &prompt, 1).await).await;
         let mut running = rank.submit("abort-decode", &prompt, 50).await;
@@ -2090,6 +2496,7 @@ mod tests {
         let last_finish = rest.last().and_then(|o| o.finish_reason);
         assert_eq!(last_finish, Some(EngineCoreFinishReason::Abort));
         assert!(rest.iter().all(|o| o.prefill_stats.is_none()), "{rest:?}");
+        assert!(rest.last().unwrap().events.is_none());
     }
 
     fn scripted_answer(
@@ -2162,6 +2569,81 @@ mod tests {
             assert!(out[1..].iter().all(|o| o.prefill_stats.is_none()));
             assert_eq!(out.last().and_then(|o| o.finish_reason), Some(finish));
         }
+    }
+
+    #[tokio::test]
+    async fn scripted_and_canned_ranks_stamp_batches_without_publishing_prefill_throughput() {
+        let prompt: Vec<u32> = (1..=32).collect();
+
+        let mut canned_cfg = test_config();
+        canned_cfg.realistic = false;
+        let mut canned_srv = ServicerRank::start(canned_cfg.clone(), 4_317).await;
+        for n in 0..3 {
+            canned_srv
+                .generate(&format!("can-srv-{n}"), &prompt, 2)
+                .await;
+        }
+        assert_eq!(canned_srv.prefill_throughput().await, None);
+        canned_srv.shutdown().await;
+
+        let mut scripted_srv = ServicerRank::start(test_config(), 4_318).await;
+        let stalled = || {
+            Answer::parse(&serde_json::json!({
+                "output_ids": [10, 11], "output_text": "", "stall_ms": 20,
+                "finish_reason": "stop",
+            }))
+            .expect("script")
+        };
+        script::enqueue("zmq:4318", vec![stalled(), stalled(), stalled()]).expect("rank");
+        for n in 0..3 {
+            scripted_srv
+                .generate(&format!("scr-srv-{n}"), &prompt, 2)
+                .await;
+        }
+        assert_eq!(scripted_srv.prefill_throughput().await, None);
+        scripted_srv.shutdown().await;
+
+        let canned = RunningRank::start(canned_cfg, 4_319).await;
+        let canned_out = drain_outputs(&mut canned.submit("can-w", &prompt, 2).await).await;
+        assert_eq!(canned_out.len(), 3);
+        assert_positive_monotonic_stamps(&canned_out, "can-w");
+        assert!(canned_out.iter().all(|o| o.events.is_none()));
+
+        let scripted = RunningRank::start(test_config(), 4_321).await;
+        script::enqueue("zmq:4321", vec![stalled()]).expect("rank");
+        let scr_out = drain_outputs(&mut scripted.submit("scr-w", &prompt, 2).await).await;
+        assert_eq!(scr_out.len(), 2);
+        assert!(scr_out[0].prefill_stats.is_some());
+        assert_positive_monotonic_stamps(&scr_out, "scr-w");
+        assert!(scr_out.iter().all(|o| o.events.is_none()));
+
+        let unencodable = Answer::parse(&serde_json::json!({
+            "output_text": "needs tokenizer", "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue("zmq:4321", vec![unencodable]).expect("rank");
+        let refused = drain_outputs(&mut scripted.submit("ref-w", &prompt, 2).await).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            refused[0].finish_reason,
+            Some(EngineCoreFinishReason::Error)
+        );
+        assert!(refused[0].prefill_stats.is_none());
+        assert!(refused[0].events.is_none());
+        assert_positive_monotonic_stamps(&refused, "ref-w");
+
+        let mut prefill_role_cfg = test_config();
+        prefill_role_cfg.role = Some(Role::Prefill);
+        let prefill_rank = RunningRank::start(prefill_role_cfg, 4_322).await;
+        let prefill_out = drain_outputs(&mut prefill_rank.submit("pf-w", &prompt, 2).await).await;
+        assert_eq!(prefill_out.len(), 1);
+        assert_eq!(
+            prefill_out[0].finish_reason,
+            Some(EngineCoreFinishReason::Stop)
+        );
+        assert!(prefill_out[0].prefill_stats.is_none());
+        assert!(prefill_out[0].events.is_none());
+        assert_positive_monotonic_stamps(&prefill_out, "pf-w");
     }
 
     #[tokio::test]
@@ -3708,30 +4190,7 @@ mod tests {
     #[tokio::test]
     async fn a_vllm_servicer_derives_running_window_block_size_and_per_rank_kv_capacity_from_mock_ranks(
     ) {
-        use engine_servicer::{
-            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
-        };
-        use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient};
-        use tonic::transport::Channel;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ipc_base = format!("ipc://{}", dir.path().join("engine").display());
-        let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
-        let mut servicer = ServicerConfig::new("127.0.0.1:0", &ipc_base, &handshake);
-        servicer.engine_count = 2;
-        let server = VllmServicerServer::start(VllmServicerConfig {
-            servicer,
-            model: VllmModelInfo {
-                model_path: "mock-model".to_string(),
-                data_parallel_size: 2,
-                ..Default::default()
-            },
-            parallel_config: Default::default(),
-            media_processor: None,
-        })
-        .expect("vllm servicer starts");
-
-        let cfg = Arc::new(Config {
+        let cfg = Config {
             context_length: 8_192,
             engine: EngineParams {
                 max_running: 160,
@@ -3741,40 +4200,34 @@ mod tests {
             },
             worker_kv_tokens: [("zmq:4228".to_string(), 65_536)].into(),
             ..test_config()
-        });
-        let (stop_tx, tasks) = spawn_ranks(cfg, &handshake, &[4_228, 4_229]);
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !server.engine_ready() {
-            assert!(
-                Instant::now() < deadline,
-                "servicer did not complete handshake: {:?}",
-                server.last_error()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        let channel = Channel::from_shared(format!("http://{}", server.address()))
-            .expect("grpc uri")
-            .timeout(Duration::from_secs(10))
-            .connect()
-            .await
-            .expect("grpc connect");
-        let mut client = VllmEngineClient::new(channel);
-        let model = client
+        };
+        let mut servicer = ServicerRank::start_ranks(
+            cfg,
+            &[4_228, 4_229],
+            VllmModelInfo {
+                model_path: "mock-model".to_string(),
+                data_parallel_size: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        let model = servicer
+            .client
             .get_model_info(vllm::GetModelInfoRequest::default())
             .await
             .expect("get_model_info")
             .into_inner();
         assert_eq!(model.max_context_length, 8_192);
-        let info = client
+        let info = servicer
+            .client
             .get_server_info(vllm::GetServerInfoRequest::default())
             .await
             .expect("get_server_info")
             .into_inner();
         assert_eq!((info.max_num_seqs, info.block_size), (160, 64));
 
-        let loads = client
+        let loads = servicer
+            .client
             .get_loads(vllm::GetLoadsRequest::default())
             .await
             .expect("get_loads")
@@ -3789,11 +4242,7 @@ mod tests {
             [(4_228, (160, 65_536)), (4_229, (160, 131_072))].into()
         );
 
-        let _ = stop_tx.send(true);
-        for task in tasks {
-            task.abort();
-        }
-        server.stop(Duration::from_secs(5)).expect("clean stop");
+        servicer.shutdown().await;
     }
 
     #[tokio::test]

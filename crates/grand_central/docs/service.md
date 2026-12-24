@@ -173,14 +173,17 @@ Pass `--spec-file` on every start.
 |---|---|---|
 | `--shutdown-settle-secs` | 5 | The settle window, in seconds. At most half of the grace period. |
 | `--shutdown-grace-period-secs` | 30 | The grace period, in seconds. It is positive and includes the settle window. |
-| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for 128 jobs. |
+| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for up to 1,024 jobs, bounded by each request's budget. |
 | `--runtime-worker-threads` | the async runtime's default | From 1 to 4096 when set. |
 | `--log-level` | `info` | Also accepts `debug`, `warn` and `error`. |
 | `--log-json` | off | Write logs as JSON. Text output is the default. |
 
 - At a shutdown `/readiness` answers 503 at once; the listeners take calls for `--shutdown-settle-secs` more, then close within the grace period.
 
-- A full shard of `--decide-shards` answers `Busy` (`queue_depth`), and the gateway decides the request, or holds it and asks again.
+- A shard of `--decide-shards` answers `Busy` (`queue_depth`) when its 1,024-job queue is full, or when backlog reaches half the request's remaining budget at measured decision time.
+  The gateway then decides the request, or holds it and asks again.
+
+- Past 128 jobs in the shard that half is at most 2.5 ms, and a request that repeats an unanswered ask (`again`) is refused only by a full queue.
 
 - `RUST_LOG` can set the log filter.
 

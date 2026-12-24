@@ -332,6 +332,23 @@ logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
 then gives up.
 
+In realistic mode, each request served by the engine also carries per-request
+scheduling events (`EngineCoreOutput.events`): `Queued` at arrival and
+`Scheduled` at the start of its admitting pass ride on its first output (its
+first token, or its terminal output when it produced no token), and each
+preemption adds its `Preempted` and the re-admitting `Scheduled` to the next
+output (to the first one when preempted before its first token); other outputs
+and an aborted request's terminal output omit `events`. Every
+`RequestBatchOutputs` a rank sends carries its outgoing time (`timestamp`) in
+non-negative seconds on one monotonic clock per rank shared with those events
+(shifted by `--request-overhead-ms` on engine deliveries so `timestamp -
+Scheduled` reflects the modeled pass time; under `--zmq-step-ms` it includes
+the wait for the step). Scripted answers, canned answers and the prefill role's
+short-circuit answer emit no scheduling events (their batches still carry
+`timestamp`). Only a gRPC servicer in front of the rank reads these fields to
+report `prefill_throughput`; a gateway connected directly over ZMQ ignores
+them.
+
 A worker that stops on its own (a port already in use, a rank whose frontend
 never bound) is logged and the others keep serving; when the last one stops
 the process exits with status 1, so a launcher sees a fleet that serves
@@ -1003,12 +1020,15 @@ without `output_ids` is encoded on the token wires with the worker's
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
-canned answer; one without `output_text` has no frames on the HTTP wire. When
+canned answer; a text that encodes to no ids is played on a token wire as an
+empty text is (no tokens, and a count of 0 unless the answer states one); an
+answer without `output_text` has no frames on the HTTP wire. When
 a request's token limit cuts a scripted answer, the cut keeps the first `limit`
 output tokens (the ids, or the pieces of an answer without ids); `output_text`
 and `logprobs` are cut with them when they hold one entry per token and dropped
 otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
-cuts an answer whose non-empty `output_text` is not one piece per id is refused
+cuts an answer with `output_ids` whose non-empty `output_text` is not one piece
+per id is refused
 on the HTTP wire with 412 and the reason (the answers taken for the refused
 request are spent; give one piece per id to have the text cut); a limit of 0
 answers no text.
@@ -1371,10 +1391,32 @@ Output: `summary.json` (mean/p50/p90/p99 TTFT, per-request mean ITL (TPOT)
 distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
-hit-over-oracle, per-worker request and uncached-token counts, balance) and
+hit-over-oracle, per-worker request and uncached-token counts, balance,
+`unstated_completion_token_requests`) and
 `requests.csv` with one row per request (ending with `trace_row`, the 0-based
 index in the trace file including `--skip`, while `row` stays the 0-based index
 inside the replayed window used by `--warmup`).
+
+In `requests.csv`, `tokens_seen` counts chunks with non-empty `delta.content`,
+`reasoning_tokens` counts chunks with non-empty `delta.reasoning_content` or
+`delta.reasoning` and no content, and `invisible_tokens` holds a positive stated
+completion count when a stream finished with neither. `completion_tokens` holds
+the last integer `usage.completion_tokens` the stream stated when no content or
+reasoning chunk followed it (a `usage` block without the field states nothing;
+a stated `0` beside shown output is written as `0` and the row stays `ok`), and
+falls back to `tokens_seen + reasoning_tokens` otherwise. `summary.json` counts
+the scored `ok` rows that used the fallback as
+`unstated_completion_token_requests` (the `--warmup` rows are left out, as in
+`invisible_token_requests`), and `replay` prints one notice on stderr with the
+count over every `ok` row of `requests.csv` when that is above `0`.
+
+The `status` column takes, in precedence order, `send-error: ...`,
+`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `no-tokens`, or `ok`.
+A `data:` JSON frame with a non-null top-level `error` is an error frame: the
+first one in a stream marks the row `sse-error` (with `: <code>` or `: <type>`
+when the error object states a non-empty string), keeps the columns seen before
+it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
+`t4.md`, and `unstated_completion_token_requests`.
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \

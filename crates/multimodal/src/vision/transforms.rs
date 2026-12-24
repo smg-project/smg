@@ -7216,7 +7216,8 @@ fn fill_band_u8_f32_avx2_kernel(
         _mm_srli_si128, _mm_unpackhi_epi32, _mm_unpacklo_epi32,
     };
     const BAND: usize = 8;
-    // Width pass keeps lanes apart and drops lane 3 at `let [r, g, b, _] = sum[row];`.
+    // Width pass keeps lanes apart; `copy_sums_row_rgb` and `torch_aa_sums_to_window_avx2`
+    // discard lane 3.
     let shuf_lo: __m128i = bytemuck::must_cast([
         0_u8, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
     ]);
@@ -7443,6 +7444,117 @@ fn ensure_f32_scratch(buf: &mut Vec<f32>, len: usize) {
     }
 }
 
+const SUMS_PACK_MIN_WIDTH: usize = 8;
+const SUMS_PACK_MIN_ROWS: usize = 2;
+
+#[inline(always)]
+fn copy_sums_row_rgb(sums: &[[[f32; 4]; 8]], r: usize, dst_row: &mut [f32]) {
+    let (outs, _) = dst_row.as_chunks_mut::<3>();
+    for (out, sum) in outs.iter_mut().zip(sums.iter()) {
+        let [c0, c1, c2, _] = sum[r];
+        *out = [c0, c1, c2];
+    }
+}
+
+#[inline(always)]
+fn torch_aa_sums_to_window_scalar(sums: &[[[f32; 4]; 8]], dst: &mut [f32]) {
+    let row = sums.len() * 3;
+    for (dst_row, r) in dst.chunks_exact_mut(row).zip(0..8) {
+        copy_sums_row_rgb(sums, r, dst_row);
+    }
+}
+
+/// Packs `sums` (`out_w` pixels x up to 8 rows of `[r, g, b, _]`) into RGB rows of width
+/// `sums.len() * 3`, matching `torch_aa_sums_to_window_scalar` on every slice length.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn torch_aa_sums_to_window_avx2(sums: &[[[f32; 4]; 8]], dst: &mut [f32]) {
+    use std::arch::x86_64::{
+        __m256, _mm256_blend_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_shuffle_ps,
+    };
+    let row = sums.len() * 3;
+    let (sum_quads, sum_rem) = sums.as_chunks::<4>();
+    let mut dst_rows = dst.chunks_exact_mut(row);
+    #[cfg(test)]
+    let (mut quad_pairs, mut odd_rows) = (0_usize, 0_usize);
+    for pair in 0..4_usize {
+        let Some(ra) = dst_rows.next() else {
+            break;
+        };
+        let base_r = pair * 2;
+        if let Some(rb) = dst_rows.next() {
+            let (qa, ta) = ra.as_chunks_mut::<12>();
+            let (qb, tb) = rb.as_chunks_mut::<12>();
+            for ((da, db), sq) in qa.iter_mut().zip(qb.iter_mut()).zip(sum_quads) {
+                let v0: __m256 = bytemuck::must_cast([sq[0][base_r], sq[0][base_r + 1]]);
+                let v1: __m256 = bytemuck::must_cast([sq[1][base_r], sq[1][base_r + 1]]);
+                let v2: __m256 = bytemuck::must_cast([sq[2][base_r], sq[2][base_r + 1]]);
+                let v3: __m256 = bytemuck::must_cast([sq[3][base_r], sq[3][base_r + 1]]);
+                let w0 = _mm256_blend_ps::<0b1000_1000>(v0, _mm256_shuffle_ps::<0x00>(v1, v1));
+                let w1 = _mm256_shuffle_ps::<0x49>(v1, v2);
+                let w2 = _mm256_blend_ps::<0b0001_0001>(
+                    _mm256_shuffle_ps::<0x90>(v3, v3),
+                    _mm256_shuffle_ps::<0xAA>(v2, v2),
+                );
+                *da = bytemuck::must_cast([
+                    _mm256_castps256_ps128(w0),
+                    _mm256_castps256_ps128(w1),
+                    _mm256_castps256_ps128(w2),
+                ]);
+                *db = bytemuck::must_cast([
+                    _mm256_extractf128_ps::<1>(w0),
+                    _mm256_extractf128_ps::<1>(w1),
+                    _mm256_extractf128_ps::<1>(w2),
+                ]);
+            }
+            #[cfg(test)]
+            {
+                quad_pairs += sum_quads.len();
+            }
+            if !sum_rem.is_empty() {
+                copy_sums_row_rgb(sum_rem, base_r, ta);
+                copy_sums_row_rgb(sum_rem, base_r + 1, tb);
+            }
+        } else {
+            copy_sums_row_rgb(sums, base_r, ra);
+            #[cfg(test)]
+            {
+                odd_rows += 1;
+            }
+        }
+    }
+    #[cfg(test)]
+    torch_aa_test::record_sums_pack(quad_pairs, odd_rows);
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn torch_aa_sums_to_window_try_avx2(sums: &[[[f32; 4]; 8]], dst: &mut [f32]) -> bool {
+    #[cfg(test)]
+    if torch_aa_test::sums_avx2_hidden() {
+        return false;
+    }
+    multiversion::target::match_target! {
+        "x86_64+avx2" => {
+            torch_aa_sums_to_window_avx2(sums, dst);
+            true
+        }
+        _ => {
+            let _ = (sums, dst);
+            false
+        }
+    }
+}
+
+// Static-AVX2 and non-x86 builds stay on the scalar loop: safe `std::arch` intrinsics
+// require `#[target_feature]` on the caller even when AVX2 is enabled statically.
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+#[inline(always)]
+fn torch_aa_sums_to_window_try_avx2(_sums: &[[[f32; 4]; 8]], _dst: &mut [f32]) -> bool {
+    false
+}
+
 #[inline(always)]
 fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
     data: &[u8],
@@ -7588,12 +7700,11 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
                 }
                 *sum = acc;
             }
-            for (dst, row) in dst.chunks_exact_mut(row).zip(0..BAND) {
-                let (outs, _) = dst.as_chunks_mut::<3>();
-                for (out, sum) in outs.iter_mut().zip(sums.iter()) {
-                    let [r, g, b, _] = sum[row];
-                    *out = [r, g, b];
-                }
+            if sums.len() < SUMS_PACK_MIN_WIDTH
+                || dst.len() < SUMS_PACK_MIN_ROWS * row
+                || !torch_aa_sums_to_window_try_avx2(sums, dst)
+            {
+                torch_aa_sums_to_window_scalar(sums, dst);
             }
         }
 
@@ -9178,7 +9289,19 @@ mod torch_aa_test {
     use std::{
         cell::{Cell, RefCell},
         ops::Range,
+        thread::LocalKey,
     };
+
+    fn with_cell_true<T>(cell: &'static LocalKey<Cell<bool>>, run: impl FnOnce() -> T) -> T {
+        struct Reset(&'static LocalKey<Cell<bool>>, bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _reset = Reset(cell, cell.replace(true));
+        run()
+    }
 
     thread_local! {
         static RAN: Cell<Option<bool>> = const { Cell::new(None) };
@@ -9189,7 +9312,43 @@ mod torch_aa_test {
         static BAND_AVX2_QUADS: Cell<usize> = const { Cell::new(0) };
         static BAND_SCALAR_PX: Cell<usize> = const { Cell::new(0) };
         static BAND_MAIN_LOOP_PX: Cell<usize> = const { Cell::new(0) };
+        static SUMS_AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static SUMS_AVX2_QUAD_PAIRS: Cell<usize> = const { Cell::new(0) };
+        static SUMS_AVX2_ODD_ROWS: Cell<usize> = const { Cell::new(0) };
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn sums_avx2_hidden() -> bool {
+        SUMS_AVX2_HIDDEN.get()
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record_sums_pack(quad_pairs: usize, odd_rows: usize) {
+        SUMS_AVX2_QUAD_PAIRS.set(SUMS_AVX2_QUAD_PAIRS.get() + quad_pairs);
+        SUMS_AVX2_ODD_ROWS.set(SUMS_AVX2_ODD_ROWS.get() + odd_rows);
+    }
+
+    pub(super) fn sums_avx2_available() -> bool {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            !SUMS_AVX2_HIDDEN.get() && std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn take_sums_pack() -> (usize, usize) {
+        (
+            SUMS_AVX2_QUAD_PAIRS.replace(0),
+            SUMS_AVX2_ODD_ROWS.replace(0),
+        )
+    }
+
+    pub(super) fn without_sums_avx2<T>(run: impl FnOnce() -> T) -> T {
+        with_cell_true(&SUMS_AVX2_HIDDEN, run)
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -9219,14 +9378,7 @@ mod torch_aa_test {
     }
 
     pub(super) fn without_band_avx2<T>(run: impl FnOnce() -> T) -> T {
-        struct Reset(bool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                BAND_AVX2_HIDDEN.set(self.0);
-            }
-        }
-        let _reset = Reset(BAND_AVX2_HIDDEN.replace(true));
-        run()
+        with_cell_true(&BAND_AVX2_HIDDEN, run)
     }
 
     pub(super) fn ran(width_kept: bool) {
@@ -14456,6 +14608,266 @@ mod tests {
                     e.to_bits(),
                     "{w}x{h}->{ow}x{oh} mismatch at {idx}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn torch_aa_sums_to_window_avx2_matches_scalar_across_widths_rows_and_poisoned_lane3() {
+        let bits = |xs: &[f32]| xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let expect_avx2 = torch_aa_test::sums_avx2_available();
+        let _ = torch_aa_test::take_sums_pack();
+        let sentinel = f32::from_bits(0x7fa5_a5a5);
+        for band_rows in 0_usize..=8 {
+            for out_w in 1_usize..=20 {
+                let row = out_w * 3;
+                let mut sums = vec![[[f32::from_bits(0x7fc0_9999); 4]; 8]; out_w];
+                for (x, pixel) in sums.iter_mut().enumerate() {
+                    for (r, slot) in pixel.iter_mut().enumerate().take(band_rows) {
+                        let base = (r * 31 + x * 7) as f32;
+                        let r_val = match (x + r) % 5 {
+                            0 => -0.0_f32,
+                            1 => f32::MIN_POSITIVE * 0.5,
+                            2 => -255.25 - base,
+                            3 => 512.75 + base,
+                            _ => base * 0.125 - 13.5,
+                        };
+                        let sign = if r.is_multiple_of(2) { 1.0 } else { -1.0 };
+                        *slot = [
+                            r_val,
+                            (r_val + 1.25).copysign(sign),
+                            base * 1.5 + 0.375,
+                            f32::from_bits(0x7fc0_1234 + (r as u32) * 16 + x as u32),
+                        ];
+                    }
+                }
+                let mut want = vec![sentinel; band_rows * row];
+                for (r, want_row) in want.chunks_exact_mut(row).enumerate().take(band_rows) {
+                    for (x, pixel) in sums.iter().enumerate() {
+                        want_row[x * 3..x * 3 + 3].copy_from_slice(&pixel[r][..3]);
+                    }
+                }
+                let want_bits = bits(&want);
+                let mut got_sc = vec![sentinel; band_rows * row];
+                torch_aa_sums_to_window_scalar(&sums, &mut got_sc);
+                assert_eq!(bits(&got_sc), want_bits, "scalar r={band_rows} w={out_w}");
+
+                let mut got_h = vec![sentinel; band_rows * row];
+                let h_ran = torch_aa_test::without_sums_avx2(|| {
+                    torch_aa_sums_to_window_try_avx2(&sums, &mut got_h)
+                });
+                assert!(!h_ran, "hidden r={band_rows} w={out_w}");
+                assert_eq!(torch_aa_test::take_sums_pack(), (0, 0));
+
+                let mut got = vec![sentinel; band_rows * row];
+                let ran = torch_aa_sums_to_window_try_avx2(&sums, &mut got);
+                let exp = if expect_avx2 {
+                    ((band_rows / 2) * (out_w / 4), band_rows % 2)
+                } else {
+                    (0, 0)
+                };
+                assert_eq!(ran, expect_avx2, "dispatch r={band_rows} w={out_w}");
+                assert_eq!(
+                    torch_aa_test::take_sums_pack(),
+                    exp,
+                    "cnt r={band_rows} w={out_w}"
+                );
+                if ran {
+                    assert_eq!(bits(&got), want_bits, "avx2 r={band_rows} w={out_w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn torch_aa_sums_to_window_end_to_end_matches_scalar_and_extremes() {
+        let bits = |xs: &[f32]| xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        fn dot_ref(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
+            let plain = torch_aa_plain_until(taps.len());
+            taps.iter()
+                .zip(values)
+                .enumerate()
+                .fold(0.0_f32, |s, (k, (&w, v))| match k {
+                    0 => w * v,
+                    k if k <= plain => s + w * v,
+                    _ => w.mul_add(v, s),
+                })
+        }
+        fn resize_ref(
+            data: &[u8],
+            (iw, ih, ow, oh): (usize, usize, usize, usize),
+            filter: TorchAaFilter,
+            sample: impl Fn(usize, u8) -> f32,
+        ) -> Vec<f32> {
+            let (xb, xw) = torch_aa_weights(iw, ow, filter);
+            let (yb, yw) = torch_aa_weights(ih, oh, filter);
+            let across: Vec<f32> = (0..ih * ow * 3)
+                .map(|i| {
+                    let (y, x, c) = (i / (ow * 3), i / 3 % ow, i % 3);
+                    let (st, n) = xb[x];
+                    let row = &data[y * iw * 3..][..iw * 3];
+                    dot_ref(&xw[x][..n], (st..st + n).map(|j| sample(c, row[j * 3 + c])))
+                })
+                .collect();
+            (0..oh * ow * 3)
+                .map(|i| {
+                    let (y, at) = (i / (ow * 3), i % (ow * 3));
+                    let (st, n) = yb[y];
+                    dot_ref(&yw[y][..n], (st..st + n).map(|r| across[r * ow * 3 + at]))
+                })
+                .collect()
+        }
+
+        let expect_avx2 = torch_aa_test::sums_avx2_available();
+        let _ = torch_aa_test::take_sums_pack();
+        let shapes = [
+            (1_u32, 1_u32, 2_u32, 2_u32),
+            (3, 9, 7, 5),
+            (3, 9, 8, 5),
+            (5, 10, 8, 6),
+            (5, 11, 8, 6),
+            (9, 13, 11, 9),
+            (17, 17, 13, 11),
+            (19, 13, 13, 9),
+            (33, 25, 19, 17),
+            (64, 36, 48, 32),
+        ];
+        let table: [[f32; 256]; 3] = std::array::from_fn(|c| {
+            let m = [0.5_f32, 0.45, 0.4][c];
+            std::array::from_fn(|b| (b as f32 / 255.0 - m) / 0.25)
+        });
+        let mut scratch = TorchAaScratch::default();
+        for (w, h, ow, oh) in shapes {
+            let dims = (w as usize, h as usize, ow as usize, oh as usize);
+            let (iw, ih, o_w, o_h) = dims;
+            let n = iw * ih * 3;
+            let exp = if expect_avx2 && o_w >= 8 {
+                let rem = ih % 8;
+                let (rp, ro) = if rem >= 2 { (rem / 2, rem % 2) } else { (0, 0) };
+                (((ih / 8) * 4 + rp) * (o_w / 4), ro)
+            } else {
+                (0, 0)
+            };
+            let strip = if o_h.is_multiple_of(2) { o_h / 2 } else { 1 };
+            for pattern in 0_u8..3 {
+                let raw: Vec<u8> = match pattern {
+                    0 => vec![0_u8; n],
+                    1 => vec![255_u8; n],
+                    _ => (0..n)
+                        .map(|i| if (i / 3 + i % 3) % 2 == 0 { 0 } else { 255 })
+                        .collect(),
+                };
+                let want = resize_ref(&raw, dims, TorchAaFilter::Bicubic, |_, b| f32::from(b));
+                let want_bits = bits(&want);
+                let weights = TorchAaBicubicWeights::new(w, h, ow, oh).unwrap();
+                let sc = torch_aa_test::without_sums_avx2(|| weights.resize(&raw).unwrap());
+                assert_eq!(
+                    torch_aa_test::take_sums_pack(),
+                    (0, 0),
+                    "sc {w}x{h}->{ow}x{oh} p={pattern}"
+                );
+                assert_eq!(bits(&sc), want_bits, "sc {w}x{h}->{ow}x{oh} p={pattern}");
+                scratch.out.fill(f32::from_bits(0x7fc0_beef));
+                let mut got = Vec::new();
+                weights
+                    .resize_strips_with_scratch(&raw, strip, &mut scratch, |s| {
+                        got.extend_from_slice(s);
+                    })
+                    .unwrap();
+                assert_eq!(
+                    torch_aa_test::take_sums_pack(),
+                    exp,
+                    "bic {w}x{h}->{ow}x{oh} p={pattern}"
+                );
+                assert_eq!(
+                    got.len(),
+                    want.len(),
+                    "{w}x{h}->{ow}x{oh} pat={pattern} len"
+                );
+                assert_eq!(
+                    bits(&got),
+                    want_bits,
+                    "bic {w}x{h}->{ow}x{oh} pat={pattern}"
+                );
+
+                let want_b = resize_ref(&raw, dims, TorchAaFilter::Bilinear, |c, b| {
+                    table[c][usize::from(b)]
+                });
+                let mut got_b = Vec::new();
+                resize_bilinear_torch_aa_normalized(&raw, w, h, ow, oh, &table, &mut got_b)
+                    .unwrap();
+                assert_eq!(
+                    torch_aa_test::take_sums_pack(),
+                    exp,
+                    "bil {w}x{h}->{ow}x{oh} p={pattern}"
+                );
+                let (plane, wb) = (o_w * o_h, want_b.as_slice());
+                assert_eq!(
+                    got_b.len(),
+                    wb.len(),
+                    "bil {w}x{h}->{ow}x{oh} pat={pattern} len"
+                );
+                let want_chw: Vec<u32> = (0..3)
+                    .flat_map(|c| (0..plane).map(move |idx| wb[idx * 3 + c].to_bits()))
+                    .collect();
+                assert_eq!(
+                    bits(&got_b),
+                    want_chw,
+                    "bil {w}x{h}->{ow}x{oh} pat={pattern}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn torch_aa_sums_to_window_panics_on_zero_width_and_matches_scalar_on_oversized_dst() {
+        let bits = |xs: &[f32]| xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let avx2 = torch_aa_test::sums_avx2_available();
+        for len in [0_usize, 3] {
+            assert!(
+                std::panic::catch_unwind(|| torch_aa_sums_to_window_scalar(
+                    &[],
+                    &mut vec![0.0; len]
+                ))
+                .is_err(),
+                "scalar zero-width len={len}"
+            );
+            if avx2 {
+                assert!(
+                    std::panic::catch_unwind(|| torch_aa_sums_to_window_try_avx2(
+                        &[],
+                        &mut vec![0.0; len]
+                    ))
+                    .is_err(),
+                    "avx2 zero-width len={len}"
+                );
+            }
+        }
+        let (out_w, sentinel) = (9_usize, f32::from_bits(0x7fa5_a5a5));
+        let row = out_w * 3;
+        let sums: Vec<[[f32; 4]; 8]> = (0..out_w)
+            .map(|x| {
+                std::array::from_fn(|r| {
+                    [
+                        (x * 11 + r) as f32,
+                        -((x * 5 + r) as f32),
+                        (r * 17 + x) as f32 + 0.5,
+                        f32::from_bits(0x7fc0_5555),
+                    ]
+                })
+            })
+            .collect();
+        for extra_len in [9 * row, 2 * row + 2] {
+            let mut sc = vec![sentinel; extra_len];
+            torch_aa_sums_to_window_scalar(&sums, &mut sc);
+            let written = (extra_len / row).min(8) * row;
+            assert!(sc[written..]
+                .iter()
+                .all(|v| v.to_bits() == sentinel.to_bits()));
+            if avx2 {
+                let mut av = vec![sentinel; extra_len];
+                assert!(torch_aa_sums_to_window_try_avx2(&sums, &mut av));
+                assert_eq!(bits(&av), bits(&sc), "oversized len={extra_len}");
             }
         }
     }
