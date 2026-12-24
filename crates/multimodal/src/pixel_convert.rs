@@ -170,6 +170,33 @@ pub(crate) mod patch_grid_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod f32_patch_grid_probe {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    use std::cell::Cell;
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod kernel_probes {
     use std::cell::Cell;
@@ -2220,6 +2247,125 @@ pub(crate) mod avx2 {
             }
             _ => {
                 let _ = (raw, width, merge_size, pc_blocks, block_start, band, params);
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    fn write_f32_patch_grid_avx2<const PATCH: usize, const TEMPORAL: usize>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        formula: super::F32Formula,
+    ) {
+        const {
+            assert!(
+                PATCH == 14 || PATCH == 16,
+                "supported patch sizes are 14 and 16"
+            );
+        };
+        const {
+            assert!(
+                TEMPORAL == 1 || TEMPORAL == 2,
+                "supported temporal sizes are 1 and 2"
+            );
+        };
+        use crate::vision::rgb_runs::avx2::deinterleave16;
+
+        let (scale, offset, divisor) = formula.params();
+        let sc = _mm256_set1_ps(scale);
+        let off = [
+            _mm256_set1_ps(offset[0]),
+            _mm256_set1_ps(offset[1]),
+            _mm256_set1_ps(offset[2]),
+        ];
+        let div = [
+            _mm256_set1_ps(divisor[0]),
+            _mm256_set1_ps(divisor[1]),
+            _mm256_set1_ps(divisor[2]),
+        ];
+        let merged_patch = merge_size * PATCH;
+        let row_bytes = PATCH * 4;
+        let plane_bytes = PATCH * row_bytes;
+        let chan_bytes = TEMPORAL * plane_bytes;
+        let sub_bytes = 3 * chan_bytes;
+        let block_bytes = merge_size * merge_size * sub_bytes;
+        let row_stride = width * 3;
+        assert_eq!(
+            band.len() % block_bytes,
+            0,
+            "band length must be a multiple of block_bytes"
+        );
+        for (bi, chunk) in band.chunks_exact_mut(block_bytes).enumerate() {
+            let blk = block_start + bi;
+            let y0 = (blk / pc_blocks) * merged_patch;
+            let x0 = (blk % pc_blocks) * merged_patch;
+            for mh in 0..merge_size {
+                for mw in 0..merge_size {
+                    let sub_y = y0 + mh * PATCH;
+                    let col_byte = (x0 + mw * PATCH) * 3;
+                    let sub_start = (mh * merge_size + mw) * sub_bytes;
+                    let (r_ch, rest) =
+                        chunk[sub_start..sub_start + sub_bytes].split_at_mut(chan_bytes);
+                    let (g_ch, b_ch) = rest.split_at_mut(chan_bytes);
+                    let (r0, r1) = r_ch.split_at_mut(plane_bytes);
+                    let (g0, g1) = g_ch.split_at_mut(plane_bytes);
+                    let (b0, b1) = b_ch.split_at_mut(plane_bytes);
+                    for dy in 0..PATCH {
+                        let row_start = (sub_y + dy) * row_stride;
+                        let row_slice = &raw[row_start + col_byte..row_start + row_stride];
+                        let rgb48 = if let Some(c) = row_slice.first_chunk::<48>() {
+                            *c
+                        } else {
+                            load_head::<48>(&row_slice[..PATCH * 3])
+                        };
+                        let [pr, pg, pb] = deinterleave16(rgb48);
+                        let ro = dy * row_bytes;
+                        let rw = f32_words(pr, sc, off[0], div[0]);
+                        let gw = f32_words(pg, sc, off[1], div[1]);
+                        let bw = f32_words(pb, sc, off[2], div[2]);
+                        r0[ro..ro + row_bytes].copy_from_slice(&rw[..row_bytes]);
+                        g0[ro..ro + row_bytes].copy_from_slice(&gw[..row_bytes]);
+                        b0[ro..ro + row_bytes].copy_from_slice(&bw[..row_bytes]);
+                        if TEMPORAL == 2 {
+                            r1[ro..ro + row_bytes].copy_from_slice(&rw[..row_bytes]);
+                            g1[ro..ro + row_bytes].copy_from_slice(&gw[..row_bytes]);
+                            b1[ro..ro + row_bytes].copy_from_slice(&bw[..row_bytes]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[must_use]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(crate) fn write_f32_patch_grid<const PATCH: usize, const TEMPORAL: usize>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        formula: super::F32Formula,
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => {
+                #[cfg(test)]
+                super::f32_patch_grid_probe::record();
+                write_f32_patch_grid_avx2::<PATCH, TEMPORAL>(
+                    raw, width, merge_size, pc_blocks, block_start, band, formula,
+                );
+                true
+            }
+            _ => {
+                let _ = (raw, width, merge_size, pc_blocks, block_start, band, formula);
                 false
             }
         }
