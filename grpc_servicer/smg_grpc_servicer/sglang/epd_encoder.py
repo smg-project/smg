@@ -1230,7 +1230,9 @@ class MooncakeStagingPool:
         self._next_slot_id = 0
         self._total_inflight = 0
         self._closing = False
+        self._deregister_started = False
         self._deregistered = False
+        self._deregister_failed = False
         self._lock = threading.Lock()
         self._last_fallback_warn = -math.inf
         self.hits = 0
@@ -1468,9 +1470,9 @@ class MooncakeStagingPool:
             )
 
     def _check_teardown_locked(self):
-        """Mark the slab deregistered and return its base address when teardown can proceed."""
-        if self._closing and not self._inflight and not self._deregistered:
-            self._deregistered = True
+        """Claim teardown ownership and return the slab base address when teardown can proceed."""
+        if self._closing and not self._inflight and not self._deregister_started:
+            self._deregister_started = True
             return self.base
         return None
 
@@ -1493,15 +1495,34 @@ class MooncakeStagingPool:
                 self._teardown_registered_buffer(teardown_base)
 
     def _teardown_registered_buffer(self, base):
-        """Deregister the pre-registered slab outside the pool lock and then drop the tensor."""
+        """Deregister the pre-registered slab outside the pool lock and drop the tensor on success."""
+        succeeded = False
         try:
-            if base is not None and self.engine is not None:
-                self.engine.deregister(base)
+            if base is None or self.engine is None:
+                succeeded = True
+            else:
+                rc = self.engine.deregister(base)
+                if isinstance(rc, int) and not isinstance(rc, bool) and rc < 0:
+                    logger.warning(
+                        "Mooncake encoder staging pool deregister returned error status %d; "
+                        "keeping slab pinned until process exit",
+                        rc,
+                    )
+                else:
+                    succeeded = True
         except Exception as err:
-            logger.warning("Mooncake encoder staging pool deregister failed: %s", err)
+            logger.warning(
+                "Mooncake encoder staging pool deregister failed; "
+                "keeping slab pinned until process exit: %s",
+                err,
+            )
         finally:
             with self._lock:
-                self._buffer = None
+                if succeeded:
+                    self._deregistered = True
+                    self._buffer = None
+                else:
+                    self._deregister_failed = True
             self._drain_deferred_nonblocking()
 
     def release_deferred(self, slot_id, event_box=None):
@@ -1568,15 +1589,36 @@ class MooncakeStagingPool:
                 teardown_base = self._check_teardown_locked()
                 active_reclaimable = set(self._inflight) - self._pinned_failed_slots
                 pinned_remaining = len(self._pinned_failed_slots & set(self._inflight))
-                done = self._deregistered or (
-                    not active_reclaimable and not self._deferred_releases
+                teardown_in_flight = (
+                    teardown_base is None
+                    and self._deregister_started
+                    and not self._deregistered
+                    and not self._deregister_failed
+                )
+                deregister_failed = self._deregister_failed
+                done = (
+                    self._deregistered
+                    or self._deregister_failed
+                    or (
+                        not active_reclaimable
+                        and not self._deferred_releases
+                        and not teardown_in_flight
+                    )
                 )
             self._log_drain_events(query_errors, parked, pinned)
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
+                with self._lock:
+                    deregister_failed = self._deregister_failed
+                    done = self._deregistered or self._deregister_failed
             self._drain_deferred_nonblocking()
             if done:
-                if teardown_base is None and pinned_remaining:
+                if teardown_base is None and deregister_failed:
+                    logger.warning(
+                        "Mooncake encoder staging pool closing after failed deregistration; "
+                        "slab will stay pinned until process exit"
+                    )
+                elif teardown_base is None and pinned_remaining:
                     logger.warning(
                         "Mooncake encoder staging pool closing with %d permanently pinned "
                         "slot(s); slab will stay registered until process exit",
@@ -1588,8 +1630,25 @@ class MooncakeStagingPool:
                 with self._lock:
                     pending_count = len(self._pending_event_releases)
                     inflight_count = len(self._inflight)
+                    still_tearing_down = (
+                        self._deregister_started
+                        and not self._deregistered
+                        and not self._deregister_failed
+                    )
+                    deregister_failed = self._deregister_failed
                 self._drain_deferred_nonblocking()
-                if inflight_count:
+                if still_tearing_down:
+                    logger.warning(
+                        "Mooncake encoder staging pool close timed out after %.3fs while "
+                        "deregistration was still in flight; keeping slab pinned",
+                        budget,
+                    )
+                elif deregister_failed:
+                    logger.warning(
+                        "Mooncake encoder staging pool closing after failed deregistration; "
+                        "slab will stay pinned until process exit"
+                    )
+                elif inflight_count:
                     logger.warning(
                         "Mooncake encoder staging pool close timed out after %.3fs with "
                         "%d slot(s) still in flight (%d pending orphan event(s)); "
