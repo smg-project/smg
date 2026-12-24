@@ -105,13 +105,6 @@ pub const MORIIO_CONNECTOR: &str = "MoRIIOConnector";
 /// Worker label naming a MoRI-IO engine's transfer mode, `read` or `write`.
 pub const MORIIO_MODE_LABEL: &str = "moriio_mode";
 
-fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
-    models
-        .find(model_id)
-        .or_else(|| models.primary())
-        .and_then(|card| card.context_length)
-}
-
 /// The order is the one the card's read (`create_worker::card_from_labels`) prefers.
 pub const CONTEXT_WINDOW_LABELS: [&str; 5] = [
     "context_length",
@@ -725,8 +718,16 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().default_provider()
     }
 
+    /// Spec-only provider for `model_id`; see [`Self::effective_provider_for_model`].
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
         self.metadata().provider_for_model(model_id)
+    }
+
+    /// Effective provider for `model_id`: active card, spec card, then [`Self::default_provider`].
+    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+        self.known_card_provider(model_id)
+            .flatten()
+            .or_else(|| self.default_provider().cloned())
     }
 
     /// Recorded provider for `model_id`: `None` if no card names it, `Some(None)` if a card has no
@@ -760,7 +761,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Context window (in tokens) this worker advertises for `model_id`, from the matching model
     /// card (falling back to the primary card).
     fn context_length(&self, model_id: &str) -> Option<u32> {
-        context_length_from(&self.metadata().spec.models, model_id)
+        self.metadata()
+            .find_model(model_id)
+            .or_else(|| self.metadata().spec.models.primary())
+            .and_then(|card| card.context_length)
     }
 
     /// A worker in a registry takes new cards through the registry's `refresh_models`, which
@@ -1017,7 +1021,6 @@ struct ActiveCards {
 }
 
 pub(crate) struct CardIndex {
-    spec_index: FxHashMap<String, usize>,
     active: ArcSwap<ActiveCards>,
     single_spec: Option<ProviderType>,
 }
@@ -1025,7 +1028,6 @@ pub(crate) struct CardIndex {
 impl CardIndex {
     pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
         Self {
-            spec_index: index_card_names(cards),
             active: ArcSwap::from_pointee(ActiveCards {
                 models: Arc::new(WorkerModels::Wildcard),
                 index: FxHashMap::default(),
@@ -1035,7 +1037,7 @@ impl CardIndex {
     }
 }
 
-fn card_by_name<'a>(
+pub(crate) fn card_by_name<'a>(
     models: &'a WorkerModels,
     index: &FxHashMap<String, usize>,
     id: &str,
@@ -1047,7 +1049,7 @@ fn card_by_name<'a>(
     }
 }
 
-fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> {
+pub(crate) fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> {
     match cards {
         [] => return FxHashMap::default(),
         [card] if card.aliases.is_empty() => return FxHashMap::default(),
@@ -2232,13 +2234,7 @@ impl Worker for BasicWorker {
     }
 
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
-        card_by_name(
-            &self.metadata.spec.models,
-            &self.card_index.spec_index,
-            model_id,
-        )
-        .and_then(|c| c.provider.as_ref())
-        .or(self.metadata.spec.provider.as_ref())
+        self.metadata.provider_for_model(model_id)
     }
 
     fn supports_model(&self, model_id: &str) -> bool {
@@ -2246,13 +2242,7 @@ impl Worker for BasicWorker {
         if !active.models.is_wildcard() {
             return card_by_name(&active.models, &active.index, model_id).is_some();
         }
-        self.metadata.spec.models.is_wildcard()
-            || card_by_name(
-                &self.metadata.spec.models,
-                &self.card_index.spec_index,
-                model_id,
-            )
-            .is_some()
+        self.metadata.supports_model(model_id)
     }
 
     fn models(&self) -> Vec<ModelCard> {
@@ -2267,12 +2257,10 @@ impl Worker for BasicWorker {
         let active = self.card_index.active.load();
         let active_provider =
             card_by_name(&active.models, &active.index, model_id).map(|c| c.provider.clone());
-        let spec_provider = card_by_name(
-            &self.metadata.spec.models,
-            &self.card_index.spec_index,
-            model_id,
-        )
-        .map(|c| c.provider.clone());
+        let spec_provider = self
+            .metadata
+            .find_model(model_id)
+            .map(|c| c.provider.clone());
         match (active_provider, spec_provider) {
             (Some(a), Some(s)) => Some(a.or(s)),
             (a, s) => a.or(s),
@@ -2285,14 +2273,15 @@ impl Worker for BasicWorker {
 
     fn context_length(&self, model_id: &str) -> Option<u32> {
         let active = self.card_index.active.load();
-        let (models, index) = if active.models.is_wildcard() {
-            (&self.metadata.spec.models, &self.card_index.spec_index)
+        if active.models.is_wildcard() {
+            self.metadata
+                .find_model(model_id)
+                .or_else(|| self.metadata.spec.models.primary())
         } else {
-            (active.models.as_ref(), &active.index)
-        };
-        card_by_name(models, index, model_id)
-            .or_else(|| models.primary())
-            .and_then(|c| c.context_length)
+            card_by_name(&active.models, &active.index, model_id)
+                .or_else(|| active.models.primary())
+        }
+        .and_then(|c| c.context_length)
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {

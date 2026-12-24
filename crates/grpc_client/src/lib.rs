@@ -31,7 +31,7 @@ pub use channel::{
     connect_channel, connect_channel_with, connect_channel_with_timeout, connect_channel_with_tls,
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     keep_alive_timeout_status, normalize_grpc_endpoint, Channel, GrpcTlsConfig,
-    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT, INSTANCE_ID_METADATA_KEY,
 };
 pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,

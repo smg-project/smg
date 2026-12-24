@@ -22,14 +22,29 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic `/generate` takes
+  a flat `input_ids` list of 32-bit IDs as its prompt ahead of `text` (refusing
+  a batch of ID lists with 412, and falling back to `text` for any other
+  `input_ids`) and answers in the native shape (`text`, `output_ids`,
+  `meta_info` — streamed: one frame per token with the cumulative `text` so far
+  and `finish_reason: null`, a final frame with `output_ids: []`,
+  `finish_reason`, counts and `e2e_latency`, then `[DONE]`, with no separate
+  usage chunk); with
   `stream_options.include_usage: true`, chat and text completion streams (and
-  realistic or scripted `/generate`, but not canned `/generate`'s native
-  `meta_info` frame or a prefill worker's prompt-side answer) append a final
-  chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  scripted `/generate`, but not realistic `/generate`, canned `/generate`'s
+  native `meta_info` frame, or a prefill worker's prompt-side answer) append a
+  final chunk with empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
-  by `GET /admin/requests`
+  by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
+  the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
+  `stop`); realistic and scripted answers read the request's token limit from
+  the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
+  `sampling_params.max_new_tokens` that holds a non-negative integer that fits
+  in 32 bits (canned answers keep `--output-tokens`), and scripted answers read
+  the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
+  and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
+  realistic answers always return one choice)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
@@ -299,7 +314,12 @@ in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
 `num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
 when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and a canned rank sends none outside a scripted answer.
+outputs omit it, and a canned rank sends none outside a scripted answer. A
+scripted answer reports `prefill_stats` on its first output by the same rule:
+`num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
+`num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
+saturating difference (or `0` when it has no output tokens and finishes with
+`abort` or `error`).
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -390,7 +410,8 @@ experiments against it transfer to engines:
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
   prefill and reports `cached_tokens` (gRPC chunks, HTTP
-  `usage.prompt_tokens_details.cached_tokens`, ZMQ
+  `usage.prompt_tokens_details.cached_tokens` on chat and completions and
+  `meta_info.cached_tokens` on `/generate`, ZMQ
   `prefill_stats.num_cached_tokens`).
 - **shared KV tier** — `--global-l3-blocks <n>` gives the process one LRU
   store of `n` blocks that every engine writes its completed blocks to, as
@@ -424,8 +445,9 @@ experiments against it transfer to engines:
   local tokenizer: a benchmark must then separately verify those IDs against
   its pinned tokenizer and special IDs. The worker logs a warning when local
   tokenizer files give no such table (they do not load, or decode no ID of
-  the range); a `--tokenizer` that is no local path stays quiet. An HTTP
-  worker sends text and no IDs, so it loads no tokenizer for this.
+  the range); a `--tokenizer` that is no local path stays quiet. A realistic
+  `/generate` states `output_ids`, so an HTTP worker's engine takes the same
+  table.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -487,8 +509,8 @@ prefill point table; malformed entries fail loudly instead of being ignored),
 interpolated linearly by the same rule as prefill (the first value below the
 first point, linear between points, and the last segment's slope clamped to at
 least zero beyond the last point) — when present it replaces the utilisation
-polynomial and makes that polynomial optional (the `calibrate` binary does not
-yet write this key); or, without the table, from
+polynomial and makes that polynomial optional (`calibrate --decode-batches`
+writes this key); or, without the table, from
 `decode_fit_vs_utilisation_ms` / `decode_ms` (`{"d","e","f"}` or `[d,e,f]`, ms
 over KV utilisation). A pass whose total modelled time (prefill, decode and
 shared-tier restore combined) is zero still takes the scheduler's 1 ms floor
@@ -969,7 +991,15 @@ without `output_ids` is encoded on the token wires with the worker's
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
-canned answer; one without `output_text` has no frames on the HTTP wire.
+canned answer; one without `output_text` has no frames on the HTTP wire. When
+a request's token limit cuts a scripted answer, the cut keeps the first `limit`
+output tokens (the ids, or the pieces of an answer without ids); `output_text`
+and `logprobs` are cut with them when they hold one entry per token and dropped
+otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
+cuts an answer whose non-empty `output_text` is not one piece per id is refused
+on the HTTP wire with 412 and the reason (the answers taken for the refused
+request are spent; give one piece per id to have the text cut); a limit of 0
+answers no text.
 
 A worker that stalls is scripted with the same fields:
 
@@ -1354,7 +1384,11 @@ tier (the gateway's index sees the workers' own caches), while the table's
 carries `engine_truth_per_worker`, each engine's own account of the prompt,
 cached and oracle tokens it served, and `fleet.csv` samples every worker's
 load, cached blocks, preemptions and KV batches once a second for the whole
-run.
+run. Both CSV files (`requests.csv` and `fleet.csv`) are plain comma-separated
+rows without quoting: in a text cell, `,` is written as `;`, `\r` and `\n` as
+a space, and `"` as `'`; in `t4.md`, `|` is written as `\|` (doubling any
+preceding `\`) and line breaks as a space. When any cell of a file was altered,
+`replay` prints the count for that file once on stderr.
 
 The mock fleet it is meant for is `mock-worker --engine realistic --admin-port`
 (the [Realistic engine](#realistic-engine) above; note the caveat that its timing
@@ -1454,9 +1488,60 @@ refuses `0`. For a model whose first generated token is hidden (for example a
 reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
 `--chat-template-kwargs '{"enable_thinking":false}'`.
 
+With `--decode-batches <B1,B2,...>` (at least two distinct integers in
+`1..=4096`, requiring at least two distinct `--lengths`) and `--decode-tokens
+<N>` (default `64`, minimum `4`; requires `--decode-batches`), `calibrate` also
+measures the decode step time against batch size and writes
+`decode_table_vs_batch_ms` (omitting `decode_fit_vs_utilisation_ms` when the
+table is written; without `--decode-batches`, the decode sweep does not run and
+output is unchanged). Point `--endpoint` directly at one idle engine: behind a
+router over `N` workers, the `b` streams split across engines so each decodes
+roughly `b / N` streams while the row is still labeled `b`, and a buffering
+proxy that delivers a stream in a few large bursts yields a coarse estimate (a
+single burst yields none). When a timed decode stream reports more than `1.1`
+completion tokens per visible event, `calibrate` prints one stderr note per run
+noting that the row assumes tokens are spread evenly over visible events, so
+unevenly distributed hidden tokens can bias the estimate either way (for
+example, a hidden reasoning prefix reads low, while hidden tokens inside the
+visible span can read high). For each batch size `b`, `calibrate` runs up to
+`--repeats` waves of `b` concurrent streaming requests with unique 16-word
+prompts (no prefix hit) and `max_tokens` set to `--decode-tokens`, adding up to
+`repeats * sum(decode_batches)` requests in total. For each decode stream, a
+chunk carrying a visible event opens a timed burst `(time, visible_events)`.
+Later chunks that are ready at once join it without waiting, and a chunk that
+becomes ready after one scheduler yield joins it if less than 1 ms has passed
+since the burst's stamp. Grouping is best effort: chunked frames from one server
+write can still split into bursts microseconds apart, which shifts the estimate
+when a burst at either end of the window splits (the prefill sweep reads
+chunk by chunk with a fresh timestamp per chunk and no burst draining). Because
+the reader stamps when it can take a chunk rather than when the chunk reached
+the socket, time the client spends elsewhere (other streams of a large batch or
+a busy host) counts as arrival time; over a window this shifts only the two
+ends. Within each repeat, the overlap window is `[max(first_burst),
+min(last_burst)]`; each stream requires at least two bursts inside that window
+(and known `completion_tokens >= 2`) and computes its window mean
+`(last_inside - first_inside) / (later_inside_events * completion_tokens /
+total_visible_events)` (falling back to one token per visible event with a
+stderr note when `usage` is absent). The repeat takes the median across streams,
+and the batch takes the median across repeats — that median across repeats is
+what absorbs a single slow pass (fewer than 3 repeats gives no such protection).
+Because only burst-time differences on the same stream are used, constant client
+or network delay cancels out. Any batch size above the endpoint's running limit
+either fails the overlap check or fails a wave with an HTTP, timeout, or stream
+error; in either case that batch size is left out with a stderr note stating the
+cause (a failed wave drains its in-flight requests and skips remaining repeats
+of that batch size, while keeping the prefill sweep and continuing to the next
+batch size) rather than writing a point measured at lower concurrency. If fewer
+than two batch sizes survive (or fewer than two distinct uncached prefill
+lengths were measured), `calibrate` still writes the file with the prefill table
+and the default decode polynomial so it loads with `--timing fit:`, then exits
+non-zero with a message naming the cause and stating that the file holds no
+`decode_table_vs_batch_ms`.
+
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
-  --lengths 128,512,1024,4096 --repeats 3 --out /tmp/calibration.json
+  --lengths 128,512,1024,4096 --decode-batches 1,2,4,8 --decode-tokens 64 \
+  --repeats 3 --out /tmp/calibration.json
 target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
   --timing fit:/tmp/calibration.json
 ```
