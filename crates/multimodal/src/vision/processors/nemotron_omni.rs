@@ -1412,6 +1412,8 @@ mod avx2 {
                 patch[2][dy][8..].copy_from_slice(&bytemuck::must_cast::<__m256, [f32; 8]>(hi[2]));
             }
             out.extend_from_slice(patch.as_flattened().as_flattened());
+            #[cfg(all(test, not(target_feature = "avx2")))]
+            super::tests::record_f32_strip_append(patch.as_flattened().as_flattened().len());
         }
         true
     }
@@ -4969,7 +4971,13 @@ mod tests {
     #[test]
     fn resized_video_strip_avx2_and_scalar_match_reference_on_reused_scratch() {
         let mut scratch = TorchAaScratch::default();
-        for (w, h, cols, rows) in [(320usize, 180usize, 8usize, 4usize), (113, 71, 6, 4)] {
+        for (w, h, cols, rows) in [
+            (320usize, 180usize, 8usize, 4usize),
+            (113, 71, 6, 4),
+            (17, 19, 1, 1),
+            (33, 29, 3, 2),
+            (113, 71, 7, 5),
+        ] {
             let out_w = cols * PATCH_SIZE;
             let out_h = rows * PATCH_SIZE;
             let weights =
@@ -5101,52 +5109,20 @@ mod tests {
                 }
             }
         }
+    }
 
-        let mut scratch = TorchAaScratch::default();
-        for (w, h, cols, rows) in [
-            (17usize, 19usize, 1usize, 1usize),
-            (33, 29, 3, 2),
-            (113, 71, 7, 5),
-        ] {
-            let weights = TorchAaBicubicWeights::new(
-                w as u32,
-                h as u32,
-                (cols * PATCH_SIZE) as u32,
-                (rows * PATCH_SIZE) as u32,
-            )
-            .unwrap();
-            let raw = video_pattern_rgb(w, h, 9);
-            let total = rows * cols * PATCH_VALUES;
-            let mut want = Vec::with_capacity(total);
-            NemotronOmniProcessor::patches(&raw, &weights, cols, |_, vals| {
-                want.extend_from_slice(vals);
-            })
-            .unwrap();
-            let mut scalar = vec![-999.0_f32; total];
-            scalar.clear();
-            let mut got = vec![999.0_f32; total];
-            got.clear();
-            let cap_before = got.capacity();
-            weights
-                .resize_strips_with_scratch(&raw, PATCH_SIZE, &mut scratch, |strip| {
-                    assert!(write_resized_f32_strip_floats_scalar(
-                        strip,
-                        cols,
-                        &mut scalar
-                    ));
-                    #[cfg(target_arch = "x86_64")]
-                    assert!(avx2::write_resized_f32_strip_floats(strip, cols, &mut got));
-                })
-                .unwrap();
-            assert_eq!(bits(&scalar), bits(&want), "{w}x{h} scalar vs patches ref");
-            #[cfg(target_arch = "x86_64")]
-            {
-                assert_eq!(got.capacity(), cap_before, "{w}x{h} must not grow");
-                assert_eq!(bits(&got), bits(&want), "{w}x{h} resized strip parity");
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            let _ = (got, cap_before);
-        }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    thread_local! {
+        static RESIZED_F32_STRIP_APPENDS: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record_f32_strip_append(floats: usize) {
+        RESIZED_F32_STRIP_APPENDS.with(|c| {
+            let (calls, total) = c.get();
+            c.set((calls + 1, total + floats));
+        });
     }
 
     #[test]
@@ -5158,9 +5134,13 @@ mod tests {
         let one_patch = vec![128.0_f32; PATCH_SIZE * PATCH_SIZE * 3];
 
         let mut fresh = Vec::new();
+        let (calls0, floats0) = RESIZED_F32_STRIP_APPENDS.get();
         assert!(avx2::write_resized_f32_strip_floats(
             &one_patch, 1, &mut fresh
         ));
+        let (calls1, floats1) = RESIZED_F32_STRIP_APPENDS.get();
+        assert_eq!(calls1 - calls0, 1, "fresh Vec must append once per patch");
+        assert_eq!(floats1 - floats0, PATCH_VALUES);
         assert_eq!(fresh.len(), PATCH_VALUES);
         assert_eq!(
             fresh.capacity(),
@@ -5168,34 +5148,33 @@ mod tests {
             "fresh Vec must allocate exact PATCH_VALUES in one append"
         );
 
-        let seed_len = 300usize;
-        let mut seeded = Vec::with_capacity(seed_len);
-        seeded.resize(seed_len, 0.0_f32);
-        assert_eq!(seeded.capacity(), seed_len);
-        assert!(avx2::write_resized_f32_strip_floats(
-            &one_patch,
-            1,
-            &mut seeded
-        ));
-        assert_eq!(seeded.len(), seed_len + PATCH_VALUES);
-        assert_eq!(
-            seeded.capacity(),
-            seed_len + PATCH_VALUES,
-            "any split of 768 floats into >=2 appends grows past 1068"
-        );
-
         for cols in [0usize, 1, 2, 5, 13] {
             let strip = vec![128.0_f32; cols * PATCH_SIZE * PATCH_SIZE * 3];
             let mut out = Vec::with_capacity(cols * PATCH_VALUES);
             let cap_before = out.capacity();
+            let (calls0, floats0) = RESIZED_F32_STRIP_APPENDS.get();
             assert!(avx2::write_resized_f32_strip_floats(&strip, cols, &mut out));
+            let (calls1, floats1) = RESIZED_F32_STRIP_APPENDS.get();
+            assert_eq!(
+                calls1 - calls0,
+                cols,
+                "cols={cols}: expected one extend_from_slice per patch"
+            );
+            assert_eq!(
+                floats1 - floats0,
+                cols * PATCH_VALUES,
+                "cols={cols}: expected PATCH_VALUES floats per patch"
+            );
             assert_eq!(out.len(), cols * PATCH_VALUES, "cols={cols} output len");
             assert_eq!(out.capacity(), cap_before, "cols={cols} must not grow");
         }
         let mut out = Vec::new();
+        let (calls0, floats0) = RESIZED_F32_STRIP_APPENDS.get();
         assert!(!avx2::write_resized_f32_strip_floats(
             &[0.0; 12], 2, &mut out
         ));
+        let (calls1, floats1) = RESIZED_F32_STRIP_APPENDS.get();
+        assert_eq!((calls1 - calls0, floats1 - floats0), (0, 0));
         assert!(out.is_empty());
         assert_eq!(out.capacity(), 0);
     }
