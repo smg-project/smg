@@ -433,9 +433,9 @@ A binding names the admission.
 The validator checks each one's shape.
 One that a binding names is on, and one that no binding names does nothing.
 
-One that is on, with its scheduler in `count-only`, runs in an SMG gateway, in the standalone service and in a host that links the library.
-The engine judges each request of a held band against the load limits and counts it as `passed` or `would-hold`.
-It places the request at once.
+One that is on, with a `scheduler`, holds requests in an SMG gateway (with `--priority-scheduler-enabled` off), in the standalone service and in a host whose catalog says `holding_requests`.
+The engine judges each request of a held band against the load limits and counts it as `passed`, `held`, `full`, `band-full` or `closed`.
+An admission with `load_limits` and no `scheduler` steers placement through `has-capacity` and `not-overloaded` without holding requests.
 
 Each worker is overloaded if any limit for its role closes at the request's priority.
 At every priority, `has-capacity` and `not-overloaded` read that verdict.
@@ -452,15 +452,10 @@ The standalone service charges a request at the ask it decides, by the size the 
 It counts each limit's whole amount, once for every gateway, and reads no `share`.
 A gateway under it still counts what it decides alone, by its `share`.
 
-Under `count-only` at a `share` of 1 a judged request keeps no booking: its part reaches a worker at its send, not at its pick.
-The same holds under `auto` in a host that states no count of hosts.
-So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
-[What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
-
-Under a scheduler, a `share` under 1 or `auto` with a host count keeps each passing request's booking until its send, as under `enforce`.
+Under a scheduler, each passing request keeps its booking until its send or release.
 An arrival sees earlier picks, but requests that arrive before any pick can pass together.
-Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
+[What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
 An admission with no scheduler keeps no booking at any `share`: its sends count at the send, not at the pick.
 
@@ -503,9 +498,9 @@ Its `/readiness` answers 503 until its controller's first count, 12 seconds behi
 The gateway case [`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto) measures the part, half a budget at each of two gateways, and not that wait: [What works where](what-works-where.md) has the row.
 No gateway case measures a load limit's part there yet.
 
-Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
+With a written `scheduler` the engine holds a request of a held band that finds no worker with capacity.
 A pool on its road has none, or a ticket of its model waits ahead.
-The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
+The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does; any other host refuses a written `scheduler`.
 
 A held request waits on a ticket for its queue's `timeout_ms` at most.
 The queue with the higher priority goes first, then the earlier arrival under `fifo`, the default.
@@ -530,7 +525,7 @@ A queue may say `can_preempt: true`.
 A request of its bands that would wait then puts one placed request of a lower queue out, as far as that queue's `preemptible` reaches.
 A queue's `preemptible` is `never`, `before_first_byte` or `always`: how far a put-out reaches into its own requests.
 
-The standalone service takes `enforce` too.
+The standalone service takes a written `scheduler` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
 It holds an encode request of an `epd` binding the same way, with an item or with none: the request takes a ticket, and no encoder until its turn.
@@ -544,11 +539,10 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
-The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
-With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.
+The gateway's start refuses a written `scheduler` beside its priority scheduler, and refuses a pushed spec that states one too.
+With no controller it also refuses the admission at which the caps of the written schedulers sum to `--max-concurrent-requests` or more.
 Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
 It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
@@ -585,8 +579,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
-      mode: count-only               # count-only | enforce
+    scheduler:                       # optional; when written, always enforces; each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
         max:
@@ -609,7 +602,7 @@ admissions:                          # at most 16
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
 | `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, per non-`encode` role) |
-| `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
+| `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A load limit's `sent.` metrics leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
@@ -642,10 +635,10 @@ A limit is a budget for a minute:
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
 
 A scheduler holds requests for the limits that count sends.
+A written scheduler always enforces.
 
 | Field | What it holds | Default |
 |---|---|---|
-| `mode` | `count-only` judges and counts. `enforce` also holds. | `count-only` |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `size` | The cap: the most requests held in one host over all the queues, from 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
@@ -668,8 +661,9 @@ An overload refusal under `has-capacity` uses the refusing profile's block.
 
 The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions and reached profiles the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
-A controller rejects a spec that sets a block on a bound admission or reached profile.
+On bound admissions and reached profiles both the gateway and the standalone controller reject `x-smg-*`, `x-request-id`, `request-id`, `traceparent`, `tracestate` and `access-control-*` headers, and the gateway strips them from remote answers.
+The standalone controller accepts `refusal` blocks and sends them on `Decision.refusal`.
+Older controllers omit that field and the gateway falls back to default status and headers.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
 It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
@@ -747,7 +741,6 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A band's mark on a worker is its queue's `limit_percent` of the worker's ceiling.
   A worker is overloaded for a band at that mark, and reopens at `reopen_at_percent` percent of it.
-  Under `count-only` a request with no worker under its mark is placed and counted `would-hold`.
 
 - No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
   A queue that leaves the word out states 100, so it is refused under a queue that states less.
@@ -841,7 +834,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Except for a starved ticket, no lower queue goes where no ticket of the highest waiting queue fits.
   A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
 
-- `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
+- `can_preempt` acts only on a request whose host waits for that word.
   An SMG gateway waits for it: the hold's guide says [which requests it never puts out](hold-low-priority-requests.md#which-requests-it-holds).
 
 - A queue's `preemptible` says how far a put-out reaches into its own requests: `never` where it writes none.
@@ -861,7 +854,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
 - The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
-  On eviction the gateway returns 503 before sending headers or ends the body without a data frame if headers have gone out.
+  On eviction before the first data frame, the gateway holds the 200 head back and answers 503 `policy_preempted`.
 
 - A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
   If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
@@ -932,7 +925,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
-- A scheduler's `mode: enforce`, under a host that does not hold requests.
+- A written `scheduler`, under a host that does not hold requests.
 
 - A limit's `mode: enforce`, where an amount times a `share` written as a number is under 1.
 
@@ -975,10 +968,9 @@ bindings:
 
 Here the spec lists one admission, and no binding names it.
 The admission is off, so it changes no decision.
-Its scheduler leaves `mode` out, so once on it would only judge and count: `count-only` is the default.
 
-A binding that names the admission switches it on under every stage catalog.
-Here the scheduler also asks to hold requests, so the stock catalog refuses its `mode`.
+A binding that names the admission switches it on.
+Because its admission writes a `scheduler`, it asks to hold requests, so the stock catalog refuses `scheduler`.
 
 <!-- refused -->
 ```yaml
@@ -997,7 +989,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -1010,11 +1001,11 @@ bindings:
 ```
 
 ```text
-admissions.batch.scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build
+admissions.batch.scheduler: a scheduler, under a host that holds no request is not in this build
 ```
 
 An SMG gateway runs this spec with its priority scheduler off.
-Omit `mode` to run the scheduler in `count-only`, which judges and counts each request without holding it.
+Omit `scheduler` to steer placement with `load_limits` alone without holding requests.
 Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the ten families.
 
 The standalone service also runs this admission.
@@ -1046,7 +1037,7 @@ bindings:
 Both limits default to `mode: count-only`, and the first gives each tenant its own budget because it omits `shared`.
 
 [The admission step](admission.md) is the hold's design.
-This section is five of its pieces: its shape, the load limits under `count-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
+This section is five of its pieces: its shape, the load limits, a gateway's reads, the hold, and the gateway's hold.
 A controller's own load limits are the first part of its sixth.
 [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list and its counter under `count-only`.
 
@@ -1320,8 +1311,11 @@ It reads the frame's block hashes in its cache-event index over the model's work
 - So two bindings that the estimate tells apart read the same key sources, and their profiles read a hash ring alike or not at all.
   The controller refuses a spec where they differ, by the later binding's `sessions` or `profile`.
 
+- Where one binding's canary states a hash ring place of its own, every binding the estimate tells apart has a canary reading that ring alike.
+  The controller refuses a difference at the later binding's `canary.profile`, or `profile` where it names none.
+
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
-  Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.
+  Such a frame states no key and no ring place, so the controller refuses a key, a profile's ring, or a canary's own ring at `canary.profile`.
 
 - It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
@@ -1500,7 +1494,7 @@ In this build a spec that states one of the five is refused where it also holds 
 
 Two bindings that one model's requests can take can each name a `consistent-hash` profile of its own rule: heads at two `prefix_tokens`, or heads beside the routing key.
 So can a binding's shadow, and a profile a request names where a binding says `override: allowed`.
-A `canary` profile reads the ring by the rule of its binding's own profile.
+A `single` binding's `canary` profile may read the ring by a rule of its own too.
 The two sides of one `pd-pair` or `epd` binding read it by one rule.
 A second profile that no binding names and no request can name is refused, whatever its rule.
 
@@ -2121,7 +2115,7 @@ Its queued answer goes back before the request is placed, and its pin leaves at 
 A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `sessions.<name>.issue_session_id`.
 It states its own id of the request under that header on every response, so the issued id would not reach the client.
 It refuses the spec at its start and where its controller pushes it.
-A spec that holds another fault too is refused for this rule first, behind an `enforce` admission that the gateway cannot hold.
+A spec that holds another fault too is refused for this rule first, behind an admission with a `scheduler` that the gateway cannot hold.
 A rule that names another header ahead of that one is taken.
 
 The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
@@ -2390,6 +2384,8 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 
 - A target entry is taken with the block.
   The number is read by the spec's one entry, whichever binding takes the request, and holds the request where that binding's profile reads it.
+
+- A `single` binding's canary whose profile reads the number reads it too: for the requests it takes by `header` or `tenants`, and for every request under `percent`.
 
 - Where a binding of the spec matches by `match.uncached_tokens`, the number is read ahead of the request's estimate, under the binding that the request's whole prompt finds.
 
@@ -2845,15 +2841,14 @@ It decides over what the binding's own profile is handed, with two exceptions on
   That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
-  An SMG gateway that decides alone takes such a canary.
+  An SMG gateway takes such a canary alone and under a controller.
 
-- The standalone service refuses such a canary.
-  A frame states one list of ring places, by its binding's own profile or by the one its request names, and none by a canary profile.
+- Under a controller the frame carries the canary's ring places in `DecideRequest.canary_ring_positions`.
+  A controller reading a frame from an older gateway that omits them places the canary-taken request on the canary stage's own ring.
 
 - A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
 
 - On a side of `pd-pair` or `epd` it reads a hash ring only by the place the binding's profile states on it.
-  The same holds in a spec that matches on a fact of the request.
 
 - It can hold a plugin stage.
   A plugin that the canary's profile alone names is asked for the requests the canary decides and for no other.
@@ -3001,9 +2996,7 @@ The validator refuses each of these by its own path:
 | `canary.profile` | A profile with cached-block rows of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with cached-block rows of its own, beside a `shadow`. |
 | `canary.profile.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
-| `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
-| `canary.profile` | A profile with a hash ring place of its own, under the standalone service: a frame states one list of ring places. A second list would lift this. |
 
 **Limits.**
 
@@ -3186,7 +3179,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
-| `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
+| `admissions.NAME.scheduler` | A written scheduler, under a host that does not hold requests. | Omit `scheduler` to keep unscheduled `load_limits`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |

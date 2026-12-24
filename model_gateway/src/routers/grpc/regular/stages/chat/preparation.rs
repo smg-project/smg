@@ -26,6 +26,10 @@ use crate::routers::{
     },
 };
 
+/// Only the resolved profile refused the content. The canonical profile accepted it.
+#[derive(Clone, Copy)]
+pub(crate) struct ProfileContentRefusal;
+
 pub(crate) struct ChatPreparationStage {
     wire_pools: &'static [RoutingPool],
 }
@@ -61,6 +65,28 @@ impl ChatPreparationStage {
     }
 }
 
+/// On failure only, check the same content and, if planning failed, the same media order
+/// with the canonical profile's visible tools. A profile mismatch alone proves nothing.
+fn content_refusal(
+    request: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    media_listing: utils::MediaListing,
+    message: String,
+    accepts_plan: impl FnOnce(&ChatCompletionRequest) -> bool,
+) -> Response {
+    let mut response = error::bad_request("unsupported_content_part", message);
+    let canonical = ProviderProfile::for_model(&request.model);
+    if canonical != provider {
+        let original = utils::request_as_rendered_for(request, canonical);
+        if utils::validate_chat_template_content_parts(&original, canonical, media_listing).is_ok()
+            && accepts_plan(&original)
+        {
+            response.extensions_mut().insert(ProfileContentRefusal);
+        }
+    }
+    response
+}
+
 /// Writes the intermediate, stop decoder and skip-special onto `ctx.state` but does not set
 /// `ctx.state.preparation`; the caller stores the returned pieces.
 pub(crate) async fn prepare_chat_like(
@@ -68,13 +94,15 @@ pub(crate) async fn prepare_chat_like(
     request: &Arc<ChatCompletionRequest>,
     wire_pools: &'static [RoutingPool],
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
-    // The model's provider profile, derived once for the request, before the
+    // The model's provider profile, the route's or else derived once here, before the
     // tools the prompt lists and the render that read it (the thinking the
     // prompt is rendered with); the stages after this one read it from the
     // state (the output budget, the constraint's tool-call reading, the
     // response spec).
-    let provider = ProviderProfile::for_model(&request.model);
-    ctx.state.provider = Some(provider);
+    let provider = *ctx
+        .state
+        .provider
+        .get_or_insert_with(|| ProviderProfile::for_model(&request.model));
     // Validate against the rendered tool set, which allowed_tools (or the
     // profile, `ProviderProfile::prompt_tools`) may narrow.
     let mut body_ref = utils::request_as_rendered_for(request, provider);
@@ -88,8 +116,8 @@ pub(crate) async fn prepare_chat_like(
     } else {
         utils::MediaListing::AsRendered
     };
-    utils::validate_chat_template_content_parts(&body_ref, media_listing)
-        .map_err(|e| error::bad_request("unsupported_content_part", e))?;
+    utils::validate_chat_template_content_parts(&body_ref, provider, media_listing)
+        .map_err(|message| content_refusal(request, provider, media_listing, message, |_| true))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer =
@@ -118,13 +146,21 @@ pub(crate) async fn prepare_chat_like(
         .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         let plan = match media_listing {
-            utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
-                &request.messages,
-                &request.other,
-                &*tokenizer,
-                body_ref.tools.as_deref().map(<[_]>::len),
-            )
-            .map_err(|e| error::bad_request("unsupported_content_part", e))?,
+            utils::MediaListing::AsRendered => {
+                let plan_for = |rendered: &ChatCompletionRequest| {
+                    multimodal::media_plan_chat_as_rendered(
+                        &request.messages,
+                        &request.other,
+                        &*tokenizer,
+                        rendered.tools.as_deref().map(<[_]>::len),
+                    )
+                };
+                plan_for(&body_ref).map_err(|message| {
+                    content_refusal(request, provider, media_listing, message, |original| {
+                        plan_for(original).is_ok()
+                    })
+                })?
+            }
             utils::MediaListing::RequestOrder => {
                 multimodal::media_plan_chat(&request.messages, &request.other)
             }

@@ -31,7 +31,6 @@ async fn a_queued_charge_survives_promotion_and_another_gateway_cannot_claim_the
         "    load_limits:
       single: [{ limit: 1, metrics: [{ name: sent.requests }] }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 2 }
       queues: [{ priority: -1, size: 8, timeout_ms: 60000 }]
     rate_limits:",

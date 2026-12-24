@@ -1,0 +1,33 @@
+# Same as spec.yaml, except the default band is protected by `preemptible: never`.
+# A lower band (-100) keeps `before_first_byte` so `can_preempt: true` validates.
+apiVersion: smg.policy/v1
+tenants:
+  "*": { max_priority: 100 }
+profiles:
+  default:
+    score: [least-load]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -100
+          size: 4
+          timeout_ms: 60000
+          preemptible: before_first_byte
+        - priority: 0
+          size: 4
+          timeout_ms: 60000
+          preemptible: never
+        - size: 4
+          timeout_ms: 60000
+          can_preempt: true
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

@@ -92,7 +92,7 @@ Up to 32 scrapes can wait.
 Further scrapes receive HTTP 503 until a place opens.
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the four spec series.
+A spec source adds the three spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -117,7 +117,6 @@ A spec source adds the four spec series.
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_spec_file_differs` | 1 while this replica's standby is synced, no restore without a generation stands, and its spec file differs from the generation it runs: another digest or `generation` line. 0 otherwise. |
-| `smg_grand_central_spec_store_refused` | Generations on file in a spec store above the spec the controller runs: ones its start refused, until an apply runs above them. 0 otherwise. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
@@ -146,7 +145,7 @@ A spec source adds the four spec series.
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
-| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the five core reasons at zero. |
+| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
 | `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
@@ -648,8 +647,7 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
 An SMG gateway does, and so does the standalone controller on its own metrics page.
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
-  Under `count-only`, `result` is `passed` or `would-hold`.
-  Under a scheduler that holds requests it is `passed`, `held`, `full`, `band-full` or `closed`.
+  Under a scheduler that holds requests, `result` is `passed`, `held`, `full`, `band-full` or `closed`.
 
 - `band-full` is a request shed at its queue's `size` while the scheduler's cap had room.
   `full` counts the scheduler's cap, a request that found both caps reached, and one of a host that holds no request.
@@ -667,10 +665,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   It hears none, so that load limit counts nothing there: read it on the controller's page.
 
 - That gateway's own engine counts no answer of a request that it decides under an admission with such a load limit.
-  The request takes no ticket there, so neither `held` nor `would-hold` grows by it.
+  The request takes no ticket there, so `held` does not grow by it.
 
 - The ratio can read over 1.
-  Under `count-only` every request is placed, and under `enforce` the bands that no queue takes are counted and not judged.
+  Without a `scheduler` every request is placed, and under one the bands that no queue takes are counted and not judged.
   A report's figure also counts work that ended since.
 
 - A worker that states no running window, under a limit of `load.max_running`, is in neither sum of the ratio.
@@ -756,7 +754,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - Its buckets end at 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600 seconds, and at `+Inf`.
 
-- Under `count-only` no ticket is issued, so the three families count nothing more there.
+- Without a `scheduler` no ticket is issued, so the three families count nothing there.
   They read zero where the admission never held a request.
 
 - A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
@@ -771,16 +769,15 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - It is `turn` too where the gateway's own engine decides the request, because no later ask would reach the controller.
   Else it is `waited`, `closed` or `client` as above, and never `abandoned` or `aged`.
 
-- Under `enforce` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
+- Under a `scheduler` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
   A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
 
-- A request with no such ticket counts nothing either behind a pick that the gateway gives up, under either mode: its controller judged it.
+- A request with no such ticket counts nothing either behind a pick that the gateway gives up: its controller judged it.
 
-- A spec that turns the scheduler to `count-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
-  It counts a request on the engine's own ticket so.
+- A spec that removes `scheduler` while such a ticket waits stops holding the band, so the gateway's own engine places the request with no admission request count.
 
 - A controller's ticket that takes the own ticket's place keeps the request counted.
-  Under `enforce` the gateway's own engine counts nothing more among the requests where it later decides that request, behind that ticket or one that follows it.
+  The gateway's own engine counts nothing more among the requests where it later decides that request, behind that ticket or one that follows it.
 
 - A controller's ticket that takes the place of a ticket that the gateway's own engine issued keeps nothing.
   The engine counts that request again where it later decides it.
@@ -817,7 +814,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
-- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its good end.
+- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at an end that states them, good or not.
   `kind` is `uncached`, `cached` or `output`.
   A limit that states a kind of token has the three rows, and any other limit has none.
 
@@ -848,7 +845,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A standby judges no request, so the fleet's count is the sum over the replicas' pages.
   A gateway's page adds what that gateway decided alone or held on a ticket of its own, so one request can show on both pages.
 
-The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model and the load limit.
+The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model, the load limit and `room`.
 It warns where a load limit counts no worker, and says where it counts one again.
 No worker of its pool has capacity from the warning until that line.
 No line says that a worker turns overloaded or has capacity again.
@@ -863,7 +860,11 @@ The program whose engine judged the request writes it: a controller for what it 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
 A restate says each turn once: at a load report, at a change of a pool's lists and at the upkeep's pass.
-A new spec's engine starts each load limit anew: it says again a load limit that it finds with no counted worker.
+Each line carries `room`, a number that changes whenever a model's load limit is retired and created again.
+Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
+
+A new spec's engine starts each load limit anew, and a load limit is also made anew when a retired model comes back.
+It says again a load limit that it finds with no counted worker, unless a non-encoder pool lists none and never counted one.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.

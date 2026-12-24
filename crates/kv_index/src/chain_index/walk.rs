@@ -74,13 +74,18 @@ impl ChainIndex {
         walked
     }
 
+    #[inline(never)]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let (root_id, key) = self.root_for_key(first);
-        let root = self.slab.run(root_id);
+        let (shard, key) = self.root_for_key(first);
+        let root = &self.roots[shard as usize].run;
         loop {
-            let (window, version) = root.snapshot();
-            let found = self.arena.table_find(window.children, key);
-            if root.confirm(version) {
+            let (window, version) = root.run.snapshot();
+            let found = if window.children == NONE {
+                root.find_single(key)
+            } else {
+                self.arena.table_find(window.children, key)
+            };
+            if root.run.confirm(version) {
                 return found;
             }
         }

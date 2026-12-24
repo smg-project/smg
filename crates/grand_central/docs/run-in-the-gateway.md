@@ -360,7 +360,7 @@ It refuses to start on any of these, and names the field:
 | Bindings that differ on `overload.shed_when_all_vetoed` | Its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
-| An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
+| An [admission](glossary.md#holding-requests) with a `scheduler` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 | Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `candidate.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
 

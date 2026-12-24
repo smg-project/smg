@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 
+use axum::http::HeaderMap;
 use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
-        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
+        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec, RefusalSpec,
         RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError, TenantSpec,
     },
+    engine::RefusalBlock,
     stages::{Callers, StageRegistry},
 };
 use smg_worker::identity::basic::ConnectionMode;
@@ -33,8 +35,8 @@ use crate::{
 
 const NO_TENANT_KEY: &str = "a tenant key of this gateway: `auth:` and an authenticated caller's id, `header:` and the trusted tenant header's value, `ip:` and an address, or `anonymous`";
 const HEADER_KEY_UNTRUSTED: &str = "a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`";
-const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `count-only`";
-const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
+const BESIDE_SCHEDULER: &str = "a scheduler this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch priority_scheduler_enabled off, or leave `scheduler` out";
+const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the holding admissions reach that bound; lower a cap, or raise the bound";
 const ISSUED_UNDER_REQUEST_ID: &str = "issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it)";
 
 struct GatewayCallers {
@@ -323,21 +325,14 @@ impl RouterConfig {
     fn check_refusal_headers(document: &PolicySpec) -> Result<(), SpecError> {
         use smg_grand_central::document::{FilterSpec, FilterStage, RefusalSpec};
 
-        use crate::middleware::request_id::REQUEST_ID;
-
         const RESERVED: &str = "a header a refusal may set (the gateway reserves this name)";
 
-        // Every `x-smg-` name is the gateway's own, including any it adds later; a refused request
-        // reached no worker, so a block may not claim one.
         fn reserved(block: &RefusalSpec) -> Option<&str> {
-            block.headers.keys().map(String::as_str).find(|&name| {
-                matches!(name, "x-request-id" | "traceparent" | "tracestate")
-                    || name == REQUEST_ID.as_str()
-                    || name
-                        .get(..6)
-                        .is_some_and(|head| head.eq_ignore_ascii_case("x-smg-"))
-                    || name.starts_with("access-control-")
-            })
+            block
+                .headers
+                .keys()
+                .map(String::as_str)
+                .find(|n| RefusalSpec::is_gateway_reserved(n))
         }
         for (name, admission) in &document.admissions {
             if !document.names_admission(name) {
@@ -396,7 +391,11 @@ impl RouterConfig {
                 continue;
             };
             if let Some(reason) = no_hold {
-                return Err(refused(name, "mode", "enforce".to_owned(), reason));
+                return Err(SpecError::BadField {
+                    path: format!("admissions.{name}.scheduler"),
+                    value: "written".to_owned(),
+                    reason,
+                });
             }
             let cap = scheduler.cap();
             held = held.saturating_add(usize::try_from(cap).unwrap_or(usize::MAX));
@@ -639,6 +638,14 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
             balance_abs_threshold,
             cache_boundaries,
         },
+    }
+}
+
+pub(crate) fn extend_refusal_headers(headers: &mut HeaderMap, block: &RefusalBlock) {
+    for (name, value) in block.headers() {
+        if !RefusalSpec::is_gateway_reserved(name.as_str()) {
+            headers.append(name.clone(), value.clone());
+        }
     }
 }
 

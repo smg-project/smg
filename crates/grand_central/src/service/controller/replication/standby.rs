@@ -32,13 +32,14 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_FALLBACKS, RATE_LIMIT_THROUGH,
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_DELTAS, RATE_LIMIT_FALLBACKS,
+    RATE_LIMIT_THROUGH, SNAPSHOT_GENERATION, TAKE_VERIFIED,
 };
 use crate::{
     document::spec::AppliedSpec,
     engine::view::fingerprint,
     service::{
-        elector::{Elector, Take},
+        elector::{Elector, Fence, Take},
         proto::{
             self, grand_central_client::GrandCentralClient, replica_frame::Frame,
             replication_event::Event as Sent,
@@ -46,7 +47,7 @@ use crate::{
         replication::{Log, LogPositionLost},
         with_sources,
     },
-    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
+    store::{MemoryStore, Position, RestoredSpec, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -54,6 +55,7 @@ use crate::{
 pub(crate) enum Halt {
     Lost(Position),
     Unread(Refused),
+    DeltaBase { installed: u64, claimed: u64 },
 }
 
 const UNAPPLIED: Refused = Refused {
@@ -93,6 +95,7 @@ pub(crate) struct Follower {
     generations: Option<Arc<Generations>>,
     spending: Mutex<Option<Progress>>,
     lag: Option<Arc<Lag>>,
+    fence: Option<Arc<Fence>>,
 }
 
 impl Follower {
@@ -108,6 +111,7 @@ impl Follower {
             generations: None,
             spending: Mutex::default(),
             lag: None,
+            fence: None,
         }
     }
 
@@ -126,14 +130,21 @@ impl Follower {
     pub(crate) fn expect_copies(&self, enabled: bool) {
         let mut progress = self.spending.lock();
         if enabled {
-            progress.get_or_insert_with(Progress::default);
+            progress.get_or_insert_with(Progress::default).deltas = false;
         } else {
             *progress = None;
         }
     }
 
+    pub(crate) fn expect_deltas(&self, enabled: bool) {
+        if let Some(progress) = self.spending.lock().as_mut() {
+            progress.deltas = enabled;
+        }
+    }
+
     pub(super) fn report_spending(&self, place: Position, headers: &mut MetadataMap) {
         headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
+        headers.insert(SNAPSHOT_GENERATION, AsciiMetadataValue::from_static("1"));
         let spending = self.spending.lock();
         if let Some(installed) = spending
             .as_ref()
@@ -179,8 +190,8 @@ impl Follower {
         incoming: Incoming,
     ) -> Result<bool, Refused> {
         let mut spending = self.spending.lock();
-        let following = match (told, &self.generations) {
-            (Some(told), Some(generations)) => Some(generations.following(told)?),
+        let mut following = match (told, &self.generations) {
+            (Some(told), Some(generations)) => Some(generations.following_snapshot(told)?),
             _ => None,
         };
         let at = cut.at;
@@ -188,27 +199,50 @@ impl Follower {
             path: "batch.snapshot.rate_limits",
             why: "a copy without the policy it counts",
         };
+        let has_document = told.is_some_and(|event| event.document.is_some());
         let prepared = {
             let world = self.store.snapshot();
             let standing = world.spec();
             let spec = following
                 .as_ref()
                 .map_or(standing, |next| next.spec(standing));
-            let owed = spending.is_some() && (told.is_some() || !incoming.is_empty());
+            let owed = spending.is_some() && (has_document || !incoming.is_empty());
             incoming.prepare(spec, &world, owed)?
         };
-        if prepared.is_some()
-            && told.is_some_and(|event| following.is_none() || event.document.is_none())
-        {
+        if prepared.is_some() && told.is_some() && following.is_none() {
             return Err(without_policy);
         }
-        if !self.objects.restore_from(&self.store, cut) {
+        let retired = self.fence.as_ref().is_some_and(|f| {
+            self.log
+                .retire_lead(at.term, || f.state(Instant::now()) == (None, at.term, true))
+        });
+        let restored =
+            self.objects
+                .restore_from_with(&self.store, cut, |store, cut, dropped| {
+                    if let Some(following) = &mut following {
+                        following.restore_handed(store, cut, dropped)
+                    } else {
+                        Ok(store
+                            .restore_handed(cut, dropped, RestoredSpec::None, || {
+                                if let Some(generations) = &self.generations {
+                                    generations.restored_without_generation(at.term);
+                                }
+                            })
+                            .unwrap_or(false))
+                    }
+                })?;
+        if !restored {
             return Ok(false);
         }
-        match (following, &self.generations) {
-            (Some(following), _) => following.land(None)?,
-            (None, Some(generations)) => generations.restored_without_generation(at.term),
-            (None, None) => {}
+        if let Some(generations) = self.generations.as_deref().filter(|_| retired) {
+            generations.lead_replaced(at.term);
+        }
+        if let Some(following) = following {
+            following.finish_restored(|needs_ring| {
+                if needs_ring {
+                    self.objects.warm_rings();
+                }
+            });
         }
         let Some(progress) = spending.as_mut() else {
             return Ok(true);
@@ -313,9 +347,7 @@ impl Follower {
                     if !progress.can_install(&self.store, &self.log) {
                         return Err(Halt::Lost(at));
                     }
-                    let checked = progress
-                        .check(copy, at, batch.head_seq, &world, now)
-                        .map_err(Halt::Unread)?;
+                    let checked = progress.check(copy, at, batch.head_seq, &world, now)?;
                     self.withdraw_unless_complete(checked.after(), at.term, world.spec());
                     if !checked.land(progress, &adopting) {
                         return Err(Halt::Lost(at));
@@ -345,6 +377,12 @@ impl Follower {
             }
         }
         drop(spending);
+        if !batch.events.is_empty() && batch.acquired_term == batch.term {
+            let by = batch.acquired_by.clone();
+            if let Some((take, _)) = Take::stated(by, batch.acquired_at_micros, batch.term) {
+                self.log.note_take(batch.term, None, true, take);
+            }
+        }
         let place = self.place();
         if batch.head_seq == place.seq && self.awaiting_spending(batch.term) {
             return Err(Halt::Lost(place));
@@ -647,6 +685,7 @@ struct StreamSync<'a> {
     dialed: (Take, u64),
     since: u64,
     started: bool,
+    stated: Option<(Take, u64)>,
 }
 
 impl StreamSync<'_> {
@@ -660,7 +699,7 @@ impl StreamSync<'_> {
         let stated = if batch.acquired_by.is_empty() && at == 0 && term == 0 {
             None
         } else {
-            let take = Take::stated(std::mem::take(&mut batch.acquired_by), at, term);
+            let take = Take::stated(batch.acquired_by.clone(), at, term);
             match take {
                 Some(take) => Some(take),
                 None => return Err(self.unread(A_PART_OF_A_TAKE, landed)),
@@ -670,8 +709,9 @@ impl StreamSync<'_> {
             self.started = true;
             let (since, term) = self
                 .writer
-                .start(stated, self.dialed.clone(), self.since)
+                .start(stated.clone(), self.dialed.clone(), self.since)
                 .ok_or(withdrawn)?;
+            self.stated = stated;
             self.since = since;
             return Ok(term);
         }
@@ -679,6 +719,14 @@ impl StreamSync<'_> {
             Ok(term) => Ok(term),
             Err(StreamRead::Withdrawn) => Err(withdrawn),
             Err(StreamRead::Changed) => Err(self.unread(CHANGED_TAKE, landed)),
+        }
+    }
+
+    fn matches_position(&self, place: Position, writer: Option<&Take>, verified: bool) -> bool {
+        match (place.seq, self.stated.as_ref(), writer) {
+            (0, _, _) => true,
+            (_, Some((take, term)), Some(w)) if *term == place.term => take.stamp != 0 && take == w,
+            _ => verified,
         }
     }
 
@@ -936,10 +984,11 @@ impl Standby {
         lag: LagWriter,
     ) -> Self {
         lag.follow();
-        let follower = shared
+        let mut follower = shared
             .follower()
             .through(Arc::clone(&shared.generations))
             .withdrawing(&lag);
+        follower.fence = Some(shared.lead.fence());
         Self {
             shared,
             follower,
@@ -1111,6 +1160,19 @@ impl Ended {
         Self::waits(landed, why)
     }
 
+    fn delta_base(installed: u64, claimed: u64, landed: bool) -> Ended {
+        let why = if installed == 0 {
+            format!(
+                "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has no usable live delta base"
+            )
+        } else {
+            format!(
+                "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has seq {installed} installed"
+            )
+        };
+        Self::waits(landed, why)
+    }
+
     const fn leads(applied: bool) -> Self {
         Self {
             next: Next::Lease,
@@ -1139,6 +1201,7 @@ impl Standby {
             dialed: as_dialed(leader),
             since: self.lag.withdrawals(),
             started: false,
+            stated: None,
         };
         let mut asks = self.asks.load(Ordering::Relaxed);
         if asks {
@@ -1154,10 +1217,10 @@ impl Standby {
                 return Ended::waits(false, format!("the dial failed: {why}"));
             }
         };
-        let place = if asks {
-            self.follower.asking()
+        let (place, by) = if asks {
+            (self.follower.asking(), None)
         } else {
-            self.follower.place()
+            self.follower.log.place_with_take()
         };
         let hello = proto::ReplicaHello {
             replica_id: self.shared.controller_id.clone(),
@@ -1169,12 +1232,16 @@ impl Standby {
             last_applied_term: place.term,
             settings_digest: self.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            last_applied_acquired_at_micros: by.as_ref().map_or(0, |t| t.stamp),
+            last_applied_acquired_by: by.as_ref().map_or_else(String::new, |t| t.holder.clone()),
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
+        let meta = request.metadata_mut();
+        meta.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
         self.follower.report_spending(place, request.metadata_mut());
         let opened = client.replicate(request);
-        let mut batches = match timeout(self.quiet, opened).await {
+        let (take_verified, mut batches) = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
                 self.follower.expect_copies(
                     opened
@@ -1182,7 +1249,10 @@ impl Standby {
                         .get(RATE_LIMIT_COPIES)
                         .is_some_and(|value| value == "1"),
                 );
-                opened.into_inner()
+                let m = opened.metadata().get(RATE_LIMIT_DELTAS);
+                self.follower.expect_deltas(m.is_some_and(|v| v == "1"));
+                let verified = opened.metadata().get(TAKE_VERIFIED);
+                (verified.is_some_and(|v| v == "1"), opened.into_inner())
             }
             Ok(Err(status)) => return Ended::refused(&status, false),
             Err(_quiet) => return Ended::waits(false, self.silent("opened no stream")),
@@ -1231,14 +1301,21 @@ impl Standby {
                 };
                 staged = None;
                 let (at, rows) = (cut.at, cut.rows.len());
-                match self.follower.restore(cut, generation.as_ref(), spending) {
+                match self.follower.log.restoring_as(sync.stated.as_ref(), || {
+                    self.follower.restore(cut, generation.as_ref(), spending)
+                }) {
                     Ok(true) => {}
-                    // The rows landed alone. A redial must not vouch for the cut's spending.
+                    // Snapshot did not install at this position; ask for a fresh snapshot on redial.
                     Ok(false) if self.follower.place() == at => {
-                        return self.lost(leader, at, landed);
+                        let why = "snapshot did not install; asking for snapshot";
+                        return self.lost(leader, at, landed, Some(why));
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
-                    Err(refused) => return sync.unread(refused, landed),
+                    Err(refused) => {
+                        self.asks.store(true, Ordering::Relaxed);
+                        self.lag.asked();
+                        return sync.unread(refused, landed);
+                    }
                 }
                 info!(
                     controller_id = %self.shared.controller_id,
@@ -1255,6 +1332,14 @@ impl Standby {
                 if asks {
                     return sync.unread(MISSING_SNAPSHOT, landed);
                 }
+                if first
+                    && batch.snapshot.is_none()
+                    && !sync.matches_position(place, by.as_ref(), take_verified)
+                {
+                    self.fresh.store(false, Ordering::Relaxed);
+                    let why = "cannot verify leader take; asking for snapshot";
+                    return self.lost(leader, place, landed, Some(why));
+                }
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}
                     Err(Halt::Lost(at)) => {
@@ -1264,9 +1349,13 @@ impl Standby {
                         if partly {
                             self.fresh.store(false, Ordering::Relaxed);
                         }
-                        return self.lost(leader, at, landed || partly);
+                        return self.lost(leader, at, landed || partly, None);
                     }
                     Err(Halt::Unread(refused)) => return sync.unread(refused, landed),
+                    Err(Halt::DeltaBase { installed, claimed }) => {
+                        self.lag.forget();
+                        return Ended::delta_base(installed, claimed, landed);
+                    }
                 }
                 if !landed {
                     let place = self.follower.place();
@@ -1298,7 +1387,9 @@ impl Standby {
         }
     }
 
-    fn lost(&self, leader: &Leader, at: Position, landed: bool) -> Ended {
+    fn lost(&self, leader: &Leader, at: Position, landed: bool, why: Option<&str>) -> Ended {
+        const LOST: &str =
+            "an event of the leader's did not land on this standby; it asks to be restored from a snapshot";
         self.asks.store(true, Ordering::Relaxed);
         self.lag.asked();
         self.lag.forget();
@@ -1307,7 +1398,7 @@ impl Standby {
             leader = %leader.controller_id,
             seq = at.seq,
             term = at.term,
-            "an event of the leader's did not land on this standby; it asks to be restored from a snapshot"
+            "{}", why.unwrap_or(LOST)
         );
         if self.fresh.load(Ordering::Relaxed) {
             let why = "restored twice with no event landed between".to_owned();

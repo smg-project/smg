@@ -77,7 +77,7 @@ fn run_bounded(what: &'static str, body: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn block_in_thread<F>(what: &'static str, make: impl FnOnce() -> F + Send + 'static)
+pub(super) fn block_in_thread<F>(what: &'static str, make: impl FnOnce() -> F + Send + 'static)
 where
     F: Future<Output = ()>,
 {
@@ -2738,7 +2738,6 @@ admissions:
         - limit: 1
           metrics: [{{ name: sent.requests }}]
     scheduler:
-      mode: enforce
       retry_after_s: {{ min: 1, max: 2 }}
       queues: [{{ priority: 0, size: 4, timeout_ms: 60000 }}]
 bindings:
