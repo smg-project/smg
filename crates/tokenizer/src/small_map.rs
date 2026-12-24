@@ -115,14 +115,7 @@ pub(crate) fn get_pair<'a>(
 mod tests {
     use serde_json::{json, Map, Value};
 
-    use super::{get_pair, HASHED_LOOKUPS, LINEAR_LOOKUPS};
-
-    fn take_counts() -> (usize, usize) {
-        (
-            LINEAR_LOOKUPS.with(|n| n.replace(0)),
-            HASHED_LOOKUPS.with(|n| n.replace(0)),
-        )
-    }
+    use super::{count_lookups, get_pair};
 
     fn padded_map(entries: &[(&str, Value)], total_len: usize) -> Map<String, Value> {
         let mut map = Map::with_capacity(total_len);
@@ -187,9 +180,8 @@ mod tests {
                 let map = padded_map(entries, len);
                 let is_linear = len <= CAP;
 
-                let _ = take_counts();
-                let (v1, v2) = get_pair(&map, "k1", "k2", CAP, |_| true);
-                let (lin, hash) = take_counts();
+                let ((v1, v2), lin, hash) =
+                    count_lookups(|| get_pair(&map, "k1", "k2", CAP, |_| true));
                 assert_eq!(v1, want1.as_ref(), "{label} len={len} need_k2=true v1");
                 assert_eq!(v2, want2.as_ref(), "{label} len={len} need_k2=true v2");
                 assert_eq!(
@@ -199,9 +191,8 @@ mod tests {
                 );
 
                 // When need_k2 is false, v2 is unspecified; above CAP, k2 is not hashed.
-                let _ = take_counts();
-                let (v1, _v2) = get_pair(&map, "k1", "k2", CAP, |_| false);
-                let (lin, hash) = take_counts();
+                let ((v1, _v2), lin, hash) =
+                    count_lookups(|| get_pair(&map, "k1", "k2", CAP, |_| false));
                 assert_eq!(v1, want1.as_ref(), "{label} len={len} need_k2=false v1");
                 assert_eq!(
                     (lin, hash),

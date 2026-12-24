@@ -3413,10 +3413,6 @@ mod tests {
 
     // --- Single-pass MessageFields reader ------------------------------------
 
-    fn take_small_scan_hits() -> usize {
-        small_map::LINEAR_LOOKUPS.with(|c| c.replace(0))
-    }
-
     fn pad_object(mut base: Value, total_keys: usize, prefix_first: bool) -> Value {
         let obj = base.as_object_mut().expect("message object");
         let extra = total_keys.saturating_sub(obj.len());
@@ -3472,14 +3468,14 @@ mod tests {
 
         let user_base = json!({"role": "user", "name": "alice", "content": "hello"});
         let expected_user = apply_kimi_k3_xtml(std::slice::from_ref(&user_base), &p_plain).unwrap();
-        // Exact per-thread scan counts pin both `role_of` (dirty check) and `MessageFields::read`.
-        for (len, expect_hits) in [(6usize, 2usize), (7, 0)] {
+        // Exact per-thread counts pin both `role_of` (dirty check) and `MessageFields::read`:
+        // at 7 keys `role_of` hashes once while `MessageFields::read_wide` uses `Map::get` directly.
+        for (len, expect_counts) in [(6usize, (2usize, 0usize)), (7, (0, 1))] {
             let msg = pad_object(user_base.clone(), len, false);
-            let _ = take_small_scan_hits();
-            let got = apply_kimi_k3_xtml(&[msg], &p_plain).unwrap();
-            let hits = take_small_scan_hits();
+            let (got, lin, hash) =
+                small_map::count_lookups(|| apply_kimi_k3_xtml(&[msg], &p_plain).unwrap());
             assert_eq!(got, expected_user, "len={len}");
-            assert_eq!(hits, expect_hits, "len={len}");
+            assert_eq!((lin, hash), expect_counts, "len={len}");
         }
 
         let dyn_tools = json!([{"type": "function", "function": {"name": "calc"}}]);
@@ -3543,16 +3539,19 @@ mod tests {
         );
         // Deep-pad outer messages, content parts, tool_calls, and nested function objects
         // at SMALL_OBJECT_MAX and SMALL_OBJECT_MAX + 1.
-        for (len, expect_zero) in [(SMALL_OBJECT_MAX, false), (SMALL_OBJECT_MAX + 1, true)] {
+        for (len, expect_wide) in [(SMALL_OBJECT_MAX, false), (SMALL_OBJECT_MAX + 1, true)] {
             let shaped: Vec<Value> = convo
                 .iter()
                 .map(|m| pad_message_deep(m.clone(), len, false))
                 .collect();
-            let _ = take_small_scan_hits();
-            let got = apply_kimi_k3_xtml(&shaped, &p_think).unwrap();
-            let hits = take_small_scan_hits();
+            let (got, lin, hash) =
+                small_map::count_lookups(|| apply_kimi_k3_xtml(&shaped, &p_think).unwrap());
             assert_eq!(got, small_out, "len={len}");
-            assert_eq!(hits == 0, expect_zero, "len={len} hits={hits}");
+            if expect_wide {
+                assert_eq!((lin, hash), (0, 33), "len={len}");
+            } else {
+                assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
+            }
         }
     }
 
@@ -3597,17 +3596,22 @@ mod tests {
             "<|open|>message role=\"tool\" tool=\"beta\" index=\"2\"<|sep|>r2",
             "<|close|>message<|sep|><|end_of_msg|>",
         );
-        for (len, expect_zero) in [(SMALL_OBJECT_MAX, false), (SMALL_OBJECT_MAX + 1, true)] {
+        for (len, expect_wide) in [(SMALL_OBJECT_MAX, false), (SMALL_OBJECT_MAX + 1, true)] {
             let shaped: Vec<Value> = dirty_id_fallback
                 .iter()
                 .map(|m| pad_message_deep(m.clone(), len, false))
                 .collect();
-            let _ = take_small_scan_hits();
-            assert!(find_dirty_tool_run(&shaped).is_some(), "len={len}");
-            let got = apply_kimi_k3_xtml(&shaped, &p).unwrap();
-            let hits = take_small_scan_hits();
+            let (got, lin, hash) = small_map::count_lookups(|| {
+                assert!(find_dirty_tool_run(&shaped).is_some(), "len={len}");
+                apply_kimi_k3_xtml(&shaped, &p).unwrap()
+            });
             assert_eq!(got, expected_reordered, "len={len}");
-            assert_eq!(hits == 0, expect_zero, "len={len} hits={hits}");
+            if expect_wide {
+                assert_eq!(lin, 0, "len={len}");
+                assert!(hash > 0, "len={len} hash={hash}");
+            } else {
+                assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
+            }
         }
 
         // `"tool_call_id": null` blocks `"id"` fallback so the out-of-order run stays unresolved.
@@ -4054,13 +4058,16 @@ mod tests {
                         v
                     })
                     .collect();
-                let _ = take_small_scan_hits();
-                let got = apply_kimi_k3_xtml(&wide, &p).unwrap();
-                let hits = take_small_scan_hits();
+                let (got, lin, hash) =
+                    small_map::count_lookups(|| apply_kimi_k3_xtml(&wide, &p).unwrap());
                 assert_eq!(got, expected, "unread={unread} prefix_first={prefix_first}");
-                // Instrumented lookups only: the inner 2-key tool_call/function maps scan,
-                // while outer wide messages hash (`developer_messages_as_system` is uncounted).
-                assert_eq!(hits, 6, "unread={unread} prefix_first={prefix_first}");
+                // Instrumented lookups only: the inner 2-key tool_call/function maps scan (6),
+                // while outer wide messages hash 12 times (`role_of`, `assistant_tool_calls`, and tool checks).
+                assert_eq!(
+                    (lin, hash),
+                    (6, 12),
+                    "unread={unread} prefix_first={prefix_first}"
+                );
             }
         }
     }
