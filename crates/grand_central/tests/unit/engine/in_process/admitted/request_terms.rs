@@ -1111,3 +1111,421 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     placed.sent(Side::Single);
     drop((a, b, c, placed));
 }
+
+fn report_cap(cap: f64) -> WorkerLoadResponse {
+    let mut r = report_with(0, 0);
+    r.loads[0].values.push(NamedValue {
+        name: "cap".into(),
+        unit: "tokens".into(),
+        value: cap,
+        age_ms: None,
+    });
+    r
+}
+
+fn delayed_cap_spec(admission: Value, signals: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "signals": signals,
+        "profiles": {
+            "default": {
+                "sent_report_delay_ms": 60_000,
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best"
+            }
+        },
+        "admissions": { "batch": admission },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec")
+}
+
+fn preempt_spec_with(load_limits: Value, signals: Value, order: &str) -> PolicySpec {
+    delayed_cap_spec(
+        json!({
+            "load_limits": { "single": load_limits },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [
+                    {
+                        "priority": -1,
+                        "size": 16,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 4000,
+                        "can_preempt": true,
+                        "order": order
+                    },
+                    {
+                        "priority": -11,
+                        "size": 16,
+                        "timeout_ms": 5000,
+                        "preemptible": "before_first_byte"
+                    }
+                ]
+            }
+        }),
+        signals,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn report_only_request_rule_reopen_hysteresis_holds_sized_queue_until_reopen() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Ticket, Turn},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let t10 = vec![1_u32; 10];
+    let limits = json!([
+        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        {
+            "limit": 100,
+            "reopen_at_percent": 50,
+            "metrics": [
+                { "name": "load.running", "multiplier": 10 },
+                { "name": "request.prompt_tokens" }
+            ]
+        }
+    ]);
+
+    for order in ["first-fit", "best-fit"] {
+        let doc = delayed_cap_spec(
+            json!({
+                "load_limits": { "single": limits },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 16,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 4000,
+                        "order": order
+                    }]
+                }
+            }),
+            json!({}),
+        );
+        let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let url = list[0].url().to_owned();
+        let place = |tokens: &[u32], ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&members, tokens, 0, -100)
+                })
+                .map(Placement::kept)
+        };
+
+        let mut blocker = place(&t10, None).expect("initial blocker fills sent.requests 1/1");
+        blocker.sent(Side::Single);
+        publish_reports(engine, &HashMap::from([(url.clone(), report_with(10, 0))]));
+
+        let Err(Unplaced::Held(q10)) = place(&t10, None) else {
+            panic!("{order}: 10-token arrival must wait while sent.requests is 1/1");
+        };
+        let mut w10 = pin!(engine.turn(q10));
+        assert!(w10.as_mut().poll(&mut cx).is_pending());
+
+        // Drop to 80: above reopen mark 50, so over_bit stays set even though room is 20 > 10.
+        publish_reports(engine, &HashMap::from([(url.clone(), report_with(8, 0))]));
+        blocker.ended(Side::Single, ok);
+        assert!(
+            w10.as_mut().poll(&mut cx).is_pending(),
+            "{order}: must stay queued at load 80 above reopen mark 50"
+        );
+
+        publish_reports(engine, &HashMap::from([(url, report_with(5, 0))]));
+        assert_eq!(
+            w10.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "{order}: wakes once load falls to reopen mark 50"
+        );
+        let placed = place(&t10, Some(q10)).expect("woken ticket places cleanly after reopen");
+        drop(placed);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unusable_signal_capacity_excludes_worker_from_sized_queue_until_positive() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Ticket, Turn},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let t10 = vec![1_u32; 10];
+    let t50 = vec![1_u32; 50];
+    let signals = json!({ "cap": { "unit": "tokens", "max_age_ms": 60_000 } });
+    let limits = json!([
+        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        { "limit": "signal.cap", "metrics": [{ "name": "request.prompt_tokens" }] }
+    ]);
+
+    for order in ["first-fit", "best-fit"] {
+        let doc = delayed_cap_spec(
+            json!({
+                "load_limits": { "single": limits },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 16,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 4000,
+                        "order": order
+                    }]
+                }
+            }),
+            signals.clone(),
+        );
+        let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let url = list[0].url().to_owned();
+        let place = |tokens: &[u32], ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&members, tokens, 0, -100)
+                })
+                .map(Placement::kept)
+        };
+
+        let mut blocker = place(&t50, None).expect("unreported worker passes no-report bypass");
+        blocker.sent(Side::Single);
+        let Err(Unplaced::Held(q10)) = place(&t10, None) else {
+            panic!("{order}: queued at 1/1");
+        };
+        let mut w10 = pin!(engine.turn(q10));
+        assert!(w10.as_mut().poll(&mut cx).is_pending());
+
+        publish_reports(engine, &HashMap::from([(url.clone(), report_cap(0.0))]));
+        blocker.ended(Side::Single, ok);
+        assert!(
+            w10.as_mut().poll(&mut cx).is_pending(),
+            "{order}: must not wake while signal.cap == 0 excludes the only worker"
+        );
+
+        publish_reports(engine, &HashMap::from([(url, report_cap(100.0))]));
+        assert_eq!(
+            w10.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "{order}: wakes once signal.cap rises to 100"
+        );
+        let placed = place(&t10, Some(q10)).expect("places after signal.cap > 0");
+        drop(placed);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn preemption_skips_worker_refused_by_report_only_request_hysteresis_or_zero_signal_cap() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::engine::Preemptible;
+
+    let preempted = |wait: &Preemptible| {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(wait.preempted());
+        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(_))
+    };
+    let t10 = vec![1_u32; 10];
+
+    // Subcase A: report-only request rule in hysteresis (over_bit set, room 20 > 10).
+    let hyst_doc = preempt_spec_with(
+        json!([
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+            {
+                "limit": 100,
+                "reopen_at_percent": 50,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 10 },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }
+        ]),
+        json!({}),
+        "first-fit",
+    );
+    let hyst_engine = hosted_with(&hyst_doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let url = list[0].url().to_owned();
+    let (low, wait_low) =
+        hyst_engine.preemptible(|| hyst_engine.place(&sized_req(&members, &t10, 0, -100)));
+    let mut low = low.expect("low-priority victim places").kept();
+    let wait_low = wait_low.expect("low-priority victim is preemptible");
+    low.sent(Side::Single);
+
+    publish_reports(
+        hyst_engine,
+        &HashMap::from([(url.clone(), report_with(10, 0))]),
+    );
+    publish_reports(
+        hyst_engine,
+        &HashMap::from([(url.clone(), report_with(8, 0))]),
+    );
+    let Err(Unplaced::Held(high)) = hyst_engine.place(&sized_req(&members, &t10, 0, -5)) else {
+        panic!("high-priority arrival must hold while sent.requests is 1/1");
+    };
+    assert!(
+        !preempted(&wait_low),
+        "hysteresis on report-only request rule must block eviction of victim"
+    );
+    drop(hyst_engine.turn(high));
+    // Once load drops to the reopen mark, a new head arrival can preempt cleanly.
+    publish_reports(hyst_engine, &HashMap::from([(url, report_with(5, 0))]));
+    let high2 = hyst_engine.place(&sized_req(&members, &t10, 0, -5));
+    assert!(matches!(high2, Err(Unplaced::Held(_))));
+    assert!(
+        preempted(&wait_low),
+        "once report-only request rule reopens, eviction proceeds"
+    );
+    drop(low);
+
+    // Subcase B: report-only signal.cap == 0 (uncounted_bit set, room infinite).
+    let sig_doc = preempt_spec_with(
+        json!([
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": "signal.cap", "metrics": [{ "name": "request.prompt_tokens" }] }
+        ]),
+        json!({ "cap": { "unit": "tokens", "max_age_ms": 60_000 } }),
+        "first-fit",
+    );
+    let sig_engine = hosted_with(&sig_doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let url = list[0].url().to_owned();
+    let (low, wait_low) =
+        sig_engine.preemptible(|| sig_engine.place(&sized_req(&members, &t10, 0, -100)));
+    let mut low = low.expect("low-priority victim places").kept();
+    let wait_low = wait_low.expect("low-priority victim is preemptible");
+    low.sent(Side::Single);
+
+    publish_reports(sig_engine, &HashMap::from([(url.clone(), report_cap(0.0))]));
+    let Err(Unplaced::Held(high)) = sig_engine.place(&sized_req(&members, &t10, 0, -5)) else {
+        panic!("high-priority arrival must hold while sent.requests is 1/1");
+    };
+    assert!(
+        !preempted(&wait_low),
+        "signal.cap == 0 must block eviction of victim on that worker"
+    );
+    drop(sig_engine.turn(high));
+    publish_reports(sig_engine, &HashMap::from([(url, report_cap(100.0))]));
+    let high2 = sig_engine.place(&sized_req(&members, &t10, 0, -5));
+    assert!(matches!(high2, Err(Unplaced::Held(_))));
+    assert!(
+        preempted(&wait_low),
+        "once signal.cap is positive, eviction proceeds"
+    );
+    drop(low);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unreported_worker_keeps_no_report_bypass_under_report_only_request_rule() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Preemptible, Ticket, Turn},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let preempted = |wait: &Preemptible| {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(wait.preempted());
+        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(_))
+    };
+    let t10 = vec![1_u32; 10];
+
+    let doc = preempt_spec_with(
+        json!([
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+            {
+                "limit": 100,
+                "reopen_at_percent": 50,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 10 },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }
+        ]),
+        json!({}),
+        "first-fit",
+    );
+    let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                ticket,
+                ..sized_req(&members, &t10, 0, priority)
+            })
+            .map(Placement::kept)
+    };
+
+    // Never publish a report: worker has UNREPORTED | uncounted_bit(1).
+    let mut blocker = place(-100, None).expect("unreported worker places");
+    blocker.sent(Side::Single);
+    let Err(Unplaced::Held(q)) = place(-5, None) else {
+        panic!("held behind 1/1 blocker");
+    };
+    let mut w = pin!(engine.turn(q));
+    blocker.ended(Side::Single, ok);
+    assert_eq!(
+        w.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "unreported worker must wake waiting first-fit ticket under no-report bypass"
+    );
+    let turned = place(-5, Some(q)).expect("woken ticket places on unreported worker");
+    drop(turned);
+
+    // Preemption on an unreported worker must also keep working.
+    let (low, wait_low) = engine.preemptible(|| engine.place(&sized_req(&members, &t10, 0, -100)));
+    let mut low = low.expect("low victim places").kept();
+    let wait_low = wait_low.expect("preemptible");
+    low.sent(Side::Single);
+    assert!(matches!(place(-5, None), Err(Unplaced::Held(_))));
+    assert!(
+        preempted(&wait_low),
+        "unreported worker must allow preemption under no-report bypass"
+    );
+    drop(low);
+}

@@ -15,7 +15,7 @@ use crate::{
         at_the_in_flight_read,
         booked::{Measure, Under},
         sizing::tests as sizing_tests,
-        BandTerms,
+        BandTerms, RequestTerms,
     },
 };
 
@@ -1099,4 +1099,219 @@ fn fits_retries_when_completed_restate_updates_earlier_rule() {
     );
     assert_eq!(member.load.restating.load(SeqCst), before + 2);
     assert!(room.load_limits.fits(of(100), FIRST));
+}
+
+fn report_running(room: &Room, loads: &[(usize, i32)], at: Instant) -> Arc<LoadSnapshot> {
+    let entries = loads.iter().map(|&(worker, running)| {
+        let mut r = one_rank_load_reqs_only(0, 0.0, 0.0);
+        r.sampled_at = Some(at);
+        r.loads[0].num_running_reqs = running;
+        (room.workers[worker].url().to_owned(), r)
+    });
+    LoadSnapshot::from_loads_for_test(entries.collect())
+}
+
+fn report_only_request_rule(index: usize, reopen: u8) -> LoadLimitRule {
+    LoadLimitRule {
+        index,
+        reopen,
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None)
+    }
+}
+
+#[test]
+fn takes_after_restate_excludes_worker_in_report_only_request_hysteresis() {
+    let in_flight = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+    let request_rule = report_only_request_rule(1, 50);
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        sizing(COUNT_ONLY),
+        |_| vec![in_flight, request_rule],
+        1,
+    )));
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(room, &[(0, 0)], start), start);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker counted");
+    let before = member.load.restating.load(SeqCst);
+
+    // Mid-read restates cross 100 then drop to 80 (hysteresis above 50, room 20 > 10),
+    // forcing `takes` to retry in `takes_after_restate`.
+    let t1 = start + Duration::from_secs(1);
+    let t2 = start + Duration::from_secs(2);
+    at_the_in_flight_read(move || {
+        room.admitted
+            .reported(&report_running(room, &[(0, 10)], t1), &room.clock, t1);
+        room.admitted
+            .reported(&report_running(room, &[(0, 8)], t2), &room.clock, t2);
+    });
+    assert!(
+        !room.load_limits.fits(of(10), FIRST),
+        "takes_after_restate must reject worker whose report-only request rule is in hysteresis"
+    );
+    assert_eq!(member.load.restating.load(SeqCst), before + 4);
+}
+
+#[test]
+fn room_on_excludes_hysteresis_and_zero_signal_cap_workers_from_measure() {
+    use smg_worker::worker::NamedValue;
+
+    use crate::load::signals::SignalColumn;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let req_rule = report_only_request_rule(1, 50);
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, req_rule], 2);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    // Worker 0 crosses 100 then drops to 60 (hysteresis, room 40); worker 1 stands healthy at 80 (room 20).
+    room.staffed(&report_running(&room, &[(0, 10), (1, 8)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &report_running(&room, &[(0, 6), (1, 8)], t1),
+        &room.clock,
+        t1,
+    );
+    let m = room.load_limits.measure(0);
+    assert!(
+        m.request_room < 25.0,
+        "room_on must exclude worker 0 in hysteresis (40) and report worker 1's 20, got {}",
+        m.request_room
+    );
+
+    // Zero signal capacity on worker 0 beside healthy worker 1 (room 20).
+    let cap_col = SignalColumn::new("cap", "tokens", 0, Some(60_000));
+    let tally2 = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends2 = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally2));
+    let sig_rule = LoadLimitRule {
+        index: 1,
+        capacity: Some(OwnLimit::Signal(cap_col.clone())),
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..load_limit(&[], 1.0, None)
+    };
+    let mut sig_room = room_holding(sizing(COUNT_ONLY), |_| vec![sends2, sig_rule], 2);
+    sig_room.admitted.name_signals(&[cap_col]);
+    sig_room.load_limits.waits(true);
+    let sig_loads = |vals: [(usize, f64); 2], at: Instant| {
+        let entries = vals.into_iter().map(|(w, v)| {
+            let mut r = one_rank_load_reqs_only(0, 0.0, 0.0);
+            r.sampled_at = Some(at);
+            r.loads[0].values.push(NamedValue {
+                name: "cap".into(),
+                unit: "tokens".into(),
+                value: v,
+                age_ms: None,
+            });
+            (sig_room.workers[w].url().to_owned(), r)
+        });
+        LoadSnapshot::from_loads_for_test(entries.collect())
+    };
+    sig_room.staffed(&sig_loads([(0, 0.0), (1, 20.0)], start), start);
+    let sm = sig_room.load_limits.measure(0);
+    assert!(
+        sm.request_room < 25.0,
+        "room_on must skip signal.cap == 0 worker 0 and report worker 1's 20, got {}",
+        sm.request_room
+    );
+}
+
+#[test]
+fn hear_no_report_before_restate_keeps_takes_and_preemption_open() {
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::{
+            decision::Target,
+            framework::admission::{booked::Key, put_out::Carried, tests::look::putting_out},
+        },
+    };
+
+    let entries = [
+        BandTerms {
+            bands: (0, i32::MAX),
+            queue_order: QueueOrder::BestFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (i32::MIN, -1),
+            ..BandTerms::default()
+        },
+    ];
+    let hold = Hold {
+        entries: BandEntries::of(entries).putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..putting_out()
+    };
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let req_rule = report_only_request_rule(1, 50);
+    let room = room_holding(hold, |_| vec![sends, req_rule], 1);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(&room, &[(0, 10)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&report_running(&room, &[(0, 8)], t1), &room.clock, t1);
+
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room
+        .admitted
+        .record(Key::Seed(1), &room.load_limits, of(1), FIRST, &target));
+    assert!(room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (of(1), FIRST, -50),
+            &target,
+            Carried::default()
+        )
+        .is_some());
+
+    // Before hear_no_report: hysteresis blocks preemption even for a 10-token arrival (< room 20).
+    assert_eq!(room.load_limits.put_out(0, Some((of(10), FIRST))), None);
+
+    // Call hear_no_report without running restate yet: over_bit(1, 0) stays set and room stays 20.
+    room.admitted.hear_no_report();
+    assert_eq!(
+        room.load_limits.put_out(0, Some((of(50), FIRST))),
+        Some(-50),
+        "hear_no_report must let preemption bypass stale report-only request over_bit and room"
+    );
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(
+        room.load_limits.fits(of(50), FIRST),
+        "hear_no_report must let takes bypass stale report-only request over_bit before restate"
+    );
+}
+
+#[test]
+fn plain_report_only_rule_without_request_metric_stays_out_of_sized_queue() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let plain_report = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(QUEUED, 1.0)], 2.0, None)
+    };
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, plain_report], 1);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 5)], start), start);
+    assert!(
+        room.load_limits.fits(of(10), FIRST),
+        "overloaded plain report-only rule must not exclude worker from sized queue fit"
+    );
+    assert_eq!(room.load_limits.measure(0).room, 10.0);
 }

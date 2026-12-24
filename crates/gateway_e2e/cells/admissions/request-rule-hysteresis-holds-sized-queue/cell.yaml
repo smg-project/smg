@@ -1,0 +1,78 @@
+shows: Under a first-fit queue beside a report-only request.prompt_tokens limit with reopen_at_percent 50, a waiting 10-token request does not wake onto worker a while it stands in hysteresis at 80 resident tokens and instead waits for worker b to open.
+
+not_under:
+  - file: not-under-reopen-100.yaml
+    why: With reopen_at_percent 100, worker a is not in hysteresis at 80 resident tokens, so the waiting 10-token request wakes onto worker a as soon as its running slot clears.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Give b a higher queue score (2 vs 1) so least-cost picks a first deterministically.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_resident_tokens: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 2, num_resident_tokens: 0 } }
+  - until: { report_read: { worker: a, waiting: 1 } }
+  - until: { report_read: { worker: b, waiting: 2 } }
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 4
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Fill a for 3 s (12 tokens) and b for 6 s (24 tokens).
+  - send:
+      as: ahead-a
+      open: true
+      headers: { x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
+  - until: { report_read: { worker: a, running: 1 } }
+  - send:
+      as: ahead-b
+      open: true
+      headers: { x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until: { report_read: { worker: b, running: 1 } }
+  # Push a to 100 (sets hysteresis over_bit), then drop a to 80 (still above reopen 50, room 20 > 10).
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_resident_tokens: 100 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        min: 1.49
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_resident_tokens: 80 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        max: 1.41
+  # Both running slots are full so `behind` queues; when ahead-a ends, a is still in hysteresis
+  # under reopen_at_percent 50 so `behind` waits for b, whereas under 100 it takes a.
+  - send:
+      as: behind
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 4
+      within_ms: 15000
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - answers: { of: behind, status: 200, worker: { b: 1 } }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
