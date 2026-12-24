@@ -537,7 +537,7 @@ A request that took the old life could find its entries there and no place.
 An engine id with a value, which a health loop writes among the labels, is not compared: a worker's object holds it as no label.
 An engine id with no value is a label like any other, and is compared.
 A spec that changes a model's `index` entry changes what the tree that stands is held to from its next pass on, and nothing leaves at the apply.
-A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
+A replica clears its trees and predictor records before serving a new leadership term, so a cache flush served by another leader in between is never undone.
 
 What it does not do.
 A prompt is matched by its hashed head alone, 4,096 blocks by default: two prompts alike that far tie.

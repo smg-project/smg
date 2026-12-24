@@ -156,6 +156,14 @@ class Workloads(unittest.TestCase):
         seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("ttl_s = u32::MAX", seed_spec)
 
+    def test_bare_best_draw_exception_requires_draw_from_workers(self):
+        measure = BENCH.with_suffix(".rs").read_text().split("fn measure(", 1)[1]
+        draws = measure.split("let draws =", 1)[1].split("let check_list =", 1)[0]
+        bare_best = draws.rsplit("||", 2)[1]
+        self.assertIn("run.workers >= DRAW_FROM", bare_best)
+        self.assertIn('matches!(&profile.pick, PickSpec::Name(n) if n == "best")', bare_best)
+        self.assertNotIn("profile.pick.name()", bare_best)
+
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
 class InProcess(unittest.TestCase):
@@ -366,10 +374,11 @@ class InProcess(unittest.TestCase):
 
     def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
         for limit, workers, mode, converted in [
-            ("admission", 8, "enforce", 1),
+            ("admission", 8, "enforce", 0),
             ("admission", 8, "refused", 0),
             ("both", 512, "refused", 0),
             ("tenant", 4096, "refused", 0),
+            ("no-tenant", 8, "refused", 0),
         ]:
             with self.subTest(limit=limit, workers=workers, mode=mode):
                 args = f"--cell power_of_two --entry place --workers {workers}"
@@ -380,6 +389,65 @@ class InProcess(unittest.TestCase):
                 self.assertIn(f"warmup_conversions={converted}", words)
                 self.assertIn("conversions=0", words)
                 self.assertIn(f"limit_mode={mode}", words)
+
+    def test_composed_drawing_pickers_with_loads_do_not_require_warmup_conversion(self):
+        for workers, profile, extra, converted in [
+            ("64", '{"score":["least-load"],"pick":"random"}', (), 0),
+            ("64", '{"score":["least-load"],"pick":"passthrough"}', (), 0),
+            ("64", '{"score":["least-load"],"pick":"round-robin"}', (), 0),
+            ("64", '{"score":["least-load"],"pick":{"best":{"sample":4}}}', (), 0),
+            (
+                "8",
+                '{"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}',
+                (),
+                1,
+            ),
+            (
+                "32",
+                '{"pick":{"best":{"sample":16}}}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                1,
+            ),
+            (
+                "33",
+                '{"pick":{"best":{"sample":16}}}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                0,
+            ),
+            ("64", '{"score":["least-load"],"pick":"best"}', (), 1),
+            (
+                "15",
+                '{"pick":"best"}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                1,
+            ),
+            (
+                "16",
+                '{"pick":"best"}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                0,
+            ),
+            (
+                "64",
+                '{"pick":"best"}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                0,
+            ),
+        ]:
+            with self.subTest(workers=workers, profile=profile, extra=extra):
+                run = self.bench(
+                    "--cell",
+                    "composed",
+                    "--workers",
+                    workers,
+                    "--profile",
+                    profile,
+                    *extra,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                words = run.stdout.split()
+                self.assertIn(f"warmup_conversions={converted}", words)
+                self.assertIn("conversions=0", words)
 
     def test_only_turns_that_read_a_refusal_block_can_request_one(self):
         refused = "--limit admission --limit-mode refused"

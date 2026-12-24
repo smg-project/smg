@@ -793,7 +793,7 @@ fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
     .expect("valid admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
     let engine = hosted(InProcess::new(applied));
     let three = Three::of([2, 3, 1], |_, _| false);

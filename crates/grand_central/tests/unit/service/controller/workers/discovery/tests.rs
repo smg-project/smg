@@ -24,6 +24,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    tests::shutdown,
     worker_host::DISCOVERY,
 };
 
@@ -241,9 +242,7 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || workers.read_row_under(&url)).await;
         let dropped = file.publish(&[]);
@@ -286,9 +285,7 @@ async fn a_controller_bound_with_a_hosts_connector_registers_a_found_worker_thro
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || workers.read_row_under(&url)).await;
         let _ = stop.send(());
@@ -368,9 +365,7 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || objects.read_row_under(&url)).await;
         let _ = stop.send(());
@@ -405,9 +400,7 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let asked = until(SERVED, || (refused() > 0).then_some(())).await;
         time::sleep(PASS).await;
@@ -1043,9 +1036,7 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || objects.read_row_under(&url)).await;
         let object = found
@@ -1086,9 +1077,7 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         // Two passes of the source, and the registration's first dial.
         time::sleep(PASS * 2).await;
@@ -1143,9 +1132,7 @@ async fn leading_over(
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel();
     served.spawn(async move {
-        let ended = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let ended = controller.serve(shutdown::requested(stopped));
         ended.await.expect("the serve");
     });
     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1259,9 +1246,7 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
     let registry = Arc::clone(workers.registry());
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let row = |url: &str| workers.read_row_under(url);
         let ready = |url: &str| row(url).filter(|row| row.status == WorkerStatus::Ready);
@@ -1452,9 +1437,7 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let unread = until(Duration::from_secs(3), || workers.read_row_under(&url)).await;
         engine.set_model_info(InfoAnswer::Served);
@@ -1648,9 +1631,7 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let follow = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let h2_only_ended = until(SERVED, || {
@@ -1802,9 +1783,7 @@ async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_r
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let run = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let found = until(SERVED, || {
@@ -2018,9 +1997,7 @@ async fn a_leading_controller_registers_pd_workers_from_a_file_manifest_with_pd_
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let prefill = until(SERVED, || workers.read_row_under(&prefill_url)).await;
         let decode = until(SERVED, || workers.read_row_under(&decode_url)).await;
@@ -2077,9 +2054,7 @@ async fn a_leading_controller_registers_epd_workers_from_a_file_manifest_with_ep
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let encode = until(SERVED, || workers.read_row_under(&encode_url)).await;
         let prefill = until(SERVED, || workers.read_row_under(&prefill_url)).await;

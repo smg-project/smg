@@ -363,35 +363,61 @@ pub(crate) mod fast_json {
         Some((stream.next()?.ok()?, start.get(stream.byte_offset()..)?))
     }
 
+    #[inline(never)]
+    pub(crate) fn scan_plain_long(b: &[u8]) -> usize {
+        let f = |s, &c: &u8| s + u8::from(c < 0x20) + u8::from(c == b'"') + u8::from(c == b'\\');
+        let ch = b.as_chunks::<32>().0;
+        let mut i = 32 * ch.iter().take_while(|k| k.iter().fold(0, f) == 0).count();
+        while i < b.len() && b[i] >= 0x20 && b[i] != b'"' && b[i] != b'\\' {
+            i += 1;
+        }
+        i
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn unescape_json_str(start: &str) -> Option<(String, &str)> {
+        unescape_str_from(start.strip_prefix('"')?, 0)
+    }
+
+    #[inline(never)]
+    pub(crate) fn unescape_str_from(body: &str, mut i: usize) -> Option<(String, &str)> {
         fn hex4(b: &[u8]) -> Option<u16> {
             b.iter().try_fold(0u16, |a, &c| {
                 Some((a << 4) | u16::try_from(char::from(c).to_digit(16)?).ok()?)
             })
         }
-        let body = start.strip_prefix('"')?;
         let bytes = body.as_bytes();
-        let (mut out, mut i) = (String::with_capacity(64), 0usize);
+        let mut out = String::with_capacity(i.saturating_add(4).max(64));
+        out.push_str(body.get(..i)?);
         while i < bytes.len() {
-            let seg = i;
+            let (seg, rem, mut hit) = (i, &bytes[i..], false);
             #[cfg(target_endian = "little")]
-            for &chunk in bytes[i..].as_chunks::<8>().0 {
+            for &chunk in rem.get(..128).unwrap_or(rem).as_chunks::<8>().0 {
                 let w = u64::from_le_bytes(chunk);
                 let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
                 let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
                 let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
                 if mask != 0 {
                     i += (mask.trailing_zeros() >> 3) as usize;
+                    hit = true;
                     break;
                 }
                 i += 8;
             }
-            while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
-                i += 1;
+            if !hit {
+                if i - seg == 128 && bytes.len() - i >= 64 {
+                    i += scan_plain_long(&bytes[i..]);
+                }
+                while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
+                    i += 1;
+                }
             }
-            out.push_str(body.get(seg..i)?);
+            match i - seg {
+                0 => {}
+                1 if bytes[seg] < 0x80 => out.push(bytes[seg] as char),
+                _ => out.push_str(body.get(seg..i)?),
+            }
             match *bytes.get(i)? {
                 b'"' => return Some((out, body.get(i + 1..)?)),
                 b'\\' => {

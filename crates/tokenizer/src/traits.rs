@@ -176,46 +176,6 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
-    /// Current opaque boundary position inside withheld state (0 when nothing is withheld).
-    fn pending_mark_pos(&self) -> usize {
-        0
-    }
-
-    /// Steps `token_id` into `out`, returning `(appended, prior_bytes)` where `prior_bytes` is the
-    /// byte length of the leading prefix of the newly appended text that belonged strictly to
-    /// earlier tokens. When withheld state flushes, any `(start, end)` mark pairs in `marks` are
-    /// drained and resolved into relative byte ranges in `resolved`.
-    fn step_with_marks_into(
-        &mut self,
-        token_id: TokenIdType,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<Range<usize>>,
-        out: &mut String,
-    ) -> Result<(bool, usize)> {
-        let appended = self.step_into(token_id, out)?;
-        if appended && !marks.is_empty() {
-            for _ in marks.drain(..) {
-                resolved.push(0..0);
-            }
-        }
-        Ok((appended, 0))
-    }
-
-    /// Finishes into `out`, resolving any remaining withheld `(start, end)` mark pairs in `marks`
-    /// into relative byte ranges in `resolved`.
-    fn finish_with_marks_into(
-        &mut self,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<Range<usize>>,
-        out: &mut String,
-    ) -> Result<bool> {
-        let had = self.finish_into(out)?;
-        for _ in marks.drain(..) {
-            resolved.push(0..0);
-        }
-        Ok(had)
-    }
-
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that
     /// may finish without stepping calls `reset()`; on error the decoder is left reset.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
@@ -253,27 +213,6 @@ impl DecodeStep {
 pub struct AppendedStep {
     pub appended: bool,
     pub prefix_mismatch: bool,
-}
-
-/// Per-byte dense token ownership for a window flush: `byte_owners[b]` holds the half-open
-/// non-skipped pending-token range for byte `b` of `emitted`, and `pending_dense[k]` maps
-/// pending token boundary `k` (`0..=pending.len()`) to its dense index.
-pub struct WindowOwners {
-    pub byte_owners: Vec<(u32, u32)>,
-    pub pending_dense: Vec<u32>,
-}
-
-/// Inputs to [`Decoder::decode_window_owners`].
-pub struct WindowOwnersQuery<'a> {
-    pub ids: &'a [TokenIdType],
-    pub prefix_index: usize,
-    pub prefix: &'a str,
-    pub emitted: &'a str,
-    pub skip_special_tokens: bool,
-    pub finish: Option<bool>,
-    /// Crate-private pending boundaries queried by `sequence::resolve_window_marks`; outside
-    /// callers always receive exact per-byte ownership.
-    pub(crate) query_boundaries: Option<&'a [usize]>,
 }
 
 pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
@@ -861,13 +800,6 @@ pub trait Decoder: Send + Sync {
     #[inline]
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
         self.incremental_decoder(skip_special_tokens)
-    }
-
-    /// Returns per-byte dense pending-token ownership for `query.emitted` (produced by
-    /// `query.ids[query.prefix_index..]`), or `None` to fall back to prefix-diff resolution.
-    fn decode_window_owners(&self, query: &WindowOwnersQuery<'_>) -> Option<WindowOwners> {
-        let _ = query;
-        None
     }
 }
 
