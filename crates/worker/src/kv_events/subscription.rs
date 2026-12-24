@@ -6258,9 +6258,9 @@ mod tests {
 
         use super::super::collector::{KvEventCollector, KvEventHost};
         use crate::{
-            load::{monitor::WorkerMonitor, port::PollMode},
+            load::monitor::{poll_group_once_for_test, WorkerMonitor},
             test_support::WorkerRegistry,
-            worker::{WorkerStatus, WorkerType},
+            worker::{WorkerGroupKey, WorkerStatus, WorkerType},
         };
 
         #[derive(Default)]
@@ -6416,7 +6416,6 @@ mod tests {
             )),
             Ok(live(15, 77, None)),
             Ok(load_only(15, 77, 9, None, 5)),
-            Ok(load_only(15, 77, 9, Some(8_192), 6)),
         ];
         let engine = Arc::new(ScriptedEngine::new(Script::Sequence(vec![
             Script::Stream(round1),
@@ -6438,7 +6437,7 @@ mod tests {
         registry.register(Arc::clone(&worker)).expect("register");
         let monitor = Arc::new(WorkerMonitor::new(
             Arc::clone(&registry),
-            Arc::new(LoadReaders::Blind),
+            Arc::new(LoadReaders::Aware),
             60,
             false,
             true,
@@ -6490,19 +6489,28 @@ mod tests {
         assert_eq!(calls, vec![(0, 0), (15, 77), (0, 0)]);
 
         let rt = worker.runtime_state().expect("runtime");
-        assert_eq!(rt.load_record_seq(), 6);
+        assert_eq!(rt.load_record_seq(), 5);
         assert!(rt.pushes_load_records());
         let snap = monitor.load_snapshot();
         let entry = snap.get(worker.url()).expect("pushed load published");
         assert_eq!(entry.loads[0].num_running_reqs, 9);
         assert_eq!(entry.loads[0].max_total_num_tokens, 8_192);
+        let group_key = WorkerGroupKey {
+            model_id: worker.model_id().to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once_for_test(
+            &monitor,
+            &group_key,
+            Duration::from_secs(10),
+            tokio::time::Instant::now().into_std(),
+        )
+        .await;
+        let totals = monitor.poll_totals();
         assert_eq!(
-            monitor.poll_mode(
-                worker.url(),
-                tokio::time::Instant::now().into_std(),
-                Duration::from_secs(10),
-            ),
-            PollMode::Suppressed
+            (totals.suppressed, totals.polls, totals.fallbacks),
+            (1, 0, 0)
         );
         liveness::sweep_with(
             &worker,

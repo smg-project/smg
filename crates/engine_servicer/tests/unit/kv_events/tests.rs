@@ -4,9 +4,9 @@ use std::{
 };
 
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 use smg_grpc_client::common_proto::{kv_cache_event, KvCacheLocality, KvCacheTier};
-use tokio::time::timeout;
+use tokio::{sync::mpsc, time::timeout};
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
@@ -405,22 +405,36 @@ fn batch_layout_tolerates_an_omitted_rank_and_trailing_fields() {
 #[test]
 fn frames_are_split_like_the_python_relay() {
     let payload = golden::bytes(golden::BATCH2);
-    let message = golden::frame(b"kv", 5, &payload);
+    let message = RawFrames::Zmq(golden::frame(b"kv", 5, &payload));
     let (sequence, body) = split_frames(&message).expect("three frames");
     assert_eq!(sequence, 5);
     assert_eq!(body, payload.as_slice());
 
     let mut short = ZmqMessage::from(b"kv".to_vec());
     short.push_back(5u64.to_be_bytes().to_vec().into());
-    assert!(split_frames(&short).is_none());
+    assert!(split_frames(&RawFrames::Zmq(short)).is_none());
 
     let mut narrow = ZmqMessage::from(b"kv".to_vec());
     narrow.push_back(vec![1, 2].into());
-    narrow.push_back(payload.into());
+    narrow.push_back(payload.clone().into());
     assert_eq!(
-        split_frames(&narrow).map(|(sequence, _)| sequence),
+        split_frames(&RawFrames::Zmq(narrow)).map(|(sequence, _)| sequence),
         Some(0x0102)
     );
+
+    let custom = RawFrames::Custom(vec![
+        bytes::Bytes::from_static(b"kv"),
+        bytes::Bytes::copy_from_slice(&5u64.to_be_bytes()),
+        bytes::Bytes::copy_from_slice(&payload),
+    ]);
+    assert_eq!(custom.len(), 3);
+    assert_eq!(split_frames(&custom), Some((5, payload.as_slice())));
+    let short_custom = RawFrames::Custom(vec![
+        bytes::Bytes::from_static(b"kv"),
+        bytes::Bytes::copy_from_slice(&5u64.to_be_bytes()),
+    ]);
+    assert_eq!(short_custom.len(), 2);
+    assert!(split_frames(&short_custom).is_none());
 }
 
 struct Lab {
@@ -10523,6 +10537,760 @@ async fn publisher_incarnation_gates_resume_and_resyncs_restarted_relay_past_old
     assert_eq!(stale_after_in_process.code(), tonic::Code::OutOfRange);
 }
 
+type FrameResult = Result<FrameMessage, String>;
+type FrameRx = mpsc::UnboundedReceiver<FrameResult>;
+type FrameTx = mpsc::UnboundedSender<FrameResult>;
+
+struct MpscSubStream {
+    rx: FrameRx,
+}
+
+impl SubFrameStream for MpscSubStream {
+    fn recv(&mut self) -> BoxFuture<'_, FrameResult> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(item) => item,
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+struct MpscReplayStream {
+    rx: FrameRx,
+}
+
+impl ReplayFrameStream for MpscReplayStream {
+    fn recv(&mut self) -> BoxFuture<'_, FrameResult> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(item) => item,
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+enum ReplayPlan {
+    Frames(Vec<FrameResult>),
+    Fail(String),
+    Hang,
+}
+
+#[derive(Default)]
+struct MpscZmqState {
+    subs: BTreeMap<String, VecDeque<Result<FrameRx, Status>>>,
+    replays: BTreeMap<String, VecDeque<ReplayPlan>>,
+    subscribed: Vec<(String, String)>,
+    replay_calls: Vec<(String, u64)>,
+}
+
+#[derive(Default)]
+struct MpscZmqTransport {
+    state: Mutex<MpscZmqState>,
+}
+
+impl MpscZmqTransport {
+    fn add_live_channel(&self, endpoint: &str) -> FrameTx {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.state
+            .lock()
+            .expect("lock")
+            .subs
+            .entry(endpoint.to_string())
+            .or_default()
+            .push_back(Ok(rx));
+        tx
+    }
+
+    fn add_live_error(&self, endpoint: &str, status: Status) {
+        self.state
+            .lock()
+            .expect("lock")
+            .subs
+            .entry(endpoint.to_string())
+            .or_default()
+            .push_back(Err(status));
+    }
+
+    fn push_replay(&self, endpoint: &str, plan: ReplayPlan) {
+        self.state
+            .lock()
+            .expect("lock")
+            .replays
+            .entry(endpoint.to_string())
+            .or_default()
+            .push_back(plan);
+    }
+
+    fn subscriptions(&self) -> Vec<(String, String)> {
+        self.state.lock().expect("lock").subscribed.clone()
+    }
+
+    fn replay_calls(&self) -> Vec<(String, u64)> {
+        self.state.lock().expect("lock").replay_calls.clone()
+    }
+}
+
+impl ZmqFrameTransport for MpscZmqTransport {
+    fn subscribe(
+        &self,
+        endpoint: &str,
+        topic: &str,
+    ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>> {
+        let result = {
+            let mut state = self.state.lock().expect("lock");
+            state
+                .subscribed
+                .push((endpoint.to_string(), topic.to_string()));
+            state
+                .subs
+                .get_mut(endpoint)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| {
+                    Err(Status::failed_precondition(format!(
+                        "no sub configured for {endpoint}"
+                    )))
+                })
+        };
+        Box::pin(async move {
+            result.map(|rx| Box::new(MpscSubStream { rx }) as Box<dyn SubFrameStream>)
+        })
+    }
+
+    fn open_replay(
+        &self,
+        endpoint: &str,
+        from: u64,
+    ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
+        let plan = {
+            let mut state = self.state.lock().expect("lock");
+            state.replay_calls.push((endpoint.to_string(), from));
+            state
+                .replays
+                .get_mut(endpoint)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| {
+                    ReplayPlan::Fail(format!("no replay configured for {endpoint} from {from}"))
+                })
+        };
+        match plan {
+            ReplayPlan::Frames(frames) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                for frame in frames {
+                    let _ = tx.send(frame);
+                }
+                Box::pin(async move {
+                    Ok(Box::new(MpscReplayStream { rx }) as Box<dyn ReplayFrameStream>)
+                })
+            }
+            ReplayPlan::Fail(error) => Box::pin(async move { Err(error) }),
+            ReplayPlan::Hang => Box::pin(std::future::pending()),
+        }
+    }
+}
+
+fn live_frame(topic: &[u8], seq: u64, payload: &[u8]) -> FrameMessage {
+    vec![
+        bytes::Bytes::copy_from_slice(topic),
+        bytes::Bytes::copy_from_slice(&seq.to_be_bytes()),
+        bytes::Bytes::copy_from_slice(payload),
+    ]
+}
+
+fn vllm_replay_frame(seq: u64, payload: &[u8]) -> FrameMessage {
+    vec![
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        bytes::Bytes::copy_from_slice(&seq.to_be_bytes()),
+        bytes::Bytes::copy_from_slice(payload),
+    ]
+}
+
+fn sglang_replay_frame(seq: u64, payload: &[u8]) -> FrameMessage {
+    vec![
+        bytes::Bytes::new(),
+        bytes::Bytes::copy_from_slice(&seq.to_be_bytes()),
+        bytes::Bytes::copy_from_slice(payload),
+    ]
+}
+
+fn vllm_end_marker() -> FrameMessage {
+    vec![
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        bytes::Bytes::copy_from_slice(&END_SEQUENCE),
+        bytes::Bytes::new(),
+    ]
+}
+
+fn sglang_end_marker() -> FrameMessage {
+    vec![
+        bytes::Bytes::new(),
+        bytes::Bytes::copy_from_slice(&END_SEQUENCE),
+        bytes::Bytes::new(),
+    ]
+}
+
+async fn yield_settled() {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn yield_until(label: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..1_000 {
+        if cond() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition never settled: {label}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_process_transport_relays_live_multi_rank_frames_and_heartbeats_under_paused_clock() {
+    struct MultiRankLoads {
+        progress: AtomicU64,
+    }
+    impl LoadSource for MultiRankLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let running = match dp_rank? {
+                0 => 9,
+                1 => 11,
+                _ => return None,
+            };
+            Some(common::EngineLoad {
+                running_requests: running,
+                dp_rank_count: Some(2),
+                ..Default::default()
+            })
+        }
+
+        fn note_engine_progress(&self) {
+            self.progress.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let start = tokio::time::Instant::now();
+    let transport = Arc::new(MpscZmqTransport::default());
+    let tx0 = transport.add_live_channel("inproc://live-r0");
+    let tx1 = transport.add_live_channel("inproc://live-r1");
+    let mut cfg = RelayConfig::from_sources(
+        vec![
+            RankSource {
+                rank: 0,
+                endpoint: "inproc://live-r0".into(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "inproc://live-r1".into(),
+                replay_endpoint: None,
+                topic: Some("kv.r1".into()),
+            },
+        ],
+        "kv",
+    );
+    cfg.load_tick = DEFAULT_LOAD_TICK;
+    cfg.heartbeat_interval = DEFAULT_HEARTBEAT_INTERVAL;
+    cfg.heartbeat_backoff = DEFAULT_HEARTBEAT_BACKOFF;
+
+    let loads = Arc::new(MultiRankLoads {
+        progress: AtomicU64::new(0),
+    });
+    let relay = KvEventRelay::with_transport(
+        cfg,
+        None,
+        Arc::clone(&transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    assert!(relay
+        .load_source
+        .set(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    relay.start();
+    yield_until("subscribed", || relay.subscribed()).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    let mut subs = transport.subscriptions();
+    subs.sort();
+    assert_eq!(
+        subs,
+        vec![
+            ("inproc://live-r0".to_string(), "kv".to_string()),
+            ("inproc://live-r1".to_string(), "kv.r1".to_string()),
+        ]
+    );
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+            publisher_incarnation: 0,
+        })
+        .expect("subscribe");
+
+    let payload = golden::bytes(golden::BATCH2);
+    tx0.send(Ok(vec![
+        bytes::Bytes::from_static(b"kv"),
+        bytes::Bytes::copy_from_slice(&0u64.to_be_bytes()),
+    ]))
+    .expect("short frame");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(relay.counts().relayed, 0);
+    assert_eq!(relay.counts().undecodable_batches, 0);
+
+    tx0.send(Ok(live_frame(b"kv", 0, &payload))).expect("r0");
+    tx1.send(Ok(live_frame(b"kv.r1", 0, &payload))).expect("r1");
+    yield_until("both live ranks relayed", || relay.counts().relayed == 2).await;
+    assert_eq!(loads.progress.load(Ordering::Relaxed), 2);
+
+    let mut live_ranks = BTreeSet::new();
+    for _ in 0..2 {
+        let batch = read(&mut stream).await;
+        assert_eq!(batch.sequence_number, 0);
+        assert!(!record_of(&batch).load_only);
+        live_ranks.insert(batch.dp_rank);
+    }
+    assert_eq!(live_ranks, BTreeSet::from([Some(0), Some(1)]));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    tokio::time::advance(DEFAULT_HEARTBEAT_INTERVAL).await;
+    let mut hb_loads = BTreeMap::new();
+    for _ in 0..2 {
+        let hb = read(&mut stream).await;
+        let load = record_of(&hb);
+        assert!(load.load_only);
+        hb_loads.insert(hb.dp_rank, load.running_requests);
+    }
+    assert_eq!(hb_loads, BTreeMap::from([(Some(0), 9), (Some(1), 11)]));
+    assert_eq!(start.elapsed(), DEFAULT_HEARTBEAT_INTERVAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_process_transport_recovers_gaps_and_multi_page_replay_under_paused_clock() {
+    let p0 = golden::bytes(golden::BATCH1);
+    let p1 = golden::bytes(golden::BATCH2);
+    let p2 = wire_batch_payload(2.0, serde_json::json!([]));
+    let p3 = wire_batch_payload(3.0, serde_json::json!([]));
+    let p4 = wire_batch_payload(4.0, serde_json::json!([]));
+    let p5 = wire_batch_payload(5.0, serde_json::json!([]));
+    let p6 = wire_batch_payload(6.0, serde_json::json!([]));
+
+    let transport = Arc::new(MpscZmqTransport::default());
+    let live_tx = transport.add_live_channel("inproc://gap-live");
+    transport.push_replay(
+        "inproc://gap-replay",
+        ReplayPlan::Frames(vec![
+            Ok(vllm_replay_frame(0, &p0)),
+            Ok(vllm_replay_frame(1, &p1)),
+        ]),
+    );
+    transport.push_replay(
+        "inproc://gap-replay",
+        ReplayPlan::Frames(vec![
+            Ok(sglang_replay_frame(1, &p1)),
+            Ok(sglang_replay_frame(2, &p2)),
+            Ok(sglang_end_marker()),
+        ]),
+    );
+    transport.push_replay(
+        "inproc://gap-replay",
+        ReplayPlan::Frames(vec![
+            Ok(vllm_replay_frame(3, &p3)),
+            Ok(vllm_replay_frame(5, &p5)),
+        ]),
+    );
+    transport.push_replay(
+        "inproc://gap-replay",
+        ReplayPlan::Frames(vec![
+            Ok(vllm_replay_frame(4, &p4)),
+            Ok(vllm_replay_frame(5, &p5)),
+        ]),
+    );
+
+    let mut cfg = RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 0,
+            endpoint: "inproc://gap-live".into(),
+            replay_endpoint: Some("inproc://gap-replay".into()),
+            topic: None,
+        }],
+        "kv",
+    );
+    cfg.replay_timeout = Duration::from_secs(5);
+    cfg.replay_idle = DEFAULT_REPLAY_IDLE;
+
+    let relay = KvEventRelay::with_transport(
+        cfg,
+        None,
+        Arc::clone(&transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    relay.start();
+    yield_until("page 1 open", || transport.replay_calls().len() == 1).await;
+    yield_settled().await;
+    tokio::time::advance(DEFAULT_REPLAY_IDLE).await;
+    yield_until("start replay primed", || relay.counts().primed_batches == 3).await;
+    assert_eq!(relay.counts().relayed, 3);
+    assert_eq!(
+        transport.replay_calls(),
+        vec![
+            ("inproc://gap-replay".to_string(), 0),
+            ("inproc://gap-replay".to_string(), 1),
+        ]
+    );
+
+    live_tx.send(Ok(live_frame(b"kv", 6, &p6))).expect("seq 6");
+    yield_until("gap recovered", || relay.counts().relayed == 7).await;
+    let counts = relay.counts();
+    assert_eq!(counts.publisher_gaps, 1);
+    assert_eq!(counts.gap_batches_recovered, 3);
+    assert_eq!(counts.gap_batches_lost, 0);
+    assert_eq!(
+        transport.replay_calls(),
+        vec![
+            ("inproc://gap-replay".to_string(), 0),
+            ("inproc://gap-replay".to_string(), 1),
+            ("inproc://gap-replay".to_string(), 3),
+            ("inproc://gap-replay".to_string(), 4),
+        ]
+    );
+
+    let restart_transport = Arc::new(MpscZmqTransport::default());
+    let _restart_live = restart_transport.add_live_channel("inproc://restart-live");
+    restart_transport.push_replay(
+        "inproc://restart-replay",
+        ReplayPlan::Frames(vec![
+            Ok(vllm_replay_frame(0, &p0)),
+            Ok(vllm_replay_frame(1, &p1)),
+        ]),
+    );
+    restart_transport.push_replay(
+        "inproc://restart-replay",
+        ReplayPlan::Frames(vec![Ok(vllm_replay_frame(1, &p2)), Ok(vllm_end_marker())]),
+    );
+    restart_transport.push_replay(
+        "inproc://restart-replay",
+        ReplayPlan::Frames(vec![Ok(vllm_replay_frame(0, &p2)), Ok(vllm_end_marker())]),
+    );
+    let mut restart_cfg = RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 0,
+            endpoint: "inproc://restart-live".into(),
+            replay_endpoint: Some("inproc://restart-replay".into()),
+            topic: None,
+        }],
+        "kv",
+    );
+    restart_cfg.replay_idle = DEFAULT_REPLAY_IDLE;
+    let restart_relay = KvEventRelay::with_transport(
+        restart_cfg,
+        None,
+        Arc::clone(&restart_transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    restart_relay.start();
+    yield_until("restart page 1", || {
+        restart_transport.replay_calls().len() == 1
+    })
+    .await;
+    yield_settled().await;
+    tokio::time::advance(DEFAULT_REPLAY_IDLE).await;
+    yield_until("restart observed", || {
+        restart_relay.counts().publisher_restarts == 1
+    })
+    .await;
+    yield_settled().await;
+    tokio::time::advance(PRIME_RETRY).await;
+    yield_until("re-primed after restart", || {
+        restart_relay.counts().primed_batches == 1
+    })
+    .await;
+    assert_eq!(
+        restart_transport.replay_calls(),
+        vec![
+            ("inproc://restart-replay".to_string(), 0),
+            ("inproc://restart-replay".to_string(), 1),
+            ("inproc://restart-replay".to_string(), 0),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_process_transport_handles_subscribe_error_recv_retry_and_replay_failures() {
+    let sub_err_transport = Arc::new(MpscZmqTransport::default());
+    sub_err_transport.add_live_error(
+        "inproc://bad-sub",
+        Status::failed_precondition("inproc sub boom"),
+    );
+    let bad_cfg = RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 0,
+            endpoint: "inproc://bad-sub".into(),
+            replay_endpoint: None,
+            topic: None,
+        }],
+        "kv",
+    );
+    let bad_relay = KvEventRelay::with_transport(
+        bad_cfg,
+        None,
+        Arc::clone(&sub_err_transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    let mut bad_stream = bad_relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            loads_only: false,
+            content_hashes_only: false,
+            publisher_incarnation: 0,
+        })
+        .expect("initial subscribe");
+    let status = read_error(&mut bad_stream).await;
+    assert!(status.message().contains("inproc://bad-sub"), "{status}");
+    assert!(status.message().contains("inproc sub boom"), "{status}");
+    assert!(bad_relay.subscribed());
+    let late_err = bad_relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            loads_only: false,
+            content_hashes_only: false,
+            publisher_incarnation: 0,
+        })
+        .err()
+        .expect("late subscribe fails");
+    assert!(
+        late_err.message().contains("inproc://bad-sub"),
+        "{late_err}"
+    );
+    assert!(late_err.message().contains("inproc sub boom"), "{late_err}");
+
+    let p0 = golden::bytes(golden::BATCH1);
+    let retry_transport = Arc::new(MpscZmqTransport::default());
+    let retry_tx = retry_transport.add_live_channel("inproc://retry-live");
+    let retry_cfg = RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 0,
+            endpoint: "inproc://retry-live".into(),
+            replay_endpoint: None,
+            topic: None,
+        }],
+        "kv",
+    );
+    let retry_relay = KvEventRelay::with_transport(
+        retry_cfg,
+        None,
+        Arc::clone(&retry_transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    retry_relay.start();
+    yield_until("retry subscribed", || retry_relay.subscribed()).await;
+    retry_tx
+        .send(Err("transient sub error".into()))
+        .expect("send err");
+    retry_tx
+        .send(Ok(live_frame(b"kv", 0, &p0)))
+        .expect("send seq 0");
+    yield_settled().await;
+    assert_eq!(retry_relay.counts().relayed, 0);
+    tokio::time::advance(Duration::from_millis(99)).await;
+    yield_settled().await;
+    assert_eq!(retry_relay.counts().relayed, 0);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    yield_until("relayed after 100ms retry", || {
+        retry_relay.counts().relayed == 1
+    })
+    .await;
+
+    let replay_fail_transport = Arc::new(MpscZmqTransport::default());
+    let _fail_live = replay_fail_transport.add_live_channel("inproc://rfail-live");
+    replay_fail_transport.push_replay("inproc://rfail-replay", ReplayPlan::Hang);
+    replay_fail_transport.push_replay(
+        "inproc://rfail-replay",
+        ReplayPlan::Fail("open failed".into()),
+    );
+    replay_fail_transport.push_replay(
+        "inproc://rfail-replay",
+        ReplayPlan::Frames(vec![Ok(vllm_replay_frame(0, &p0))]),
+    );
+    replay_fail_transport.push_replay(
+        "inproc://rfail-replay",
+        ReplayPlan::Fail("page2 failed".into()),
+    );
+    let mut replay_fail_cfg = RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 0,
+            endpoint: "inproc://rfail-live".into(),
+            replay_endpoint: Some("inproc://rfail-replay".into()),
+            topic: None,
+        }],
+        "kv",
+    );
+    replay_fail_cfg.replay_timeout = Duration::from_secs(2);
+    replay_fail_cfg.replay_idle = DEFAULT_REPLAY_IDLE;
+    let replay_fail_relay = KvEventRelay::with_transport(
+        replay_fail_cfg,
+        None,
+        Arc::clone(&replay_fail_transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    replay_fail_relay.start();
+    yield_until("first hang open", || {
+        replay_fail_transport.replay_calls().len() == 1
+    })
+    .await;
+    yield_settled().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    yield_settled().await;
+    assert_eq!(replay_fail_transport.replay_calls().len(), 1);
+    tokio::time::advance(PRIME_RETRY).await;
+    yield_until("second error open", || {
+        replay_fail_transport.replay_calls().len() == 2
+    })
+    .await;
+    yield_settled().await;
+    assert_eq!(replay_fail_relay.counts().primed_batches, 0);
+    tokio::time::advance(PRIME_RETRY).await;
+    yield_until("third page opens", || {
+        replay_fail_transport.replay_calls().len() == 3
+    })
+    .await;
+    yield_settled().await;
+    tokio::time::advance(DEFAULT_REPLAY_IDLE).await;
+    yield_until("page 2 fails cleanly preserving page 1", || {
+        replay_fail_relay.counts().primed_batches == 1
+            && replay_fail_transport.replay_calls().len() == 4
+    })
+    .await;
+    assert_eq!(replay_fail_relay.counts().relayed, 1);
+
+    let malformed_transport = Arc::new(MpscZmqTransport::default());
+    let dyn_transport: Arc<dyn ZmqFrameTransport> =
+        Arc::clone(&malformed_transport) as Arc<dyn ZmqFrameTransport>;
+    let cases = [
+        (
+            ReplayPlan::Frames(vec![Ok(vec![bytes::Bytes::new(), bytes::Bytes::new()])]),
+            "2 frames",
+        ),
+        (
+            ReplayPlan::Frames(vec![Ok(vec![bytes::Bytes::new(); 5])]),
+            "5 frames",
+        ),
+        (
+            ReplayPlan::Frames(vec![Ok(vec![
+                bytes::Bytes::new(),
+                bytes::Bytes::from_static(&[1, 2, 3]),
+                bytes::Bytes::new(),
+            ])]),
+            "malformed replay sequence",
+        ),
+        (
+            ReplayPlan::Frames(vec![Err("recv boom".into())]),
+            "recv boom",
+        ),
+    ];
+    for (plan, expected) in cases {
+        malformed_transport.push_replay("inproc://malformed", plan);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let err = TASK_TRANSPORT
+            .scope(
+                Arc::clone(&dyn_transport),
+                replay_page(
+                    "inproc://malformed",
+                    0,
+                    None,
+                    deadline,
+                    Duration::from_secs(1),
+                    DEFAULT_REPLAY_IDLE,
+                ),
+            )
+            .await
+            .expect_err(expected);
+        assert!(err.contains(expected), "expected {expected} in {err}");
+    }
+
+    malformed_transport.push_replay("inproc://short-deadline", ReplayPlan::Hang);
+    let start = tokio::time::Instant::now();
+    let short_deadline = start + Duration::from_millis(500);
+    let timeout_err = TASK_TRANSPORT
+        .scope(
+            Arc::clone(&dyn_transport),
+            replay_page(
+                "inproc://short-deadline",
+                0,
+                None,
+                short_deadline,
+                Duration::from_secs(5),
+                DEFAULT_REPLAY_IDLE,
+            ),
+        )
+        .await
+        .expect_err("bounded by deadline");
+    assert!(timeout_err.contains("in time"), "{timeout_err}");
+    assert_eq!(start.elapsed(), Duration::from_millis(500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_process_transport_with_small_live_capacity_triggers_lag_refill() {
+    let payload = golden::bytes(golden::BATCH2);
+    let run_burst = |capacity: Option<usize>| {
+        let payload = payload.clone();
+        async move {
+            let transport = Arc::new(MpscZmqTransport::default());
+            let tx = transport.add_live_channel("inproc://lag-live");
+            let mut cfg = RelayConfig::from_sources(
+                vec![RankSource {
+                    rank: 0,
+                    endpoint: "inproc://lag-live".into(),
+                    replay_endpoint: None,
+                    topic: None,
+                }],
+                "kv",
+            );
+            cfg.history_batches = 64;
+            cfg.history_bytes = 1024 * 1024;
+            let relay = KvEventRelay::with_transport(
+                cfg,
+                capacity,
+                Arc::clone(&transport) as Arc<dyn ZmqFrameTransport>,
+            );
+            relay.start();
+            yield_until("lag relay subscribed", || relay.subscribed()).await;
+
+            let mut stream = relay
+                .subscribe(common::SubscribeKvEventsRequest {
+                    start_sequence_number: 0,
+                    load_records_before_first_batch: false,
+                    loads_only: false,
+                    content_hashes_only: false,
+                    publisher_incarnation: 0,
+                })
+                .expect("subscribe");
+            tx.send(Ok(live_frame(b"kv", 0, &payload))).expect("seq 0");
+            let first = read(&mut stream).await;
+            assert_eq!(first.sequence_number, 0);
+
+            for seq in 1..=8u64 {
+                tx.send(Ok(live_frame(b"kv", seq, &payload)))
+                    .expect("burst");
+            }
+            yield_until("burst relayed", || relay.counts().relayed == 9).await;
+
+            let mut seqs = Vec::with_capacity(8);
+            for _ in 0..8 {
+                seqs.push(read(&mut stream).await.sequence_number);
+            }
+            assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+            relay.counts().subscribers_lagged
+        }
+    };
+
+    assert!(run_burst(Some(2)).await >= 1);
+    assert_eq!(run_burst(None).await, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path() {
     struct ToggleLoads {
@@ -10757,6 +11525,14 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
 
 #[tokio::test]
 async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnation() {
+    async fn read_refresh(stream: &mut BoxStream<common::KvEventBatch>) -> common::KvEventBatch {
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .expect("trailing refresh arrived before first load tick")
+            .expect("stream open")
+            .expect("refresh batch")
+    }
+
     let lab = rank_lab(
         1,
         16,
@@ -10798,7 +11574,7 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
         assert_eq!(batch.publisher_incarnation, inc1);
         assert_eq!(batch.load.is_some(), expected == 0);
     }
-    let initial_refresh = read(&mut initial).await;
+    let initial_refresh = read_refresh(&mut initial).await;
     assert!(load_only_marker(&initial_refresh));
     assert_eq!(initial_refresh.sequence_number, 5);
     assert_eq!(initial_refresh.publisher_incarnation, inc1);
@@ -10817,7 +11593,7 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
         assert_eq!(batch.publisher_incarnation, inc1);
         assert_eq!(batch.load.is_some(), expected == 3);
     }
-    let resumed_refresh = read(&mut resumed).await;
+    let resumed_refresh = read_refresh(&mut resumed).await;
     assert!(load_only_marker(&resumed_refresh));
     assert_eq!(resumed_refresh.sequence_number, 5);
     assert_eq!(resumed_refresh.publisher_incarnation, inc1);
@@ -10913,7 +11689,7 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
         assert_eq!(chunk.sequence_number, expected_seq);
         assert_eq!(chunk.publisher_incarnation, inc2);
     }
-    let snap_refresh = read(&mut snap).await;
+    let snap_refresh = read_refresh(&mut snap).await;
     assert!(load_only_marker(&snap_refresh));
     assert_eq!(snap_refresh.sequence_number, 3);
     assert_eq!(snap_refresh.publisher_incarnation, inc2);

@@ -2628,9 +2628,7 @@ impl SchedulerState {
                 let Some(front) = self.waiting.front() else {
                     break;
                 };
-                for k in &front.keys[..cached_blocks] {
-                    self.pool.unref(*k);
-                }
+                self.pool.unref_request(&front.keys[..cached_blocks]);
                 break;
             }
             let running_at_admit = self.running.len() as u32;
@@ -6414,6 +6412,101 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_admission_releases_its_cached_prefix_tail_first() {
+        let p = base_params(4, 20, 64, 4);
+        let mut st = SchedulerState::new();
+        let seed_prompt: Vec<u32> = (1..=12).collect();
+        let keys = Engine::block_keys(&seed_prompt, 4);
+        let (seed, _rx_seed) = req("seed", seed_prompt, 0);
+        st.enqueue(seed, &p);
+        st.step(&p);
+        assert_eq!(st.pool.cached(), 3);
+
+        let (holder, _rx_holder) = req("holder", (100..111).collect(), 3);
+        let waiter_prompt: Vec<u32> = (1..=8).chain(200..212).collect();
+        let (waiter, _rx_waiter) = req("waiter", waiter_prompt, 2);
+        st.enqueue(holder, &p);
+        st.enqueue(waiter, &p);
+        let pass1 = st.step(&p);
+        assert_eq!(pass1.evicted, vec![keys[2]], "holder evicts the idle tail");
+        assert_eq!(st.running.len(), 1);
+        assert_eq!(st.waiting.len(), 1, "waiter hit [k0, k1] and rolled back");
+
+        let pass2 = st.step(&p);
+        let removed: Vec<u64> = pass2
+            .batch
+            .iter()
+            .flat_map(|b| &b.events)
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Removed(r)) => Some(&r.block_hashes),
+                _ => None,
+            })
+            .flat_map(|hs| hs.iter().map(|&h| h as u64))
+            .collect();
+        assert_eq!(
+            pass2.evicted,
+            vec![keys[1]],
+            "pressure after rollback evicts prefix tail k1, not head k0"
+        );
+        assert_eq!(removed, vec![keys[1]]);
+        assert!(st.pool.refs.contains_key(&keys[0]), "prefix head survives");
+
+        st.step(&p);
+        assert!(st.running.is_empty(), "holder finished");
+        let pass4 = st.step(&p);
+        assert_eq!(pass4.admitted.len(), 1);
+        assert_eq!(
+            pass4.admitted[0].cached_tokens, 4,
+            "waiter still reuses surviving prefix head k0"
+        );
+        verify_pool(&st, &p, "plain rollback admission");
+    }
+
+    #[test]
+    fn a_failed_admission_does_not_leave_window_only_prefix_head_unreferenced() {
+        let p = EngineParams {
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".into(),
+                sliding_window: 4,
+            }],
+            ..base_params(4, 20, 64, 4)
+        };
+        let mut st = SchedulerState::new();
+        let seed_prompt: Vec<u32> = (1..=12).collect();
+        let keys = Engine::block_keys(&seed_prompt, 4);
+        let (seed, _rx_seed) = req("seed", seed_prompt, 0);
+        st.enqueue(seed, &p);
+        st.step(&p);
+        verify_pool(&st, &p, "seed");
+
+        let (holder, _rx_holder) = req("holder", (100..111).collect(), 3);
+        let waiter_prompt: Vec<u32> = (1..=8).chain(200..212).collect();
+        let (waiter, _rx_waiter) = req("waiter", waiter_prompt, 2);
+        st.enqueue(holder, &p);
+        st.enqueue(waiter, &p);
+        let pass1 = st.step(&p);
+        assert_eq!(pass1.evicted, vec![keys[2]]);
+        assert_eq!(st.waiting.len(), 1, "waiter hit [k0, k1] and rolled back");
+        verify_pool(&st, &p, "after rollback");
+
+        let pass2 = st.step(&p);
+        verify_pool(&st, &p, "after pressure eviction");
+
+        st.step(&p);
+        assert!(st.running.is_empty(), "holder finished");
+        verify_pool(&st, &p, "after holder done");
+
+        st.step(&p);
+        assert_eq!(st.running.len(), 1, "waiter admitted");
+        verify_pool(&st, &p, "after waiter admitted");
+        assert_eq!(
+            pass2.evicted,
+            vec![keys[1]],
+            "window-only pressure evicts k1 so k0 cannot vanish under retained k1"
+        );
+    }
+
+    #[test]
     fn kv_pressure_evicts_lru_and_emits_removed_before_stored() {
         let p = EngineParams {
             block_size: 4,
@@ -10140,11 +10233,21 @@ mod tests {
             kv_cache_groups: vec![sw(8)],
             ..base_params(4, 20, 5, 4)
         };
+        let win_only_1blk = EngineParams {
+            kv_cache_groups: vec![sw(4)],
+            ..base_params(4, 20, 5, 4)
+        };
+        let win_mamba = EngineParams {
+            kv_cache_groups: vec![sw(8), mamba.clone()],
+            ..base_params(4, 20, 5, 4)
+        };
         let configs = [
             ("hybrid_bs4", hybrid(4, 20, 5, 8), (12, 8, 600)),
             ("hybrid_bs1", hybrid(1, 12, 4, 4), (6, 6, 600)),
             ("hybrid_bs16", hybrid(16, 64, 20, 8), (36, 12, 600)),
-            ("window_only", win_only, (12, 8, 600)),
+            ("window_only", win_only, (16, 8, 600)),
+            ("window_only_1blk", win_only_1blk, (12, 8, 600)),
+            ("window_mamba", win_mamba, (16, 8, 600)),
         ];
         let want = COV_REMOVED | COV_CACHED;
         for (name, p, shape) in &configs {
