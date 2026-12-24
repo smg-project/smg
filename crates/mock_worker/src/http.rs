@@ -673,6 +673,20 @@ async fn completion_response(
         );
     }
 
+    let prompt_ids =
+        if matches!(route, Route::Generate) && (script::active() || state.engine.is_some()) {
+            match extract_input_ids(&parsed) {
+                Ok(Some(ids)) => ids,
+                Ok(None) => prompt_ids,
+                Err(why) => {
+                    tracing::error!("{}: {why}", state.ops.name());
+                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                }
+            }
+        } else {
+            prompt_ids
+        };
+
     match script::take_per_choice(
         state.ops.name(),
         &prompt_ids,
@@ -693,6 +707,15 @@ async fn completion_response(
                 .into_iter()
                 .map(|answer| answer.cut_to(limit))
                 .collect();
+            if matches!(route, Route::Generate) {
+                return scripted_generate_response(
+                    answers,
+                    prompt_ids.len(),
+                    stream_requested,
+                    started,
+                )
+                .await;
+            }
             return scripted_response(
                 endpoint,
                 &state.cfg,
@@ -711,18 +734,6 @@ async fn completion_response(
 
     let include_usage = wants_usage(&parsed);
     if let Some(engine) = &state.engine {
-        let prompt_ids = if matches!(route, Route::Generate) {
-            match extract_input_ids(&parsed) {
-                Ok(Some(ids)) => ids,
-                Ok(None) => prompt_ids,
-                Err(why) => {
-                    tracing::error!("{}: {why}", state.ops.name());
-                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
-                }
-            }
-        } else {
-            prompt_ids
-        };
         let Submitted {
             request_id,
             rx,
@@ -1521,6 +1532,139 @@ fn scripted_chunk(endpoint: Endpoint, model: &str, choice: Value) -> Value {
     stream_chunk(endpoint, endpoint.mock_id(), model, vec![choice], None)
 }
 
+fn scripted_generate_frame(
+    text: &str,
+    ids: &[u32],
+    id: &str,
+    index: Option<usize>,
+    finish: Option<(&str, Instant, Option<&MatchedStop>)>,
+    counts: (u32, u32, u32),
+) -> Value {
+    let mut f = generate_frame(text, ids, id, finish.map(|(r, s, _)| (r, s)), counts);
+    if let Some((_, _, Some(stop))) = finish {
+        f["meta_info"]["matched_stop"] = stop.to_json();
+    }
+    if let Some(index) = index {
+        f["index"] = json!(index);
+    }
+    f
+}
+
+async fn scripted_generate_response(
+    answers: Vec<Answer>,
+    prompt_len: usize,
+    stream: bool,
+    started: Instant,
+) -> Response {
+    let stall = Answer::stall_of(&answers);
+    if !stall.is_zero() {
+        tokio::time::sleep(stall).await;
+    }
+    let id = next_request_id();
+    if stream {
+        return Sse::new(scripted_generate_frames(answers, prompt_len, id, started))
+            .into_response();
+    }
+    let pauses: Duration = answers
+        .iter()
+        .map(|a| {
+            a.delay * u32::try_from(a.text_frames().len().saturating_sub(1)).unwrap_or(u32::MAX)
+        })
+        .sum();
+    if !pauses.is_zero() {
+        tokio::time::sleep(pauses).await;
+    }
+    let mut frames: Vec<Value> = answers
+        .iter()
+        .map(|a| {
+            let counts = (
+                a.prompt_tokens(prompt_len),
+                a.completion_tokens(),
+                a.cached_tokens,
+            );
+            let finish = Some((a.finish_reason.as_str(), started, a.matched_stop.as_ref()));
+            scripted_generate_frame(&a.text(), &a.output_ids, &id, None, finish, counts)
+        })
+        .collect();
+    let body = if frames.len() == 1 {
+        frames.pop().unwrap_or(Value::Null)
+    } else {
+        Value::Array(frames)
+    };
+    Json(body).into_response()
+}
+
+fn scripted_generate_frames(
+    answers: Vec<Answer>,
+    prompt_len: usize,
+    id: String,
+    started: Instant,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    struct Choice {
+        index: Option<usize>,
+        id: String,
+        answer: Answer,
+        frames: std::collections::VecDeque<script::Frame>,
+        text: String,
+        sent: u32,
+        started: bool,
+    }
+    let multi = answers.len() > 1;
+    let choices: std::collections::VecDeque<Choice> = answers
+        .into_iter()
+        .enumerate()
+        .map(|(i, answer)| Choice {
+            index: multi.then_some(i),
+            id: if multi {
+                format!("{id}-{i}")
+            } else {
+                id.clone()
+            },
+            frames: answer.text_frames().into(),
+            answer,
+            text: String::new(),
+            sent: 0,
+            started: false,
+        })
+        .collect();
+    stream::unfold((choices, false), move |(mut choices, ended)| async move {
+        if ended {
+            return None;
+        }
+        if choices.front().is_some_and(|c| c.frames.is_empty()) {
+            let c = choices.pop_front()?;
+            let a = &c.answer;
+            let counts = (
+                a.prompt_tokens(prompt_len),
+                a.completion_tokens(),
+                a.cached_tokens,
+            );
+            let finish = Some((a.finish_reason.as_str(), started, a.matched_stop.as_ref()));
+            let f = scripted_generate_frame(&c.text, &[], &c.id, c.index, finish, counts);
+            return Some((Ok(Event::default().data(f.to_string())), (choices, false)));
+        }
+        let Some(c) = choices.front_mut() else {
+            return Some((Ok(Event::default().data("[DONE]")), (choices, true)));
+        };
+        let frame = c.frames.pop_front()?;
+        if c.started && !c.answer.delay.is_zero() {
+            tokio::time::sleep(c.answer.delay).await;
+        }
+        c.started = true;
+        c.text.push_str(&frame.text());
+        c.sent = c
+            .sent
+            .saturating_add(u32::try_from(frame.pieces.len()).unwrap_or(u32::MAX));
+        let counts = (
+            c.answer.prompt_tokens(prompt_len),
+            c.sent,
+            c.answer.cached_tokens,
+        );
+        let f = scripted_generate_frame(&c.text, &frame.ids, &c.id, c.index, None, counts);
+        Some((Ok(Event::default().data(f.to_string())), (choices, false)))
+    })
+}
+
 fn injected_error(status: u16) -> Response {
     let code = StatusCode::from_u16(status)
         .ok()
@@ -1991,7 +2135,7 @@ fn extract_input_ids(v: &Value) -> Result<Option<Vec<u32>>, String> {
     }
     if ids.iter().any(Value::is_array) {
         return Err(format!(
-            "input_ids is a batch of {} list(s); a realistic /generate answers one sample: send one flat list",
+            "input_ids is a batch of {} list(s); /generate takes one prompt: send one flat list",
             ids.len()
         ));
     }
@@ -3058,6 +3202,649 @@ mod tests {
         assert!(matches!(&fs[1], Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
     }
 
+    fn assert_scripted_generate_frame(
+        frame: &Value,
+        (text, ids): (&str, &[u32]),
+        (id, index): (&str, Option<usize>),
+        (finish, matched_stop): (Value, Option<Value>),
+        counts: (u32, u32, u32),
+    ) {
+        let obj = frame.as_object().expect("json object");
+        assert_eq!(obj.len(), 3 + usize::from(index.is_some()), "{frame}");
+        assert_eq!(obj["text"], text, "{frame}");
+        assert_eq!(obj["output_ids"], json!(ids), "{frame}");
+        assert_eq!(
+            obj.get("index"),
+            index.map(|i| json!(i)).as_ref(),
+            "{frame}"
+        );
+        let mut meta = obj["meta_info"].as_object().expect("meta_info").clone();
+        if finish.is_null() {
+            assert!(!meta.contains_key("e2e_latency"), "{frame}");
+        } else {
+            assert!(
+                meta.remove("e2e_latency")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|v| v >= 0.0),
+                "{frame}"
+            );
+        }
+        let mut want = json!({
+            "id": id,
+            "finish_reason": finish,
+            "prompt_tokens": counts.0,
+            "weight_version": "default",
+            "completion_tokens": counts.1,
+            "cached_tokens": counts.2,
+        });
+        if let Some(stop) = matched_stop {
+            want["matched_stop"] = stop;
+        }
+        assert_eq!(Value::Object(meta), want, "{frame}");
+    }
+
+    #[tokio::test]
+    async fn scripted_generate_body_matches_native_shape() {
+        let name = "http:scripted-generate-body";
+        let state = state_of(None, None, name);
+        let enqueue = |specs: &[Value]| {
+            let answers = specs
+                .iter()
+                .map(|s| Answer::parse(s).expect("scripted answer"))
+                .collect();
+            script::enqueue(name, answers).expect("known worker");
+        };
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        enqueue(&[
+            json!({
+                "output_ids": [20, 21],
+                "output_text": ["Hello", " world"],
+                "finish_reason": "stop",
+                "matched_stop": "\n",
+                "cached_tokens": 1,
+                "logprobs": [-0.5, -1.0],
+            }),
+            json!({"output_text": ["Hello", " world"], "matched_stop": 151_645}),
+            json!({"output_ids": [30, 31, 32]}),
+            json!({"output_ids": [30, 31, 32], "completion_tokens": 5}),
+            json!({"output_text": ["a", "b"], "finish_reason": "length"}),
+            json!({"output_text": "boom", "finish_reason": "error"}),
+            json!({"output_text": "cut", "finish_reason": "abort"}),
+        ]);
+
+        let with_ids = json_of(
+            post(json!({
+                "text": "hello world",
+                "logprobs": true,
+                "return_logprob": true,
+                "top_logprobs_num": 2,
+            }))
+            .await,
+        )
+        .await;
+        let id1 = with_ids["meta_info"]["id"].as_str().expect("id");
+        assert!(!id1.is_empty(), "{with_ids}");
+        assert_scripted_generate_frame(
+            &with_ids,
+            ("Hello world", &[20, 21]),
+            (id1, None),
+            (json!({"type": "stop"}), Some(json!("\n"))),
+            (2, 2, 1),
+        );
+
+        let text_only = json_of(post(json!({"text": "hello world"})).await).await;
+        let id2 = text_only["meta_info"]["id"].as_str().expect("id");
+        assert!(id2 != id1 && !id2.is_empty(), "{text_only}");
+        assert_scripted_generate_frame(
+            &text_only,
+            ("Hello world", &[]),
+            (id2, None),
+            (json!({"type": "stop"}), Some(json!(151_645))),
+            (2, 2, 0),
+        );
+
+        for (counts, expected_ids) in [((2, 3, 0), &[30, 31, 32][..]), ((2, 5, 0), &[30, 31, 32])] {
+            let ids_only = json_of(post(json!({"text": "hello world"})).await).await;
+            let id = ids_only["meta_info"]["id"].as_str().expect("id");
+            assert_scripted_generate_frame(
+                &ids_only,
+                ("", expected_ids),
+                (id, None),
+                (json!({"type": "stop"}), None),
+                counts,
+            );
+        }
+
+        for (text, want_reason, completion) in [
+            ("ab", json!({"type": "length", "length": 2}), 2),
+            ("boom", json!("error"), 1),
+            ("cut", json!("abort"), 1),
+        ] {
+            let resp = post(json!({"text": "hello world"})).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_of(resp).await;
+            let id = body["meta_info"]["id"].as_str().expect("id");
+            assert_scripted_generate_frame(
+                &body,
+                (text, &[]),
+                (id, None),
+                (want_reason, None),
+                (2, completion, 0),
+            );
+        }
+
+        enqueue(&[
+            json!({
+                "output_ids": [10],
+                "output_text": "one",
+                "cached_tokens": 1,
+                "matched_stop": "\n",
+            }),
+            json!({
+                "output_ids": [20, 21],
+                "output_text": ["two", " more"],
+                "finish_reason": "length",
+                "prompt_tokens": 5,
+            }),
+        ]);
+        let two =
+            json_of(post(json!({"text": "pick two", "sampling_params": {"n": 2}})).await).await;
+        let items = two.as_array().expect("array of two choices");
+        assert_eq!(items.len(), 2, "{two}");
+        let id = items[0]["meta_info"]["id"].as_str().expect("id");
+        assert_scripted_generate_frame(
+            &items[0],
+            ("one", &[10]),
+            (id, None),
+            (json!({"type": "stop"}), Some(json!("\n"))),
+            (2, 1, 1),
+        );
+        assert_scripted_generate_frame(
+            &items[1],
+            ("two more", &[20, 21]),
+            (id, None),
+            (json!({"type": "length", "length": 2}), None),
+            (5, 2, 0),
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_generate_stream_matches_native_shape() {
+        let name = "http:scripted-generate-stream";
+        let state = state_of(None, None, name);
+        let enqueue = |specs: &[Value]| {
+            let answers = specs
+                .iter()
+                .map(|s| Answer::parse(s).expect("scripted answer"))
+                .collect();
+            script::enqueue(name, answers).expect("known worker");
+        };
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        enqueue(&[json!({
+            "output_ids": [20, 21, 22],
+            "output_text": ["Hello", " world", "!"],
+            "chunk_tokens": 2,
+            "finish_reason": "stop",
+            "matched_stop": "\n",
+            "cached_tokens": 1,
+            "logprobs": [-0.1, -0.2, -0.3],
+        })]);
+        let chunks = sse_chunks(
+            &text_of(
+                post(json!({
+                    "text": "hello world",
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                    "logprobs": true,
+                    "return_logprob": true,
+                }))
+                .await,
+            )
+            .await,
+        );
+        assert_eq!(
+            chunks.len(),
+            3,
+            "2 text frames + finish, no usage: {chunks:?}"
+        );
+        let id = chunks[0]["meta_info"]["id"].as_str().expect("id");
+        assert!(!id.is_empty());
+        assert_scripted_generate_frame(
+            &chunks[0],
+            ("Hello world", &[20, 21]),
+            (id, None),
+            (Value::Null, None),
+            (2, 2, 1),
+        );
+        assert_scripted_generate_frame(
+            &chunks[1],
+            ("Hello world!", &[22]),
+            (id, None),
+            (Value::Null, None),
+            (2, 3, 1),
+        );
+        assert_scripted_generate_frame(
+            &chunks[2],
+            ("Hello world!", &[]),
+            (id, None),
+            (json!({"type": "stop"}), Some(json!("\n"))),
+            (2, 3, 1),
+        );
+
+        enqueue(&[
+            json!({"output_text": ["a", "b"]}),
+            json!({"output_ids": [1, 2, 3], "output_text": "hello world"}),
+            json!({"output_ids": [30, 31, 32]}),
+            json!({"output_ids": [30, 31, 32], "completion_tokens": 5}),
+            json!({"output_text": ["a", "b"], "finish_reason": "length"}),
+            json!({"output_text": "boom", "finish_reason": "error"}),
+        ]);
+        let text_only =
+            sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(text_only.len(), 3, "{text_only:?}");
+        let tid = text_only[0]["meta_info"]["id"].as_str().expect("id");
+        assert_scripted_generate_frame(
+            &text_only[0],
+            ("a", &[]),
+            (tid, None),
+            (Value::Null, None),
+            (1, 1, 0),
+        );
+        assert_scripted_generate_frame(
+            &text_only[1],
+            ("ab", &[]),
+            (tid, None),
+            (Value::Null, None),
+            (1, 2, 0),
+        );
+        assert_scripted_generate_frame(
+            &text_only[2],
+            ("ab", &[]),
+            (tid, None),
+            (json!({"type": "stop"}), None),
+            (1, 2, 0),
+        );
+
+        let whole_str =
+            sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(whole_str.len(), 2, "{whole_str:?}");
+        let wid = whole_str[0]["meta_info"]["id"].as_str().expect("id");
+        assert_scripted_generate_frame(
+            &whole_str[0],
+            ("hello world", &[]),
+            (wid, None),
+            (Value::Null, None),
+            (1, 1, 0),
+        );
+        assert_scripted_generate_frame(
+            &whole_str[1],
+            ("hello world", &[]),
+            (wid, None),
+            (json!({"type": "stop"}), None),
+            (1, 3, 0),
+        );
+
+        for want_completion in [3u32, 5u32] {
+            let ids_only =
+                sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+            assert_eq!(
+                ids_only.len(),
+                1,
+                "ids-only emits only the last frame: {ids_only:?}"
+            );
+            let iid = ids_only[0]["meta_info"]["id"].as_str().expect("id");
+            assert_scripted_generate_frame(
+                &ids_only[0],
+                ("", &[]),
+                (iid, None),
+                (json!({"type": "stop"}), None),
+                (1, want_completion, 0),
+            );
+        }
+
+        let len_chunks =
+            sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(len_chunks.len(), 3, "{len_chunks:?}");
+        assert_eq!(
+            len_chunks[2]["meta_info"]["finish_reason"],
+            json!({"type": "length", "length": 2})
+        );
+
+        let err_resp = post(json!({"text": "hi", "stream": true})).await;
+        assert_eq!(err_resp.status(), StatusCode::OK);
+        let err_chunks = sse_chunks(&text_of(err_resp).await);
+        assert_eq!(err_chunks.len(), 2, "{err_chunks:?}");
+        assert_eq!(err_chunks[1]["meta_info"]["finish_reason"], json!("error"));
+
+        enqueue(&[
+            json!({"output_ids": [10], "output_text": ["one"], "matched_stop": 10}),
+            json!({
+                "output_ids": [20, 21],
+                "output_text": ["two", " more"],
+                "finish_reason": "length",
+            }),
+        ]);
+        let two = sse_chunks(
+            &text_of(
+                post(json!({
+                    "text": "pick two",
+                    "sampling_params": {"n": 2},
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }))
+                .await,
+            )
+            .await,
+        );
+        assert_eq!(two.len(), 5, "{two:?}");
+        let id0 = two[0]["meta_info"]["id"].as_str().expect("id0");
+        let base_id = id0.strip_suffix("-0").expect("choice 0 id suffix");
+        let id1 = format!("{base_id}-1");
+        assert_scripted_generate_frame(
+            &two[0],
+            ("one", &[10]),
+            (id0, Some(0)),
+            (Value::Null, None),
+            (2, 1, 0),
+        );
+        assert_scripted_generate_frame(
+            &two[1],
+            ("one", &[]),
+            (id0, Some(0)),
+            (json!({"type": "stop"}), Some(json!(10))),
+            (2, 1, 0),
+        );
+        assert_scripted_generate_frame(
+            &two[2],
+            ("two", &[20]),
+            (&id1, Some(1)),
+            (Value::Null, None),
+            (2, 1, 0),
+        );
+        assert_scripted_generate_frame(
+            &two[3],
+            ("two more", &[21]),
+            (&id1, Some(1)),
+            (Value::Null, None),
+            (2, 2, 0),
+        );
+        assert_scripted_generate_frame(
+            &two[4],
+            ("two more", &[]),
+            (&id1, Some(1)),
+            (json!({"type": "length", "length": 2}), None),
+            (2, 2, 0),
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_generate_paces_by_chunk_tokens_stall_and_delay() {
+        let name = "http:scripted-generate-pacing";
+        let state = state_of(None, None, name);
+        let answers = [
+            json!({
+                "output_text": ["a", "b", "c", "d", "e"],
+                "chunk_tokens": 2,
+                "stall_ms": 30,
+                "delay_ms": 30,
+            }),
+            json!({
+                "output_text": ["a", "b", "c"],
+                "delay_ms": 30,
+            }),
+        ]
+        .iter()
+        .map(|s| Answer::parse(s).expect("answer"))
+        .collect();
+        script::enqueue(name, answers).expect("known worker");
+
+        let started = Instant::now();
+        let resp = handle(
+            Route::Generate,
+            Arc::clone(&state),
+            Bytes::from(json!({"text": "pace", "stream": true}).to_string()),
+        )
+        .await;
+        let chunks = sse_chunks(&text_of(resp).await);
+        let elapsed = started.elapsed();
+        let texts: Vec<&str> = chunks
+            .iter()
+            .map(|c| c["text"].as_str().expect("text"))
+            .collect();
+        let counts: Vec<u64> = chunks
+            .iter()
+            .map(|c| c["meta_info"]["completion_tokens"].as_u64().expect("count"))
+            .collect();
+        assert_eq!(texts, ["ab", "abcd", "abcde", "abcde"]);
+        assert_eq!(counts, [2, 4, 5, 5]);
+        assert!(
+            elapsed >= Duration::from_millis(90),
+            "30 ms stall + two 30 ms delays, took {elapsed:?}"
+        );
+
+        let started = Instant::now();
+        let plain = json_of(
+            handle(
+                Route::Generate,
+                state,
+                Bytes::from(json!({"text": "pace", "stream": false}).to_string()),
+            )
+            .await,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(plain["text"], "abc", "{plain}");
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "two 30 ms delays, took {elapsed:?}"
+        );
+        assert!(
+            plain["meta_info"]["e2e_latency"]
+                .as_f64()
+                .is_some_and(|v| v >= 0.06),
+            "{plain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_chat_and_completions_keep_their_shapes_beside_generate() {
+        let name = "http:scripted-route-shapes";
+        let state = state_of(None, None, name);
+        let spec = json!({
+            "output_ids": [20, 21],
+            "output_text": ["Hello", " world"],
+            "finish_reason": "stop",
+            "matched_stop": "\n",
+            "cached_tokens": 1,
+            "logprobs": [-0.5, -1.0],
+        });
+        let queue = (0..6)
+            .map(|_| Answer::parse(&spec).expect("answer"))
+            .collect();
+        script::enqueue(name, queue).expect("known worker");
+        let model = state.cfg.model_id.clone();
+        let usage = json!({
+            "prompt_tokens": 2,
+            "completion_tokens": 2,
+            "total_tokens": 4,
+            "prompt_tokens_details": {"cached_tokens": 1},
+        });
+        let post =
+            |route, body: Value| handle(route, Arc::clone(&state), Bytes::from(body.to_string()));
+
+        let chat_req = |stream| {
+            json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi there"}],
+                "stream": stream,
+                "logprobs": true,
+                "stream_options": {"include_usage": true},
+            })
+        };
+        let chat = json_of(post(Route::Chat, chat_req(false)).await).await;
+        assert_eq!(
+            chat,
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "created": 0,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hello world"},
+                    "finish_reason": "stop",
+                    "matched_stop": "\n",
+                    "logprobs": {"content": [
+                        {"token": "Hello", "logprob": -0.5, "bytes": null, "top_logprobs": []},
+                        {"token": " world", "logprob": -1.0, "bytes": null, "top_logprobs": []},
+                    ]},
+                }],
+                "usage": usage,
+            })
+        );
+        let chat_stream = sse_chunks(&text_of(post(Route::Chat, chat_req(true)).await).await);
+        assert_eq!(
+            chat_stream,
+            vec![
+                json!({
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "finish_reason": null,
+                                 "logprobs": {"content": [{"token": "Hello", "logprob": -0.5, "bytes": null, "top_logprobs": []}]}}],
+                }),
+                json!({
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": null,
+                                 "logprobs": {"content": [{"token": " world", "logprob": -1.0, "bytes": null, "top_logprobs": []}]}}],
+                }),
+                json!({
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "matched_stop": "\n"}],
+                }),
+                json!({
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "choices": [], "usage": usage,
+                }),
+            ]
+        );
+
+        let cmpl_req = |stream| {
+            json!({
+                "model": model,
+                "prompt": "hi there",
+                "stream": stream,
+                "logprobs": 1,
+                "stream_options": {"include_usage": true},
+            })
+        };
+        let cmpl = json_of(post(Route::Completions, cmpl_req(false)).await).await;
+        assert_eq!(
+            cmpl,
+            json!({
+                "id": "cmpl-mock",
+                "object": "text_completion",
+                "created": 0,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "text": "Hello world",
+                    "finish_reason": "stop",
+                    "matched_stop": "\n",
+                    "logprobs": {
+                        "tokens": ["Hello", " world"],
+                        "token_logprobs": [-0.5, -1.0],
+                        "top_logprobs": [{"Hello": -0.5}, {" world": -1.0}],
+                        "text_offset": [],
+                    },
+                }],
+                "usage": usage,
+            })
+        );
+        let cmpl_stream =
+            sse_chunks(&text_of(post(Route::Completions, cmpl_req(true)).await).await);
+        assert_eq!(
+            cmpl_stream,
+            vec![
+                json!({
+                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "choices": [{"index": 0, "text": "Hello", "finish_reason": null,
+                                 "logprobs": {"tokens": ["Hello"], "token_logprobs": [-0.5],
+                                              "top_logprobs": [{"Hello": -0.5}], "text_offset": []}}],
+                }),
+                json!({
+                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "choices": [{"index": 0, "text": " world", "finish_reason": null,
+                                 "logprobs": {"tokens": [" world"], "token_logprobs": [-1.0],
+                                              "top_logprobs": [{" world": -1.0}], "text_offset": []}}],
+                }),
+                json!({
+                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "choices": [{"index": 0, "text": "", "finish_reason": "stop", "matched_stop": "\n"}],
+                }),
+                json!({
+                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "choices": [], "usage": usage,
+                }),
+            ]
+        );
+
+        let gen_req = |stream| {
+            json!({
+                "text": "hi there",
+                "stream": stream,
+                "logprobs": true,
+                "return_logprob": true,
+                "stream_options": {"include_usage": true},
+            })
+        };
+        let gen = json_of(post(Route::Generate, gen_req(false)).await).await;
+        let gid = gen["meta_info"]["id"].as_str().expect("id");
+        assert_scripted_generate_frame(
+            &gen,
+            ("Hello world", &[20, 21]),
+            (gid, None),
+            (json!({"type": "stop"}), Some(json!("\n"))),
+            (2, 2, 1),
+        );
+        let gen_stream = sse_chunks(&text_of(post(Route::Generate, gen_req(true)).await).await);
+        assert_eq!(gen_stream.len(), 3, "{gen_stream:?}");
+        let gsid = gen_stream[0]["meta_info"]["id"].as_str().expect("id");
+        assert_scripted_generate_frame(
+            &gen_stream[0],
+            ("Hello", &[20]),
+            (gsid, None),
+            (Value::Null, None),
+            (2, 1, 1),
+        );
+        assert_scripted_generate_frame(
+            &gen_stream[1],
+            ("Hello world", &[21]),
+            (gsid, None),
+            (Value::Null, None),
+            (2, 2, 1),
+        );
+        assert_scripted_generate_frame(
+            &gen_stream[2],
+            ("Hello world", &[]),
+            (gsid, None),
+            (json!({"type": "stop"}), Some(json!("\n"))),
+            (2, 2, 1),
+        );
+    }
+
     #[tokio::test]
     async fn realistic_generate_reports_cached_tokens() {
         let state = realistic_state("http:realistic-generate-cache", 3);
@@ -3156,6 +3943,96 @@ mod tests {
             (&json!(0), &json!(16))
         );
         assert_recorded(warm["meta_info"]["id"].as_str().unwrap(), 32, 16);
+    }
+
+    #[tokio::test]
+    async fn scripted_generate_reads_input_ids_and_refuses_batches() {
+        let name = "http:scripted-generate-input-ids";
+        let state = state_of(None, None, name);
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+        script::enqueue(
+            name,
+            vec![Answer::parse(&json!({"output_text": "queued"})).expect("answer")],
+        )
+        .expect("known worker");
+
+        for batch in [json!([[1, 2], [3, 4]]), json!([[1, 2, 3]])] {
+            for with_text in [false, true] {
+                for stream in [false, true] {
+                    let mut body = json!({"input_ids": batch, "stream": stream});
+                    if with_text {
+                        body["text"] = json!("alpha beta");
+                    }
+                    let resp = post(body).await;
+                    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+                    let why = text_of(resp).await;
+                    assert!(why.contains("batch") && why.contains("flat list"), "{why}");
+                }
+            }
+        }
+        assert_eq!(state.ops.status()["peak_in_flight"], 0);
+        let status = script::status(name).expect("known worker");
+        assert_eq!(
+            (&status["queued"], &status["hits"], &status["misses"]),
+            (&json!(1), &json!(0), &json!(0)),
+            "refused batches take nothing from the script: {status}"
+        );
+
+        script::clear(name);
+        let keyed_ids = [7101u32, 7102, 7103];
+        script::enqueue(
+            name,
+            vec![
+                Answer::parse(&json!({
+                    "input_ids": keyed_ids,
+                    "output_ids": [81, 82],
+                    "output_text": ["by", " ids"],
+                }))
+                .expect("ids answer"),
+                Answer::parse(&json!({
+                    "input_ids": synth_token_ids("unique fallback prompt"),
+                    "output_text": "by text",
+                }))
+                .expect("text answer"),
+            ],
+        )
+        .expect("known worker");
+
+        let plain = json_of(post(json!({"input_ids": keyed_ids, "stream": false})).await).await;
+        assert_eq!(plain["text"], "by ids", "{plain}");
+        assert_eq!(plain["meta_info"]["prompt_tokens"], 3, "{plain}");
+
+        let chunks =
+            sse_chunks(&text_of(post(json!({"input_ids": keyed_ids, "stream": true})).await).await);
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        assert!(chunks.iter().all(|c| c["meta_info"]["prompt_tokens"] == 3));
+        assert_eq!(chunks[2]["text"], "by ids");
+
+        let both =
+            json_of(post(json!({"text": "one two three four five", "input_ids": keyed_ids})).await)
+                .await;
+        assert_eq!(both["text"], "by ids", "{both}");
+        assert_eq!(both["meta_info"]["prompt_tokens"], 3, "{both}");
+
+        for bad in [
+            json!([]),
+            json!([1, -2, 3]),
+            json!([1, "2"]),
+            json!([1, 2.5]),
+            json!([1, u64::from(u32::MAX) + 1]),
+        ] {
+            let body =
+                json_of(post(json!({"text": "unique fallback prompt", "input_ids": bad})).await)
+                    .await;
+            assert_eq!(body["text"], "by text", "bad={bad}: {body}");
+            assert_eq!(body["meta_info"]["prompt_tokens"], 3, "bad={bad}: {body}");
+        }
     }
 
     #[tokio::test]
@@ -3564,16 +4441,24 @@ mod tests {
         };
 
         let cut = json_of(ask(2).await).await;
-        assert_eq!(cut["choices"][0]["message"]["content"], "one two", "{cut}");
-        assert_eq!(cut["choices"][0]["finish_reason"], "length", "{cut}");
-        assert!(cut["choices"][0]["matched_stop"].is_null(), "{cut}");
-        assert_eq!(cut["usage"]["completion_tokens"], 2, "{cut}");
+        assert_eq!(cut["text"], "one two", "{cut}");
+        assert_eq!(
+            cut["meta_info"]["finish_reason"],
+            json!({"type": "length", "length": 2}),
+            "{cut}"
+        );
+        assert!(cut["meta_info"].get("matched_stop").is_none(), "{cut}");
+        assert_eq!(cut["meta_info"]["completion_tokens"], 2, "{cut}");
 
         let whole = json_of(ask(8).await).await;
-        assert_eq!(whole["choices"][0]["message"]["content"], "one two three");
-        assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
-        assert_eq!(whole["choices"][0]["matched_stop"], "\n", "{whole}");
-        assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+        assert_eq!(whole["text"], "one two three");
+        assert_eq!(
+            whole["meta_info"]["finish_reason"],
+            json!({"type": "stop"}),
+            "{whole}"
+        );
+        assert_eq!(whole["meta_info"]["matched_stop"], "\n", "{whole}");
+        assert_eq!(whole["meta_info"]["completion_tokens"], 3, "{whole}");
     }
 
     #[tokio::test]

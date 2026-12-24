@@ -2367,14 +2367,29 @@ async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyh
 
     enqueue_specs(&worker, &specs)?;
     let whole = post_json(format!("{base}/generate"), &ask(false)).await?;
-    assert_eq!(whole["choices"].as_array().map(Vec::len), Some(2));
-    assert_eq!(whole["choices"][0]["index"], 0, "{whole}");
-    assert_eq!(whole["choices"][0]["message"]["content"], "one", "{whole}");
-    assert_eq!(whole["choices"][1]["index"], 1, "{whole}");
-    assert_eq!(whole["choices"][1]["message"]["content"], "two more");
-    assert_eq!(whole["usage"]["prompt_tokens"], 2, "{whole}");
-    assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
-    assert_eq!(whole["usage"]["total_tokens"], 5, "{whole}");
+    let items = whole.as_array().context("array of two choices")?;
+    assert_eq!(items.len(), 2, "{whole}");
+    assert_eq!(items[0]["text"], "one", "{whole}");
+    assert_eq!(items[0]["output_ids"], json!([]), "{whole}");
+    assert_eq!(items[0]["meta_info"]["prompt_tokens"], 2, "{whole}");
+    assert_eq!(items[0]["meta_info"]["completion_tokens"], 1, "{whole}");
+    assert_eq!(
+        items[0]["meta_info"]["finish_reason"],
+        json!({"type": "stop"}),
+        "{whole}"
+    );
+    assert!(items[0].get("index").is_none(), "{whole}");
+    assert_eq!(items[1]["text"], "two more", "{whole}");
+    assert_eq!(items[1]["output_ids"], json!([]), "{whole}");
+    assert_eq!(items[1]["meta_info"]["prompt_tokens"], 2, "{whole}");
+    assert_eq!(items[1]["meta_info"]["completion_tokens"], 2, "{whole}");
+    assert_eq!(
+        items[1]["meta_info"]["finish_reason"],
+        json!({"type": "stop"}),
+        "{whole}"
+    );
+    assert!(items[1].get("index").is_none(), "{whole}");
+    assert_eq!(items[0]["meta_info"]["id"], items[1]["meta_info"]["id"]);
     assert_eq!(script::status(&worker).context("known")?["hits"], 2);
 
     enqueue_specs(&worker, &specs)?;
@@ -2389,33 +2404,39 @@ async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyh
         .iter()
         .map(|d| serde_json::from_str(d).context("json frame"))
         .collect::<anyhow::Result<_>>()?;
-    let got: Vec<(u64, &str, Option<&str>)> = frames
+    let got: Vec<(u64, &str, &Value, u64)> = frames
         .iter()
-        .filter_map(|f| f["choices"].get(0))
-        .map(|c| {
+        .map(|f| {
             Ok((
-                c["index"].as_u64().context("index")?,
-                c["delta"]["content"].as_str().unwrap_or(""),
-                c["finish_reason"].as_str(),
+                f["index"].as_u64().context("index")?,
+                f["text"].as_str().context("text")?,
+                &f["meta_info"]["finish_reason"],
+                f["meta_info"]["completion_tokens"]
+                    .as_u64()
+                    .context("completion_tokens")?,
             ))
         })
         .collect::<anyhow::Result<_>>()?;
+    let stop = json!({"type": "stop"});
     assert_eq!(
         got,
         vec![
-            (0, "one", None),
-            (0, "", Some("stop")),
-            (1, "two", None),
-            (1, " more", None),
-            (1, "", Some("stop")),
+            (0, "one", &Value::Null, 1),
+            (0, "one", &stop, 1),
+            (1, "two", &Value::Null, 1),
+            (1, "two more", &Value::Null, 2),
+            (1, "two more", &stop, 2),
         ],
         "{body}"
     );
-    let usage = frames.last().context("usage")?;
-    assert_eq!(usage["usage"]["prompt_tokens"], 2, "{body}");
-    assert_eq!(usage["usage"]["completion_tokens"], 3, "{body}");
-    assert_eq!(usage["usage"]["total_tokens"], 5, "{body}");
-    assert_eq!(usage["choices"], json!([]), "{body}");
+    let id0 = frames[0]["meta_info"]["id"].as_str().context("id")?;
+    let base_id = id0.strip_suffix("-0").context("choice 0 suffix")?;
+    let id1 = format!("{base_id}-1");
+    assert!(frames[..2].iter().all(|f| f["meta_info"]["id"] == id0));
+    assert!(frames[2..].iter().all(|f| f["meta_info"]["id"] == id1));
+    assert!(frames.iter().all(|f| f["meta_info"]["prompt_tokens"] == 2
+        && f.get("usage").is_none()
+        && f.get("choices").is_none()));
     assert_eq!(script::status(&worker).context("known")?["hits"], 4);
     Ok(())
 }
@@ -2450,7 +2471,14 @@ async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow:
             &json!({"text": "nested wins", "n": top, "sampling_params": {"n": nested}}),
         )
         .await?;
-        assert_eq!(body["choices"].as_array().map(Vec::len), Some(want));
+        if want == 1 {
+            assert!(body.is_object(), "{body}");
+            assert_eq!(body["text"], "one", "{body}");
+        } else {
+            assert_eq!(body.as_array().map(Vec::len), Some(want), "{body}");
+            assert_eq!(body[0]["text"], "one", "{body}");
+            assert_eq!(body[1]["text"], "two", "{body}");
+        }
         assert_eq!(script::status(&worker).context("known")?["queued"], left);
     }
     Ok(())

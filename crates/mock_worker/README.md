@@ -22,18 +22,24 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic `/generate` takes
-  a flat `input_ids` list of 32-bit IDs as its prompt ahead of `text` (refusing
-  a batch of ID lists with 412, and falling back to `text` for any other
-  `input_ids`) and answers in the native shape (`text`, `output_ids`,
-  `meta_info` — streamed: one frame per token with the cumulative `text` so far
-  and `finish_reason: null`, a final frame with `output_ids: []`,
-  `finish_reason`, counts and `e2e_latency`, then `[DONE]`, with no separate
-  usage chunk); with
-  `stream_options.include_usage: true`, chat and text completion streams (and
-  scripted `/generate`, but not realistic `/generate`, canned `/generate`'s
-  native `meta_info` frame, or a prefill worker's prompt-side answer) append a
-  final chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic and scripted
+  `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
+  of `text` (refusing a batch of ID lists with 412, and falling back to `text`
+  for any other `input_ids`; a worker reads `input_ids` this way when it runs
+  the realistic engine or a script is loaded or queued in its process, so there
+  a batch is refused even when no scripted answer would match it, while a
+  canned worker in a process without scripts ignores `input_ids`) and answer in
+  the native shape (`text`,
+  `output_ids`, `meta_info` — one object, or a JSON array for several scripted
+  choices; streamed: one frame per token or `chunk_tokens` pieces with the
+  cumulative `text` so far and `finish_reason: null`, a final frame with
+  `output_ids: []`, `finish_reason`, counts, `e2e_latency` and any
+  `matched_stop`, then `[DONE]`, with no separate usage chunk; several streamed
+  choices carry top-level `index` and `meta_info.id` `<id>-<index>`); with
+  `stream_options.include_usage: true`, chat and text completion streams (not
+  realistic or scripted `/generate`, canned `/generate`'s native `meta_info`
+  frame, or a prefill worker's prompt-side answer) append a final chunk with
+  empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
   by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
@@ -973,19 +979,30 @@ answer that states one; a ZMQ rank
 pushes one `EngineCoreOutputs` batch per frame, the prompt's prefill stats
 on the first, the finish reason and `stop_reason` on the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
-`output_text` pieces (one SSE frame per `chunk_tokens` pieces, the finish
-frame with `matched_stop`, under `stream_options.include_usage` a usage
-chunk of its own, then `[DONE]`; or one JSON body; on `/v1/messages` the pieces are
+`output_text` pieces (on chat and text completions: one SSE frame per
+`chunk_tokens` pieces, the finish frame with `matched_stop`, under
+`stream_options.include_usage` a usage chunk of its own, then `[DONE]`, or one
+JSON body; on `/generate`: the native shape — `text`, `output_ids`,
+`meta_info`, one object or a JSON array for several choices, streamed as one
+SSE frame per `chunk_tokens` pieces carrying the cumulative `text` so far, the
+frame's `output_ids` when the answer holds one id per piece, `finish_reason:
+null` and running counts, then a last frame with `output_ids: []`,
+`finish_reason`, final counts, `e2e_latency` and any `matched_stop`, then
+`[DONE]`, with no usage chunk and no logprob keys, and top-level `index` plus
+`meta_info.id` `<id>-<index>` when streaming several choices; on `/v1/messages`
+the pieces are
 `content_block_delta` events between `message_start` and `message_stop`, the
 `message_delta` carrying the stop reason, a text stop as `stop_sequence` (a
 token-id stop is none) and the output usage, with no usage chunk and no
 `[DONE]`; a scripted or armed `error` finish answers a 500 there, as the
 Messages shape has no `error` stop reason, and the gateway retries a 500 on
 another worker, so a scripted error on this route takes the next queued
-answer with it, while the completion routes pass a scripted `error` through
-as a 200 with its finish reason) and keys its prompt on its synthetic ids, one
-per whitespace word of the prompt text (`http::synth_token_ids`) and
-`--media-tokens-per-item` for each media part where it stands. An answer
+answer with it, while the completion routes and `/generate` pass a scripted
+`error` through as a 200 with its finish reason) and keys its prompt on its
+synthetic ids, one per whitespace word of the prompt text
+(`http::synth_token_ids`) and `--media-tokens-per-item` for each media part
+where it stands (on `/generate`, a flat `input_ids` list of 32-bit IDs stands
+ahead of `text`, and a batch of lists is refused with 412). An answer
 without `output_ids` is encoded on the token wires with the worker's
 `--tokenizer`, which must then name local tokenizer files (a directory with
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
