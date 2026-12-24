@@ -4081,7 +4081,11 @@ mod avx2 {
         band: &mut [u8],
     ) {
         if row_len >= V_BAND_WIDE_MIN_ROW {
-            v_band_wide(src, first_row, kernel, split, row_len, y0, band);
+            if split.whole && (5..=7).contains(&split.pairs) {
+                v_band_wide_whole_57(src, first_row, kernel, split, row_len, y0, band);
+            } else {
+                v_band_wide(src, first_row, kernel, split, row_len, y0, band);
+            }
         } else {
             v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
         }
@@ -4181,6 +4185,13 @@ mod avx2 {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static V_ROW_CONST_14_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_P57_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_GENERAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[target_feature(enable = "avx2")]
     #[inline(never)]
     fn v_band_wide(
@@ -4201,6 +4212,121 @@ mod avx2 {
             v_rows::<true>(src, first_row, kernel, split, row_len, y0, band);
         } else {
             v_rows::<false>(src, first_row, kernel, split, row_len, y0, band);
+        }
+    }
+
+    /// Whole-tap constant-pair row kernel owned exclusively by `v_band_wide_whole_57` so
+    /// `v_row_const::<true, 1..=4>` keeps its single caller inside `v_band_wide`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_row_const_whole_57<const P: usize>(
+        src: &[u8],
+        row_len: usize,
+        (start, n): (usize, usize),
+        lo: &[i32],
+        (half, shift): (__m256i, __m128i),
+        chunks: &mut [[u8; 32]],
+    ) -> bool {
+        let mut rem = &src[start * row_len..][..n * row_len];
+        let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
+        let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
+        for k in 0..P {
+            if rem.len() < row_len {
+                debug_assert!(false, "short window");
+                return false;
+            }
+            let (ra, after_a) = rem.split_at(row_len);
+            let (rb, next) = if after_a.len() >= row_len {
+                after_a.split_at(row_len)
+            } else {
+                (ra, after_a)
+            };
+            rem = next;
+            pairs_a[k] = ra.as_chunks::<32>().0;
+            pairs_b[k] = rb.as_chunks::<32>().0;
+        }
+        let n_chunks = chunks.len();
+        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
+            debug_assert!(false, "short row");
+            return false;
+        }
+        let zero = _mm256_setzero_si256();
+        let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
+        for (x, out) in chunks.iter_mut().enumerate() {
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
+            for k in 0..P {
+                let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
+                v_madd_cols::<true>(cols, zero, tap_lo[k], &mut sums_hi, &mut sums_lo);
+            }
+            store32(out, v_pack_32::<true>(sums_hi, sums_lo, shift));
+        }
+        true
+    }
+
+    /// Specialized whole-tap vertical band pass for kernels with 5 to 7 tap pairs, kept out of
+    /// line so `v_band_wide`'s 1-to-4-pair dispatch compiles unchanged.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn v_band_wide_whole_57(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        assert!(
+            row_len >= V_BAND_WIDE_MIN_ROW && split.whole && (5..=7).contains(&split.pairs),
+            "v_band_wide_whole_57 requires wide rows and whole taps with 5 to 7 pairs"
+        );
+        let round = (
+            _mm256_set1_epi32(kernel.half()),
+            _mm_cvtsi32_si128(kernel.precision as i32),
+        );
+        let (mut rest_band, mut i, mut tap_off) = (band, 0, 0);
+        while rest_band.len() >= row_len {
+            let (start, n) = kernel.bounds[y0 + i];
+            let (start, pairs) = (start - first_row, n.div_ceil(2));
+            let lo = &split.lo[tap_off..tap_off + pairs];
+            let (out_row, next) = rest_band.split_at_mut(row_len);
+            rest_band = next;
+            let wrote = {
+                let (chunks, rest) = out_row.as_chunks_mut::<32>();
+                let row = (start, n);
+                let ok = match pairs {
+                    1 => v_row_const_whole_57::<1>(src, row_len, row, lo, round, chunks),
+                    2 => v_row_const_whole_57::<2>(src, row_len, row, lo, round, chunks),
+                    3 => v_row_const_whole_57::<3>(src, row_len, row, lo, round, chunks),
+                    4 => v_row_const_whole_57::<4>(src, row_len, row, lo, round, chunks),
+                    5 => {
+                        #[cfg(test)]
+                        V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const_whole_57::<5>(src, row_len, row, lo, round, chunks)
+                    }
+                    6 => {
+                        #[cfg(test)]
+                        V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const_whole_57::<6>(src, row_len, row, lo, round, chunks)
+                    }
+                    7 => {
+                        #[cfg(test)]
+                        V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const_whole_57::<7>(src, row_len, row, lo, round, chunks)
+                    }
+                    _ => false,
+                };
+                if ok && !rest.is_empty() {
+                    let done = chunks.len() * 32;
+                    v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
+                }
+                ok
+            };
+            if !wrote {
+                v_band_fallback(src, kernel, (first_row, row_len, y0 + i), out_row);
+            }
+            i += 1;
+            tap_off += split.pairs;
         }
     }
 
@@ -4528,11 +4654,31 @@ mod avx2 {
                 let (row, taps) = ((start, n), (hi, lo));
                 let ok = match pairs {
                     0 => false,
-                    1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
-                    2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
-                    3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
-                    4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
-                    _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
+                    1 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks)
+                    }
+                    2 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks)
+                    }
+                    3 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks)
+                    }
+                    4 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks)
+                    }
+                    _ => {
+                        #[cfg(test)]
+                        V_ROW_GENERAL_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks)
+                    }
                 };
                 if ok && !rest.is_empty() {
                     let done = chunks.len() * 32;
