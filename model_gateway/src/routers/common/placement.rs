@@ -3431,6 +3431,10 @@ impl PairAdmission for PairGates<'_> {
     fn open_sides(&self) -> (bool, bool) {
         (self.capacity.is_none(), pd_admission::is_disabled())
     }
+
+    fn waits_for_room(&self) -> bool {
+        !pd_admission::admission_wait().is_zero()
+    }
 }
 
 struct ClaimedGates<'a> {
@@ -3462,6 +3466,10 @@ impl PairAdmission for ClaimedGates<'_> {
 
     fn open_sides(&self) -> (bool, bool) {
         self.gates.open_sides()
+    }
+
+    fn waits_for_room(&self) -> bool {
+        self.gates.waits_for_room()
     }
 }
 

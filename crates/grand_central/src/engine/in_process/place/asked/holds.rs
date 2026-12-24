@@ -19,8 +19,13 @@ use crate::{
         decision::{Decision, Pick},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            encode::EncodeLists, lists::LentList, made::ready_by, pair::PairLists, place::admitted,
-            request::PlaceRequest, WorkerLists,
+            encode::EncodeLists,
+            lists::LentList,
+            made::ready_by,
+            pair::PairLists,
+            place::{admitted, sendable},
+            request::PlaceRequest,
+            WorkerLists,
         },
         view::WorkerId,
         Role,
@@ -262,17 +267,45 @@ pub(super) fn pair_holds<G: Generation>(
         list,
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
-    pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
-        let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
-        let both = opens(lists, at, decode_at, false)
-            && sends(prefills, request, target.id, prefill.as_ref())
-            && sends(decodes, request, decode_row, decode.as_ref())
-            && on_held_runtime(request, Role::Prefill, at)
-            && on_held_runtime(request, Role::Decode, decode_at);
-        both.then_some(((index, prefill, Some(decode)), at))
-    })
+    // Prefer an open decode alternate; otherwise keep the first usable full target when local
+    // admission waits, avoiding O(N) breaker-veto scans on full targets.
+    let mut full = None;
+    for (index, target) in pick.targets.iter().enumerate() {
+        let Some((prefill, at)) = object_in(objects, lists.prefill, target.id) else {
+            continue;
+        };
+        let Some(decode_row) = target.pair.map(|pair| pair.decode_id) else {
+            continue;
+        };
+        let Some((decode, decode_at)) = current_object_in(objects, lists.decode, decode_row) else {
+            continue;
+        };
+        if !opens(lists, at, decode_at, false) {
+            continue;
+        }
+        let has_room = lists.admission.has_room(decode_at);
+        if !has_room && (full.is_some() || !lists.admission.waits_for_room()) {
+            continue;
+        }
+        let usable = if has_room {
+            sends(prefills, request, target.id, prefill.as_ref())
+                && sends(decodes, request, decode_row, decode.as_ref())
+        } else {
+            sendable(request, prefill.as_ref()) && sendable(request, decode.as_ref())
+        };
+        if !usable
+            || !on_held_runtime(request, Role::Prefill, at)
+            || !on_held_runtime(request, Role::Decode, decode_at)
+        {
+            continue;
+        }
+        let taken = ((index, prefill, Some(decode)), at);
+        if has_room {
+            return Some(taken);
+        }
+        full = Some(taken);
+    }
+    full
 }
 
 pub(super) fn encode_holds<G: Generation>(

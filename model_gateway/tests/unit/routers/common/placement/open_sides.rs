@@ -68,6 +68,10 @@ impl<A: PairAdmission> PairAdmission for CountingAdmission<'_, A> {
     fn open_sides(&self) -> (bool, bool) {
         self.inner.open_sides()
     }
+
+    fn waits_for_room(&self) -> bool {
+        self.inner.waits_for_room()
+    }
 }
 
 fn pair_engine(decode_pick: DecodePick) -> PolicyRegistry {
@@ -514,4 +518,41 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         assert_eq!(pair.decode.url(), "grpc://d:2");
     }
     dyn_d1.release_pd(1);
+}
+
+#[test]
+fn pair_and_claimed_gates_follow_admission_wait() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    let policies = pair_engine(DecodePick::WithPrefill);
+    let pairs = pairs_of(&registry, &policies);
+    let ([prefill, decode], _) = pairs.lent();
+    let claimed_guard = WorkerLoadGuard::with_key(Arc::clone(&decode.workers[0]), None);
+    let gates = PairGates {
+        prefills: prefill.workers,
+        decodes: decode.workers,
+        capacity: None,
+    };
+    let claimed = ClaimedGates {
+        gates: &gates,
+        claimed: &claimed_guard,
+    };
+    let counted = CountingAdmission::new(&claimed);
+
+    let _outer = pd_admission::wait_for_thread(Duration::from_secs(30));
+    assert!(gates.waits_for_room());
+    assert!(claimed.waits_for_room());
+    assert!(counted.waits_for_room());
+    {
+        let _inner = pd_admission::wait_for_thread(Duration::ZERO);
+        assert!(!gates.waits_for_room());
+        assert!(!claimed.waits_for_room());
+        assert!(!counted.waits_for_room());
+    }
+    assert_eq!(pd_admission::admission_wait(), Duration::from_secs(30));
+    assert!(gates.waits_for_room());
+    assert!(claimed.waits_for_room());
+    assert!(counted.waits_for_room());
 }

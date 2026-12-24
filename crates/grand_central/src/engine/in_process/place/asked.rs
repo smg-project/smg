@@ -685,7 +685,6 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
         && !among(lists.decode_stalled, decode)
         && lists.classes.pairs(prefill, decode)
         && (behind || lists.admission.has_capacity(prefill))
-        && lists.admission.has_room(decode)
 }
 
 impl<G: Generation> Asked<'_, G> {
@@ -1051,7 +1050,9 @@ fn decode_holds<G: Generation>(
         None => sendable(request, decode.as_ref()),
     };
     let held = || on_held_runtime(request, Role::Decode, at);
-    (opens(lists, prefill, at, true) && sent() && held()).then_some(decode)
+    // No admission wait follows a decode call, so unlike a first pair its decode needs room now.
+    (opens(lists, prefill, at, true) && lists.admission.has_room(at) && sent() && held())
+        .then_some(decode)
 }
 
 impl<G: Generation> DecodeAsked<'_, G> {
