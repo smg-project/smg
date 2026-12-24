@@ -116,6 +116,7 @@ fn snapshot_facts(sequence: u64, unknown_before: bool) -> BatchFacts {
         sequence,
         clears: false,
         snapshot: Some(SnapshotChunk { unknown_before }),
+        publisher_incarnation: 0,
     }
 }
 
@@ -159,6 +160,7 @@ fn drive_two_chunk_snapshot(
             applied: stamp,
             replay_pending: false,
             degraded: unknown_before,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(
@@ -176,6 +178,7 @@ fn drive_two_chunk_snapshot(
             applied: stamp + 1,
             replay_pending: false,
             degraded: unknown_before,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -301,6 +304,7 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
                 applied: seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             }
         );
         assert!(held(&store, MODEL, &wave.branch_contents[0]).is_empty());
@@ -604,6 +608,7 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
                 applied: r1_seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
         assert_eq!(
@@ -689,13 +694,7 @@ fn a_large_unrecovered_gap_clears_blocks_and_marks_lane_degraded_until_resync_or
     );
     assert!(store.cursor(a, 0).expect("heard").degraded);
 
-    let partial = BatchFacts {
-        sequence: far + 5,
-        clears: false,
-        snapshot: Some(SnapshotChunk {
-            unknown_before: true,
-        }),
-    };
+    let partial = snapshot_facts(far + 5, true);
     store.resync(a, None, ResyncReason::Snapshot);
     assert_eq!(
         store.drive(a, 0, partial, &stored(None, &post_gap[..1])),
@@ -709,13 +708,7 @@ fn a_large_unrecovered_gap_clears_blocks_and_marks_lane_degraded_until_resync_or
         assert_eq!((summary.live, summary.resyncing), (0, 1));
     }
 
-    let whole = BatchFacts {
-        sequence: far + 10,
-        clears: false,
-        snapshot: Some(SnapshotChunk {
-            unknown_before: false,
-        }),
-    };
+    let whole = snapshot_facts(far + 10, false);
     store.resync(a, None, ResyncReason::Snapshot);
     assert_eq!(
         store.drive(a, 0, whole, &stored(None, &post_gap[..1])),
@@ -768,18 +761,23 @@ fn a_large_unrecovered_gap_clears_blocks_and_marks_lane_degraded_until_resync_or
         BatchOutcome::Applied
     );
     assert!(store.cursor(a, 0).expect("heard").degraded);
+    assert_eq!(
+        store.drive(a, 0, batch(far3 - 2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Skipped
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
     store.reconnected(a);
     assert_eq!(
-        store.drive(a, 0, batch(1), &stored(None, &post_gap[..1])),
+        store.drive(a, 0, batch(far3 - 2), &stored(None, &post_gap[..1])),
         BatchOutcome::Applied
     );
     assert!(!store.cursor(a, 0).expect("heard").degraded);
 
-    let far4 = 2 + GAP_CLEAR_THRESHOLD + 1;
+    let far4 = far3 - 1 + GAP_CLEAR_THRESHOLD + 1;
     assert_eq!(
         store.drive(a, 0, batch(far4), &stored(None, &post_gap[..1])),
         BatchOutcome::Gap {
-            expected: 2,
+            expected: far3 - 1,
             received: far4,
         }
     );
@@ -807,14 +805,14 @@ fn rank_cursor_admit_clear_separates_restart_from_cache_clear() {
     use crate::worker_host::kv_cursor::{BatchAdmission, RankCursor};
 
     let mut cursor = RankCursor::default();
-    assert_eq!(cursor.admit(1, false), BatchAdmission::Apply);
+    assert_eq!(cursor.admit(1, false, 0), BatchAdmission::Apply);
     let far = 2 + GAP_CLEAR_THRESHOLD + 1;
     assert_eq!(
-        cursor.admit(far, false),
+        cursor.admit(far, false, 0),
         BatchAdmission::Replay { expected: 2 }
     );
     assert_eq!(
-        cursor.admit(far, false),
+        cursor.admit(far, false, 0),
         BatchAdmission::Unrecovered {
             missed: far - 2,
             cleared: true,
@@ -826,30 +824,31 @@ fn rank_cursor_admit_clear_separates_restart_from_cache_clear() {
             applied: far,
             replay_pending: false,
             degraded: true,
+            publisher_incarnation: 0,
         }
     );
     assert_eq!(
-        cursor.admit_clear(far - 2, false, true),
+        cursor.admit_clear(far - 2, false, true, 0),
         BatchAdmission::Stale
     );
     assert!(cursor.view().degraded);
     assert_eq!(
-        cursor.admit_clear(far + 1, false, false),
+        cursor.admit_clear(far + 1, false, false, 0),
         BatchAdmission::Apply
     );
     assert!(cursor.view().degraded);
     assert_eq!(
-        cursor.admit_clear(far + 2, false, true),
+        cursor.admit_clear(far + 2, false, true, 0),
         BatchAdmission::Apply
     );
     assert!(!cursor.view().degraded);
 
     assert_eq!(
-        cursor.admit_clear(far + 6, false, true),
+        cursor.admit_clear(far + 6, false, true, 0),
         BatchAdmission::Replay { expected: far + 3 }
     );
     assert_eq!(
-        cursor.admit_clear(far + 6, false, true),
+        cursor.admit_clear(far + 6, false, true, 0),
         BatchAdmission::Unrecovered {
             missed: 3,
             cleared: false,
@@ -859,11 +858,11 @@ fn rank_cursor_admit_clear_separates_restart_from_cache_clear() {
 
     let far2 = far + 7 + GAP_CLEAR_THRESHOLD + 1;
     assert_eq!(
-        cursor.admit_clear(far2, false, true),
+        cursor.admit_clear(far2, false, true, 0),
         BatchAdmission::Replay { expected: far + 7 }
     );
     assert_eq!(
-        cursor.admit_clear(far2, false, true),
+        cursor.admit_clear(far2, false, true, 0),
         BatchAdmission::Unrecovered {
             missed: far2 - (far + 7),
             cleared: true,
@@ -873,11 +872,11 @@ fn rank_cursor_admit_clear_separates_restart_from_cache_clear() {
 
     let far3 = far2 + 2 + GAP_CLEAR_THRESHOLD + 1;
     assert_eq!(
-        cursor.admit(far3, false),
+        cursor.admit(far3, false, 0),
         BatchAdmission::Replay { expected: far2 + 1 }
     );
     assert_eq!(
-        cursor.admit(far3, false),
+        cursor.admit(far3, false, 0),
         BatchAdmission::Unrecovered {
             missed: far3 - (far2 + 1),
             cleared: true,
@@ -885,27 +884,32 @@ fn rank_cursor_admit_clear_separates_restart_from_cache_clear() {
     );
     assert!(cursor.view().degraded);
     assert_eq!(
-        cursor.admit_clear(far3 - 2, true, true),
+        cursor.admit_clear(far3 - 2, true, true, 0),
         BatchAdmission::Restart
     );
     assert!(!cursor.view().degraded);
 
     let far4 = far3 + GAP_CLEAR_THRESHOLD + 1;
     assert_eq!(
-        cursor.admit(far4, false),
+        cursor.admit(far4, false, 0),
         BatchAdmission::Replay { expected: far3 - 1 }
     );
     assert_eq!(
-        cursor.admit(far4, false),
+        cursor.admit(far4, false, 0),
         BatchAdmission::Unrecovered {
             missed: far4 - (far3 - 1),
             cleared: true,
         }
     );
     assert!(cursor.view().degraded);
+    assert_eq!(
+        cursor.admit_clear(far4 - 2, false, false, 0),
+        BatchAdmission::Stale
+    );
+    assert!(cursor.view().degraded);
     cursor.reconnected();
     assert_eq!(
-        cursor.admit_clear(10, false, false),
+        cursor.admit_clear(far4 - 2, false, false, 0),
         BatchAdmission::Restart
     );
     assert!(!cursor.view().degraded);

@@ -1,10 +1,13 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch, KvSnapshotChunk};
+use smg_grpc_client::common_proto::{
+    kv_cache_event, KvBlocksStored, KvEventBatch, KvSnapshotChunk,
+};
 use smg_worker::{
     identity::{basic::Worker, endpoint::Endpoint},
     kv_events::apply::{
-        apply_cleared, apply_counted, Admission as ApplyAdmission, GroupsShown, WorkerIndexState,
+        apply_cleared, apply_counted, stored_tier, tokenful, Admission as ApplyAdmission,
+        GroupsShown, WorkerIndexState,
     },
     metrics::writers::Metrics,
 };
@@ -117,9 +120,27 @@ impl WorkerStreamState {
         }
     }
 
+    /// Books a batch that a standalone row's index, which its ranks share, is about to apply. A
+    /// clear the index applies drops what sibling ranks stored too, so those are marked degraded.
+    fn pooled_applied(&mut self, rank: i32, clears_cache: bool, stores: bool) {
+        if self.targets.is_some() {
+            return;
+        }
+        if clears_cache {
+            for (other, cursor) in &mut self.ranks {
+                cursor.index_emptied(*other == rank);
+            }
+        }
+        if stores {
+            if let Some(cursor) = self.ranks.get_mut(&rank) {
+                cursor.note_stored();
+            }
+        }
+    }
+
     pub(super) fn abandon_snapshot(&mut self) -> bool {
         for cursor in self.ranks.values_mut() {
-            cursor.reset();
+            cursor.reset_sequence();
         }
         let progress = self.snapshot.take();
         if let Some(progress) = progress {
@@ -139,20 +160,53 @@ pub(super) enum BatchOutcome {
     Gap { expected: u64, received: u64 },
 }
 
-fn batch_clears_cache(batch: &KvEventBatch) -> bool {
-    batch.events.iter().any(|event| {
-        matches!(
-            &event.data,
-            Some(kv_cache_event::Data::Cleared(cleared))
-                if GroupsShown::default().admit(
-                    None,
-                    None,
-                    false,
-                    None,
-                    cleared.ownership.as_deref(),
-                ) == ApplyAdmission::Main
-        )
-    })
+fn store_admits(stored: &KvBlocksStored) -> bool {
+    if stored.blocks.is_empty() || stored_tier(stored).is_none() {
+        return false;
+    }
+    let has_tokens = tokenful(stored);
+    match GroupsShown::default().admit(
+        stored.kv_cache_spec_kind.as_deref(),
+        stored.group_idx,
+        has_tokens,
+        stored.locality,
+        stored.ownership.as_deref(),
+    ) {
+        ApplyAdmission::ForeignOwner | ApplyAdmission::Remote | ApplyAdmission::GroupNameless => {
+            false
+        }
+        ApplyAdmission::Main => {
+            has_tokens || (stored.kv_cache_spec_kind.is_none() && stored.group_idx.is_some())
+        }
+        ApplyAdmission::MainSignal | ApplyAdmission::Group(_) | ApplyAdmission::MainAndGroup(_) => {
+            true
+        }
+    }
+}
+
+/// `(clears_cache, stores)`: the batch has a clear the index applies; it has an admitted store
+/// that no such clear follows.
+fn batch_effects(batch: &KvEventBatch, clears: bool) -> (bool, bool) {
+    let (mut clears_cache, mut stores) = (clears, false);
+    for event in &batch.events {
+        match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                if store_admits(stored) {
+                    stores = true;
+                }
+            }
+            Some(kv_cache_event::Data::Cleared(cleared)) => {
+                let owner = cleared.ownership.as_deref();
+                if GroupsShown::default().admit(None, None, false, None, owner)
+                    == ApplyAdmission::Main
+                {
+                    (clears_cache, stores) = (true, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    (clears_cache, stores)
 }
 
 impl KvEventMonitor {
@@ -203,7 +257,7 @@ impl KvEventMonitor {
         let rank = batch.dp_rank.unwrap_or(0);
         let seq = facts.sequence;
         let clears = facts.clears;
-        let clears_cache = clears || batch_clears_cache(batch);
+        let (clears_cache, stores) = batch_effects(batch, clears);
         // A clear reaches the index only if the batch's rank is one this worker indexes.
         let indexed = state.indexes(batch);
         let shared_unattached = state.targets.is_some() && !indexed;
@@ -211,11 +265,8 @@ impl KvEventMonitor {
         // Read before `admit` can drop a pending replay: a restart noticed here loses the
         // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
-        let was_degraded = cursor.is_degraded();
-        let admission = cursor.admit_with(seq, clears, clears_cache, indexed);
-        if cursor.is_degraded() != was_degraded {
-            *degraded_changed = true;
-        }
+        let incarnation = facts.publisher_incarnation;
+        let admission = cursor.admit_with(seq, clears, clears_cache, indexed, incarnation);
         match admission {
             Admission::Apply => {}
             Admission::Stale => {
@@ -252,7 +303,7 @@ impl KvEventMonitor {
                 *degraded_changed = true;
             }
             Admission::Replay { .. } if shared_unattached => {
-                cursor.resync_to(seq);
+                cursor.resync_to(seq, facts.publisher_incarnation);
             }
             Admission::Replay { expected } => {
                 // A sighting, not a loss: the replay may bring every batch of the gap, so nothing
@@ -296,6 +347,10 @@ impl KvEventMonitor {
         if !indexed {
             Metrics::record_kv_event_batch(worker_url, "other_rank");
             return BatchOutcome::Skipped;
+        }
+        state.pooled_applied(rank, clears_cache, stores);
+        if clears_cache {
+            *degraded_changed = true;
         }
         let took = Self::apply_indexed_batch(
             batch, worker_url, worker_id, indexer, state, "stored", "applied",
@@ -373,13 +428,15 @@ impl KvEventMonitor {
             });
         }
         let cursor = state.ranks.entry(rank).or_default();
-        cursor.resync_to(facts.sequence);
+        cursor.resync_to(facts.sequence, facts.publisher_incarnation);
         if unknown_before {
             cursor.mark_degraded();
         }
         on_batch(batch);
         let indexed = state.indexes(batch);
         if indexed {
+            let (clears_cache, stores) = batch_effects(batch, facts.clears);
+            state.pooled_applied(rank, clears_cache, stores);
             Self::apply_indexed_batch(
                 batch, worker_url, worker_id, indexer, state, "snapshot", "snapshot",
             );
@@ -451,12 +508,15 @@ impl KvEventMonitor {
         let (pinned, saw_unranked) = (state.rank, state.saw_unranked);
         let mut dropped = 0;
         for (other, cursor) in &mut state.ranks {
-            if *other != rank {
+            if *other == rank {
+                cursor.index_emptied(true);
+            } else {
                 dropped += cursor.pending_gap();
-                cursor.reset();
-                if degrade_siblings && WorkerStreamState::rank_counted(pinned, saw_unranked, *other)
-                {
-                    cursor.mark_degraded();
+                if degrade_siblings {
+                    let counted = WorkerStreamState::rank_counted(pinned, saw_unranked, *other);
+                    cursor.reset_after_sibling_gap(counted);
+                } else {
+                    cursor.reset();
                 }
             }
         }

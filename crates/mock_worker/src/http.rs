@@ -1190,7 +1190,7 @@ fn canned_stream(
             for _ in 0..cfg.output_tokens {
                 events.push(Ok(Event::default().data(token.as_str())));
             }
-            let frame = final_chunk(endpoint, id, &cfg.model_id);
+            let frame = final_chunk(endpoint, id, &cfg.model_id, "stop");
             events.push(Ok(Event::default().data(frame.to_string())));
             if include_usage {
                 let frame = usage_chunk(endpoint, id, &cfg.model_id, canned_usage(cfg));
@@ -1542,8 +1542,7 @@ async fn realistic_completion(
     cut: Option<(u32, u16, Arc<AtomicU64>)>,
 ) -> Response {
     let mut completion_tokens = 0u32;
-    let mut cached_tokens = 0u32;
-    let mut done = false;
+    let mut done = None;
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
@@ -1556,19 +1555,18 @@ async fn realistic_completion(
                 }
             }
             engine::GenEvent::Done {
+                finish_reason,
                 completion_tokens: c,
-                cached_tokens: cached,
+                cached_tokens,
                 ..
             } => {
-                completion_tokens = c;
-                cached_tokens = cached;
-                done = true;
+                done = Some((finish_reason, c, cached_tokens));
             }
         }
     }
-    if !done {
+    let Some((finish_reason, completion_tokens, cached_tokens)) = done else {
         return engine_closed_response();
-    }
+    };
     let usage = realistic_usage(prompt_tokens, completion_tokens, cached_tokens);
     let body = match endpoint {
         Endpoint::Chat => json!({
@@ -1579,7 +1577,7 @@ async fn realistic_completion(
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": "mock"},
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }],
             "usage": usage,
         }),
@@ -1591,7 +1589,7 @@ async fn realistic_completion(
             "choices": [{
                 "index": 0,
                 "text": "mock",
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }],
             "usage": usage,
         }),
@@ -1654,12 +1652,12 @@ fn realistic_frames(
                         )
                     }
                     Some(engine::GenEvent::Done {
+                        finish_reason,
                         prompt_tokens,
                         completion_tokens,
                         cached_tokens,
-                        ..
                     }) => {
-                        let frame = final_chunk(endpoint, &request_id, &model);
+                        let frame = final_chunk(endpoint, &request_id, &model, finish_reason);
                         let next = if include_usage {
                             let usage =
                                 realistic_usage(prompt_tokens, completion_tokens, cached_tokens);
@@ -1715,10 +1713,10 @@ fn token_chunk(endpoint: Endpoint, id: &str, model: &str) -> Value {
     stream_chunk(endpoint, id, model, vec![choice], None)
 }
 
-fn final_chunk(endpoint: Endpoint, id: &str, model: &str) -> Value {
+fn final_chunk(endpoint: Endpoint, id: &str, model: &str, finish_reason: &str) -> Value {
     let choice = match endpoint {
-        Endpoint::Chat => json!({"index": 0, "delta": {}, "finish_reason": "stop"}),
-        Endpoint::Completions => json!({"index": 0, "text": "", "finish_reason": "stop"}),
+        Endpoint::Chat => json!({"index": 0, "delta": {}, "finish_reason": finish_reason}),
+        Endpoint::Completions => json!({"index": 0, "text": "", "finish_reason": finish_reason}),
     };
     stream_chunk(endpoint, id, model, vec![choice], None)
 }
@@ -1839,11 +1837,18 @@ fn extract_n(v: &Value) -> usize {
 
 fn extract_max_tokens(v: &Value) -> Option<u32> {
     for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
-        if let Some(n) = v.get(key).and_then(Value::as_u64) {
-            return Some(n as u32);
+        if let Some(n) = v
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            return Some(n);
         }
     }
-    None
+    v.get("sampling_params")
+        .and_then(|params| params.get("max_new_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 fn next_request_id() -> String {
@@ -1996,15 +2001,63 @@ mod tests {
 
     #[test]
     fn the_request_limit_is_read_under_each_of_its_names() {
+        let over = u64::from(u32::MAX) + 1;
         for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
             assert_eq!(extract_max_tokens(&json!({ key: 7 })), Some(7), "{key}");
+            assert_eq!(
+                extract_max_tokens(&json!({ key: u32::MAX })),
+                Some(u32::MAX),
+                "{key} u32::MAX"
+            );
+            assert_eq!(
+                extract_max_tokens(&json!({ key: over })),
+                None,
+                "{key} > u32"
+            );
+            assert_eq!(
+                extract_max_tokens(&json!({ key: 1, "sampling_params": { "max_new_tokens": 9 } })),
+                Some(1),
+                "top-level {key} wins over nested sampling_params.max_new_tokens"
+            );
+            assert_eq!(
+                extract_max_tokens(
+                    &json!({ key: over, "sampling_params": { "max_new_tokens": 9 } })
+                ),
+                Some(9),
+                "oversized top-level {key} falls through to nested"
+            );
         }
+        for n in [7, 0, u32::MAX] {
+            let body = json!({ "sampling_params": { "max_new_tokens": n } });
+            assert_eq!(extract_max_tokens(&body), Some(n), "nested {n}");
+        }
+        assert_eq!(extract_max_tokens(&json!({ "max_tokens": 0 })), Some(0));
         assert_eq!(extract_max_tokens(&json!({ "stream": true })), None);
         assert_eq!(
             extract_max_tokens(&json!({ "max_completion_tokens": 3, "max_tokens": 9 })),
             Some(3),
             "the current name wins over the deprecated one"
         );
+        assert_eq!(
+            extract_max_tokens(&json!({ "max_completion_tokens": over, "max_tokens": 9 })),
+            Some(9),
+            "oversized max_completion_tokens falls through to max_tokens"
+        );
+        for bad in [
+            json!(-1),
+            json!(2.5),
+            json!(2.0),
+            json!("2"),
+            json!(null),
+            json!(over),
+        ] {
+            let body = json!({ "sampling_params": { "max_new_tokens": bad } });
+            assert_eq!(extract_max_tokens(&body), None, "nested {bad}");
+        }
+        for bad in [json!(null), json!(7), json!("7"), json!([7]), json!(true)] {
+            let body = json!({ "sampling_params": bad });
+            assert_eq!(extract_max_tokens(&body), None, "sampling_params {bad}");
+        }
     }
 
     #[tokio::test]
@@ -2469,6 +2522,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn realistic_http_routes_report_the_engines_length_finish_reason() {
+        let state = realistic_state("http:realistic-finish-reason-test", 8);
+        let cases = [
+            (
+                Route::Chat,
+                json!({"model": "m", "messages": [{"role": "user", "content": "hello world"}], "max_tokens": 2}),
+            ),
+            (
+                Route::Completions,
+                json!({"model": "m", "prompt": "hello world", "max_tokens": 2}),
+            ),
+            (
+                Route::Generate,
+                json!({"text": "hello world", "max_new_tokens": 2}),
+            ),
+        ];
+
+        for (route, base) in cases {
+            let mut non_stream = base.clone();
+            non_stream["stream"] = json!(false);
+            let resp = handle(
+                route,
+                Arc::clone(&state),
+                Bytes::from(non_stream.to_string()),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_of(resp).await;
+            assert_eq!(body["usage"]["completion_tokens"], 2, "{body}");
+            assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
+
+            let mut streamed = base.clone();
+            streamed["stream"] = json!(true);
+            let resp = handle(route, Arc::clone(&state), Bytes::from(streamed.to_string())).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let chunks = sse_chunks(&text_of(resp).await);
+            assert_eq!(chunks.len(), 3, "2 token frames + final frame: {chunks:?}");
+            assert!(
+                chunks[..2]
+                    .iter()
+                    .all(|chunk| chunk.pointer("/choices/0/finish_reason") == Some(&Value::Null)),
+                "token frames carry null finish_reason: {chunks:?}"
+            );
+            assert_eq!(
+                chunks[2]["choices"][0]["finish_reason"], "length",
+                "{chunks:?}"
+            );
+        }
+
+        let with_usage = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello world"}],
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let chunks = sse_chunks(
+            &text_of(handle(Route::Chat, state, Bytes::from(with_usage.to_string())).await).await,
+        );
+        assert_eq!(chunks.len(), 4, "2 tokens + finish + usage: {chunks:?}");
+        assert!(
+            chunks[..2]
+                .iter()
+                .all(|chunk| chunk.pointer("/choices/0/finish_reason") == Some(&Value::Null)),
+            "token frames carry null finish_reason: {chunks:?}"
+        );
+        assert_eq!(
+            chunks[2]["choices"][0]["finish_reason"], "length",
+            "{chunks:?}"
+        );
+        assert_eq!(chunks[3]["choices"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn realistic_generate_honors_sampling_params_max_new_tokens() {
+        let state = realistic_state("http:realistic-generate-nested-limit", 8);
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+        for limit in [3usize, 12usize] {
+            let plain = json!({"text": "hello world", "sampling_params": {"max_new_tokens": limit}, "stream": false});
+            let resp = post(plain).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_of(resp).await;
+            assert_eq!(body["usage"]["completion_tokens"], limit, "{body}");
+            assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
+
+            let streamed = json!({
+                "text": "hello world",
+                "sampling_params": {"max_new_tokens": limit},
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            let resp = post(streamed).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let chunks = sse_chunks(&text_of(resp).await);
+            assert_eq!(chunks.len(), limit + 2, "{chunks:?}");
+            assert!(chunks[..limit]
+                .iter()
+                .all(|chunk| chunk.pointer("/choices/0/finish_reason") == Some(&Value::Null)));
+            assert_eq!(chunks[limit]["choices"][0]["finish_reason"], "length");
+            assert_eq!(chunks[limit + 1]["usage"]["completion_tokens"], limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn realistic_chat_and_messages_routes_agree_on_the_finish_reason() {
+        let state = realistic_state("http:realistic-chat-messages-finish", 8);
+        let request = |stream: bool| {
+            Bytes::from(
+                json!({
+                    "model": "m",
+                    "max_tokens": 2,
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "stream": stream,
+                })
+                .to_string(),
+            )
+        };
+
+        let chat = json_of(handle(Route::Chat, Arc::clone(&state), request(false)).await).await;
+        let msg = json_of(handle_messages(Arc::clone(&state), request(false)).await).await;
+        let chat_reason = chat["choices"][0]["finish_reason"]
+            .as_str()
+            .expect("chat finish_reason");
+        assert_eq!(chat_reason, "length", "{chat}");
+        assert_eq!(msg["stop_reason"], stop_reason(chat_reason, false), "{msg}");
+
+        let chat_chunks = sse_chunks(
+            &text_of(handle(Route::Chat, Arc::clone(&state), request(true)).await).await,
+        );
+        let chat_stream_reason = chat_chunks
+            .last()
+            .and_then(|chunk| chunk["choices"][0]["finish_reason"].as_str())
+            .expect("streamed chat finish_reason");
+        let msg_frames = text_of(handle_messages(state, request(true)).await).await;
+        let delta: Value = msg_frames
+            .split("event: message_delta\n")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .and_then(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("delta json"))
+            .expect("a message_delta frame");
+        assert_eq!(chat_stream_reason, "length", "{chat_chunks:?}");
+        assert_eq!(
+            delta["delta"]["stop_reason"],
+            stop_reason(chat_stream_reason, false),
+            "{msg_frames}"
+        );
+    }
+
+    #[tokio::test]
+    async fn realistic_completion_and_frames_forward_an_engine_abort_reason() {
+        let aborted = || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(token()).unwrap();
+            tx.send(engine::GenEvent::Done {
+                finish_reason: "abort",
+                prompt_tokens: 3,
+                completion_tokens: 1,
+                cached_tokens: 0,
+            })
+            .unwrap();
+            rx
+        };
+        for endpoint in [Endpoint::Chat, Endpoint::Completions] {
+            let body = json_of(
+                realistic_completion(aborted(), "req-abort".into(), "m".into(), 3, endpoint, None)
+                    .await,
+            )
+            .await;
+            assert_eq!(body["choices"][0]["finish_reason"], "abort", "{body}");
+
+            let chunks = sse_chunks(
+                &text_of(
+                    Sse::new(realistic_frames(
+                        aborted(),
+                        "req-abort".into(),
+                        "m".into(),
+                        endpoint,
+                        false,
+                        None,
+                    ))
+                    .into_response(),
+                )
+                .await,
+            );
+            assert_eq!(chunks.len(), 2, "1 token + abort finish: {chunks:?}");
+            assert_eq!(
+                chunks[0].pointer("/choices/0/finish_reason"),
+                Some(&Value::Null),
+                "{chunks:?}"
+            );
+            assert_eq!(
+                chunks[1]["choices"][0]["finish_reason"], "abort",
+                "{chunks:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_prefill_worker_answers_the_prompt_side_alone_and_leaves_the_script_to_decode() {
         let state = state_of(Some(Role::Prefill), Some(8998), "http:prefill-test");
         let scripted = Answer::parse(&json!({"output_text": "apricot"})).expect("an answer");
@@ -2699,6 +2957,60 @@ mod tests {
                 && frames.ends_with("data: [DONE]\n\n"),
             "{frames}"
         );
+    }
+
+    #[tokio::test]
+    async fn scripted_generate_cuts_to_sampling_params_max_new_tokens() {
+        let name = "http:scripted-generate-nested-limit";
+        let state = state_of(None, None, name);
+        let answer = || {
+            let spec = json!({"output_text": ["one", " two", " three"], "finish_reason": "stop", "matched_stop": "\n"});
+            Answer::parse(&spec).expect("an answer")
+        };
+        script::enqueue(name, vec![answer(), answer()]).expect("a known worker");
+        let ask = |limit: u32| {
+            let body =
+                json!({"text": "count for me", "sampling_params": {"max_new_tokens": limit}});
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        let cut = json_of(ask(2).await).await;
+        assert_eq!(cut["choices"][0]["message"]["content"], "one two", "{cut}");
+        assert_eq!(cut["choices"][0]["finish_reason"], "length", "{cut}");
+        assert!(cut["choices"][0]["matched_stop"].is_null(), "{cut}");
+        assert_eq!(cut["usage"]["completion_tokens"], 2, "{cut}");
+
+        let whole = json_of(ask(8).await).await;
+        assert_eq!(whole["choices"][0]["message"]["content"], "one two three");
+        assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
+        assert_eq!(whole["choices"][0]["matched_stop"], "\n", "{whole}");
+        assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+    }
+
+    #[tokio::test]
+    async fn canned_generate_keeps_configured_output_tokens_when_nested_limit_differs() {
+        let state = state_of(None, None, "http:canned-generate-nested-limit");
+        let ask = |stream: bool| {
+            let body = json!({"text": "hello", "sampling_params": {"max_new_tokens": 10}, "stream": stream});
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        let plain = json_of(ask(false).await).await;
+        assert_eq!(plain["meta_info"]["completion_tokens"], 2, "{plain}");
+        assert_eq!(plain["meta_info"]["finish_reason"]["type"], "stop");
+
+        let chunks = sse_chunks(&text_of(ask(true).await).await);
+        assert_eq!(chunks.len(), 1, "{chunks:?}");
+        assert_eq!(chunks[0]["meta_info"]["completion_tokens"], 2, "{chunks:?}");
+        assert_eq!(chunks[0]["meta_info"]["finish_reason"]["type"], "stop");
     }
 
     #[tokio::test]

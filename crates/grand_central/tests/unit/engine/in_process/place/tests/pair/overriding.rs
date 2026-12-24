@@ -506,7 +506,6 @@ fn a_named_pair_profile_is_kept_when_prefill_sets_sent_report_delay_ms_under_a_l
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 5 },
                     "queues": [{ "size": 4, "timeout_ms": 100 }]
                 }
@@ -571,7 +570,6 @@ fn a_named_pair_profile_keeps_decode_load_limit_held_across_a_sweep_before_decod
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 5 },
                     "queues": [{ "size": 4, "timeout_ms": 100 }]
                 }
@@ -682,7 +680,6 @@ fn a_named_pair_profile_is_kept_when_only_a_load_limit_justifies_prefill_sent_ti
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 5 },
                     "queues": [{ "size": 4, "timeout_ms": 100 }]
                 }
