@@ -2049,6 +2049,7 @@ impl KvEventRelay {
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
+            refilled: false,
             rx,
             generation,
             incarnation,
@@ -2302,6 +2303,9 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
+    /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so the
+    /// refill adds no mark of its own (a batch taken from the engine's replay keeps its mark).
+    refilled: bool,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
@@ -2445,6 +2449,7 @@ impl Subscriber {
                 snapshot: None,
                 load: Some(record),
                 publisher_incarnation: self.incarnation,
+                replayed: false,
             };
             self.due.push_back((batch, sample.measured_at));
         }
@@ -2548,9 +2553,12 @@ impl Subscriber {
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let Some(batch) = encoded.decode() else {
+                let Some(mut batch) = encoded.decode() else {
                     continue;
                 };
+                if !self.refilled {
+                    batch.replayed = true;
+                }
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 self.prefer_live = false;
                 return Some(self.emit(batch));
@@ -2661,6 +2669,7 @@ impl Subscriber {
                                 "SubscribeKvEvents: subscriber fell behind; refilled from history"
                             );
                             self.replay = batches.into();
+                            self.refilled = true;
                         }
                         Err(RefillRefused::Failed(error)) => {
                             self.done = true;
@@ -2923,7 +2932,7 @@ impl Relaying<'_> {
     /// The socket's rank wins over the payload's, as in the Python relay: it is what the gateway
     /// keys its cursors by.
     fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let (batch, undecodable) = match decoded {
+        let (mut batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
                 let mut event_id = self
@@ -2944,6 +2953,7 @@ impl Relaying<'_> {
                 true,
             ),
         };
+        batch.replayed = replayed.is_some();
         // Encoded off the lock, so the hold is only the push, the state's apply and the send.
         let encoded = EncodedBatch::new(&batch);
         let log_summary = {

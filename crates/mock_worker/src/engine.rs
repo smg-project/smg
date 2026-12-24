@@ -1510,7 +1510,7 @@ impl Engine {
 
     pub(crate) fn subscribe_kv_checked(&self, start_seq: u64) -> (KvEventStream, u64, bool) {
         let live_rx = self.shared.kv_tx.subscribe();
-        let (replay, min_generation, inc, unreplayed) = {
+        let (replay, stored, min_generation, inc, unreplayed) = {
             let buf = self
                 .shared
                 .kv_replay
@@ -1518,6 +1518,7 @@ impl Engine {
                 .unwrap_or_else(|p| p.into_inner());
             let first = buf.partition_point(|b| b.sequence_number <= start_seq);
             let mut items: Vec<_> = buf.range(first..).cloned().collect();
+            let stored = items.len();
             let inc = self.shared.kv_incarnation.load(Ordering::Acquire);
             // Emit seq 0 until a restarted rank publishes so resumes clear stale blocks.
             if self.shared.faults.restart_notice.load(Ordering::Relaxed) {
@@ -1530,13 +1531,16 @@ impl Engine {
             }
             let f = &self.shared.faults;
             let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
-            (items, f.generation.load(Ordering::Relaxed), inc, unreplayed)
+            let generation = f.generation.load(Ordering::Relaxed);
+            (items, stored, generation, inc, unreplayed)
         };
-        let replay_stream = stream::iter(
-            replay
-                .into_iter()
-                .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
-        );
+        // A restart notice behind the stored batches is stamped at this call: it is no replay.
+        let marked = replay.into_iter().enumerate().map(move |(at, batch)| {
+            let mut batch = Arc::unwrap_or_clone(batch);
+            batch.replayed = at < stored;
+            Ok(batch)
+        });
+        let replay_stream = stream::iter(marked);
         let live_stream = stream::unfold(live_rx, move |mut rx| async move {
             loop {
                 match rx.recv().await {
@@ -2814,6 +2818,7 @@ impl SchedulerState {
                 snapshot: None,
                 load: None,
                 publisher_incarnation: 0,
+                replayed: false,
             })
         };
 
@@ -7132,6 +7137,54 @@ mod tests {
         );
         let status = engine.fault_status();
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn replay_stream_marks_batches_replayed_and_live_stream_does_not() {
+        let engine = live();
+        let mut live_stream = engine.subscribe_kv(0);
+        let _rx1 = submit(&engine, "a", vec![1; 64]);
+        let first_live = next_batch(&mut live_stream, Duration::from_secs(5))
+            .await
+            .expect("live batch");
+        assert!(
+            !first_live.replayed,
+            "live batches must have replayed=false"
+        );
+
+        let mut replay_stream = engine.subscribe_kv(0);
+        let replayed = next_batch(&mut replay_stream, Duration::from_secs(5))
+            .await
+            .expect("replayed batch");
+        assert_eq!(replayed.sequence_number, first_live.sequence_number);
+        assert!(
+            replayed.replayed,
+            "replay stream batches must have replayed=true"
+        );
+
+        let _rx2 = submit(&engine, "b", vec![2; 64]);
+        let after_replay = next_batch(&mut replay_stream, Duration::from_secs(5))
+            .await
+            .expect("live batch after replay");
+        assert_eq!(after_replay.sequence_number, first_live.sequence_number + 1);
+        assert!(
+            !after_replay.replayed,
+            "live batches after replay must have replayed=false"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_notice_is_stamped_at_its_send_and_carries_no_replay_mark() {
+        let engine = live();
+        engine.restart_publisher().await;
+        let asked_at = unix_seconds();
+        let mut stream = engine.subscribe_kv(0);
+        let notice = next_batch(&mut stream, Duration::from_secs(5))
+            .await
+            .expect("the restart notice");
+        assert_eq!(notice.sequence_number, 0);
+        assert!(notice.timestamp >= asked_at, "stamped at the subscription");
+        assert!(!notice.replayed, "a notice is no stored batch");
     }
 
     #[tokio::test]

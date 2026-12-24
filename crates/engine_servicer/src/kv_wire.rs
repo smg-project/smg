@@ -1989,6 +1989,7 @@ impl Normalizer {
             snapshot: None,
             load: None,
             publisher_incarnation: 0,
+            replayed: false,
         }
     }
 

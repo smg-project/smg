@@ -16,6 +16,7 @@ fn batch(seq: u64, events: usize) -> KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
