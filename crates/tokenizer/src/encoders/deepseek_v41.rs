@@ -3108,17 +3108,28 @@ pub(crate) mod tests {
                 let got = check(&s);
                 let called = counter.with(std::cell::Cell::get) - before;
                 assert_eq!(got, want, "case={case} {name} s={s:?}");
+                let lead = needle.as_bytes()[0];
                 if s.len() < needle.len() {
                     assert_eq!(called, 0, "short input must not invoke {name} finder");
                     short_cases += 1;
-                } else if called == 0 {
+                } else if !s.as_bytes()[..=s.len() - needle.len()].contains(&lead) {
+                    assert_eq!(
+                        called, 0,
+                        "case={case} {name}: absent lead byte in valid starts must skip finder"
+                    );
                     assert!(!got, "skipped {name} finder cannot return true");
                     memchr_miss_cases += 1;
                 } else if !got {
-                    assert_eq!(called, 1);
+                    assert_eq!(
+                        called, 1,
+                        "case={case} {name}: lead byte in valid starts must invoke finder once"
+                    );
                     finder_no_match_cases += 1;
                 } else {
-                    assert_eq!(called, 1);
+                    assert_eq!(
+                        called, 1,
+                        "case={case} {name}: matching input must invoke finder once"
+                    );
                     match_cases += 1;
                 }
             }
