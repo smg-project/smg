@@ -76,12 +76,14 @@ def test_every_path_the_runner_names_exists_on_the_tree():
 def test_the_tooling_step_runs_the_whole_directory_and_every_shell_test():
     """The main workflow's tooling step runs `scripts/tests` as a directory and its
     shell tests by glob, so a new test file runs without a line added by hand."""
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    step = next(
-        step
-        for step in jobs["python-unit-tests"]["steps"]
-        if step.get("name") == "Run CI tooling unit tests"
-    )
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["python-unit-tests"]["steps"]
+    names = [step.get("name") for step in steps]
+    setup = names.index("Install the tools the tooling tests drive")
+    run = names.index("Run CI tooling unit tests")
+    assert setup < run
+    assert "python -m pip install pytest-xdist" in steps[setup]["run"].splitlines()
+
+    step = steps[run]
     # `python -m pytest`: the console script leaves the repository root off sys.path,
     # and the tests that import `scripts.<module>` then fail to collect.
     assert "python -m pytest -n 4 -q -rs scripts/tests\n" in step["run"], step["run"]
