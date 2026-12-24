@@ -29,6 +29,9 @@ pub(super) fn slots_for(needed: usize) -> usize {
     slots
 }
 
+/// Class-0 stops preferring fresh bumps over larger free lists once the arena enters its last chunk.
+const CLASS_ZERO_BUMP_LIMIT: usize = (WORD_DIR - 1) * WORD_CHUNK;
+
 /// An allocation never crosses a chunk, so any array is one slice.
 #[repr(C)]
 pub(super) struct WordArena {
@@ -99,6 +102,10 @@ impl WordArena {
 
     /// `None`, with nothing taken, where the words would pass the 2^32 words of the arena.
     pub(super) fn bump(&self, count: usize) -> Option<u32> {
+        self.bump_below(count, WORD_DIR * WORD_CHUNK)
+    }
+
+    fn bump_below(&self, count: usize, limit: usize) -> Option<u32> {
         debug_assert!(0 < count && count <= WORD_CHUNK);
         loop {
             let current = self.next.load(Ordering::Relaxed);
@@ -107,7 +114,7 @@ impl WordArena {
                 start = ((start >> WORD_CHUNK_BITS) + 1) << WORD_CHUNK_BITS;
             }
             let end = start + count;
-            if end > WORD_DIR * WORD_CHUNK {
+            if end > limit {
                 return None;
             }
             if self
@@ -166,6 +173,29 @@ impl WordArena {
         arrays + self.free_pair_words() + tables + partials
     }
 
+    /// Recycled class `wanted..=wanted + ARRAY_FIT_SPAN` from `lists`, else `bump_words` fresh
+    /// words; class 0 keeps freed larger arrays for larger runs until the final chunk.
+    pub(super) fn take_or_bump(
+        &self,
+        lists: &[SegQueue<u32>],
+        wanted: usize,
+        bump_words: usize,
+    ) -> Option<(usize, u32)> {
+        let end = ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1);
+        let freed_in = |mut classes: std::ops::Range<usize>| {
+            classes.find_map(|class| Self::freed(&lists[class]).map(|start| (class, start)))
+        };
+        if wanted == 0 {
+            Self::freed(&lists[0])
+                .or_else(|| self.bump_below(bump_words, CLASS_ZERO_BUMP_LIMIT))
+                .map(|start| (0, start))
+                .or_else(|| freed_in(1..end))
+                .or_else(|| self.bump(bump_words).map(|start| (0, start)))
+        } else {
+            freed_in(wanted..end).or_else(|| self.bump(bump_words).map(|start| (wanted, start)))
+        }
+    }
+
     pub(super) fn alloc_array(
         &self,
         contents: impl ExactSizeIterator<Item = u64>,
@@ -173,15 +203,11 @@ impl WordArena {
     ) -> Option<u32> {
         let len = contents.len();
         let wanted = array_class(capacity.max(len).max(8));
-        let (class, recycled) = (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-            .find_map(|class| Self::freed(&self.free_arrays[class]).map(|start| (class, start)))
-            .unwrap_or((wanted, 0));
-        let capacity = class_capacity(class);
-        let start = if recycled == 0 {
-            self.bump(capacity + 1)?
-        } else {
-            recycled
-        };
+        let (class, start) = self.take_or_bump(
+            &self.free_arrays[..ARRAY_CLASSES],
+            wanted,
+            class_capacity(wanted) + 1,
+        )?;
         let data = start + 1;
         for (slot, hash) in self.words(data, len).iter().zip(contents) {
             slot.store(hash, Ordering::Relaxed);
