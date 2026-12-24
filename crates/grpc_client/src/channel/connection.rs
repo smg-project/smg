@@ -13,7 +13,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{fence, AtomicBool, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -100,6 +100,7 @@ pub(super) struct End {
     pub(super) confirmed: AtomicBool,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
+    pub(super) peer_addr: OnceLock<std::net::SocketAddr>,
 }
 
 impl End {
@@ -254,6 +255,7 @@ pub(super) async fn connect(
     origin: &Uri,
     dial_deadline: RequestDeadline,
     tls: Option<&TlsDial>,
+    pin: Option<std::net::SocketAddr>,
     owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
@@ -266,7 +268,14 @@ pub(super) async fn connect(
         .trim_end_matches(']');
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let socket = before(dial_deadline, &peer, connect_tcp(host, port, dial_deadline)).await??;
+    let dial = connect_tcp(host, port, pin, dial_deadline);
+    let socket = before(dial_deadline, &peer, dial).await??;
+    let peer_addr = socket.peer_addr().ok();
+    let set_peer = |conn: &Connection| {
+        if let Some(addr) = peer_addr {
+            let _ = conn.end.peer_addr.set(addr);
+        }
+    };
     if let Some(TlsDial(connector, server_name)) = tls {
         return Box::pin(async {
             let hand = connector.connect(server_name.clone(), socket);
@@ -277,14 +286,23 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, dial_deadline, true, owner).await
+            connect_io(stream, peer, dial_deadline, true, owner)
+                .await
+                .inspect(set_peer)
         })
         .await;
     }
-    connect_io(socket, peer, dial_deadline, false, owner).await
+    connect_io(socket, peer, dial_deadline, false, owner)
+        .await
+        .inspect(set_peer)
 }
 
-async fn connect_tcp(host: &str, port: u16, deadline: RequestDeadline) -> io::Result<TcpStream> {
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    pin: Option<std::net::SocketAddr>,
+    deadline: RequestDeadline,
+) -> io::Result<TcpStream> {
     // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
     // crate.
     fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
@@ -297,15 +315,26 @@ async fn connect_tcp(host: &str, port: u16, deadline: RequestDeadline) -> io::Re
         socket.set_nodelay(true)?;
         Ok(socket)
     }
-    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
-        .collect();
+    let addresses = match pin {
+        Some(addr) => vec![addr],
+        None => lookup_host(host, port).await?,
+    };
     connect_addrs(host, addresses, deadline, |a| async move {
         socket_for(a)?.connect(a).await
     })
     .await
 }
+
+#[cfg(not(test))]
+async fn lookup_host(host: &str, port: u16) -> io::Result<Vec<std::net::SocketAddr>> {
+    Ok(tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
+        .collect())
+}
+
+#[cfg(test)]
+use test_hosts::lookup as lookup_host;
 
 pub(super) async fn connect_addrs<Fut: Future<Output = io::Result<T>>, T>(
     host: &str,
@@ -524,5 +553,61 @@ where
             }
         }
         clock.as_mut().reset(Instant::now() + interval);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_hosts {
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        sync::{LazyLock, Mutex, PoisonError},
+    };
+
+    static HOSTS: LazyLock<Mutex<HashMap<String, Vec<SocketAddr>>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) struct HostOverride(String);
+
+    impl HostOverride {
+        pub(crate) fn bind(host: impl Into<String>, addrs: Vec<SocketAddr>) -> Self {
+            let host = host.into();
+            HOSTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.clone(), addrs);
+            Self(host)
+        }
+
+        pub(crate) fn set(&self, addrs: Vec<SocketAddr>) {
+            HOSTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.0.clone(), addrs);
+        }
+    }
+
+    impl Drop for HostOverride {
+        fn drop(&mut self) {
+            HOSTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    pub(super) async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        if let Some(addrs) = HOSTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(host)
+            .cloned()
+        {
+            return Ok(addrs);
+        }
+        Ok(tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| super::DialFailure::at(&format_args!("{host}:{port}"), &e))?
+            .collect())
     }
 }
