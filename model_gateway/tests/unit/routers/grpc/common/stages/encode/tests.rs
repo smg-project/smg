@@ -1501,19 +1501,25 @@ mod prepared_input_plan {
         };
         use tonic::transport::Server;
 
-        use crate::routers::grpc::{
-            regular::stages::testing::mock_backend_client, test_engine::serve_on_loopback,
+        use crate::{
+            observability::metrics::test_support::worker_requests_total,
+            routers::grpc::{
+                regular::stages::testing::mock_backend_client, test_engine::serve_on_loopback,
+            },
         };
 
-        struct AcceptingEncoder;
+        struct ScriptedEncoder;
 
         #[tonic::async_trait]
-        impl SglangEncoder for AcceptingEncoder {
+        impl SglangEncoder for ScriptedEncoder {
             async fn encode(
                 &self,
-                _: tonic::Request<EncodeRequest>,
+                request: tonic::Request<EncodeRequest>,
             ) -> std::result::Result<tonic::Response<enc::EncodeResponse>, tonic::Status>
             {
+                if request.into_inner().req_id == "fail" {
+                    return Err(tonic::Status::internal("encoder failed"));
+                }
                 Ok(tonic::Response::new(enc::EncodeResponse::default()))
             }
 
@@ -1537,7 +1543,7 @@ mod prepared_input_plan {
         const MODEL: &str = "prepared-encode-counter-model";
         let start_encoder = |endpoint: &'static str| async move {
             let (addr, server) = serve_on_loopback(
-                Server::builder().add_service(SglangEncoderServer::new(AcceptingEncoder)),
+                Server::builder().add_service(SglangEncoderServer::new(ScriptedEncoder)),
             )
             .await;
             let client = SglangSchedulerClient::connect(&format!("http://{addr}"))
@@ -1619,12 +1625,12 @@ mod prepared_input_plan {
 
         let after_single = handle.render();
         assert_eq!(
-            super::worker_requests_total(&after_single, enc_a.url(), MODEL),
+            worker_requests_total(&after_single, enc_a.url(), MODEL),
             1,
             "single-E dispatch must increment enc_a once:\n{after_single}"
         );
         assert_eq!(
-            super::worker_requests_total(&after_single, enc_b.url(), MODEL),
+            worker_requests_total(&after_single, enc_b.url(), MODEL),
             0,
             "unselected enc_b must stay zero:\n{after_single}"
         );
@@ -1661,26 +1667,42 @@ mod prepared_input_plan {
             assert_eq!(err.to_string(), expected_err);
         }
 
+        let post_send_err = send_sglang_encode_rpc(
+            enc_b.as_ref(),
+            EncodeRequest {
+                req_id: "fail".into(),
+                ..Default::default()
+            },
+            Duration::from_secs(1),
+            CountAtSend::default(),
+        )
+        .await
+        .expect_err("post-send encoder failure");
+        assert!(
+            post_send_err.to_string().contains("encoder failed"),
+            "{post_send_err}"
+        );
+
         let rendered = handle.render();
         drop(guard);
 
         assert_eq!(
-            super::worker_requests_total(&rendered, enc_a.url(), MODEL),
+            worker_requests_total(&rendered, enc_a.url(), MODEL),
             3,
             "enc_a must count 1 single-E + 2 sharded RPCs:\n{rendered}"
         );
         assert_eq!(
-            super::worker_requests_total(&rendered, enc_b.url(), MODEL),
-            1,
-            "enc_b must count 1 sharded RPC:\n{rendered}"
+            worker_requests_total(&rendered, enc_b.url(), MODEL),
+            2,
+            "enc_b must count 1 sharded RPC + 1 post-send failure:\n{rendered}"
         );
         assert_eq!(
-            super::worker_requests_total(&rendered, unconnected.url(), MODEL),
+            worker_requests_total(&rendered, unconnected.url(), MODEL),
             0,
             "unconnected refusal must stay zero:\n{rendered}"
         );
         assert_eq!(
-            super::worker_requests_total(&rendered, wrong_backend.url(), MODEL),
+            worker_requests_total(&rendered, wrong_backend.url(), MODEL),
             0,
             "wrong-backend refusal must stay zero:\n{rendered}"
         );
@@ -1689,25 +1711,6 @@ mod prepared_input_plan {
         server_b.abort();
         vllm_engine.abort();
     }
-}
-
-fn worker_requests_total(rendered: &str, worker_url: &str, model: &str) -> u64 {
-    let worker = format!("worker=\"{worker_url}\"");
-    let model = format!("model=\"{model}\"");
-    rendered
-        .lines()
-        .find(|line| {
-            line.starts_with("smg_worker_requests_total{")
-                && line.contains(&worker)
-                && line.contains(&model)
-        })
-        .map_or(0, |line| {
-            line.rsplit(' ')
-                .next()
-                .expect("counter value")
-                .parse()
-                .expect("integer counter")
-        })
 }
 
 #[tokio::test]
@@ -1725,26 +1728,34 @@ async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_ref
     };
     use tonic::transport::Server;
 
-    use crate::routers::grpc::test_engine::serve_on_loopback;
+    use crate::{
+        observability::metrics::test_support::worker_requests_total,
+        routers::grpc::test_engine::serve_on_loopback,
+    };
 
-    struct AcceptingEncoder;
+    struct ScriptedEncoder;
 
     #[tonic::async_trait]
-    impl TokenSpeedEncoder for AcceptingEncoder {
+    impl TokenSpeedEncoder for ScriptedEncoder {
         async fn encode(
             &self,
-            _: tonic::Request<tokenspeed_encoder::EncodeRequest>,
+            request: tonic::Request<tokenspeed_encoder::EncodeRequest>,
         ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
         {
+            let accepted = request
+                .into_inner()
+                .items
+                .first()
+                .is_none_or(|item| item.bootstrap_room != 45);
             Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
-                accepted: true,
+                accepted,
             }))
         }
     }
 
     const MODEL: &str = "tokenspeed-grpc-encode-counter-model";
     let (addr, server) = serve_on_loopback(
-        Server::builder().add_service(TokenSpeedEncoderServer::new(AcceptingEncoder)),
+        Server::builder().add_service(TokenSpeedEncoderServer::new(ScriptedEncoder)),
     )
     .await;
     let base_url = format!("grpc://{addr}");
@@ -1776,6 +1787,11 @@ async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_ref
             .await
             .expect("TokenSpeed gRPC encode dispatch succeeds");
     }
+    let declined = grpc_encode_item()
+        .dispatch(&ranked, EncodeTarget::Grpc, 45, CountAtSend::default())
+        .await
+        .expect_err("post-send encoder rejection");
+    assert!(declined.contains("did not accept"), "{declined}");
     assert_eq!(
         grpc_encode_item()
             .dispatch(&stale_tls, EncodeTarget::Grpc, 43, CountAtSend::default())
@@ -1794,8 +1810,8 @@ async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_ref
 
     assert_eq!(
         worker_requests_total(&rendered, ranked.url(), MODEL),
-        2,
-        "DP-ranked gRPC encoder must count under worker.url():\n{rendered}"
+        3,
+        "DP-ranked gRPC encoder must count 2 accepted + 1 post-send rejected RPC under worker.url():\n{rendered}"
     );
     assert_eq!(
         worker_requests_total(&rendered, ranked.base_url(), MODEL),
@@ -1821,7 +1837,10 @@ async fn tokenspeed_zmq_encode_dispatch_counts_sent_frames_and_skips_refused_sen
     };
     use openai_protocol::model_card::ModelCard;
 
-    use crate::routers::grpc::zmq_client::{EosTokenIds, ZmqEngineClient};
+    use crate::{
+        observability::metrics::test_support::worker_requests_total,
+        routers::grpc::zmq_client::{EosTokenIds, ZmqEngineClient},
+    };
 
     const MODEL: &str = "tokenspeed-zmq-encode-counter-model";
     let dir = tempfile::tempdir().unwrap();

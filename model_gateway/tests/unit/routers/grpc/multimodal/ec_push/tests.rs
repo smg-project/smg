@@ -668,20 +668,12 @@ async fn push_encode_counts_single_and_fanout_dispatches_and_skips_unconnected_e
     use smg_grpc_client::common_proto::Modality;
     use smg_worker::worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType};
 
-    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+    use crate::{
+        observability::metrics::test_support::worker_requests_total,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+    };
 
     const MODEL: &str = "push-encode-counter-model";
-    let worker_requests = |rendered: &str, url: &str| -> u64 {
-        let (worker, model) = (format!("worker=\"{url}\""), format!("model=\"{MODEL}\""));
-        rendered
-            .lines()
-            .find(|l| {
-                l.starts_with("smg_worker_requests_total{")
-                    && l.contains(&worker)
-                    && l.contains(&model)
-            })
-            .map_or(0, |l| l.rsplit(' ').next().unwrap().parse().unwrap())
-    };
     let push_req = |id: &str, input_ids: Vec<u32>, images: usize| {
         ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
             request_id: id.into(),
@@ -707,6 +699,15 @@ async fn push_encode_counts_single_and_fanout_dispatches_and_skips_unconnected_e
         start_vllm_encoder(complete_reply(vec![1, 100, 101, 2, 3], "ha", 1, 2, 9001)).await;
     let (url_b, _drop_b, stop_b, peer_b) =
         start_vllm_encoder(complete_reply(vec![1, 2, 200, 201, 3], "hb", 2, 2, 9002)).await;
+    let (url_err, _drop_err, stop_err, peer_err) = start_vllm_encoder(vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Complete(
+            vllm::GenerateComplete {
+                finish_reason: "error".into(),
+                ..Default::default()
+            },
+        )),
+    })
+    .await;
 
     let make_encoder = |url: &str, mode: ConnectionMode| -> Arc<dyn Worker> {
         Arc::new(
@@ -725,6 +726,7 @@ async fn push_encode_counts_single_and_fanout_dispatches_and_skips_unconnected_e
     };
     let enc_a = make_encoder(&url_a, ConnectionMode::Grpc);
     let enc_b = make_encoder(&url_b, ConnectionMode::Grpc);
+    let enc_err = make_encoder(&url_err, ConnectionMode::Grpc);
     let unconnected = make_encoder("http://push-unconnected:30000", ConnectionMode::Http);
 
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -767,6 +769,18 @@ async fn push_encode_counts_single_and_fanout_dispatches_and_skips_unconnected_e
     .await
     .expect("fanout push encode succeeds");
 
+    let err_res = PushEncodePlan {
+        encoder: Arc::clone(&enc_err),
+        destination: None,
+        fanout: None,
+    }
+    .encode(
+        &mut push_req("push-error", vec![1, 99, 2], 1),
+        CountAtSend::default(),
+    )
+    .await;
+    assert!(err_res.is_err(), "error reply from push encoder must fail");
+
     let unconn_res = PushEncodePlan {
         encoder: Arc::clone(&unconnected),
         destination: None,
@@ -783,23 +797,30 @@ async fn push_encode_counts_single_and_fanout_dispatches_and_skips_unconnected_e
     drop(guard);
 
     assert_eq!(
-        worker_requests(&rendered, enc_a.url()),
+        worker_requests_total(&rendered, enc_a.url(), MODEL),
         2,
         "enc_a must count 1 single-E + 1 fanout push:\n{rendered}"
     );
     assert_eq!(
-        worker_requests(&rendered, enc_b.url()),
+        worker_requests_total(&rendered, enc_b.url(), MODEL),
         1,
         "enc_b must count 1 fanout push:\n{rendered}"
     );
     assert_eq!(
-        worker_requests(&rendered, unconnected.url()),
+        worker_requests_total(&rendered, enc_err.url(), MODEL),
+        1,
+        "enc_err must still count a dispatched push RPC that completes with finish_reason=error:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, unconnected.url(), MODEL),
         0,
         "unconnected push encoder must stay zero:\n{rendered}"
     );
 
     let _ = stop_a.send(());
     let _ = stop_b.send(());
+    let _ = stop_err.send(());
     let _ = peer_a.await;
     let _ = peer_b.await;
+    let _ = peer_err.await;
 }
