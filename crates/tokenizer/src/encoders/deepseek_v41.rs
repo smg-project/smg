@@ -315,7 +315,8 @@ const _: () = assert!(!IMAGE_PLACEHOLDER.is_empty() && !IMAGE.is_empty());
 
 #[cfg(test)]
 thread_local! {
-    static PLACEHOLDER_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IMAGE_PLACEHOLDER_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IMAGE_TOKEN_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -332,7 +333,11 @@ fn contains_lit(lock: &OnceLock<memmem::Finder<'static>>, needle: &'static str, 
         return false;
     };
     #[cfg(test)]
-    PLACEHOLDER_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    if std::ptr::eq(lock, &IMAGE_PLACEHOLDER_FINDER) {
+        IMAGE_PLACEHOLDER_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    } else if std::ptr::eq(lock, &IMAGE_TOKEN_FINDER) {
+        IMAGE_TOKEN_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    }
     lock.get_or_init(|| memmem::Finder::new(nb))
         .find(&bytes[pos..])
         .is_some()
@@ -2984,28 +2989,43 @@ pub(crate) mod tests {
 
     #[test]
     fn image_placeholder_and_token_prefilter_100k_generated_and_tail_bounds() {
-        for (needle, check, lead_decoy) in [
+        for (name, needle, check, counter, other_counter, lead_decoy) in [
             (
+                "image_placeholder",
                 IMAGE_PLACEHOLDER,
                 contains_image_placeholder as fn(&str) -> bool,
+                &IMAGE_PLACEHOLDER_FINDER_CALLS,
+                &IMAGE_TOKEN_FINDER_CALLS,
                 "<",
             ),
-            (IMAGE, contains_image_token as fn(&str) -> bool, "\u{FFFD}"),
+            (
+                "image_token",
+                IMAGE,
+                contains_image_token as fn(&str) -> bool,
+                &IMAGE_TOKEN_FINDER_CALLS,
+                &IMAGE_PLACEHOLDER_FINDER_CALLS,
+                "\u{FFFD}",
+            ),
         ] {
             let finder = memmem::Finder::new(needle.as_bytes());
 
             let plain = "a".repeat(256);
-            PLACEHOLDER_FINDER_CALLS.with(|c| c.set(0));
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
             assert!(
                 !check(&plain),
-                "plain text matched needle={needle:?} len={}",
+                "plain text matched {name} len={}",
                 plain.len()
             );
             assert_eq!(
-                PLACEHOLDER_FINDER_CALLS.with(std::cell::Cell::get),
+                counter.with(std::cell::Cell::get),
                 0,
-                "plain text without lead byte must skip memmem for needle={needle:?} len={}",
-                plain.len()
+                "plain text without lead byte must skip {name} memmem finder"
+            );
+            assert_eq!(
+                other_counter.with(std::cell::Cell::get),
+                0,
+                "{name} scan must not increment the other finder counter"
             );
 
             // Lead byte only in trailing `needle.len() - 1` bytes (including last byte): skip finder.
@@ -3017,29 +3037,27 @@ pub(crate) mod tests {
             );
             let tail_last = format!("{tail_pad}{lead_decoy}");
             for s in [&tail_start, &tail_last] {
-                PLACEHOLDER_FINDER_CALLS.with(|c| c.set(0));
-                assert!(
-                    !check(s),
-                    "tail-only lead must not match needle={needle:?} s={s:?}"
-                );
+                counter.with(|c| c.set(0));
+                other_counter.with(|c| c.set(0));
+                assert!(!check(s), "tail-only lead must not match {name} s={s:?}");
                 assert_eq!(
-                    PLACEHOLDER_FINDER_CALLS.with(std::cell::Cell::get),
+                    counter.with(std::cell::Cell::get),
                     0,
-                    "tail-only lead must skip memmem needle={needle:?} s={s:?}"
+                    "tail-only lead must skip {name} memmem finder s={s:?}"
                 );
+                assert_eq!(other_counter.with(std::cell::Cell::get), 0);
             }
 
             let at_end = format!("{}{needle}", "z".repeat(37));
-            PLACEHOLDER_FINDER_CALLS.with(|c| c.set(0));
-            assert!(
-                check(&at_end),
-                "needle at very end must match needle={needle:?} s={at_end:?}"
-            );
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            assert!(check(&at_end), "{name} at very end must match s={at_end:?}");
             assert_eq!(
-                PLACEHOLDER_FINDER_CALLS.with(std::cell::Cell::get),
+                counter.with(std::cell::Cell::get),
                 1,
-                "needle at very end must invoke finder once needle={needle:?} s={at_end:?}"
+                "{name} at very end must invoke its memmem finder once s={at_end:?}"
             );
+            assert_eq!(other_counter.with(std::cell::Cell::get), 0);
 
             let mut rng = 0x517c_c1b7_2722_0a95u64 ^ (needle.len() as u64);
             let mut next = || {
@@ -3061,13 +3079,21 @@ pub(crate) mod tests {
                 &needle[needle.len() / 2..],
                 needle,
             ];
+            let (
+                mut short_cases,
+                mut memchr_miss_cases,
+                mut finder_no_match_cases,
+                mut match_cases,
+            ) = (0usize, 0usize, 0usize, 0usize);
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
             for case in 0..50_000usize {
                 let mut s = String::new();
                 let parts = match case % 4 {
-                    0 => 0,
-                    1 => (next() % 5) as usize,
-                    2 => 1 + (next() % 12) as usize,
-                    _ => 4 + (next() % 20) as usize,
+                    0 => 8 + (next() % 8) as usize,
+                    1 => 12 + (next() % 12) as usize,
+                    2 => 16 + (next() % 16) as usize,
+                    _ => 24 + (next() % 24) as usize,
                 };
                 for _ in 0..parts {
                     let idx = match case % 5 {
@@ -3078,8 +3104,45 @@ pub(crate) mod tests {
                     s.push_str(atoms[idx]);
                 }
                 let want = finder.find(s.as_bytes()).is_some();
-                assert_eq!(check(&s), want, "case={case} needle={needle:?} s={s:?}");
+                let before = counter.with(std::cell::Cell::get);
+                let got = check(&s);
+                let called = counter.with(std::cell::Cell::get) - before;
+                assert_eq!(got, want, "case={case} {name} s={s:?}");
+                if s.len() < needle.len() {
+                    assert_eq!(called, 0, "short input must not invoke {name} finder");
+                    short_cases += 1;
+                } else if called == 0 {
+                    assert!(!got, "skipped {name} finder cannot return true");
+                    memchr_miss_cases += 1;
+                } else if !got {
+                    assert_eq!(called, 1);
+                    finder_no_match_cases += 1;
+                } else {
+                    assert_eq!(called, 1);
+                    match_cases += 1;
+                }
             }
+            assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+            assert_eq!(
+                short_cases + memchr_miss_cases + finder_no_match_cases + match_cases,
+                50_000
+            );
+            assert!(
+                short_cases >= 1_000,
+                "{name}: expected >=1000 short cases, got {short_cases}"
+            );
+            assert!(
+                memchr_miss_cases >= 8_000,
+                "{name}: expected >=8000 memchr-miss cases, got {memchr_miss_cases}"
+            );
+            assert!(
+                finder_no_match_cases >= 11_000,
+                "{name}: expected >=11000 finder-no-match cases, got {finder_no_match_cases}"
+            );
+            assert!(
+                match_cases >= 25_000,
+                "{name}: expected >=25000 match cases, got {match_cases}"
+            );
         }
     }
 
