@@ -687,10 +687,30 @@ struct StreamObserver {
     prompt_tokens: u32,
     stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
+    sse_error: Option<String>,
+}
+
+fn sse_error_status(err: &Value) -> String {
+    let detail = ["code", "type"].into_iter().find_map(|key| {
+        err.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    });
+    match detail {
+        Some(detail) => format!("sse-error: {detail}"),
+        None => "sse-error".to_string(),
+    }
 }
 
 impl StreamObserver {
     fn observe(&mut self, v: &Value, now: Instant) {
+        if self.sse_error.is_some() {
+            return;
+        }
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            self.sse_error = Some(sse_error_status(err));
+            return;
+        }
         if self.request_id.is_empty() {
             if let Some(id) = v.get("id").and_then(Value::as_str) {
                 self.request_id = id.to_string();
@@ -756,10 +776,10 @@ impl StreamObserver {
         }
     }
 
-    /// Fold the observations into the result. A stream that showed neither
-    /// text nor reasoning but finished with a counted output token is a
-    /// served request whose token was invisible; one with no token at all is
-    /// `no-tokens`.
+    /// Fold the observations into the result. An SSE error frame marks an `ok`
+    /// stream `sse-error` ahead of `no-tokens` while keeping everything seen
+    /// before it; otherwise a finish-only stream with a counted token is
+    /// served with invisible output and one with no token at all is `no-tokens`.
     fn finish(self, started: Instant, result: &mut ReqResult) {
         result.request_id = self.request_id;
         result.worker = self.worker;
@@ -790,10 +810,12 @@ impl StreamObserver {
         if shown == 0 && result.completion_tokens > 0 && result.ttft_ms.is_some() {
             result.invisible_tokens = result.completion_tokens;
         }
-        if result.status == "ok"
-            && (result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0))
-        {
-            result.status = "no-tokens".to_string();
+        if result.status == "ok" {
+            if let Some(status) = self.sse_error {
+                result.status = status;
+            } else if result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0) {
+                result.status = "no-tokens".to_string();
+            }
         }
     }
 }
@@ -1714,6 +1736,148 @@ mod tests {
     }
 
     #[test]
+    fn sse_error_after_output_marks_status_and_keeps_seen_columns() {
+        let started = Instant::now();
+        let mut observer = StreamObserver::default();
+        let first = json!({
+            "id": "chatcmpl-err",
+            "system_fingerprint": "grpc:19600",
+            "choices": [{"index": 0, "delta": {"reasoning_content": "think"}, "finish_reason": null}]
+        });
+        let err =
+            json!({"error": {"message": "Stream error: broken pipe", "type": "stream_error"}});
+        observer.observe(&first, started + Duration::from_millis(40));
+        observer.observe(
+            &delta_chunk("content", "hi"),
+            started + Duration::from_millis(60),
+        );
+        observer.observe(
+            &delta_chunk("content", "!"),
+            started + Duration::from_millis(90),
+        );
+        observer.observe(&err, started + Duration::from_millis(95));
+        observer.observe(
+            &delta_chunk("content", "ignored"),
+            started + Duration::from_millis(120),
+        );
+        let mut result = ReqResult {
+            status: "ok".to_string(),
+            ..Default::default()
+        };
+        observer.finish(started, &mut result);
+        assert_eq!(result.status, "sse-error: stream_error");
+        assert_eq!(result.request_id, "chatcmpl-err");
+        assert_eq!(result.worker, "grpc:19600");
+        assert_eq!(result.tokens_seen, 2);
+        assert_eq!(result.reasoning_tokens, 1);
+        assert_eq!(result.completion_tokens, 3);
+        assert!(!result.completion_tokens_stated);
+        assert!((result.ttft_ms.unwrap() - 40.0).abs() < 1.0);
+        assert!((result.itl_mean_ms.unwrap() - 25.0).abs() < 1.0);
+        assert!((result.itl_p99_ms.unwrap() - 30.0).abs() < 1.0);
+
+        let usage = json!({
+            "id": "chatcmpl-err2",
+            "system_fingerprint": "http:8000",
+            "choices": [],
+            "usage": {"prompt_tokens": 32, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 16}}
+        });
+        let with_usage = observe_ok(&[delta_chunk("content", "a"), usage, err]);
+        assert_eq!(with_usage.status, "sse-error: stream_error");
+        assert_eq!(
+            (
+                with_usage.prompt_tokens,
+                with_usage.cached_tokens,
+                with_usage.completion_tokens,
+                with_usage.completion_tokens_stated,
+                with_usage.tokens_seen,
+            ),
+            (32, 16, 5, true, 1)
+        );
+    }
+
+    #[test]
+    fn sse_error_before_output_beats_no_tokens() {
+        let err =
+            json!({"error": {"message": "Stream error: upstream closed", "type": "stream_error"}});
+        let r = observe_ok(&[err]);
+        assert_eq!(r.status, "sse-error: stream_error");
+        assert!(r.ttft_ms.is_none());
+        assert_eq!(
+            token_summary(&r),
+            ("sse-error: stream_error", 0, false, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sse_error_status_prefers_code_then_type_else_bare() {
+        let c = || delta_chunk("content", "a");
+        let cases = [
+            (
+                json!({"error": {"message": "timed out", "type": "stream_error", "code": "call_upstream_timeout"}}),
+                "sse-error: call_upstream_timeout",
+            ),
+            (
+                json!({"error": {"message": "reset", "type": "stream_error"}}),
+                "sse-error: stream_error",
+            ),
+            (json!({"error": "serialization_failed"}), "sse-error"),
+            (
+                json!({"error": {"code": 500, "type": "internal_error", "message": "boom"}}),
+                "sse-error: internal_error",
+            ),
+            (
+                json!({"error": {"code": "", "type": "stream_error", "message": "boom"}}),
+                "sse-error: stream_error",
+            ),
+            (
+                json!({"error": {"code": 500, "message": "boom"}}),
+                "sse-error",
+            ),
+            (
+                json!({"error": {"code": "", "type": "", "message": "boom"}}),
+                "sse-error",
+            ),
+            (json!({"error": {"message": "only message"}}), "sse-error"),
+        ];
+        for (frame, expected) in cases {
+            let r = observe_ok(&[c(), frame.clone()]);
+            assert_eq!(r.status, expected, "frame: {frame}");
+        }
+    }
+
+    #[test]
+    fn sse_error_null_in_ordinary_chunk_stays_ok() {
+        let chunk = json!({
+            "id": "chatcmpl-n",
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}],
+            "error": null
+        });
+        let usage = json!({
+            "id": "chatcmpl-n",
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 4}},
+            "error": null
+        });
+        let r = observe_ok(&[chunk, usage]);
+        assert_eq!(token_summary(&r), ("ok", 1, true, 1, 0, 0));
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (10, 4));
+    }
+
+    #[test]
+    fn sse_error_first_frame_decides_status() {
+        let c = delta_chunk("content", "a");
+        let first = json!({"error": {"code": "call_upstream_timeout", "type": "stream_error"}});
+        let second = json!({"error": {"code": "reader_panicked", "type": "internal_error"}});
+        let r = observe_ok(&[c.clone(), first, second.clone()]);
+        assert_eq!(r.status, "sse-error: call_upstream_timeout");
+
+        let bare_first = json!({"error": "serialization_failed"});
+        let r_bare = observe_ok(&[c, bare_first, second]);
+        assert_eq!(r_bare.status, "sse-error");
+    }
+
+    #[test]
     fn visible_tokens_give_ttft_and_itl() {
         let tok = |s: &str| -> Value {
             serde_json::from_str(&format!(
@@ -1974,6 +2138,17 @@ mod tests {
         assert_eq!(rows[5].status, "no-tokens");
         assert_eq!(unstated_completion_token_requests(&rows), 3);
         assert_eq!(unstated_completion_token_requests(&rows[..2]), 0);
+    }
+
+    #[test]
+    fn unstated_completion_token_requests_excludes_sse_error_rows() {
+        let c = |s| delta_chunk("content", s);
+        let err = json!({"error": {"type": "stream_error", "message": "Stream error: cut"}});
+        let row = observe_ok(&[c("a"), c("b"), err]);
+        assert_eq!(row.status, "sse-error: stream_error");
+        assert!(!row.completion_tokens_stated);
+        assert_eq!(row.completion_tokens, 2);
+        assert_eq!(unstated_completion_token_requests(&[row]), 0);
     }
 
     #[test]
@@ -2332,6 +2507,141 @@ mod tests {
             clean_csv.lines().nth(1),
             Some("1,500,128,3.5,ok,req-1,grpc:19500,128,16,64,,,10.0,42.5,2.10,,0,0,0,gw-1,event_hit,,,99")
         );
+    }
+
+    #[test]
+    fn requests_csv_sanitizes_sse_error_code_with_comma_or_quote() {
+        let err = json!({"error": {"code": "bad,code\"v1", "type": "stream_error"}});
+        let mut row = observe_ok(&[delta_chunk("content", "a"), err]);
+        row.row = 4;
+        assert_eq!(row.status, "sse-error: bad,code\"v1");
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 1);
+        let lines: Vec<&str> = csv.lines().collect();
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols.len(), lines[0].split(',').count());
+        assert_eq!(cols[4], "sse-error: bad;code'v1");
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv")
+            .expect("sanitized csv parses");
+        assert_eq!(parsed[&4].ok, Some(false));
+    }
+
+    /// A one-shot HTTP/1.1 listener that drains the request (headers + body)
+    /// and writes raw response bytes before closing the socket.
+    async fn serve_raw_http(response: Vec<u8>) -> (String, JoinSet<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<()> = JoinSet::new();
+        server.spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
+                let Ok(n) = sock.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let head = String::from_utf8_lossy(&req[..pos]);
+                        content_len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| val.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        header_end = Some(end);
+                    }
+                }
+            }
+            let _ = sock.write_all(&response).await;
+            let _ = sock.shutdown().await;
+        });
+        (format!("http://{addr}/v1/chat/completions"), server)
+    }
+
+    #[tokio::test]
+    async fn run_one_marks_sse_error_frame_and_lets_transport_error_win() {
+        let sse_body = concat!(
+            "data: {\"id\":\"chatcmpl-sse\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-sse\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\",\"code\":\"call_upstream_timeout\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let complete_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        )
+        .into_bytes();
+        let (url_ok_end, _srv1) = serve_raw_http(complete_resp).await;
+
+        let cut_body = concat!(
+            "data: {\"id\":\"chatcmpl-cut\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-cut\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\"}}\n\n",
+        );
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{}\r\n",
+            cut_body.len(),
+            cut_body
+        )
+        .into_bytes();
+        let (url_cut, _srv2) = serve_raw_http(cut_resp).await;
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let make_job = |url: String, row_index: usize| Job {
+            client: client.clone(),
+            url,
+            model: "mock-model".to_string(),
+            row_index,
+            trace_row: row_index,
+            row: TraceRow {
+                timestamp: 0,
+                input_length: 16,
+                output_length: 4,
+                hash_ids: vec![1],
+            },
+            body_prompt: "hello".to_string(),
+            max_output: 4,
+            sent_at_ms: 0.0,
+            chat_template_kwargs: None,
+        };
+
+        let sse_row = run_one(make_job(url_ok_end, 0)).await;
+        assert_eq!(sse_row.status, "sse-error: call_upstream_timeout");
+        assert_eq!(sse_row.request_id, "chatcmpl-sse");
+        assert_eq!(sse_row.worker, "http:mock");
+        assert_eq!(sse_row.tokens_seen, 2);
+        assert_eq!(sse_row.completion_tokens, 2);
+        assert!(!sse_row.completion_tokens_stated);
+        assert!(sse_row.ttft_ms.is_some());
+        assert!(sse_row.itl_mean_ms.is_some());
+
+        let cut_row = run_one(make_job(url_cut, 1)).await;
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "expected transport failure to win over sse-error, got: {}",
+            cut_row.status
+        );
+        assert_eq!(cut_row.request_id, "chatcmpl-cut");
+        assert_eq!(cut_row.tokens_seen, 2);
+        assert_eq!(cut_row.completion_tokens, 2);
+        assert!(cut_row.ttft_ms.is_some());
     }
 
     #[tokio::test]

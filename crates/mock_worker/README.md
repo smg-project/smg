@@ -1381,6 +1381,14 @@ the scored `ok` rows that used the fallback as
 `invisible_token_requests`), and `replay` prints one notice on stderr with the
 count over every `ok` row of `requests.csv` when that is above `0`.
 
+The `status` column takes, in precedence order, `send-error: ...`,
+`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `no-tokens`, or `ok`.
+A `data:` JSON frame with a non-null top-level `error` is an error frame: the
+first one in a stream marks the row `sse-error` (with `: <code>` or `: <type>`
+when the error object states a non-empty string), keeps the columns seen before
+it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
+`t4.md`, and `unstated_completion_token_requests`.
+
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \
   --model mock-model --speedup 4 --limit 5000 --admin http://127.0.0.1:31002 --out out/
