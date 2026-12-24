@@ -94,7 +94,13 @@ pub(in crate::engine::in_process) fn publish_reports(
     reports: &HashMap<String, WorkerLoadResponse>,
 ) {
     let (_feed, mut channel) = monitor(reports);
-    engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
+    let feed_gen = engine.loads.feed.lock().1;
+    engine.keep_loads(
+        &mut None,
+        &mut SignalCells::default(),
+        feed_gen,
+        Some(&mut channel),
+    );
 }
 
 pub(in crate::engine::in_process) struct Asks<'a> {
@@ -318,7 +324,7 @@ async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let newest = Arc::clone(&channel.borrow());
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
+    assert!(engine.loads.feed.lock().2.is_some(), "the channel is kept");
     let kept = engine.loads.newest.load_full();
     let kept = kept.expect("and its newest snapshot");
     assert!(Arc::ptr_eq(&kept.1, &newest), "the one its host published");
@@ -647,8 +653,121 @@ fn newest_if_sees_first_publication_once_newest_does() {
         });
         for (i, loads) in slots.iter().enumerate() {
             current.store(i, Ordering::Release);
-            loads.keep(Some(&mut channel), |_| {});
+            loads.keep(0, Some(&mut channel), |_| {});
         }
         done.store(true, Ordering::Release);
     });
+}
+
+#[test]
+fn keep_publishes_newest_before_seen_published() {
+    use smg_worker::load::state::published_loads;
+
+    let (feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000)
+        .map(|_| {
+            let loads = super::Loads::default();
+            loads.hand_over(channel.clone());
+            loads.keep(1, Some(&mut channel), |_| {});
+            loads
+        })
+        .collect();
+    feed.publish(&reports(2, 1));
+    let target_pub = published_loads();
+    let current = AtomicUsize::new(0);
+    let started = AtomicBool::new(false);
+    let observations = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            started.store(true, Ordering::Release);
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                if loads.seen_published() >= target_pub && loads.seen_published() != u64::MAX {
+                    observations.fetch_add(1, Ordering::Relaxed);
+                    let kept = loads.newest();
+                    let waiting = kept
+                        .as_deref()
+                        .and_then(|k| k.1.report(&url(1)))
+                        .map(|(r, _)| r.total_waiting_uncached_tokens());
+                    assert_eq!(
+                        waiting,
+                        Some(0),
+                        "seen_published advanced before newest published the new snapshot"
+                    );
+                }
+            }
+        });
+        while !started.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(1, Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert!(
+        observations.load(Ordering::Relaxed) > 0,
+        "reader must observe at least one seen_published update"
+    );
+}
+
+#[test]
+fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
+    let (_feed1, mut rx1) = monitor(&reports(2, 0));
+    let (_feed2, mut rx2) = monitor(&reports(2, 1));
+    let loads = super::Loads::default();
+    loads.hand_over(rx1.clone());
+    assert_eq!(
+        loads.seen_published(),
+        u64::MAX,
+        "hand_over must invalidate seen_published"
+    );
+    loads.keep(1, Some(&mut rx1), |_| {});
+    let seen_after_first = loads.seen_published();
+    assert_ne!(seen_after_first, u64::MAX);
+    assert_ne!(seen_after_first, 0);
+
+    loads.hand_over(rx2.clone());
+    assert_eq!(
+        loads.seen_published(),
+        u64::MAX,
+        "second hand_over must reset seen_published to UNSEEN"
+    );
+
+    // Stale keep from feed_gen 1 must not clobber newest or seen_published.
+    loads.keep(1, Some(&mut rx1), |_| {});
+    assert_eq!(
+        loads.seen_published(),
+        u64::MAX,
+        "stale feed_gen keep must not acknowledge seen_published"
+    );
+
+    // Spec reload (handed_again) bumps step token without bumping feed_gen.
+    loads.handed_again();
+    loads.keep(2, Some(&mut rx2), |_| {});
+    assert_ne!(
+        loads.seen_published(),
+        u64::MAX,
+        "current feed_gen keep must commit after handed_again"
+    );
+    let waiting = loads
+        .newest()
+        .as_deref()
+        .and_then(|k| k.1.report(&url(1)))
+        .map(|(r, _)| r.total_waiting_uncached_tokens());
+    assert_eq!(waiting, Some(0), "newest must hold second feed's snapshot");
+
+    #[cfg(feature = "controller")]
+    {
+        loads.clear_kept();
+        assert_eq!(loads.seen_published(), u64::MAX);
+        loads.keep(2, Some(&mut rx2), |_| {});
+        assert_eq!(
+            loads.seen_published(),
+            u64::MAX,
+            "keep from cleared feed_gen must be ignored"
+        );
+    }
 }

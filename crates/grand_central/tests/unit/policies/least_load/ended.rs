@@ -26,7 +26,7 @@ fn end_on(ll: &LeastLoad, row: &Candidate, ends: u32) {
         10_100,
     );
     for _ in 0..ends {
-        since.completed(8_000, 10_500);
+        since.completed(8_000, 10_500, None);
     }
 }
 
@@ -490,7 +490,7 @@ fn preserved_queue_subtracts_queued_before_capping_running_deduction() {
     tally
         .get(&(near.id, near.dp_rank))
         .expect("row")
-        .completed(8_000, 10_500);
+        .completed(8_000, 10_500, None);
     ll.score(&facts, &[near, far], &[0, 1], &mut scores);
     assert_eq!(
         scores,

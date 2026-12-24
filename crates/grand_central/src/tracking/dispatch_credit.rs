@@ -139,7 +139,7 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn reported(
         &self,
         rank: (WorkerId, u16),
@@ -166,7 +166,7 @@ impl DispatchCredit {
             if let Some((publication, told)) = latest {
                 row.count_behind(publication, sampled, delay, told);
             }
-            row.completed(sent, ended);
+            row.completed(sent, ended, latest.map(|(p, _)| p));
         }
     }
 

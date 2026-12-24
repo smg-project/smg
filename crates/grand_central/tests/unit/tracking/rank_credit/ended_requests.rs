@@ -14,18 +14,18 @@ fn read(row: &RankCredit, through: u64, publication: u64) -> (u32, u32) {
 #[test]
 fn an_end_counts_where_the_report_reflects_its_send_and_was_told_ahead_of_it() {
     let row = RankCredit::default();
-    row.completed(500, 1_500);
+    row.completed(500, 1_500, None);
     assert!(!row.reaches(10_000));
 
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(1_001, 1_500);
-    row.completed(1_000, 1_100);
-    row.completed(500, 500);
+    row.completed(1_001, 1_500, None);
+    row.completed(1_000, 1_100, None);
+    row.completed(500, 500, None);
     assert!(!row.reaches(10_000));
     assert_eq!(read(&row, 1_000, 7), (0, 0));
 
-    row.completed(1_000, 1_101);
-    row.completed(500, 1_500);
+    row.completed(1_000, 1_101, None);
+    row.completed(500, 1_500, None);
     assert!(row.reaches(1));
     assert!(!row.reaches(0));
     assert_eq!(read(&row, 1_000, 7), (2, 0));
@@ -66,11 +66,11 @@ fn count_behind_evaluates_through_before_locking_lanes() {
 fn a_report_told_again_keeps_the_count_and_a_later_one_starts_it_anew() {
     let row = RankCredit::default();
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(500, 1_200);
+    row.completed(500, 1_200, None);
     row.count_behind(7, || 9_000, (1, 0), 9_100);
     row.count_behind(6, || 9_000, (1, 0), 9_100);
     assert_eq!(read(&row, 1_000, 7), (1, 0));
-    row.completed(500, 1_200);
+    row.completed(500, 1_200, None);
     assert_eq!(read(&row, 1_000, 7), (2, 0));
 
     row.count_behind(8, || 2_000, (1, 0), 2_100);
@@ -85,7 +85,7 @@ fn each_through_does_not_reset_ended_sends_when_no_dispatch_is_due() {
     let row = RankCredit::default();
     row.record(1_500, SendSize::stated(10));
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(900, 1_200);
+    row.completed(900, 1_200, None);
     assert!(row.reaches(1_000));
 
     row.send_ended(10, 1_500, || true, &UNMARKED);
@@ -111,7 +111,7 @@ fn each_through_does_not_reset_ended_sends_when_no_dispatch_is_due() {
 fn a_read_takes_the_count_by_its_reports_number_whatever_it_releases_through() {
     let row = RankCredit::default();
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(800, 1_200);
+    row.completed(800, 1_200, None);
     for through in [1, 400, 1_000, 2_000] {
         assert_eq!(read(&row, through, 7).0, 1, "through {through}");
     }
@@ -125,7 +125,7 @@ fn a_send_at_the_reports_own_instant_goes_at_the_read_that_takes_its_end() {
     let row = RankCredit::default();
     row.record(1_000, SendSize::stated(10));
     row.count_behind(7, || 1_000, (1, 0), 1_000);
-    row.completed(1_000, 1_001);
+    row.completed(1_000, 1_001, None);
     assert_eq!(read(&row, 1_000, 7), (1, 0));
 
     row.record(1_000, SendSize::stated(10));
@@ -140,7 +140,7 @@ fn a_read_of_a_row_that_counts_takes_no_lock_where_no_send_is_to_let_go() {
     let row = Arc::new(RankCredit::default());
     row.record(1_500, SendSize::stated(10));
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(500, 1_200);
+    row.completed(500, 1_200, None);
     let _held = row.lanes[5].dispatches.lock();
     let (tx, rx) = mpsc::channel();
     let read_row = Arc::clone(&row);
@@ -160,9 +160,9 @@ fn a_read_of_a_row_that_counts_takes_no_lock_where_no_send_is_to_let_go() {
 fn a_request_sent_ahead_of_its_rows_note_counts_nothing() {
     let row = RankCredit::behind(500);
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(500, 1_200);
+    row.completed(500, 1_200, None);
     assert_eq!(read(&row, 1_000, 7).0, 0);
-    row.completed(501, 1_200);
+    row.completed(501, 1_200, None);
     assert_eq!(read(&row, 1_000, 7).0, 1);
 }
 
@@ -171,16 +171,16 @@ fn a_copy_of_a_row_takes_no_count_and_a_note_no_earlier_than_the_rows() {
     let row = RankCredit::behind(500);
     row.record(600, SendSize::stated(7));
     row.count_behind(7, || 700, (1, 0), 800);
-    row.completed(600, 900);
+    row.completed(600, 900, None);
     assert_eq!(read(&row, 700, 7), (1, 0));
 
     let copy = RankCredit::default();
     copy.hold(&row.held_sends());
     assert_eq!(read(&copy, 700, 7).0, 0);
     copy.count_behind(8, || 1_000, (1, 0), 1_100);
-    copy.completed(700, 1_200);
+    copy.completed(700, 1_200, None);
     assert_eq!(read(&copy, 1_000, 8).0, 0);
-    copy.completed(701, 1_200);
+    copy.completed(701, 1_200, None);
     assert_eq!(read(&copy, 1_000, 8).0, 1);
 }
 
@@ -189,7 +189,7 @@ fn the_count_stays_at_its_most() {
     let row = RankCredit::default();
     row.count_behind(7, || 1_000, (1, 0), 1_100);
     for _ in 0..=DONE_MASK + 2 {
-        row.completed(500, 1_200);
+        row.completed(500, 1_200, None);
     }
     assert_eq!(read(&row, 1_000, 7).0, DONE_MASK as u32);
     assert_eq!(read(&row, 1_000, 8).0, 0);
@@ -209,7 +209,7 @@ fn a_release_that_lets_a_send_go_keeps_a_counting_row_read() {
     let row = RankCredit::default();
     row.record(900, SendSize::stated(10));
     row.count_behind(7, || 1_000, (1, 0), 1_100);
-    row.completed(900, 1_200);
+    row.completed(900, 1_200, None);
     assert_eq!(read(&row, 1_000, 7), (1, 0));
     assert!(row.reaches(1), "the count still calls for a read");
     row.count_behind(8, || 2_000, (1, 0), 2_100);
@@ -220,7 +220,7 @@ fn a_release_that_lets_a_send_go_keeps_a_counting_row_read() {
 fn older_generation_count_behind_is_rejected_and_preserves_counts() {
     let row = RankCredit::default();
     row.count_behind(7, || 10_000, (2, 5_000), 10_100);
-    row.completed(4_000, 10_500);
+    row.completed(4_000, 10_500, None);
     assert_eq!(row.release_counting(5_000, 7, 5_000), 1);
 
     // An older generation (1 < 2) with 0 delay must not overwrite told_delay or through.
@@ -241,10 +241,10 @@ fn older_generation_advances_newer_publication_under_recorded_delay() {
     row.count_behind(7, || 10_000, (2, 5_000), 10_100);
     row.count_behind(8, || 20_000, (1, 0), 20_100);
     // Send at 18 ms passes gen 1's 0 ms delay but fails gen 2's 5 ms delay (through = 15 ms).
-    row.completed(18_000, 20_500);
+    row.completed(18_000, 20_500, None);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 0);
     // Send at 14 ms qualifies under gen 2's 5 ms delay and survives gen 2's later tell for pub 8.
-    row.completed(14_000, 20_500);
+    row.completed(14_000, 20_500, None);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
     row.count_behind(8, || 20_000, (1, 0), 20_100);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
@@ -255,7 +255,7 @@ fn older_generation_advances_newer_publication_under_recorded_delay() {
     let row2 = RankCredit::default();
     row2.count_behind(7, || 10_000, (2, 0), 10_100);
     row2.count_behind(8, || 20_000, (1, 5_000), 20_100);
-    row2.completed(18_000, 20_500);
+    row2.completed(18_000, 20_500, None);
     assert_eq!(row2.release_counting(20_000, 8, 0), 1);
     assert_eq!(row2.release_counting(15_000, 8, 5_000), 0);
     row2.count_behind(8, || 20_000, (2, 0), 20_100);
@@ -287,9 +287,9 @@ fn older_generation_picks_its_delay_under_the_lane_locks() {
         (1, 0),
         20_100,
     );
-    row.completed(18_000, 20_500);
+    row.completed(18_000, 20_500, None);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 0);
-    row.completed(14_000, 20_500);
+    row.completed(14_000, 20_500, None);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
 }
 
@@ -308,7 +308,7 @@ fn an_older_publication_that_waited_for_the_locks_keeps_the_newer_count() {
                     "lane locks must not be held before lock_lanes acquires them"
                 );
                 hook_row.count_behind(9, || 30_000, (1, 0), 30_100);
-                hook_row.completed(24_000, 30_500);
+                hook_row.completed(24_000, 30_500, None);
             });
             20_000
         },
@@ -317,7 +317,7 @@ fn an_older_publication_that_waited_for_the_locks_keeps_the_newer_count() {
     );
     assert_eq!(row.release_counting(30_000, 9, 0), 1);
     // Pub 9 keeps its 30 ms cutoff: a send at 25 ms, after pub 8's 15 ms, still counts.
-    row.completed(25_000, 30_600);
+    row.completed(25_000, 30_600, None);
     assert_eq!(row.release_counting(30_000, 9, 0), 2);
     // The stale call leaves pub 9's 0 ms delay in place, so a 5 ms reader takes no count.
     assert_eq!(row.release_counting(30_000, 9, 5_000), 0);
@@ -355,4 +355,29 @@ fn lower_oldest_publishes_oldest_micros_before_release_from() {
     resume_tx.send(()).expect("resume first lane");
     first.join().expect("first lane finished");
     assert_eq!(row.sent_through(200).requests, 0);
+}
+
+#[test]
+fn completed_with_publication_rejects_mismatched_publication() {
+    let row = RankCredit::default();
+    row.count_behind(7, || 1_000, (1, 0), 1_100);
+    row.completed(500, 1_500, Some(6));
+    row.completed(500, 1_500, Some(8));
+    assert_eq!(
+        read(&row, 1_000, 7).0,
+        0,
+        "mismatched publication must not increment done"
+    );
+    row.completed(500, 1_500, Some(7));
+    assert_eq!(read(&row, 1_000, 7).0, 1);
+
+    row.count_behind(8, || 2_000, (1, 0), 2_100);
+    row.completed(500, 2_500, Some(7));
+    assert_eq!(
+        read(&row, 2_000, 8).0,
+        0,
+        "superseded publication must not credit newer publication"
+    );
+    row.completed(500, 2_500, Some(8));
+    assert_eq!(read(&row, 2_000, 8).0, 1);
 }
