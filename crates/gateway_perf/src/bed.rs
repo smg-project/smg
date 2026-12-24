@@ -451,40 +451,35 @@ impl Bed {
 pub const ENQUEUE_CHUNK: usize = 500;
 pub const ENQUEUE_BYTES: usize = 1 << 20;
 
-/// The answers cut into the bodies `enqueue` posts: each under both bounds, one
+/// How many copies of `item` each body `enqueue` posts holds: under both bounds, one
 /// answer at least however long it is.
-pub fn enqueue_chunks(items: &[Value]) -> Vec<&[Value]> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut bytes = 0;
-    for (i, item) in items.iter().enumerate() {
-        let size = item.to_string().len() + 1;
-        if i > start && (i - start >= ENQUEUE_CHUNK || bytes + size > ENQUEUE_BYTES) {
-            chunks.push(&items[start..i]);
-            start = i;
-            bytes = 0;
-        }
-        bytes += size;
+pub fn enqueue_plan(item: &Value, count: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
     }
-    if start < items.len() {
-        chunks.push(&items[start..]);
+    let size = item.to_string().len() + 1;
+    let per_body = (ENQUEUE_BYTES / size).clamp(1, ENQUEUE_CHUNK);
+    let mut plan = vec![per_body; count / per_body];
+    let rem = count % per_body;
+    if rem > 0 {
+        plan.push(rem);
     }
-    chunks
+    plan
 }
 
-/// Hands the mock engines the cell's answers: the shared queue every worker reads,
+/// Hands the mock engines `count` copies of `item`: the shared queue every worker reads,
 /// emptied first (an earlier window's leftovers would answer the next requests), filled
-/// in bounded bodies (see [`enqueue_chunks`]).
-pub fn enqueue(bed: &Bed, items: &[Value]) -> Result<()> {
-    let admin = bed.admin_url()?;
+/// in bounded bodies (see [`enqueue_plan`]).
+pub fn enqueue(bed: &Bed, item: &Value, count: usize) -> Result<()> {
+    enqueue_at(bed.admin_url()?, item, count)
+}
+
+fn enqueue_at(admin: &str, item: &Value, count: usize) -> Result<()> {
     let url = format!("{admin}/admin/script/all");
     http::delete(&url, Duration::from_secs(30))?;
-    for chunk in enqueue_chunks(items) {
-        http::post(
-            &url,
-            &Value::Array(chunk.to_vec()),
-            Duration::from_secs(120),
-        )?;
+    for n in enqueue_plan(item, count) {
+        let body = Value::Array(vec![item.clone(); n]);
+        http::post(&url, &body, Duration::from_secs(120))?;
     }
     Ok(())
 }
