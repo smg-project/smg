@@ -17,6 +17,8 @@ mod net;
 )]
 #[path = "common/replicas.rs"]
 mod replicas;
+#[path = "common/shutdown.rs"]
+mod shutdown;
 #[path = "../examples/own_client/worker.rs"]
 mod worker;
 

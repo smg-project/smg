@@ -217,6 +217,17 @@ impl WireWriter {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(crate) fn f32_formula(&self) -> Option<F32Formula> {
+        match self {
+            Self::Single { formula, .. } => formula.filter(|f| {
+                let (s, o, d) = f.params();
+                F32Formula::finite_nonzero(s, o, d)
+            }),
+            Self::Half { .. } => None,
+        }
+    }
+
     pub(crate) fn of_table(table: &[[f32; 256]; 3], dtype: EncoderDtype) -> Option<Self> {
         let half = |convert: fn(f32) -> u16| Self::Half {
             tables: Box::new(table.map(|channel| channel.map(convert))),
@@ -1478,16 +1489,25 @@ mod formula {
     }
 
     impl F32Formula {
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn finite_nonzero(scale: f32, offset: [f32; 3], divisor: [f32; 3]) -> bool {
+            scale.is_finite()
+                && offset.iter().all(|v| v.is_finite())
+                && divisor.iter().all(|&d| d.is_finite() && d != 0.0)
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(crate) fn params(self) -> (f32, [f32; 3], [f32; 3]) {
+            (self.scale, self.offset, self.divisor)
+        }
+
         /// Verifies all 768 table words after finite and non-zero-divisor checks;
         /// deliberately x86-64-only (not measured on NEON).
         pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
             #[cfg(not(target_arch = "x86_64"))]
             let _ = (norm, table);
             #[cfg(target_arch = "x86_64")]
-            if norm.scale.is_finite()
-                && norm.offset.iter().all(|v| v.is_finite())
-                && norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
-            {
+            if Self::finite_nonzero(norm.scale, norm.offset, norm.divisor) {
                 return Self::reproducing(norm, &table.map(|c| c.map(f32::to_bits)));
             }
             None
@@ -2519,7 +2539,12 @@ pub(crate) mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn f32_words(chunk: [u8; 16], scale: __m256, offset: __m256, divisor: __m256) -> [u8; 64] {
+    pub(crate) fn f32_words(
+        chunk: [u8; 16],
+        scale: __m256,
+        offset: __m256,
+        divisor: __m256,
+    ) -> [u8; 64] {
         let [low, high] = widen(chunk);
         bytemuck::must_cast([
             _mm256_div_ps(scaled(low, scale, offset), divisor),
@@ -2777,26 +2802,24 @@ pub(crate) mod avx2 {
 
     #[target_feature(enable = "avx2")]
     fn write_f32_avx2(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
+        let (dst_words, _) = dst.as_chunks_mut::<4>();
+        let elems = src.len().min(dst_words.len());
+        let (src, dst) = (&src[..elems], dst_words[..elems].as_flattened_mut());
         let (chunks, rest) = src.as_chunks::<16>();
         let (out, out_rest) = dst.as_chunks_mut::<64>();
         let scale = _mm256_set1_ps(scale);
         let offset = _mm256_set1_ps(offset);
         let divisor = _mm256_set1_ps(divisor);
-        for (chunk, out) in chunks.iter().zip(out.iter_mut()) {
-            *out = f32_words(*chunk, scale, offset, divisor);
+        // Indexed, not zipped: without LTO, `Zip::new` stays an out-of-line call in this kernel.
+        let n = chunks.len().min(out.len());
+        let chunks = &chunks[..n];
+        let out = &mut out[..n];
+        for i in 0..n {
+            out[i] = f32_words(chunks[i], scale, offset, divisor);
         }
         if !rest.is_empty() {
-            let mut chunk = [0u8; 16];
-            chunk[..rest.len()].copy_from_slice(rest);
-            let words = f32_words(chunk, scale, offset, divisor);
-            for (out, word) in out_rest
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(words.as_chunks::<4>().0)
-            {
-                *out = *word;
-            }
+            let words = f32_words(load_head::<16>(rest), scale, offset, divisor);
+            store_f32_head(out_rest, &words);
         }
     }
 
@@ -4220,6 +4243,119 @@ pub(crate) mod tests {
                     .flat_map(|(i, &v)| f32s[(i / block) % 3][v as usize].to_le_bytes())
                     .collect();
                 assert_eq!(dst, expected, "f32, block {block}, {n} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn write_f32_matches_reference_across_lengths_guards_and_mismatched_slices() {
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [0.48 * 255.0; 3],
+            divisor: [0.27 * 255.0; 3],
+            channel_block: 201,
+        };
+        let f32s = norm.table_f32().map(|channel| channel.map(f32::to_bits));
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if vector::detected() {
+            assert!(
+                F32Formula::reproducing(&norm, &f32s).is_some(),
+                "vector host must select F32Formula rather than falling back to write_u32"
+            );
+        }
+
+        for n in 0..=200_usize {
+            let src: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+            let mut expected = vec![0u8; n * 4];
+            for (i, &b) in src.iter().enumerate() {
+                expected[i * 4..i * 4 + 4].copy_from_slice(&f32s[0][usize::from(b)].to_le_bytes());
+            }
+            for off in 0..4_usize {
+                let mut guarded = vec![0x5a_u8; off + n * 4 + 68];
+                write_f32(&mut guarded[off..off + n * 4], &src, 201, &norm, &f32s);
+                assert!(
+                    guarded[..off].iter().all(|&b| b == 0x5a),
+                    "write_f32 prefix guard clobbered len={n} off={off}"
+                );
+                assert_eq!(
+                    &guarded[off..off + n * 4],
+                    expected.as_slice(),
+                    "write_f32 table parity len={n} off={off}"
+                );
+                assert!(
+                    guarded[off + n * 4..].iter().all(|&b| b == 0x5a),
+                    "write_f32 suffix guard clobbered len={n} off={off}"
+                );
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.48_f32, 0.27_f32);
+                let got_scalar: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| ((f32::from(b) * scale - offset) / divisor).to_le_bytes())
+                    .collect();
+                for off in 0..4_usize {
+                    let mut guarded = vec![0x5a_u8; off + n * 4 + 68];
+                    avx2::write_f32(&mut guarded[off..off + n * 4], &src, scale, offset, divisor);
+                    assert!(
+                        guarded[..off].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 prefix guard clobbered len={n} off={off}"
+                    );
+                    assert_eq!(
+                        &guarded[off..off + n * 4],
+                        got_scalar.as_slice(),
+                        "avx2::write_f32 parity len={n} off={off}"
+                    );
+                    assert!(
+                        guarded[off + n * 4..].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 suffix guard clobbered len={n} off={off}"
+                    );
+
+                    let mut slack = vec![0x5a_u8; off + n * 4 + 68];
+                    avx2::write_f32(&mut slack[off..], &src, scale, offset, divisor);
+                    assert!(
+                        slack[..off].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 slack prefix guard clobbered len={n} off={off}"
+                    );
+                    assert_eq!(
+                        &slack[off..off + n * 4],
+                        got_scalar.as_slice(),
+                        "avx2::write_f32 slack parity len={n} off={off}"
+                    );
+                    assert!(
+                        slack[off + n * 4..].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 slack suffix guard clobbered len={n} off={off}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.48_f32, 0.27_f32);
+            for (src_len, dst_len) in [
+                (1_usize, 7_usize),
+                (1, 60),
+                (1, 68),
+                (16, 60),
+                (17, 4),
+                (17, 60),
+                (37, 70),
+            ] {
+                let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                let mut got = vec![0x5a_u8; dst_len];
+                avx2::write_f32(&mut got, &src, scale, offset, divisor);
+                let mut want = vec![0x5a_u8; dst_len];
+                let words = src_len.min(dst_len / 4);
+                for (i, &b) in src[..words].iter().enumerate() {
+                    let v = (f32::from(b) * scale - offset) / divisor;
+                    want[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                assert_eq!(
+                    got, want,
+                    "mismatched slice parity src_len={src_len} dst_len={dst_len}"
+                );
             }
         }
     }
