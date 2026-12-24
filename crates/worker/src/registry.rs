@@ -102,6 +102,33 @@ impl Default for WorkerId {
     }
 }
 
+/// Reserved URL binding carrying both the [`WorkerId`] and the monotonic claim generation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Reservation {
+    id: WorkerId,
+    generation: u64,
+}
+
+impl Reservation {
+    pub fn id(&self) -> &WorkerId {
+        &self.id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// Result of a generation-checked reservation release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseReservationOutcome {
+    Released,
+    WorkerLive,
+    NotReserved,
+    Superseded,
+    Rebound,
+}
+
 /// Iteration order is unspecified: `remove` swaps the last entry into the freed slot.
 #[derive(Debug, Default)]
 struct WorkerIdIndex {
@@ -775,6 +802,10 @@ pub struct WorkerRegistry<G> {
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
 
+    reservation_generations: Arc<DashMap<String, u64, FxBuildHasher>>,
+
+    next_reservation_generation: AtomicU64,
+
     ranked_dp_bases: DashMap<String, usize, FxBuildHasher>,
 
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
@@ -857,6 +888,8 @@ impl<G: Generation> WorkerRegistry<G> {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            reservation_generations: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            next_reservation_generation: AtomicU64::new(1),
             ranked_dp_bases: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
             worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
             model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
@@ -2750,11 +2783,50 @@ impl<G: Generation> WorkerRegistry<G> {
         model_ids
     }
 
-    /// Reserve (or retrieve) a stable UUID for a worker URL.
-    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+    /// Reserve (or adopt) a stable UUID for `url`, returning both the id and a monotonic claim
+    /// generation.
+    pub fn reserve_for_url(&self, url: &str) -> Reservation {
         // Under the fleet lock, so a removal mid-teardown cannot hand out the id it is unbinding.
         let _update = self.lock_global_for_reservation();
-        self.url_to_id.entry(url.to_string()).or_default().clone()
+        self.reserve_for_url_locked(url)
+    }
+
+    /// Reserve (or adopt) a stable UUID for `url` only when `still_owns_claim` holds under the
+    /// reservation lock, so a displaced caller cannot advance or later unbind a winner's id.
+    pub fn reserve_for_url_if(
+        &self,
+        url: &str,
+        still_owns_claim: impl FnOnce() -> bool,
+    ) -> Option<Reservation> {
+        let _update = self.lock_global_for_reservation();
+        if !still_owns_claim() {
+            return None;
+        }
+        Some(self.reserve_for_url_locked(url))
+    }
+
+    fn reserve_for_url_locked(&self, url: &str) -> Reservation {
+        let id = self.url_to_id.entry(url.to_string()).or_default().clone();
+        let generation = self
+            .next_reservation_generation
+            .fetch_add(1, Ordering::Relaxed);
+        self.reservation_generations
+            .insert(url.to_string(), generation);
+        Reservation { id, generation }
+    }
+
+    /// Reserve (or retrieve) a stable UUID for a worker URL.
+    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        self.reserve_for_url(url).id
+    }
+
+    /// The reservation currently held for `url`, when reserved via [`Self::reserve_for_url`] or
+    /// [`Self::reserve_id_for_url`].
+    pub fn get_reservation_by_url(&self, url: &str) -> Option<Reservation> {
+        let _update = self.lock_global_for_reservation();
+        let id = self.url_to_id.get(url).map(|id| id.clone())?;
+        let generation = self.reservation_generations.get(url).map(|g| *g)?;
+        Some(Reservation { id, generation })
     }
 
     /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
@@ -2772,11 +2844,38 @@ impl<G: Generation> WorkerRegistry<G> {
         self.drop_unused_reservation(url, worker_id, &update);
     }
 
+    /// Drop `url`'s reservation only while it still matches `reservation` and no worker is live,
+    /// running `before_release` under the reservation lock immediately before unbinding `url`.
+    pub fn release_reservation_if_generation(
+        &self,
+        url: &str,
+        reservation: &Reservation,
+        before_release: impl FnOnce(),
+    ) -> ReleaseReservationOutcome {
+        let update = self.lock_global_for_reservation();
+        let Some(bound) = self.url_to_id.get(url).map(|id| id.clone()) else {
+            return ReleaseReservationOutcome::NotReserved;
+        };
+        if bound != reservation.id {
+            return ReleaseReservationOutcome::Rebound;
+        }
+        if self.reservation_generations.get(url).map(|g| *g) != Some(reservation.generation) {
+            return ReleaseReservationOutcome::Superseded;
+        }
+        if self.workers.contains_key(&reservation.id) {
+            return ReleaseReservationOutcome::WorkerLive;
+        }
+        before_release();
+        self.drop_unused_reservation(url, &reservation.id, &update);
+        ReleaseReservationOutcome::Released
+    }
+
     fn drop_unused_reservation(&self, url: &str, worker_id: &WorkerId, _update: &FleetUpdate) {
         let released = self.url_to_id.remove_if(url, |_, id| {
             id == worker_id && !self.workers.contains_key(id)
         });
         if released.is_some() {
+            self.reservation_generations.remove(url);
             self.worker_mutation_locks
                 .remove_if(worker_id, |_, lock| Arc::strong_count(lock) == 1);
         }
@@ -2862,8 +2961,12 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             self.pool_sizes.left(worker.as_ref());
             if !keep_reservation {
-                self.url_to_id
+                let removed = self
+                    .url_to_id
                     .remove_if(worker.url(), |_, id| id == worker_id);
+                if removed.is_some() {
+                    self.reservation_generations.remove(worker.url());
+                }
             }
             #[cfg(feature = "workflow")]
             self.release_empty_zmq_group(&worker, &update);

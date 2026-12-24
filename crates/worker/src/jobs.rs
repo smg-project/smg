@@ -199,6 +199,13 @@ impl QueueJob for WorkerJob {
             | Self::Remove { asker, .. } => Some(asker),
         }
     }
+
+    fn registration_mode(&self) -> Option<&WorkerRegistrationMode> {
+        match self {
+            Self::Add { mode, .. } => Some(mode),
+            Self::Update { .. } | Self::RefreshLabels { .. } | Self::Remove { .. } => None,
+        }
+    }
 }
 
 /// For a worker both pin, a pin that accepts any revision wins, then the later revision: a revision

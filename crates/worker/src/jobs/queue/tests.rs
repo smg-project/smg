@@ -304,6 +304,9 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     held.send(Queued {
         job: Work::Other("last"),
         waiter: None,
+        reservation: None,
+        active_reservation: None,
+        claim_token: ClaimToken(0),
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -421,6 +424,7 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
         release,
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    let holder_token = *queue.attempts.claim_tokens.get("one-key").unwrap();
     let held = queue.tx.reserve().await.unwrap();
     let mut leaves = Box::pin(queue.submit_or_defer(y));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
@@ -432,6 +436,10 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
         "one-key".to_string(),
         JobStatus::processing("Other", "one-key"),
     );
+    queue
+        .attempts
+        .claim_tokens
+        .insert("one-key".to_string(), holder_token);
     drop(leaves);
     drop(held);
     assert!(
@@ -589,18 +597,50 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     let queue = ScriptQueue::<Work>::new(false).queue;
     let marks = &queue.cancelled_before_start;
     let id = WorkerId::new();
+    let ended_by_delete = AtomicBool::new(false);
+    let run = JobRun {
+        cancelled_before_start: marks,
+        own_id: Some(&id),
+        ended_by_delete: &ended_by_delete,
+    };
+    let job = Work::Other("one-key");
     queue.set_cancel_mark(&id);
-    Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
+    Queue::keep_own_failure(
+        &statuses,
+        &queue.attempts,
+        &run,
+        None,
+        ClaimToken(0),
+        FailureRecordMode::ReplaceOlderForUrl,
+        &job,
+        "refused",
+    );
     assert!(statuses.is_empty());
     // A mark set after the failure was kept, by a `DELETE` answered while the job ends, makes the
     // job's end take the failure with the mark.
     queue.clear_cancel_mark(&id);
-    Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
+    Queue::keep_own_failure(
+        &statuses,
+        &queue.attempts,
+        &run,
+        None,
+        ClaimToken(0),
+        FailureRecordMode::ReplaceOlderForUrl,
+        &job,
+        "refused",
+    );
     assert!(statuses.contains_key(id.as_str()));
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
     queue.clear_cancel_mark(&id);
-    Queue::end_mark(&statuses, marks, &id);
+    Queue::end_mark(
+        &statuses,
+        &queue.attempts.provisional_failures,
+        &queue.attempts.failure_generations,
+        &id,
+        marks.remove(&id).is_some(),
+        None,
+    );
     assert!(statuses.is_empty() && marks.is_empty());
     queue.set_cancel_mark(&WorkerId::new());
     assert_eq!(queue.mark_holders.len(), 1);
@@ -861,6 +901,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         &queue.status_map,
         &kept,
         &queue.cancelled_before_start,
+        &queue.attempts,
     )
     .await;
     let kept_retry = host
@@ -880,4 +921,1090 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         vec![Some(old_id), Some(retry_id)],
         "both process_job and run_kept must forward the start mark_id to failed_with_id"
     );
+}
+
+#[tokio::test]
+async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mark() {
+    use crate::{
+        registry::{ReleaseReservationOutcome, Reservation},
+        test_support::WorkerRegistry,
+    };
+
+    struct GenerationHost {
+        registry: Arc<WorkerRegistry>,
+        queue: Mutex<Option<Weak<JobQueue<Self>>>>,
+        adopt_on_execute: AtomicBool,
+        claim_retry_on_execute: AtomicBool,
+        adopted: Mutex<Option<Reservation>>,
+    }
+
+    #[async_trait]
+    impl JobHost for GenerationHost {
+        type Job = Work;
+        const NAME: &'static str = "GenerationHost";
+
+        fn mark_reservation(&self, job: &Work) -> Option<Reservation> {
+            self.registry.get_reservation_by_url(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            if self.adopt_on_execute.load(Ordering::SeqCst) {
+                let retry = self.registry.reserve_for_url(job.key());
+                if let Some(queue) = self.queue.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                    if self.claim_retry_on_execute.load(Ordering::SeqCst) {
+                        queue.status_map.remove(job.key());
+                        let token = queue
+                            .claim_token_if_idle(job)
+                            .expect("retry claims queue key");
+                        JobQueue::<Self>::record_claimed_status(
+                            &queue.status_map,
+                            &queue.attempts.claim_tokens,
+                            job.key(),
+                            job.job_type(),
+                            token,
+                            Some(JobStatus::processing(job.job_type(), job.key())),
+                            false,
+                        );
+                    }
+                    queue.set_reservation_cancel_mark(&retry);
+                }
+                *self.adopted.lock().unwrap() = Some(retry);
+            }
+            Err("dp create failed".to_string())
+        }
+
+        fn failed_with_reservation(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            keep_failure: &mut dyn FnMut(FailureRecordMode),
+        ) -> bool {
+            match self
+                .registry
+                .release_reservation_if_generation(job.key(), reservation, || {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                }) {
+                ReleaseReservationOutcome::Released => true,
+                ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Rebound => {
+                    keep_failure(FailureRecordMode::KeepOtherIdsForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Superseded => false,
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(GenerationHost {
+        registry: Arc::clone(&registry),
+        queue: Mutex::new(None),
+        adopt_on_execute: AtomicBool::new(true),
+        claim_retry_on_execute: AtomicBool::new(true),
+        adopted: Mutex::new(None),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    *host.queue.lock().unwrap() = Some(Arc::downgrade(&queue));
+
+    let url = Work::Other("dp-first").key();
+    let first = registry.reserve_for_url(url);
+    queue.set_reservation_cancel_mark(&first);
+
+    let outcome = queue
+        .submit_and_wait(Work::Other("dp-first"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed("dp create failed".to_string()))
+    );
+
+    let retry = host
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("execute adopted same base id");
+    assert_eq!(retry.id(), first.id());
+    assert!(retry.generation() > first.generation());
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        Some(retry.clone()),
+        "superseded failed create must preserve retry's adopted same-id reservation"
+    );
+    assert!(
+        queue.get_status(retry.id().as_str()).is_none(),
+        "superseded failed create must not record failure under the adopted id"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("processing".to_string()),
+        "superseded failed create must not overwrite retry's processing status"
+    );
+    assert!(
+        !queue.attempts.reservation_cancel_marks.contains(&first),
+        "superseded failed create must retire its own generation's cancel mark"
+    );
+    assert!(
+        queue.attempts.reservation_cancel_marks.contains(&retry),
+        "superseded failed create must not consume retry's generation-scoped cancel mark"
+    );
+
+    queue.clear_reservation_cancel_mark(&retry);
+    assert!(!queue.attempts.reservation_cancel_marks.contains(&retry));
+    queue.status_map.remove(url);
+    let kept = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("dp-kept"), true);
+    kept.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept,
+        &queue.cancelled_before_start,
+        &queue.attempts,
+    )
+    .await;
+    let kept_retry = host
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("run_kept adopted same base id");
+    assert_eq!(kept_retry.id(), retry.id());
+    assert!(kept_retry.generation() > retry.generation());
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        Some(kept_retry.clone()),
+        "run_kept must also preserve an adopted same-id reservation"
+    );
+    assert!(queue.get_status(kept_retry.id().as_str()).is_none());
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("processing".to_string())
+    );
+    assert!(queue
+        .attempts
+        .reservation_cancel_marks
+        .contains(&kept_retry));
+
+    // When the registry rebinds WITHOUT a replacement queue claim, run_kept must still mark its
+    // own queue claim failed instead of stranding the URL in processing.
+    queue.clear_reservation_cancel_mark(&kept_retry);
+    queue.status_map.remove(url);
+    host.claim_retry_on_execute.store(false, Ordering::SeqCst);
+    let kept_rebind = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("dp-kept-no-claim"), true);
+    kept_rebind.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept_rebind,
+        &queue.cancelled_before_start,
+        &queue.attempts,
+    )
+    .await;
+    let rebind_res = host
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("run_kept rebind bumped generation");
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("failed".to_string()),
+        "run_kept must transition its own claim to failed when registry rebinds without a new queue claim"
+    );
+    queue.clear_reservation_cancel_mark(&rebind_res);
+
+    host.adopt_on_execute.store(false, Ordering::SeqCst);
+    let final_outcome = queue
+        .submit_and_wait(Work::Other("dp-final"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        final_outcome,
+        Err(JobOutcomeError::Failed("dp create failed".to_string()))
+    );
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        None,
+        "non-superseded failure must release its own reservation"
+    );
+    assert_eq!(
+        queue
+            .get_status(rebind_res.id().as_str())
+            .map(|status| status.status),
+        Some("failed".to_string()),
+        "non-superseded failure must record failure under its released id"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("failed".to_string())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_displaced_removal_reclaims_a_vacant_key_or_defers_behind_an_in_flight_update() {
+    use crate::worker::WorkerUpdateRequest;
+
+    let url = "http://dp-displaced:8000";
+    let remove = || WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    let update = || WorkerJob::Update {
+        url: url.to_string(),
+        update: Box::new(WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: None,
+        }),
+        asker: WorkerJobAsker::Api,
+    };
+
+    // Case 1: blocked DELETE displaced by PATCH, then PATCH is dropped leaving status_map vacant.
+    // The waking DELETE must atomically reclaim the vacant key before dispatch so a second DELETE
+    // defers instead of running concurrently.
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let held = queue.tx.reserve().await.unwrap();
+    let mut delete1 = Box::pin(queue.submit_or_defer(remove()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut delete1)
+        .await
+        .is_err());
+    assert_eq!(
+        queue.get_status(url).map(|s| (s.job_type, s.status)),
+        Some(("RemoveWorker".to_string(), "pending".to_string()))
+    );
+
+    let mut patch = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut patch)
+        .await
+        .is_err());
+    assert_eq!(
+        queue.get_status(url).map(|s| (s.job_type, s.status)),
+        Some(("UpdateWorker".to_string(), "pending".to_string()))
+    );
+
+    drop(patch);
+    assert!(
+        queue.get_status(url).is_none(),
+        "dropping the displacing PATCH vacates the URL status"
+    );
+
+    drop(held);
+    assert_eq!(delete1.await, Ok(true));
+    assert!(matches!(next(&mut started).await, WorkerJob::Remove { .. }));
+    assert_eq!(
+        queue.get_status(url).map(|s| (s.job_type, s.status)),
+        Some(("RemoveWorker".to_string(), "processing".to_string())),
+        "displaced DELETE must atomically reclaim the vacant key before dispatch"
+    );
+
+    assert_eq!(
+        queue.submit_or_defer(remove()).await,
+        Ok(false),
+        "second DELETE must defer behind the running reclaimed DELETE"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "second DELETE must not run concurrently with the first DELETE"
+    );
+    release.send(()).unwrap();
+    assert!(matches!(next(&mut started).await, WorkerJob::Remove { .. }));
+
+    // Case 2: blocked DELETE wakes while the displacing PATCH still holds an in-flight claim.
+    // The waking DELETE must defer into `kept` instead of dispatching untracked alongside PATCH.
+    let (events, mut started2) = mpsc::unbounded_channel();
+    let (release2, hold2) = oneshot::channel();
+    let host2 = Arc::new(Script::<WorkerJob> {
+        started: events,
+        hold: Mutex::new(Some(hold2)),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue2 = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 2,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&host2),
+    );
+    assert!(host2.queue.set(Arc::downgrade(&queue2)).is_ok());
+
+    let held1 = queue2.tx.reserve().await.unwrap();
+    let held2 = queue2.tx.reserve().await.unwrap();
+    let mut delete_displaced = Box::pin(queue2.submit_or_defer(remove()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut delete_displaced)
+            .await
+            .is_err()
+    );
+    let mut patch_active = Box::pin(queue2.submit_unless_registering(update()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut patch_active)
+            .await
+            .is_err()
+    );
+    drop(held1);
+    assert_eq!(
+        delete_displaced.await,
+        Ok(false),
+        "DELETE displaced by an in-flight PATCH must defer instead of dispatching untracked"
+    );
+    drop(held2);
+    assert_eq!(patch_active.await, Ok(true));
+    assert!(
+        matches!(next(&mut started2).await, WorkerJob::Update { .. }),
+        "active PATCH must run first while displaced DELETE stays deferred"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started2.recv())
+            .await
+            .is_err(),
+        "deferred DELETE must not run concurrently with active PATCH"
+    );
+    release2.send(()).unwrap();
+    assert!(
+        matches!(next(&mut started2).await, WorkerJob::Remove { .. }),
+        "deferred DELETE must run after the active PATCH finishes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_or_refused_blocked_create_retires_marks_and_releases_reservation() {
+    use crate::{registry::ReleaseReservationOutcome, test_support::WorkerRegistry};
+
+    struct DropHost {
+        registry: Arc<WorkerRegistry>,
+    }
+
+    #[async_trait]
+    impl JobHost for DropHost {
+        type Job = Work;
+        const NAME: &'static str = "DropHost";
+
+        fn mark_reservation(&self, job: &Work) -> Option<Reservation> {
+            self.registry.get_reservation_by_url(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Ok("done".to_string())
+        }
+
+        fn failed_with_reservation(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            keep_failure: &mut dyn FnMut(FailureRecordMode),
+        ) -> bool {
+            let _ = self
+                .registry
+                .release_reservation_if_generation(job.key(), reservation, || {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                });
+            true
+        }
+
+        fn release_unsubmitted(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            before_release: &mut dyn FnMut(),
+        ) -> bool {
+            matches!(
+                self.registry.release_reservation_if_generation(
+                    job.key(),
+                    reservation,
+                    before_release,
+                ),
+                ReleaseReservationOutcome::Released
+            )
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(DropHost {
+        registry: Arc::clone(&registry),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&host),
+    );
+    let url = Work::Other("blocked-drop").key();
+
+    // Case 1: dropped while waiting in tx.reserve().
+    let held = queue.tx.reserve().await.unwrap();
+    let token = queue
+        .claim_token_if_idle(&Work::Other("blocked-drop"))
+        .expect("claim idle key");
+    let res1 = registry.reserve_for_url(url);
+    let mut submit1 = Box::pin(queue.submit_claimed_with_reservation(
+        Work::Other("blocked-drop"),
+        token,
+        res1.clone(),
+    ));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut submit1)
+        .await
+        .is_err());
+    queue.set_claim_cancel_mark(token);
+    queue.set_reservation_cancel_mark(&res1);
+    drop(submit1);
+    drop(held);
+
+    assert!(queue.get_status(url).is_none());
+    assert!(
+        !queue.attempts.claim_cancel_marks.contains(&token)
+            && !queue.attempts.claim_mark_holders.contains_key(&token),
+        "dropped blocked POST must retire its claim cancel mark and holder"
+    );
+    assert!(
+        !queue.attempts.reservation_cancel_marks.contains(&res1),
+        "dropped blocked POST must retire its reservation cancel mark"
+    );
+    assert!(
+        !queue.attempts.reservation_mark_holders.contains_key(&res1),
+        "dropped blocked POST must retire its reservation cancel mark holder"
+    );
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        None,
+        "dropped blocked POST must release its unused reservation"
+    );
+
+    // Case 2: refused while waiting in tx.reserve() (dispatcher stops).
+    let held = queue.tx.reserve().await.unwrap();
+    let token2 = queue
+        .claim_token_if_idle(&Work::Other("blocked-refused"))
+        .expect("claim idle key for refused case");
+    let res2 = registry.reserve_for_url(url);
+    let mut submit2 = Box::pin(queue.submit_claimed_with_reservation(
+        Work::Other("blocked-refused"),
+        token2,
+        res2.clone(),
+    ));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut submit2)
+        .await
+        .is_err());
+    queue.set_claim_cancel_mark(token2);
+    queue.set_reservation_cancel_mark(&res2);
+    queue.concurrency_limit.close();
+    held.send(Queued {
+        job: Work::Other("last"),
+        waiter: None,
+        reservation: None,
+        active_reservation: None,
+        claim_token: ClaimToken(0),
+    });
+    assert!(submit2.await.is_err());
+
+    assert!(queue.get_status(url).is_none());
+    assert!(
+        !queue.attempts.claim_cancel_marks.contains(&token2)
+            && !queue.attempts.claim_mark_holders.contains_key(&token2),
+        "refused blocked POST must retire its claim cancel mark and holder"
+    );
+    assert!(
+        !queue.attempts.reservation_cancel_marks.contains(&res2),
+        "refused blocked POST must retire its reservation cancel mark"
+    );
+    assert!(
+        !queue.attempts.reservation_mark_holders.contains_key(&res2),
+        "refused blocked POST must retire its reservation cancel mark holder"
+    );
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        None,
+        "refused blocked POST must release its unused reservation"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_retry_generation_tombstone_blocks_older_rebound_failure_and_prunes_after() {
+    use crate::{registry::ReleaseReservationOutcome, test_support::WorkerRegistry};
+
+    struct TombstoneHost {
+        registry: Arc<WorkerRegistry>,
+        queue: OnceLock<Weak<JobQueue<Self>>>,
+        first_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait]
+    impl JobHost for TombstoneHost {
+        type Job = Work;
+        const NAME: &'static str = "TombstoneHost";
+
+        fn mark_reservation(&self, job: &Work) -> Option<Reservation> {
+            self.registry.get_reservation_by_url(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Ok("done".to_string())
+        }
+
+        async fn execute_with_reservation(
+            self: &Arc<Self>,
+            job: &Work,
+            run: &JobRun<'_>,
+            reservation_run: &ReservationRun<'_>,
+        ) -> Result<String, String> {
+            if reservation_run.take_cancel_mark() {
+                run.ended_by_delete.store(true, Ordering::Relaxed);
+                return Err("Registration cancelled before it started".to_string());
+            }
+            if matches!(job, Work::Other("first")) {
+                let (entered, release) = self.first_pause.lock().unwrap().take().unwrap();
+                let _ = entered.send(());
+                let _ = release.await;
+                return Err("late first failure".to_string());
+            }
+            Ok("done".to_string())
+        }
+
+        fn failed_with_reservation(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            keep_failure: &mut dyn FnMut(FailureRecordMode),
+        ) -> bool {
+            match self
+                .registry
+                .release_reservation_if_generation(job.key(), reservation, || {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                }) {
+                ReleaseReservationOutcome::Released => true,
+                ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Rebound => {
+                    keep_failure(FailureRecordMode::KeepOtherIdsForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Superseded => false,
+            }
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(TombstoneHost {
+        registry: Arc::clone(&registry),
+        queue: OnceLock::new(),
+        first_pause: Mutex::new(Some((entered_tx, release_rx))),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+
+    let url = Work::Other("first").key();
+    let first_res = registry.reserve_for_url(url);
+    let first_queue = Arc::clone(&queue);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test awaits the spawned job handle before returning"
+    )]
+    let first_task = tokio::spawn(async move {
+        first_queue
+            .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+            .await
+    });
+    entered_rx.await.unwrap();
+
+    // Free the URL key and run a same-ID retry that is cancelled by DELETE before start.
+    queue.status_map.remove(url);
+    let retry_token = queue
+        .claim_token_if_idle(&Work::Other("retry"))
+        .expect("retry claims key");
+    queue.set_claim_cancel_mark(retry_token);
+    let retry_res = registry.reserve_for_url(url);
+    assert_eq!(retry_res.id(), first_res.id());
+    assert!(retry_res.generation() > first_res.generation());
+    queue
+        .submit_claimed_with_reservation(Work::Other("retry"), retry_token, retry_res.clone())
+        .await
+        .unwrap();
+
+    for _ in 0..200 {
+        if registry.get_reservation_by_url(url).is_none()
+            && !queue
+                .get_status(url)
+                .is_some_and(|s| matches!(s.status.as_str(), "pending" | "processing"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(registry.get_reservation_by_url(url), None);
+    assert!(queue.get_status(first_res.id().as_str()).is_none());
+    assert_eq!(
+        queue
+            .attempts
+            .failure_generations
+            .get(first_res.id().as_str())
+            .map(|g| *g),
+        Some(retry_res.generation()),
+        "cancelled retry generation stays recorded while older attempt is still active"
+    );
+
+    // A third POST binds a fresh UUID, so the older attempt hits the Rebound path.
+    let third_res = registry.reserve_for_url(url);
+    assert_ne!(third_res.id(), first_res.id());
+
+    let _ = release_tx.send(());
+    assert!(matches!(
+        first_task.await.unwrap(),
+        Err(JobOutcomeError::Failed(_))
+    ));
+    assert!(
+        queue.get_status(first_res.id().as_str()).is_none(),
+        "older Rebound failure must not resurrect deleted ID"
+    );
+    assert!(
+        !queue
+            .attempts
+            .active_reservations
+            .contains_key(first_res.id().as_str()),
+        "active_reservations must be empty once all attempts finish"
+    );
+    assert!(
+        !queue
+            .attempts
+            .failure_generations
+            .contains_key(first_res.id().as_str()),
+        "tombstone in failure_generations must prune once no older attempt remains active"
+    );
+}
+
+#[tokio::test]
+async fn claim_records_retain_reservation_and_published_workers_past_completion_until_ttl() {
+    let registry = Arc::new(crate::test_support::WorkerRegistry::new());
+    let url = "one-key";
+    let rank0 = WorkerId::new();
+    let rank1 = WorkerId::new();
+
+    struct OkHost {
+        rank_ids: Vec<WorkerId>,
+    }
+
+    #[async_trait]
+    impl JobHost for OkHost {
+        type Job = Work;
+        const NAME: &'static str = "OkHost";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+
+        async fn execute_with_reservation(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+            reservation_run: &ReservationRun<'_>,
+        ) -> Result<String, String> {
+            reservation_run.record_published_workers(self.rank_ids.clone());
+            Ok("ok".to_string())
+        }
+    }
+
+    let host = Arc::new(OkHost {
+        rank_ids: vec![rank0.clone(), rank1.clone()],
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    // An unstarted claim owns zero published workers and has no bound reservation yet.
+    let unstarted = queue
+        .claim_token_if_idle(&Work::Other("unstarted"))
+        .expect("claim idle key");
+    assert!(queue.published_pins_for_claim(unstarted).is_empty());
+    assert_eq!(queue.reservation_for_claim(unstarted), None);
+
+    let res = registry.reserve_for_url(url);
+    queue
+        .submit_claimed_with_reservation(Work::Other("started"), unstarted, res.clone())
+        .await
+        .unwrap();
+
+    for _ in 0..200 {
+        if queue.get_status(url).is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        queue.active_registration_claim(url).is_none(),
+        "completed claim retires active token"
+    );
+    assert_eq!(
+        queue.reservation_for_claim(unstarted),
+        Some(res.clone()),
+        "reservation stays correlated with the claim token past completion"
+    );
+    let pins = queue.published_pins_for_claim(unstarted);
+    let pins_again = queue.published_pins_for_claim(unstarted);
+    let pins_by_res = queue.published_pins_for_reservation(&res);
+    assert!(
+        pins.ptr_eq(&pins_again) && pins.ptr_eq(&pins_by_res),
+        "published pin reads must return the shared immutable snapshot handle without copying"
+    );
+    assert_eq!(pins.len(), 2);
+    assert!(pins.contains_id(rank0.as_str()) && pins.contains_id(rank1.as_str()));
+    queue.record_published_workers(unstarted, [rank0.clone(), rank1.clone()]);
+    let pins_after_dedup = queue.published_pins_for_claim(unstarted);
+    assert_eq!(
+        pins_after_dedup.len(),
+        2,
+        "hash-backed published_pins deduplicates repeated worker IDs"
+    );
+    assert!(
+        pins.ptr_eq(&pins_after_dedup),
+        "re-recording existing IDs must not copy-on-write the shared snapshot"
+    );
+
+    // Pruning before TTL keeps the record; pruning past TTL removes it cleanly.
+    let now = AttemptState::now_unix_secs();
+    queue.attempts.prune_expired_claims(now + 100, 300);
+    assert!(queue.reservation_for_claim(unstarted).is_some());
+    assert!(!queue.published_pins_for_reservation(&res).is_empty());
+    queue.attempts.prune_expired_claims(now + 400, 300);
+    assert_eq!(queue.reservation_for_claim(unstarted), None);
+    assert!(queue.published_pins_for_claim(unstarted).is_empty());
+    assert!(queue.published_pins_for_reservation(&res).is_empty());
+    assert!(!queue.attempts.reservation_claims.contains_key(&res));
+}
+
+#[tokio::test]
+async fn active_registration_claim_tracks_mode_and_ignores_upsert_and_replace() {
+    let script = ScriptQueue::<WorkerJob>::new(false);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&script.host),
+    );
+    let url_create = "http://mode-create:8000";
+    let url_upsert = "http://mode-upsert:8000";
+    let url_replace = "http://mode-replace:8000";
+    let make_add = |url: &str, mode: WorkerRegistrationMode| WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+
+    let create_job = make_add(url_create, WorkerRegistrationMode::CreateOnly);
+    let create_token = queue
+        .claim_token_if_idle(&create_job)
+        .expect("CreateOnly claims idle URL");
+    assert_eq!(
+        queue.active_registration_claim(url_create),
+        Some(create_token)
+    );
+    assert_eq!(
+        queue.claim_registration_mode(create_token),
+        Some(WorkerRegistrationMode::CreateOnly)
+    );
+
+    let _permits = queue.concurrency_limit.acquire_many(1).await.unwrap();
+    let upsert_job = make_add(url_upsert, WorkerRegistrationMode::Upsert);
+    assert_eq!(queue.submit_unless_registering(upsert_job).await, Ok(true));
+    assert_eq!(
+        queue.active_registration_claim(url_upsert),
+        None,
+        "queued Upsert claim must not be reported as a cancellable CreateOnly claim"
+    );
+    let upsert_token = ClaimToken(*queue.attempts.claim_tokens.get(url_upsert).unwrap());
+    assert_eq!(
+        queue.claim_registration_mode(upsert_token),
+        Some(WorkerRegistrationMode::Upsert)
+    );
+
+    let replace_job = make_add(
+        url_replace,
+        WorkerRegistrationMode::ReplaceById {
+            worker_id: "w-1".to_string(),
+            expected_revision: 1,
+        },
+    );
+    queue
+        .submit(replace_job)
+        .await
+        .expect("ReplaceById submits");
+    assert_eq!(
+        queue.active_registration_claim(url_replace),
+        None,
+        "queued ReplaceById claim must not be reported as a cancellable CreateOnly claim"
+    );
+    drop(script);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_cancelled_blocked_retry_suppresses_older_failure_before_unbinding() {
+    use std::sync::mpsc as std_mpsc;
+
+    use crate::{registry::ReleaseReservationOutcome, test_support::WorkerRegistry};
+
+    struct DropOrderHost {
+        registry: Arc<WorkerRegistry>,
+        first_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        release_first: Mutex<Option<oneshot::Sender<()>>>,
+        first_finished: Mutex<Option<std_mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for DropOrderHost {
+        type Job = Work;
+        const NAME: &'static str = "DropOrderHost";
+
+        fn mark_reservation(&self, job: &Work) -> Option<Reservation> {
+            self.registry.get_reservation_by_url(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Ok("done".to_string())
+        }
+
+        async fn execute_with_reservation(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+            _reservation_run: &ReservationRun<'_>,
+        ) -> Result<String, String> {
+            if matches!(job, Work::Other("first")) {
+                let (entered, release) = self.first_pause.lock().unwrap().take().unwrap();
+                let _ = entered.send(());
+                let _ = release.await;
+                return Err("late first failure after unbind".to_string());
+            }
+            Ok("done".to_string())
+        }
+
+        fn failed_with_reservation(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            keep_failure: &mut dyn FnMut(FailureRecordMode),
+        ) -> bool {
+            match self
+                .registry
+                .release_reservation_if_generation(job.key(), reservation, || {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                }) {
+                ReleaseReservationOutcome::Released => true,
+                ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Rebound => {
+                    keep_failure(FailureRecordMode::KeepOtherIdsForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Superseded => false,
+            }
+        }
+
+        fn release_unsubmitted(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            before_release: &mut dyn FnMut(),
+        ) -> bool {
+            let released = matches!(
+                self.registry.release_reservation_if_generation(
+                    job.key(),
+                    reservation,
+                    before_release,
+                ),
+                ReleaseReservationOutcome::Released
+            );
+            if let Some(tx) = self.release_first.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.first_finished.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("older attempt finishes during release_unsubmitted");
+            }
+            released
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (first_done_tx, first_done_rx) = std_mpsc::channel();
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(DropOrderHost {
+        registry: Arc::clone(&registry),
+        first_pause: Mutex::new(Some((entered_tx, release_rx))),
+        release_first: Mutex::new(Some(release_tx)),
+        first_finished: Mutex::new(Some(first_done_rx)),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 2,
+        },
+        Arc::downgrade(&host),
+    );
+
+    let url = Work::Other("first").key();
+    let first_res = registry.reserve_for_url(url);
+    let first_queue = Arc::clone(&queue);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test awaits the spawned job handle before returning"
+    )]
+    let first_task = tokio::spawn(async move {
+        let outcome = first_queue
+            .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+            .await;
+        let _ = first_done_tx.send(());
+        outcome
+    });
+    entered_rx.await.unwrap();
+
+    queue.status_map.remove(url);
+    let held = queue.tx.reserve().await.unwrap();
+    let retry_token = queue
+        .claim_token_if_idle(&Work::Other("retry"))
+        .expect("retry claims idle key");
+    let retry_res = registry.reserve_for_url(url);
+    assert_eq!(retry_res.id(), first_res.id());
+    assert!(retry_res.generation() > first_res.generation());
+
+    let mut retry_submit = Box::pin(queue.submit_claimed_with_reservation(
+        Work::Other("retry"),
+        retry_token,
+        retry_res.clone(),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), &mut retry_submit)
+            .await
+            .is_err()
+    );
+    queue.set_claim_cancel_mark(retry_token);
+
+    drop(retry_submit);
+    drop(held);
+    assert!(matches!(
+        first_task.await.unwrap(),
+        Err(JobOutcomeError::Failed(_))
+    ));
+    assert!(
+        queue.get_status(first_res.id().as_str()).is_none(),
+        "older attempt must not resurrect a cancelled retry's deleted ID between release and drop cleanup"
+    );
+    assert!(
+        !queue
+            .attempts
+            .failure_generations
+            .contains_key(first_res.id().as_str()),
+        "suppression tombstone must prune once all attempts finish"
+    );
+    assert!(
+        !queue
+            .attempts
+            .active_reservations
+            .contains_key(first_res.id().as_str()),
+        "active_reservations must be empty once all attempts finish"
+    );
+}
+
+#[tokio::test]
+async fn deferred_registration_preserves_explicit_claim_token_and_abandon_retires_marks() {
+    let registry = Arc::new(crate::test_support::WorkerRegistry::new());
+    let script = ScriptQueue::<WorkerJob>::new(false);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&script.host),
+    );
+    let url = "http://deferred-token-preserve:8000";
+    let add = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+
+    // Conditional claim ownership detects displacement and abandons cleanly without leaking marks.
+    let token_a = queue.claim_token_if_idle(&add).expect("claim A");
+    assert!(queue.owns_active_claim(url, add.job_type(), token_a));
+    queue.set_claim_cancel_mark(token_a);
+    queue
+        .status_map
+        .insert(url.to_string(), JobStatus::processing("UpdateWorker", url));
+    assert!(!queue.owns_active_claim(url, add.job_type(), token_a));
+    queue.abandon_unsubmitted_claim(url, add.job_type(), token_a);
+    assert!(!queue.attempts.claim_cancel_marks.contains(&token_a));
+    assert!(!queue.attempts.claim_mark_holders.contains_key(&token_a));
+
+    // A CreateOnly job deferred behind UpdateWorker receives a stable ClaimToken kept through run_kept.
+    assert_eq!(queue.submit_or_defer(add).await, Ok(false));
+    let deferred_token = queue
+        .active_registration_claim(url)
+        .expect("deferred CreateOnly exposes explicit ClaimToken");
+    assert_ne!(deferred_token, token_a);
+
+    // suppress_failures_for_reservation removes terminal + provisional failures and prunes when idle.
+    let res1 = registry.reserve_for_url(url);
+    let res2 = registry.reserve_for_url(url);
+    queue.attempts.record_provisional_failure(
+        res1.id().as_str(),
+        res1.generation(),
+        JobStatus::failed("AddWorker", url, "old".to_string()),
+    );
+    queue.attempts.restore_provisional_failure(
+        &queue.status_map,
+        res1.id().as_str(),
+        res2.generation(),
+    );
+    assert!(queue.get_status(res1.id().as_str()).is_some());
+    queue.suppress_failures_for_reservation(&res2);
+    assert!(queue.get_status(res1.id().as_str()).is_none());
+    assert!(!queue
+        .attempts
+        .failure_generations
+        .contains_key(res1.id().as_str()));
+    drop(script);
 }

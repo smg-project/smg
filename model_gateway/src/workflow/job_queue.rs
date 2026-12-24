@@ -13,10 +13,13 @@ use smg_mcp::McpConfig;
 use smg_worker::{
     identity::endpoint::{grpc_registration_url, Endpoint},
     jobs::{
-        queue::{self, JobHost, JobRun, QueueJob},
+        queue::{
+            self, ClaimToken, FailureRecordMode, JobHost, JobRun, QueueJob, RemovalPinSnapshot,
+            ReservationRun,
+        },
         WorkerJob, WorkerJobAsker,
     },
-    registry::WorkerId,
+    registry::{ReleaseReservationOutcome, Reservation, WorkerId},
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -69,6 +72,14 @@ pub enum Job {
         expected_revisions: Option<HashMap<String, Option<u64>>>,
         asker: WorkerJobAsker,
     },
+    /// Pinned worker removal carrying immutable shared pin snapshots from the worker crate,
+    /// deferring merge materialization until workflow execution.
+    RemoveWorkerWithPins {
+        url: String,
+        pins: Vec<RemovalPinSnapshot>,
+        extra_revisions: Option<HashMap<String, Option<u64>>>,
+        asker: WorkerJobAsker,
+    },
     InitializeWorkersFromConfig {
         router_config: Box<RouterConfig>,
     },
@@ -102,7 +113,7 @@ impl Job {
             Job::AddWorker { .. } => Self::REGISTRATION_TYPE,
             Job::UpdateWorker { .. } => WorkerJob::UPDATE_TYPE,
             Job::RefreshWorkerLabels { .. } => WorkerJob::REFRESH_LABELS_TYPE,
-            Job::RemoveWorker { .. } => WorkerJob::REMOVAL_TYPE,
+            Job::RemoveWorker { .. } | Job::RemoveWorkerWithPins { .. } => WorkerJob::REMOVAL_TYPE,
             Job::InitializeWorkersFromConfig { .. } => "InitializeWorkersFromConfig",
             Job::InitializeMcpServers { .. } => "InitializeMcpServers",
             Job::RegisterMcpServer { .. } => "RegisterMcpServer",
@@ -139,7 +150,7 @@ impl Job {
             Job::AddWorker { config, .. } => &config.url,
             Job::UpdateWorker { url, .. } => url,
             Job::RefreshWorkerLabels { url, .. } => url,
-            Job::RemoveWorker { url, .. } => url,
+            Job::RemoveWorker { url, .. } | Job::RemoveWorkerWithPins { url, .. } => url,
             Job::InitializeWorkersFromConfig { .. } => "startup",
             Job::InitializeMcpServers { .. } => "startup",
             Job::RegisterMcpServer { config } => &config.name,
@@ -167,41 +178,132 @@ impl QueueJob for Job {
     }
 
     fn is_removal(&self) -> bool {
-        matches!(self, Self::RemoveWorker { .. })
+        matches!(
+            self,
+            Self::RemoveWorker { .. } | Self::RemoveWorkerWithPins { .. }
+        )
     }
 
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
-        let jobs = (held, newer);
-        let (
-            Self::RemoveWorker {
-                url,
-                expected_revisions,
-                asker,
-            },
-            Self::RemoveWorker {
-                url: newer_url,
-                expected_revisions: newer_revisions,
-                asker: newer_asker,
-            },
-        ) = jobs
-        else {
-            return Err(jobs);
+        if !held.is_removal() || !newer.is_removal() || held.asker() != newer.asker() {
+            return Err((held, newer));
+        }
+        let merge_extra = |base: Option<HashMap<String, Option<u64>>>,
+                           added: Option<HashMap<String, Option<u64>>>| {
+            match (base, added) {
+                (None, other) | (other, None) => other,
+                (Some(mut pins), Some(newer)) => {
+                    for (id, revision) in newer {
+                        pins.entry(id)
+                            .and_modify(|pin| {
+                                *pin = pin.zip(revision).map(|(one, other)| one.max(other));
+                            })
+                            .or_insert(revision);
+                    }
+                    Some(pins)
+                }
+            }
         };
-
-        WorkerJob::merge_removals(
-            WorkerJob::Remove {
-                url,
-                expected_revisions,
-                asker,
-            },
-            WorkerJob::Remove {
-                url: newer_url,
-                expected_revisions: newer_revisions,
-                asker: newer_asker,
-            },
-        )
-        .map(Self::from)
-        .map_err(|(held, newer)| (held.into(), newer.into()))
+        match (held, newer) {
+            (
+                Self::RemoveWorker {
+                    url,
+                    expected_revisions,
+                    asker,
+                },
+                Self::RemoveWorker {
+                    url: newer_url,
+                    expected_revisions: newer_revisions,
+                    asker: newer_asker,
+                },
+            ) => WorkerJob::merge_removals(
+                WorkerJob::Remove {
+                    url,
+                    expected_revisions,
+                    asker,
+                },
+                WorkerJob::Remove {
+                    url: newer_url,
+                    expected_revisions: newer_revisions,
+                    asker: newer_asker,
+                },
+            )
+            .map(Self::from)
+            .map_err(|(held, newer)| (held.into(), newer.into())),
+            (
+                Self::RemoveWorkerWithPins {
+                    url,
+                    mut pins,
+                    extra_revisions,
+                    asker,
+                },
+                Self::RemoveWorkerWithPins {
+                    pins: newer_pins,
+                    extra_revisions: newer_extra,
+                    ..
+                },
+            ) => {
+                for snap in newer_pins {
+                    if !snap.is_empty() && !pins.iter().any(|held| held.ptr_eq(&snap)) {
+                        pins.push(snap);
+                    }
+                }
+                Ok(Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions: merge_extra(extra_revisions, newer_extra),
+                    asker,
+                })
+            }
+            (
+                Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions,
+                    asker,
+                },
+                Self::RemoveWorker {
+                    expected_revisions, ..
+                },
+            ) => Ok(match expected_revisions {
+                None => Self::RemoveWorker {
+                    url,
+                    expected_revisions: None,
+                    asker,
+                },
+                Some(newer_map) => Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions: merge_extra(extra_revisions, Some(newer_map)),
+                    asker,
+                },
+            }),
+            (
+                Self::RemoveWorker {
+                    url,
+                    expected_revisions,
+                    asker,
+                },
+                Self::RemoveWorkerWithPins {
+                    pins,
+                    extra_revisions,
+                    ..
+                },
+            ) => Ok(match expected_revisions {
+                None => Self::RemoveWorker {
+                    url,
+                    expected_revisions: None,
+                    asker,
+                },
+                Some(held_map) => Self::RemoveWorkerWithPins {
+                    url,
+                    pins,
+                    extra_revisions: merge_extra(Some(held_map), extra_revisions),
+                    asker,
+                },
+            }),
+            (held, newer) => Err((held, newer)),
+        }
     }
 
     fn asker(&self) -> Option<&WorkerJobAsker> {
@@ -209,7 +311,8 @@ impl QueueJob for Job {
             Job::AddWorker { asker, .. }
             | Job::UpdateWorker { asker, .. }
             | Job::RefreshWorkerLabels { asker, .. }
-            | Job::RemoveWorker { asker, .. } => Some(asker),
+            | Job::RemoveWorker { asker, .. }
+            | Job::RemoveWorkerWithPins { asker, .. } => Some(asker),
             Job::InitializeWorkersFromConfig { .. }
             | Job::InitializeMcpServers { .. }
             | Job::RegisterMcpServer { .. }
@@ -217,6 +320,15 @@ impl QueueJob for Job {
             | Job::RemoveWasmModule { .. }
             | Job::AddTokenizer { .. }
             | Job::RemoveTokenizer { .. } => None,
+        }
+    }
+
+    fn registration_mode(&self) -> Option<&WorkerRegistrationMode> {
+        match self {
+            Job::AddWorker {
+                registration_mode, ..
+            } => Some(registration_mode),
+            _ => None,
         }
     }
 }
@@ -256,42 +368,265 @@ enum CleanupRemoval {
     Behind,
 }
 
-/// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
-/// state yet counts as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CancelRegistrationOutcome {
+    Cancelled { published_pins: RemovalPinSnapshot },
+    NotInFlight,
+    Superseded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttemptReservationState {
+    SameAttempt,
+    Released,
+    Superseded,
+}
+
+/// Classifies whether the URL's current claim and reservation still belong to the captured
+/// registration attempt, were released by that attempt, or were replaced by a newer attempt.
+pub(crate) fn classify_attempt_reservation(
+    queue: &JobQueue,
+    worker_id: &WorkerId,
+    initial_claim: Option<ClaimToken>,
+    initial_reservation: Option<&Reservation>,
+    current_claim: Option<ClaimToken>,
+    current_reservation: Option<&Reservation>,
+) -> AttemptReservationState {
+    if current_claim.is_some() && current_claim != initial_claim {
+        return AttemptReservationState::Superseded;
+    }
+    let Some(current) = current_reservation else {
+        return if initial_reservation.is_some() {
+            AttemptReservationState::Released
+        } else {
+            AttemptReservationState::SameAttempt
+        };
+    };
+    if current.id() != worker_id {
+        return AttemptReservationState::Superseded;
+    }
+    let Some(initial) = initial_reservation else {
+        return AttemptReservationState::SameAttempt;
+    };
+    if current == initial {
+        return AttemptReservationState::SameAttempt;
+    }
+    let Some(claim) = initial_claim else {
+        return AttemptReservationState::Superseded;
+    };
+    match queue.reservation_for_claim(claim) {
+        Some(bound) if bound == *current => AttemptReservationState::SameAttempt,
+        Some(_) => AttemptReservationState::Superseded,
+        None if current_claim == Some(claim) => AttemptReservationState::SameAttempt,
+        None => AttemptReservationState::Superseded,
+    }
+}
+
+pub(crate) fn published_pins_for_attempt(
+    queue: &JobQueue,
+    claim: Option<ClaimToken>,
+    reservation: Option<&Reservation>,
+) -> RemovalPinSnapshot {
+    match claim {
+        Some(token) => {
+            let pins = queue.published_pins_for_claim(token);
+            if !pins.is_empty() {
+                return pins;
+            }
+            queue
+                .reservation_for_claim(token)
+                .map(|res| queue.published_pins_for_reservation(&res))
+                .unwrap_or_default()
+        }
+        None => reservation
+            .map(|res| queue.published_pins_for_reservation(res))
+            .unwrap_or_default(),
+    }
+}
+
+/// Attempts to cancel an in-flight `CreateOnly` registration for `worker_id` at `worker_url`.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
     worker_id: &WorkerId,
-) -> Result<usize, String> {
+    initial_claim: Option<ClaimToken>,
+    initial_reservation: Option<&Reservation>,
+) -> Result<CancelRegistrationOutcome, String> {
     let Some(context) = queue.host() else {
         return Err(format!(
             "Job queue shutting down: {} dropped",
             AppContext::NAME
         ));
     };
-    let (cancelled, upsert_running) = cancel_registration_states(&context, worker_url).await?;
-    if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
-        return Ok(cancelled);
-    }
-    // The job may have saved its state since the listing above: a second listing catches that, and
-    // the job's own read after its save catches the rest.
-    queue.set_cancel_mark(worker_id);
-    let (cancelled, upsert_running) = match cancel_registration_states(&context, worker_url).await {
-        Ok(found) => found,
-        Err(message) => {
-            queue.clear_cancel_mark(worker_id);
-            return Err(message);
+    let classify = |current_claim: Option<ClaimToken>,
+                    current_reservation: Option<&Reservation>| {
+        if current_reservation.is_none()
+            && initial_reservation.is_none()
+            && context
+                .worker_registry
+                .get_id_by_url_or_reservation(worker_url)
+                .as_ref()
+                != Some(worker_id)
+        {
+            return AttemptReservationState::Superseded;
+        }
+        classify_attempt_reservation(
+            queue,
+            worker_id,
+            initial_claim,
+            initial_reservation,
+            current_claim,
+            current_reservation,
+        )
+    };
+    let suppress_released = |claim: Option<ClaimToken>, res: Option<&Reservation>| {
+        let target = claim
+            .and_then(|token| queue.reservation_for_claim(token))
+            .or_else(|| res.cloned());
+        if let Some(target) = target.as_ref() {
+            queue.suppress_failures_for_reservation(target);
         }
     };
-    if cancelled > 0
-        || upsert_running
-        || !add_worker_in_flight(queue, worker_url)
-        || context.worker_registry.get_url_by_id(worker_id).as_deref() != Some(worker_url)
-    {
-        queue.clear_cancel_mark(worker_id);
-        return Ok(cancelled);
+    let initial_active_claim = queue.active_registration_claim(worker_url);
+    let initial_active_res = context.worker_registry.get_reservation_by_url(worker_url);
+    match classify(initial_active_claim, initial_active_res.as_ref()) {
+        AttemptReservationState::Superseded => return Ok(CancelRegistrationOutcome::Superseded),
+        AttemptReservationState::Released => {
+            let released_claim = initial_active_claim.or(initial_claim);
+            suppress_released(released_claim, initial_reservation);
+            return Ok(CancelRegistrationOutcome::Cancelled {
+                published_pins: published_pins_for_attempt(
+                    queue,
+                    released_claim,
+                    initial_reservation,
+                ),
+            });
+        }
+        AttemptReservationState::SameAttempt => {}
     }
-    Ok(1)
+    let target_claim = initial_active_claim.or(initial_claim);
+    let first_scan = cancel_registration_states(&context, worker_url, target_claim).await?;
+    if first_scan.cancelled > 0 {
+        let published_pins = published_pins_for_attempt(queue, target_claim, initial_reservation);
+        return Ok(CancelRegistrationOutcome::Cancelled { published_pins });
+    }
+    if first_scan.upsert_running {
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    }
+    let claim = queue.active_registration_claim(worker_url);
+    let reservation = context.worker_registry.get_reservation_by_url(worker_url);
+    match classify(claim, reservation.as_ref()) {
+        AttemptReservationState::Superseded => return Ok(CancelRegistrationOutcome::Superseded),
+        AttemptReservationState::Released => {
+            let released_claim = claim.or(initial_claim);
+            suppress_released(released_claim, initial_reservation);
+            return Ok(CancelRegistrationOutcome::Cancelled {
+                published_pins: published_pins_for_attempt(
+                    queue,
+                    released_claim,
+                    initial_reservation,
+                ),
+            });
+        }
+        AttemptReservationState::SameAttempt => {}
+    }
+    let Some(claim_token) = claim else {
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    };
+    let Some(reservation) = reservation else {
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    };
+    // The job may have saved its state since the listing above: a second listing catches that, and
+    // the job's own read after its save catches the rest.
+    queue.set_claim_cancel_mark(claim_token);
+    let second_scan =
+        match cancel_registration_states(&context, worker_url, Some(claim_token)).await {
+            Ok(found) => found,
+            Err(message) => {
+                queue.clear_claim_cancel_mark(claim_token);
+                return Err(message);
+            }
+        };
+    #[cfg(test)]
+    tests::honour_cancel_scan_hold(worker_url).await;
+    if second_scan.cancelled > 0 {
+        queue.clear_claim_cancel_mark(claim_token);
+        return Ok(CancelRegistrationOutcome::Cancelled {
+            published_pins: published_pins_for_attempt(
+                queue,
+                Some(claim_token),
+                Some(&reservation),
+            ),
+        });
+    }
+    if second_scan.upsert_running {
+        queue.clear_claim_cancel_mark(claim_token);
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    }
+    let current_claim = queue.active_registration_claim(worker_url);
+    let current_reservation = context.worker_registry.get_reservation_by_url(worker_url);
+    let effective_claim = initial_claim.or(Some(claim_token));
+    let effective_res = initial_reservation.or(Some(&reservation));
+    if current_claim == Some(claim_token) {
+        match classify_attempt_reservation(
+            queue,
+            worker_id,
+            effective_claim,
+            effective_res,
+            current_claim,
+            current_reservation.as_ref(),
+        ) {
+            AttemptReservationState::SameAttempt => {
+                return Ok(CancelRegistrationOutcome::Cancelled {
+                    published_pins: published_pins_for_attempt(
+                        queue,
+                        Some(claim_token),
+                        effective_res,
+                    ),
+                });
+            }
+            AttemptReservationState::Released => {
+                suppress_released(Some(claim_token), effective_res);
+                queue.clear_claim_cancel_mark(claim_token);
+                return Ok(CancelRegistrationOutcome::Cancelled {
+                    published_pins: published_pins_for_attempt(
+                        queue,
+                        Some(claim_token),
+                        effective_res,
+                    ),
+                });
+            }
+            AttemptReservationState::Superseded => {
+                queue.clear_claim_cancel_mark(claim_token);
+                return Ok(CancelRegistrationOutcome::Superseded);
+            }
+        }
+    }
+    match classify_attempt_reservation(
+        queue,
+        worker_id,
+        effective_claim,
+        effective_res,
+        current_claim,
+        current_reservation.as_ref(),
+    ) {
+        AttemptReservationState::SameAttempt => {
+            queue.clear_claim_cancel_mark(claim_token);
+            Ok(CancelRegistrationOutcome::NotInFlight)
+        }
+        AttemptReservationState::Released => {
+            let released_claim = current_claim.or(Some(claim_token));
+            suppress_released(released_claim, effective_res);
+            queue.clear_claim_cancel_mark(claim_token);
+            Ok(CancelRegistrationOutcome::Cancelled {
+                published_pins: published_pins_for_attempt(queue, released_claim, effective_res),
+            })
+        }
+        AttemptReservationState::Superseded => {
+            queue.clear_claim_cancel_mark(claim_token);
+            Ok(CancelRegistrationOutcome::Superseded)
+        }
+    }
 }
 
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
@@ -308,18 +643,27 @@ fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
         .ok_or_else(|| "Workflow engines not initialized".to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RegistrationScan {
+    cancelled: usize,
+    upsert_running: bool,
+}
+
 async fn cancel_registration_states(
     context: &AppContext,
     worker_url: &str,
-) -> Result<(usize, bool), String> {
+    target_claim: Option<ClaimToken>,
+) -> Result<RegistrationScan, String> {
     let engine = &workflow_engines(context)?.worker_registration;
     let states = engine
         .state_store()
         .list_all()
         .await
         .map_err(|e| format!("Failed to list registration workflows: {e:?}"))?;
-    let mut cancelled = 0;
-    let mut upsert_running = false;
+    let mut scan = RegistrationScan {
+        cancelled: 0,
+        upsert_running: false,
+    };
     for state in states {
         if state.context.data.config.url != worker_url {
             continue;
@@ -330,7 +674,7 @@ async fn cancel_registration_states(
         ) {
             // A `PUT`'s registration (`ReplaceById`) owns no id without a
             // worker behind it, so it blocks no mark.
-            upsert_running |= matches!(
+            scan.upsert_running |= matches!(
                 state.context.data.registration_mode,
                 WorkerRegistrationMode::Upsert
             ) && matches!(
@@ -339,10 +683,25 @@ async fn cancel_registration_states(
             );
             continue;
         }
+        if state.context.data.host_notes.claim_token != target_claim {
+            continue;
+        }
         match state.status {
             WorkflowStatus::Pending | WorkflowStatus::Running => {
-                match engine.cancel_workflow(state.instance_id).await {
-                    Ok(()) => cancelled += 1,
+                match engine.cancel_workflow_if_active(state.instance_id).await {
+                    Ok(true) => scan.cancelled += 1,
+                    Ok(false) => match engine.get_status(state.instance_id).await {
+                        Ok(updated) if updated.status == WorkflowStatus::Cancelled => {
+                            scan.cancelled += 1;
+                        }
+                        Ok(_) | Err(WorkflowError::NotFound(_)) => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed to read registration workflow {}: {e:?}",
+                                state.instance_id
+                            ));
+                        }
+                    },
                     Err(WorkflowError::NotFound(_)) => {}
                     Err(e) => {
                         return Err(format!(
@@ -353,11 +712,11 @@ async fn cancel_registration_states(
                 }
             }
             // Cancelled by an earlier DELETE; its job has not ended yet.
-            WorkflowStatus::Cancelled => cancelled += 1,
-            WorkflowStatus::Paused | WorkflowStatus::Completed | WorkflowStatus::Failed => {}
+            WorkflowStatus::Cancelled => scan.cancelled += 1,
+            WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Paused => {}
         }
     }
-    Ok((cancelled, upsert_running))
+    Ok(scan)
 }
 
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
@@ -394,9 +753,9 @@ async fn queue_removal(
         ),
         asker,
     };
-    if queue.claim_if_idle(&job) {
+    if let Some(claim_token) = queue.claim_token_if_idle(&job) {
         return queue
-            .submit_claimed(job)
+            .submit_claimed_with_token(job, claim_token)
             .await
             .map(|()| CleanupRemoval::Queued);
     }
@@ -505,6 +864,35 @@ async fn run_workflow_to_its_end<D: WorkflowData, S: StateStore<D> + 'static>(
     }
 }
 
+async fn run_worker_removal(
+    context: &Arc<AppContext>,
+    url: &str,
+    expected_revisions: Option<HashMap<String, Option<u64>>>,
+    asker: &WorkerJobAsker,
+) -> Result<String, String> {
+    let engines = workflow_engines(context)?;
+    let workflow_data = create_worker_removal_workflow_data(
+        url.to_string(),
+        expected_revisions,
+        Arc::clone(context),
+        asker.clone(),
+    );
+    let instance_id = engines
+        .worker_removal
+        .start_workflow(WorkflowId::new("worker_removal"), workflow_data)
+        .await
+        .map_err(|e| format!("Failed to start worker removal workflow: {e:?}"))?;
+    debug!(
+        "Started worker removal workflow for {} (instance: {})",
+        Endpoint::redacted_str(url),
+        instance_id
+    );
+    engines
+        .worker_removal
+        .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
+        .await
+}
+
 #[async_trait]
 impl JobHost for AppContext {
     type Job = Job;
@@ -512,6 +900,17 @@ impl JobHost for AppContext {
 
     fn mark_id(&self, job: &Job) -> Option<WorkerId> {
         own_mark_id(job, &self.worker_registry)
+    }
+
+    fn mark_reservation(&self, job: &Job) -> Option<Reservation> {
+        match job {
+            Job::AddWorker {
+                config,
+                registration_mode: WorkerRegistrationMode::CreateOnly,
+                ..
+            } => self.worker_registry.get_reservation_by_url(&config.url),
+            _ => None,
+        }
     }
 
     fn accepted(&self, job: &Job) {
@@ -539,7 +938,90 @@ impl JobHost for AppContext {
         }
     }
 
+    fn failed_with_reservation(
+        &self,
+        job: &Job,
+        reservation: &Reservation,
+        keep_failure: &mut dyn FnMut(FailureRecordMode),
+    ) -> bool {
+        let Job::AddWorker {
+            config,
+            registration_mode: WorkerRegistrationMode::CreateOnly,
+            ..
+        } = job
+        else {
+            keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+            return true;
+        };
+        match self.worker_registry.release_reservation_if_generation(
+            &config.url,
+            reservation,
+            || keep_failure(FailureRecordMode::ReplaceOlderForUrl),
+        ) {
+            ReleaseReservationOutcome::Released => true,
+            ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                true
+            }
+            ReleaseReservationOutcome::Rebound => {
+                keep_failure(FailureRecordMode::KeepOtherIdsForUrl);
+                true
+            }
+            ReleaseReservationOutcome::Superseded => false,
+        }
+    }
+
+    fn release_unsubmitted(
+        &self,
+        job: &Job,
+        reservation: &Reservation,
+        before_release: &mut dyn FnMut(),
+    ) -> bool {
+        let Job::AddWorker {
+            config,
+            registration_mode: WorkerRegistrationMode::CreateOnly,
+            ..
+        } = job
+        else {
+            return false;
+        };
+        #[cfg(test)]
+        tests::honour_release_unsubmitted_before(&config.url);
+        let released = matches!(
+            self.worker_registry.release_reservation_if_generation(
+                &config.url,
+                reservation,
+                before_release,
+            ),
+            ReleaseReservationOutcome::Released
+        );
+        #[cfg(test)]
+        tests::honour_release_unsubmitted_after(&config.url);
+        released
+    }
+
     async fn execute(self: &Arc<Self>, job: &Job, run: &JobRun<'_>) -> Result<String, String> {
+        self.execute_with_marks(job, run, None).await
+    }
+
+    async fn execute_with_reservation(
+        self: &Arc<Self>,
+        job: &Job,
+        run: &JobRun<'_>,
+        reservation_run: &ReservationRun<'_>,
+    ) -> Result<String, String> {
+        self.execute_with_marks(job, run, Some(reservation_run))
+            .await
+    }
+}
+
+impl AppContext {
+    async fn execute_with_marks(
+        self: &Arc<Self>,
+        job: &Job,
+        run: &JobRun<'_>,
+        reservation_run: Option<&ReservationRun<'_>>,
+    ) -> Result<String, String> {
         let context = self;
         match job {
             Job::AddWorker {
@@ -548,7 +1030,11 @@ impl JobHost for AppContext {
                 asker,
                 expected_pool_tls_digest,
             } => {
-                if take_mark(run.cancelled_before_start, run.own_id) {
+                let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
+                if create_only
+                    && (reservation_run.is_some_and(ReservationRun::take_cancel_mark)
+                        || take_mark(run.cancelled_before_start, run.own_id))
+                {
                     run.ended_by_delete.store(true, Ordering::Relaxed);
                     return Err("Registration cancelled before it started".to_string());
                 }
@@ -569,6 +1055,8 @@ impl JobHost for AppContext {
                     asker.clone(),
                 );
                 workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
+                workflow_data.host_notes.claim_token =
+                    reservation_run.map(ReservationRun::claim_token);
                 let instance_id = engines
                     .worker_registration
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)
@@ -576,7 +1064,10 @@ impl JobHost for AppContext {
                     .map_err(|e| format!("Failed to start worker registration workflow: {e:?}"))?;
                 // A DELETE between the read above and the state's save found no state to cancel and
                 // left its mark: the workflow just started is cancelled here.
-                if take_mark(run.cancelled_before_start, run.own_id) {
+                if create_only
+                    && (reservation_run.is_some_and(ReservationRun::take_cancel_mark)
+                        || take_mark(run.cancelled_before_start, run.own_id))
+                {
                     // The `DELETE` is answered already: whatever the cancel
                     // and the wait below return, a `DELETE` ended this job.
                     run.ended_by_delete.store(true, Ordering::Relaxed);
@@ -597,7 +1088,6 @@ impl JobHost for AppContext {
 
                 let label = Job::workflow_label(&config.url);
                 let engine = &engines.worker_registration;
-                let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
                 // A POST's wait ends at the job's own deadline: the engine's timeout reclaims a
                 // state that has just ended, and the cancel below needs it.
                 let waited = if create_only {
@@ -751,32 +1241,28 @@ impl JobHost for AppContext {
                 url,
                 expected_revisions,
                 asker,
+            } => run_worker_removal(context, url, expected_revisions.clone(), asker).await,
+            Job::RemoveWorkerWithPins {
+                url,
+                pins,
+                extra_revisions,
+                asker,
             } => {
-                let engines = workflow_engines(context)?;
-
-                let workflow_data = create_worker_removal_workflow_data(
-                    url.to_string(),
-                    expected_revisions.clone(),
-                    Arc::clone(context),
-                    asker.clone(),
-                );
-
-                let instance_id = engines
-                    .worker_removal
-                    .start_workflow(WorkflowId::new("worker_removal"), workflow_data)
-                    .await
-                    .map_err(|e| format!("Failed to start worker removal workflow: {e:?}"))?;
-
-                debug!(
-                    "Started worker removal workflow for {} (instance: {})",
-                    Endpoint::redacted_str(url),
-                    instance_id
-                );
-
-                engines
-                    .worker_removal
-                    .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
-                    .await
+                let merged = match (extra_revisions, pins.as_slice()) {
+                    (None, [single]) => single.to_map(),
+                    (extra, _) => {
+                        let mut map = extra.clone().unwrap_or_default();
+                        for snap in pins {
+                            if let Some(entries) = snap.as_map() {
+                                for id in entries.keys() {
+                                    map.insert(id.clone(), None);
+                                }
+                            }
+                        }
+                        map
+                    }
+                };
+                run_worker_removal(context, url, Some(merged), asker).await
             }
             Job::AddWasmModule { config } => {
                 let engines = workflow_engines(context)?;

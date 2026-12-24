@@ -6865,6 +6865,110 @@ fn release_reservation_removes_idle_mutation_lock_and_preserves_held_or_live_loc
     assert_eq!(Arc::as_ptr(standing.value()), live_ptr);
 }
 
+#[test]
+fn release_reservation_if_generation_preserves_adopted_same_id_and_orders_before_release() {
+    use super::ReleaseReservationOutcome;
+
+    let registry = WorkerRegistry::new();
+    let url = "http://dp-generation-release:8080";
+    let first = registry.reserve_for_url(url);
+    assert_eq!(registry.get_reservation_by_url(url), Some(first.clone()));
+
+    let adopted = registry.reserve_for_url(url);
+    assert_eq!(adopted.id(), first.id());
+    assert!(adopted.generation() > first.generation());
+    registry
+        .worker_mutation_locks
+        .insert(adopted.id().clone(), Arc::new(parking_lot::Mutex::new(())));
+
+    let mut stale_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &first, || {
+            stale_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::Superseded
+    );
+    assert!(!stale_hook_ran);
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        Some(adopted.clone()),
+        "a stale generation release must preserve a retry's adopted same-id reservation"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(adopted.id()).is_some(),
+        "a superseded release leaves the mutation lock untouched"
+    );
+
+    let mut bound_during_hook = None;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &adopted, || {
+            bound_during_hook = registry.get_id_by_url_or_reservation(url);
+        }),
+        ReleaseReservationOutcome::Released
+    );
+    assert_eq!(
+        bound_during_hook,
+        Some(adopted.id().clone()),
+        "before_release must run while the reservation is still bound"
+    );
+    assert_eq!(registry.get_reservation_by_url(url), None);
+    assert_eq!(registry.get_id_by_url_or_reservation(url), None);
+    assert!(
+        registry.worker_mutation_locks.get(adopted.id()).is_none(),
+        "a matching generation release removes the idle mutation lock entry"
+    );
+
+    let mut empty_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &adopted, || {
+            empty_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::NotReserved
+    );
+    assert!(!empty_hook_ran);
+
+    let fresh = registry.reserve_for_url(url);
+    assert_ne!(fresh.id(), adopted.id());
+    let mut rebound_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &adopted, || {
+            rebound_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::Rebound
+    );
+    assert!(!rebound_hook_ran);
+    assert_eq!(registry.get_reservation_by_url(url), Some(fresh.clone()));
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &fresh, || {}),
+        ReleaseReservationOutcome::Released
+    );
+
+    let live_res = registry.reserve_for_url(url);
+    let live: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&live))
+        .expect("live worker registers under reserved id");
+    assert_eq!(live_id, *live_res.id());
+
+    let mut live_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &live_res, || {
+            live_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::WorkerLive
+    );
+    assert!(!live_hook_ran);
+    assert_eq!(registry.get_id_by_url(url), Some(live_id.clone()));
+
+    assert!(registry.remove(&live_id).is_some());
+    assert_eq!(registry.get_reservation_by_url(url), None);
+}
+
 impl<G: Generation> super::WorkerRegistry<G> {
     pub(crate) fn arm_after_model_index_write_pause(
         &self,
@@ -8787,5 +8891,26 @@ fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promo
         rep_c.status(),
         WorkerStatus::Failed,
         "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
+    );
+}
+
+#[test]
+fn reserve_for_url_if_leaves_existing_reservation_untouched_when_predicate_is_false() {
+    let reg = WorkerRegistry::new();
+    let url = "http://conditional-reserve:8000";
+
+    assert_eq!(reg.reserve_for_url_if(url, || false), None);
+    assert_eq!(reg.get_reservation_by_url(url), None);
+
+    let winner = reg
+        .reserve_for_url_if(url, || true)
+        .expect("predicate true reserves URL");
+    assert_eq!(reg.get_reservation_by_url(url), Some(winner.clone()));
+
+    assert_eq!(reg.reserve_for_url_if(url, || false), None);
+    assert_eq!(
+        reg.get_reservation_by_url(url),
+        Some(winner),
+        "displaced caller returning false must not adopt or bump the winner's generation"
     );
 }

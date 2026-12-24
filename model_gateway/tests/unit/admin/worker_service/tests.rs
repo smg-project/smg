@@ -1564,3 +1564,68 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CreateWorkerHoldPoint {
+    AfterClaimBeforeReserve,
+}
+
+static CREATE_WORKER_HOLDS: std::sync::LazyLock<
+    dashmap::DashMap<(String, CreateWorkerHoldPoint), Arc<DeleteWorkerHold>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(crate) fn arm_create_worker_hold(
+    url: &str,
+    point: CreateWorkerHoldPoint,
+) -> Arc<DeleteWorkerHold> {
+    let hold = Arc::new(DeleteWorkerHold {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    CREATE_WORKER_HOLDS.insert((url.to_string(), point), Arc::clone(&hold));
+    hold
+}
+
+pub(super) async fn honour_create_worker_hold(url: &str, point: CreateWorkerHoldPoint) {
+    let Some((_, hold)) = CREATE_WORKER_HOLDS.remove(&(url.to_string(), point)) else {
+        return;
+    };
+    hold.reached.notify_one();
+    hold.release.notified().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DeleteWorkerHoldPoint {
+    AfterInitialCapture,
+    BeforeCancelledRemoval,
+    AfterFindWorkers,
+}
+
+pub(crate) struct DeleteWorkerHold {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
+static DELETE_WORKER_HOLDS: std::sync::LazyLock<
+    dashmap::DashMap<(String, DeleteWorkerHoldPoint), Arc<DeleteWorkerHold>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(crate) fn arm_delete_worker_hold(
+    url: &str,
+    point: DeleteWorkerHoldPoint,
+) -> Arc<DeleteWorkerHold> {
+    let hold = Arc::new(DeleteWorkerHold {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    DELETE_WORKER_HOLDS.insert((url.to_string(), point), Arc::clone(&hold));
+    hold
+}
+
+pub(super) async fn honour_delete_worker_hold(url: &str, point: DeleteWorkerHoldPoint) {
+    let Some((_, hold)) = DELETE_WORKER_HOLDS.remove(&(url.to_string(), point)) else {
+        return;
+    };
+    hold.reached.notify_one();
+    hold.release.notified().await;
+}
