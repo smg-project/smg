@@ -593,22 +593,3 @@ const _: () = assert!(
         && super::HTTP2_MAX_FRAME_SIZE <= super::HTTP2_STREAM_WINDOW
         && super::HTTP2_STREAM_WINDOW <= super::HTTP2_CONNECTION_WINDOW
 );
-
-#[cfg(any(feature = "controller", feature = "follower"))]
-#[test]
-fn a_decide_frame_fits_an_http2_frame_that_fits_a_stream_window_that_fits_the_connections() {
-    use super::{
-        frame_ranges::MAX_FRAME, HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW,
-    };
-
-    let sizes = [
-        HTTP2_STREAM_WINDOW,
-        HTTP2_CONNECTION_WINDOW,
-        HTTP2_MAX_FRAME_SIZE,
-    ];
-    let [stream, connection, largest] = sizes.map(|size| usize::try_from(size).expect("a size"));
-    assert!(
-        MAX_FRAME + 5 <= largest && largest <= stream && stream <= connection,
-        "{sizes:?}"
-    );
-}
