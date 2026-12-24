@@ -154,6 +154,9 @@ commands_of() {
             # `worker-host` is on for the cases of the crate's worker objects and for the test targets that
             # run the stock binary, which require it.
             echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            # Self-tests and unpinned synthetic smoke replay for the NUMA Mooncake bench
+            # (`[[bench]]` targets default to `test = false`, so the line above skips them).
+            echo "-p kv-index --bench mooncake_numa_replay :: --placement unpinned --self-test"
             # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
             # that feature, so nothing else would run the cases behind it. The line above stays as it
             # is: it runs the case of a build without the feature.
@@ -172,7 +175,7 @@ commands_of() {
 # integration tests together. KV's explicit selectors each run one binary.
 multiple_targets() {
     case " $2 " in
-        *" --doc "*) return 1 ;;
+        *" --doc "*|*" --bench "*) return 1 ;;
         *" --lib "*|*" --test "*) [ "$1" = gateway-integration ] ;;
         *) return 0 ;;
     esac

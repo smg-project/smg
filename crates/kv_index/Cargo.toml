@@ -55,6 +55,10 @@ name = "mooncake_replay"
 harness = false
 
 [[bench]]
+name = "mooncake_numa_replay"
+harness = false
+
+[[bench]]
 name = "churn"
 harness = false
 

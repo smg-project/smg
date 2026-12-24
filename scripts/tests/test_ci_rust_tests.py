@@ -744,8 +744,15 @@ class RunModeTests(unittest.TestCase):
             [
                 f"nextest run --no-fail-fast --test-threads=4 {first}",
                 f"test --no-fail-fast --doc {first}",
-                *(f"test --no-fail-fast {line}" for line in single),
+                *(f"test --no-fail-fast {line.replace(' :: ', ' -- ')}" for line in single),
             ],
+        )
+        self.assertEqual(
+            calls.count(
+                "test --no-fail-fast -p kv-index --bench mooncake_numa_replay"
+                " -- --placement unpinned --self-test"
+            ),
+            1,
         )
 
     def test_implicit_doctests_run_even_if_nextest_fails(self):
