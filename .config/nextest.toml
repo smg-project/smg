@@ -1,8 +1,9 @@
 # Process-local locks cannot protect ports between selection and binding.
-# Run gateway scheduler and ZMQ cases, engine signal tests and the mock's subprocess script tests alone.
+# Run gateway scheduler and ZMQ cases, engine signal tests and the mock's subprocess port-picking tests alone and first.
 [[profile.default.overrides]]
-filter = 'binary(=serial_tests) | binary(=sigterm) | binary(=signal_cleanup) | (binary(=script) & test(/^http_generate_batch_/))'
+filter = 'binary(=serial_tests) | binary(=sigterm) | binary(=signal_cleanup) | (binary(=script) & test(/^http_generate_batch_/)) | (binary(=bringup) & (test(=a_worker_that_stops_leaves_the_others_serving) | test(=the_last_workers_stop_ends_the_process_with_a_failure_status))) | binary(=model_info)'
 threads-required = 'num-test-threads'
+priority = 1
 
 # Run renderer tests and the DeepSeek vocabulary reader one at a time.
 # Writers share .part filenames and publish tokenizer.json before config.json.
