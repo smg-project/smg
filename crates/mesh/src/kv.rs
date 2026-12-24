@@ -32,8 +32,8 @@ pub struct StreamConfig {
     pub routing: StreamRouting,
 }
 
-/// A full subscriber channel drops the event without blocking gossip. Capacity comes from the
-/// namespace prefix, even for a sub-prefix subscription.
+/// A full channel drops events except for incoming repair pages, which wait for space
+/// within the batch's deadline. The namespace prefix determines the channel capacity.
 pub struct Subscription {
     /// `(key, value)` with `None` for deletion. Values keep one `Bytes` fragment for a
     /// single-value write or one per chunk after reassembly.
@@ -67,6 +67,7 @@ type SubscriptionEvent = (String, Option<Vec<Bytes>>);
 /// A [`Subscription`] event prefixed with the optional sender name from [`PeerSubscription`].
 pub type PeerSubscriptionEvent = (Option<Arc<str>>, String, Option<Vec<Bytes>>);
 
+#[derive(Clone)]
 enum SubscriberTx {
     Plain(mpsc::Sender<SubscriptionEvent>),
     WithPeer(mpsc::Sender<PeerSubscriptionEvent>),
@@ -455,6 +456,48 @@ impl MeshKV {
     ) {
         self.subscriber_registry
             .notify_from(source_peer, key, value);
+    }
+
+    pub(crate) async fn notify_repair_page(
+        &self,
+        source_peer: Option<&Arc<str>>,
+        key: &str,
+        fragments: Vec<Bytes>,
+        deadline: tokio::time::Instant,
+    ) {
+        // Release all registry guards before waiting on a slow subscriber.
+        let mut senders = Vec::new();
+        for entry in &self.subscriber_registry.subscribers {
+            if key.starts_with(entry.key().as_str()) {
+                senders.extend(entry.value().iter().cloned());
+            }
+        }
+        let mut saw_closed = false;
+        for tx in senders {
+            let send = async {
+                match tx {
+                    SubscriberTx::Plain(tx) => tx
+                        .reserve()
+                        .await
+                        .map(|permit| permit.send((key.to_owned(), Some(fragments.clone())))),
+                    SubscriberTx::WithPeer(tx) => tx.reserve().await.map(|permit| {
+                        permit.send((
+                            source_peer.cloned(),
+                            key.to_owned(),
+                            Some(fragments.clone()),
+                        ));
+                    }),
+                }
+            };
+            match tokio::time::timeout_at(deadline, send).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => saw_closed = true,
+                Err(_) => tracing::warn!("repair page subscriber timed out, dropping page"),
+            }
+        }
+        if saw_closed {
+            self.subscriber_registry.prune_closed();
+        }
     }
 
     fn derive_replica_id(server_name: &str) -> u64 {

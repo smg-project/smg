@@ -197,7 +197,7 @@ pub(crate) async fn handle_frame<S: StreamSink>(
         StreamMessageType::StreamBatch => {
             if let (Some(mesh_kv), Some(StreamPayload::StreamBatch(batch))) = (mesh_kv, payload) {
                 let source_peer = (!peer.is_empty()).then_some(peer);
-                dispatch_stream_batch(mesh_kv, source_peer, batch.entries);
+                dispatch_stream_batch(mesh_kv, source_peer, batch.entries).await;
             }
             Frame::Continue
         }
