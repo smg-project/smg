@@ -811,6 +811,122 @@ def test_prefill_receiver_owner_deterministic_release_and_chunked_safety():
     assert boot_released == ["bootstrap_fail"] and not boot_fin.alive
 
 
+def test_prefill_hooks_apply_cleanly_and_release_pool_owner_on_real_sglang(monkeypatch, caplog):
+    """Prefill hooks apply with zero errors against real SGLang and release owners once."""
+    import gc
+    import logging
+    import pkgutil
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("sglang")
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    try:
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+    except ImportError:
+        from sglang.srt.managers.schedule_batch import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+    try:
+        from sglang.srt.multimodal.modality import Modality
+    except ImportError:
+        from sglang.srt.managers.schedule_batch import Modality
+
+    class _FakePoolLease:
+        pass
+
+    HookRegistry.reset()
+    monkeypatch.setattr(plugin, "_registered_role", None)
+    monkeypatch.setenv(plugin.ROLE_ENV, "prefill")
+    req = None
+    try:
+        plugin.register()
+        expected_targets = set(HookRegistry._hooks)
+        expected_release_target = f"{MultimodalInputs.__module__}.MultimodalInputs.release_features"
+        assert expected_release_target in expected_targets
+
+        # Snapshot every patched attribute so monkeypatch restores real SGLang classes.
+        for target in expected_targets:
+            owner_path, attr_name = target.rsplit(".", 1)
+            owner = pkgutil.resolve_name(owner_path)
+            raw_attr = (
+                owner.__dict__[attr_name]
+                if isinstance(owner, type) and attr_name in owner.__dict__
+                else getattr(owner, attr_name)
+            )
+            monkeypatch.setattr(owner, attr_name, raw_attr)
+
+        original_release = MultimodalInputs.release_features
+        with caplog.at_level(logging.ERROR, logger="sglang.srt.plugins.hook_registry"):
+            HookRegistry.apply_hooks()
+
+        assert not caplog.records, f"unexpected hook errors: {[r.message for r in caplog.records]}"
+        assert expected_targets.issubset(HookRegistry._patched)
+        assert getattr(MultimodalInputs.release_features, "__wrapped__", None) is original_release
+
+        legacy_released = []
+        lease_released = []
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 4)],
+            precomputed_embeddings=torch.zeros((4, 8)),
+        )
+        item.set_pad_value()
+        received = MultimodalProcessorOutput(
+            mm_items=[item],
+            input_ids=[1, 151655, 151655, 151655, 151655, 2],
+            im_token_id=151655,
+        )
+        legacy_fin = weakref.finalize(received, legacy_released.append, "legacy")
+
+        has_item_lease = hasattr(item, "set_embedding_pool_lease")
+        lease_fin = None
+        if has_item_lease:
+            lease = _FakePoolLease()
+            lease_fin = weakref.finalize(lease, lease_released.append, "lease")
+            received.__dict__["_embedding_pool_lease"] = lease
+            item.set_embedding_pool_lease(lease)
+            del lease
+
+        prepared = plugin.retain_receiver_owner(
+            lambda _sched, raw: MultimodalInputs.from_processor_output(raw),
+            object(),
+            received,
+        )
+        req = SimpleNamespace(rid="real-sglang-release", multimodal_inputs=prepared)
+        req._cycle = req
+        del received
+        gc.collect()
+
+        assert legacy_fin.alive and not legacy_released
+        if has_item_lease:
+            assert lease_fin is not None and lease_fin.alive and not lease_released
+
+        # Real hooked MultimodalInputs.release_features() drops owner immediately.
+        prepared.release_features()
+        assert legacy_released == ["legacy"] and not legacy_fin.alive
+        if has_item_lease:
+            assert lease_released == ["lease"] and not lease_fin.alive
+
+        # Repeat release_features() and later release_inflight_owners() stay idempotent.
+        prepared.release_features()
+        assert plugin.release_inflight_owners([req], object()) is None
+        assert legacy_released == ["legacy"]
+        if has_item_lease:
+            assert lease_released == ["lease"]
+    finally:
+        if req is not None:
+            req._cycle = None
+        HookRegistry.reset()
+
+
 def test_managed_launcher_launch_wires_bootstrap_and_scheduler_metrics(monkeypatch):
     """ManagedLauncher.launch delegates to SglangLauncher.launch so bootstrap + metrics both run."""
     import smg_grpc_servicer.sglang.epd_launcher as epd_launcher

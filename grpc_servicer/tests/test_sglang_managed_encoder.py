@@ -302,10 +302,20 @@ def test_launcher_complete_and_window_validation():
 )
 def test_plugin_register_hooks_by_role(monkeypatch, queue):
     """Attach the release hook to the completion queue exposed by this scheduler."""
+
+    class _MultimodalInputs:
+        def release_features(self):
+            pass
+
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.managers.scheduler",
         SimpleNamespace(Scheduler=SimpleNamespace(**({queue: lambda: []} if queue else {}))),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(MultimodalInputs=_MultimodalInputs),
     )
     registered = []
     monkeypatch.setitem(
@@ -330,8 +340,151 @@ def test_plugin_register_hooks_by_role(monkeypatch, queue):
         for target, hook, kind in registered
         if hook is epd_plugin.release_inflight_owners
     ] == [(f"sglang.srt.managers.scheduler.Scheduler.{queue}", "after")]
+    assert [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_mm_features_owner
+    ] == [("sglang.srt.managers.req_types.MultimodalInputs.release_features", "after")]
     assert any(t.endswith("._add_request_to_queue") for t in targets)
     assert any(t.endswith("._get_multimodal_inputs") for t in targets)
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected_target"),
+    [
+        ("req_types_only", "sglang.srt.managers.req_types.MultimodalInputs.release_features"),
+        ("reexport", "sglang.srt.managers.req_types.MultimodalInputs.release_features"),
+        (
+            "legacy_schedule_batch",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        (
+            "partial_req_types",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        ("missing", None),
+        ("non_class", None),
+    ],
+)
+def test_plugin_resolves_mm_inputs_release_features_across_sglang_layouts(
+    monkeypatch, layout, expected_target
+):
+    """Resolve MultimodalInputs.release_features across req_types and legacy schedule_batch."""
+
+    class _MultimodalInputs:
+        def release_features(self):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(
+            Scheduler=SimpleNamespace(process_disagg_prefill_transfer_queue=lambda: [])
+        ),
+    )
+    if layout == "req_types_only":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+    elif layout == "reexport":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "legacy_schedule_batch":
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "partial_req_types":
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "non_class":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=SimpleNamespace(release_features=lambda: None)),
+        )
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+    else:
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+
+    registered = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(register=lambda *a: registered.append(a)),
+            HookType=SimpleNamespace(AROUND="around", AFTER="after"),
+        ),
+    )
+    monkeypatch.setattr(epd_plugin, "_registered_role", None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+
+    if expected_target is None:
+        with pytest.raises(ValueError, match="missing MultimodalInputs.release_features"):
+            epd_plugin.register()
+        assert not registered
+        assert epd_plugin._registered_role is None
+        return
+
+    epd_plugin.register()
+    mm_hooks = [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_mm_features_owner
+    ]
+    assert mm_hooks == [(expected_target, "after")]
+
+
+def test_plugin_mm_inputs_resolution_propagates_dependency_import_error(monkeypatch):
+    """Do not swallow transitive missing-dependency errors when resolving MultimodalInputs."""
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(
+            Scheduler=SimpleNamespace(process_disagg_prefill_transfer_queue=lambda: [])
+        ),
+    )
+    registered = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(register=lambda *a: registered.append(a)),
+            HookType=SimpleNamespace(AROUND="around", AFTER="after"),
+        ),
+    )
+    failure = ModuleNotFoundError("dependency missing", name="missing_dependency")
+
+    def fail_import(_name):
+        raise failure
+
+    monkeypatch.setattr(epd_plugin.importlib, "import_module", fail_import)
+    monkeypatch.setattr(epd_plugin, "_registered_role", None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+
+    with pytest.raises(ModuleNotFoundError) as raised:
+        epd_plugin.register()
+    assert raised.value is failure
+    assert not registered
+    assert epd_plugin._registered_role is None
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import sys
@@ -14,11 +15,30 @@ ENABLE_ENV = "SMG_SGLANG_EPD"
 ROLE_ENV = "SMG_SGLANG_MANAGED_EPD_ROLE"
 EVENTS_ENV = "SMG_SGLANG_MANAGED_EPD_EVENTS"
 _SCHEDULER = "sglang.srt.managers.scheduler.Scheduler"
-_MM_INPUTS = "sglang.srt.managers.schedule_batch.MultimodalInputs"
+_MM_INPUTS_MODULES = (
+    "sglang.srt.managers.req_types",
+    "sglang.srt.managers.schedule_batch",
+)
+_MANAGERS_PACKAGES = frozenset({"sglang", "sglang.srt", "sglang.srt.managers"})
 _ENCODER = "sglang.srt.disaggregation.encoder.server.MMEncoder"
 _registered_role = None
 _sender = None
 _context = None
+
+
+def _resolve_mm_inputs_release_target() -> str:
+    """Resolve ``MultimodalInputs.release_features`` across SGLang module layouts."""
+    for module_name in _MM_INPUTS_MODULES:
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name and exc.name not in _MANAGERS_PACKAGES:
+                raise
+            continue
+        mm_inputs = getattr(module, "MultimodalInputs", None)
+        if isinstance(mm_inputs, type) and callable(getattr(mm_inputs, "release_features", None)):
+            return f"{module_name}.MultimodalInputs.release_features"
+    raise ValueError("managed EPD missing MultimodalInputs.release_features")
 
 
 def register():
@@ -73,6 +93,7 @@ def register():
                 completion_queue = "process_disagg_prefill_inflight_queue"
                 if not hasattr(Scheduler, completion_queue):
                     raise ValueError("managed EPD missing Scheduler prefill completion queue")
+            mm_release_target = _resolve_mm_inputs_release_target()
             hooks.extend(
                 [
                     (
@@ -97,7 +118,7 @@ def register():
                         HookType.AFTER,
                     ),
                     (
-                        f"{_MM_INPUTS}.release_features",
+                        mm_release_target,
                         release_mm_features_owner,
                         HookType.AFTER,
                     ),
