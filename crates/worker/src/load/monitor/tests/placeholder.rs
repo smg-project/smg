@@ -1404,3 +1404,200 @@ async fn flushed_busy_placeholder_does_not_inherit_excluded_rank_freshness_on_fa
     assert!(after.report_or_kept(worker.url()).is_none());
     assert_eq!(after.report_for(&worker).map(|(_, ts)| ts), Some(stale));
 }
+
+#[tokio::test]
+async fn overlap_table_bounds_observe_at_by_sent_by_and_replaces_on_newer_report() {
+    use std::num::NonZeroU32;
+
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://ov-table.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    let plain = worker_with_mode(
+        "grpc://ov-plain.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+    registry.register(Arc::clone(&plain)).expect("register");
+
+    let vacant = NonZeroU32::new(10_000).expect("non-zero");
+    assert!(monitor
+        .load_snapshot()
+        .overlap_table()
+        .get(vacant)
+        .is_none());
+
+    let t_wake = Instant::now();
+    let t_read = t_wake + Duration::from_millis(300);
+    let ph_4k = common::EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let reported = common::EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &ph_4k, t_read, t_wake);
+    monitor.apply_pushed_load(&plain, 0, &reported, t_read);
+    monitor.flush_pushed();
+
+    let snap1 = monitor.load_snapshot();
+    assert!(snap1.has_placeholder_waiting());
+    let (row1, slot1) = snap1
+        .scored_row_with_slot_for(worker.as_ref())
+        .expect("scored row and slot");
+    assert_eq!(
+        snap1.scored_row_for(worker.as_ref()).map(|r| r.publication),
+        Some(row1.publication)
+    );
+    let (_, plain_slot) = snap1
+        .scored_row_with_slot_for(plain.as_ref())
+        .expect("plain worker scored slot");
+    let table1 = snap1.overlap_table();
+    assert!(table1.get(plain_slot).is_none());
+    assert!(table1.get(vacant).is_none());
+
+    let replacement = worker_with_mode(
+        "grpc://ov-table.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    assert!(snap1
+        .scored_row_with_slot_for(replacement.as_ref())
+        .is_none());
+    let table_ranks1 = table1.get(slot1).expect("overlap table entry");
+    let sample_ranks1 = snap1
+        .overlap_ranks_for(worker.as_ref())
+        .expect("sample overlap");
+    assert!(std::ptr::eq(table_ranks1, sample_ranks1));
+    assert_eq!(table_ranks1.len(), 1);
+    assert_eq!(table_ranks1[0].observe_at, t_wake);
+    assert_eq!(table_ranks1[0].sampled_at, t_wake - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(table_ranks1[0].waiting_tokens, 4_000);
+
+    let ph_2500 = common::EngineLoad {
+        waiting_uncached_tokens: Some(2_500),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &ph_2500, t_read + Duration::from_millis(50));
+    monitor.flush_pushed();
+    let snap2 = monitor.load_snapshot();
+    assert_eq!(
+        snap2
+            .overlap_table()
+            .get(slot1)
+            .map(|r| r[0].waiting_tokens),
+        Some(2_500)
+    );
+    assert_eq!(
+        snap1
+            .overlap_table()
+            .get(slot1)
+            .map(|r| r[0].waiting_tokens),
+        Some(4_000)
+    );
+
+    monitor.apply_pushed_load(&worker, 0, &reported, t_read + Duration::from_millis(100));
+    monitor.flush_pushed();
+    let snap3 = monitor.load_snapshot();
+    assert!(snap3.overlap_table().get(slot1).is_none());
+    assert_eq!(
+        snap2
+            .overlap_table()
+            .get(slot1)
+            .map(|r| r[0].waiting_tokens),
+        Some(2_500)
+    );
+}
+
+#[tokio::test]
+async fn overlap_table_clears_on_demotion_withdrawal_and_clear() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://ov-lifecycle.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let busy_rank0 = common::EngineLoad {
+        running_requests: 1,
+        dp_rank_count: Some(2),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let ph_4k = common::EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &busy_rank0, t0);
+    monitor.apply_pushed_load(&worker, 1, &ph_4k, t0);
+    monitor.flush_pushed();
+    let snap = monitor.load_snapshot();
+    let (_, slot) = snap
+        .scored_row_with_slot_for(worker.as_ref())
+        .expect("scored slot");
+    assert!(snap.overlap_table().get(slot).is_some());
+
+    // Failed poll retains KeptForScoring; recover demotes to AdmissionOnly and clears the table.
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), LoadOutcome::Failed)]);
+    assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());
+    monitor.load_state.recover(vec![]);
+    let demoted_recover = monitor.load_snapshot();
+    assert!(demoted_recover
+        .scored_row_with_slot_for(worker.as_ref())
+        .is_none());
+    assert!(demoted_recover.overlap_table().get(slot).is_none());
+    assert!(demoted_recover
+        .sample_for(&worker)
+        .and_then(|s| s.overlap)
+        .is_some());
+
+    // Failed poll past KEPT_REPORT_LIFE demotes directly in apply and clears the table.
+    monitor.apply_pushed_load(&worker, 0, &busy_rank0, t0 + Duration::from_millis(50));
+    monitor.apply_pushed_load(&worker, 1, &ph_4k, t0 + Duration::from_millis(50));
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());
+    monitor
+        .load_state
+        .backdate_sample_for_test(worker.url(), KEPT_REPORT_LIFE + Duration::from_secs(1));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), LoadOutcome::Failed)]);
+    let demoted_failed = monitor.load_snapshot();
+    assert!(!demoted_failed.has_placeholder_waiting());
+    assert!(demoted_failed.overlap_table().get(slot).is_none());
+
+    // Empty outcome withdraws the sample and clears the table.
+    monitor.apply_pushed_load(&worker, 0, &ph_4k, t0 + Duration::from_millis(100));
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), LoadOutcome::Empty)]);
+    let withdrawn = monitor.load_snapshot();
+    assert!(!withdrawn.has_placeholder_waiting());
+    assert!(withdrawn.overlap_table().get(slot).is_none());
+
+    // Clear resets the snapshot and empties the table.
+    monitor.apply_pushed_load(&worker, 0, &ph_4k, t0 + Duration::from_millis(150));
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());
+    monitor.load_state.clear();
+    assert!(monitor.load_snapshot().overlap_table().get(slot).is_none());
+}
