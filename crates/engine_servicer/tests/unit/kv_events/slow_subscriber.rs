@@ -253,17 +253,21 @@ async fn a_lag_refill_keeps_the_mark_of_an_engine_replayed_batch() {
         assert_batch_eq(read(&mut fast).await, batch, &lab.relay);
     }
 
-    let mut marks = Vec::new();
-    for expected in &burst {
-        let got = read(&mut slow).await;
-        marks.push(got.replayed);
-        assert_batch_eq(got, expected, &lab.relay);
+    let mut refilled = Vec::new();
+    for _ in &burst {
+        refilled.push(read(&mut slow).await);
     }
     assert_eq!(
-        marks,
+        refilled
+            .iter()
+            .map(|batch| batch.replayed)
+            .collect::<Vec<_>>(),
         [false, true, false],
         "a lag refill adds no mark of its own and keeps the one of the engine's replay"
     );
+    for (got, expected) in refilled.into_iter().zip(&burst) {
+        assert_batch_eq(got, expected, &lab.relay);
+    }
     assert_eq!(lab.relay.counts().subscribers_lagged, 1);
 }
 
