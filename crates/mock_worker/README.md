@@ -846,7 +846,7 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   carrying no tokens, `Stop` where the engine reached its zero-token limit
   (`Abort` or `Error` unchanged), `prefill_stats`, the scheduling events,
   and `scheduler_stats`; without the flag it short-circuits without the
-  engine as before. The flag needs `--engine realistic` and `--worker-type
+  engine. The flag needs `--engine realistic` and `--worker-type
   prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the prefill role
   answers without the engine.
 - A **decode** worker generates as a regular worker (canned, realistic or
@@ -1040,7 +1040,8 @@ A `stall_ms` longer than the caller waits is a worker that never answers.
 A prefill worker answers ahead of the script, so its line's `stall_ms` is not
 read: hold a gRPC or HTTP prefill side with the `fail` hook's `stall_ms`
 (realistic mode) or `--gen-ms` (canned mode); a ZMQ prefill rank takes
-neither and answers at once.
+neither: it answers at once, or under `--prefill-engine true` once its engine
+has prefilled the prompt (`pause` holds it).
 
 ```bash
 cargo run --release -p mock-worker -- \

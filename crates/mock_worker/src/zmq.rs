@@ -2801,6 +2801,19 @@ mod tests {
             let out = drain_outputs(&mut rank.submit(id, &prompt, 1).await).await;
             assert_prefill_stop(&out, want, id);
         }
+        assert!(
+            rank.client.engine_load(index).is_some(),
+            "a prefill-engine terminal carries the engine's scheduler_stats"
+        );
+        let mut off_cfg = prefill_engine_cfg(true, 8_000.0);
+        off_cfg.prefill_engine = false;
+        let off_rank = RunningRank::start(off_cfg, 4_337).await;
+        let off = drain_outputs(&mut off_rank.submit("pe-off-load", &prompt, 1).await).await;
+        assert_eq!(off.len(), 1);
+        assert!(
+            off_rank.client.engine_load(4_337).is_none(),
+            "the short-circuit terminal carries no scheduler_stats without stated_load"
+        );
         let state = script::status(&name).expect("rank");
         assert_eq!(
             (
