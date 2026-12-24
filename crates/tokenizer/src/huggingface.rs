@@ -4758,10 +4758,8 @@ fn resolve_drop_thinking(
 ) -> bool {
     request_tools.is_none_or(<[_]>::is_empty)
         && !messages.iter().any(|m| {
-            m.get("role").and_then(|r| r.as_str()) == Some("system")
-                && m.get("tools")
-                    .and_then(|t| t.as_array())
-                    .is_some_and(|arr| !arr.is_empty())
+            crate::encoders::field(m, "role").and_then(serde_json::Value::as_str) == Some("system")
+                && crate::encoders::has_tools(m)
         })
 }
 /// The request's `response_format` (the gateway's `template_kwargs` entry) as
