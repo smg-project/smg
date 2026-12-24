@@ -18,7 +18,7 @@ use kv_index::{
 static TOKEN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 static STRING_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 
-// `Tree::match_prefix_with_counts` refreshes the leaf epoch when `epoch & 0x7 == 0`.
+// `Tree::match_prefix_with_counts` samples a leaf touch every 7-8 non-empty lookups on a thread.
 const STRING_MATCH_SAMPLE_PERIOD: usize = 8;
 const STRING_NODE_WEIGHT: usize = 1024;
 

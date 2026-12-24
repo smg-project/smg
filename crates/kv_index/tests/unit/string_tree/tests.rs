@@ -1627,7 +1627,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
     let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
     let replacement = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("p".to_string())),
+        text: RwLock::new(NodeText::new("p")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&hel))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&hel) as usize),
@@ -1638,11 +1638,15 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
     replacement
         .tenant_last_access_time
         .insert(intern_tenant("w2"), 2);
-    hel.children.insert('p', replacement);
+    let kept_old_p = hel
+        .children
+        .insert('p', replacement)
+        .expect("replaced 'p' child must exist");
 
     let remaining: Vec<(String, Vec<String>)> = iter
         .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
         .collect();
+    drop(kept_old_p);
     assert!(
         remaining.is_empty(),
         "iterator must skip detached/replaced queued child 'p', got: {remaining:?}"
@@ -1771,14 +1775,19 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
         "revalidated frame must record the completed merge epoch for fast-path reuse"
     );
 
-    // Drops root's `'h'` branch and then merges, which bumps `merge_epoch`, as a concurrent
-    // `merge_tree` would; the parked `hel` frame still owns its old `'p'` child.
+    // Detaches `'h'` and merges to bump `merge_epoch`; `EntryFrame` holds `Weak<Node>`, so
+    // `kept_h` keeps the detached branch alive so the parked frame still sees `'p'`.
     let remote = Tree::new();
     remote.insert_text("zzz", "w2");
-    tree.root.children.remove(&'h');
+    let kept_h = tree
+        .root
+        .children
+        .remove(&'h')
+        .expect("removed 'h' branch must exist");
     tree.merge_tree(&remote);
 
     let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    drop(kept_h);
     assert!(
         remaining.is_empty(),
         "iterator must skip descendants of a branch replaced during merge_tree, got: {remaining:?}"
@@ -3192,7 +3201,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
     let old_split = Arc::clone(tree.root.children.get(&'a').unwrap().value());
     let replacement = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("apex".to_string())),
+        text: RwLock::new(NodeText::new("apex")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3244,7 +3253,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
     // `Detached`.
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("al".to_string())),
+        text: RwLock::new(NodeText::new("al")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3255,7 +3264,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
     *leaf.parent.write() = Some(Arc::downgrade(&split_node));
     leaf.parent_ptr
         .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
-    *leaf.text.write() = NodeText::new("pha".to_string());
+    *leaf.text.write() = NodeText::new("pha");
 
     tree.active_merges.fetch_add(1, Ordering::AcqRel);
     PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
@@ -3414,7 +3423,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
     let fresh_key = intern_tenant("fresh-w");
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("abc".to_string())),
+        text: RwLock::new(NodeText::new("abc")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3435,7 +3444,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         child
             .parent_ptr
             .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
-        *text_guard = NodeText::new("def".to_string());
+        *text_guard = NodeText::new("def");
         tree.root.children.insert('a', Arc::clone(&split_node));
         drop(text_guard);
         reader.join().unwrap()
@@ -7709,3 +7718,1060 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+const TOUCH_SAMPLE_MAX_GAP: u8 = TOUCH_SAMPLE_MIN_SKIP + 2;
+
+#[test]
+fn paused_iter_entries_drops_evicted_subtrees() {
+    let tree = Tree::new();
+    let big = "a".repeat(1 << 16);
+    tree.insert_text(&big, "t_big");
+    let leaf_weak = {
+        let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        Arc::downgrade(&leaf)
+    };
+
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root entry").0, "");
+
+    tree.insert_text(&big[..big.len() - 1], "t_big");
+    tree.remove_tenant_all(&tenant("t_big"));
+    assert!(
+        leaf_weak.upgrade().is_none(),
+        "paused iterator must not retain evicted split suffix node"
+    );
+    assert!(iter.next().is_none());
+
+    let sibling = Tree::new();
+    sibling.insert_text("alpha", "t1");
+    sibling.insert_text("beta", "t2");
+    let mut sib_iter = sibling.iter_entries();
+    assert_eq!(sib_iter.next().expect("root entry").0, "");
+    sibling.remove_tenant_all(&tenant("t1"));
+    let rest: Vec<String> = sib_iter.map(|(p, _)| p).collect();
+    assert_eq!(rest, vec!["beta"]);
+
+    let active = Tree::new();
+    let kx = format!("{big}x");
+    active.insert_text(&big, "t_big");
+    active.insert_text(&kx, "t_big");
+    active.insert_text("beta", "t_keep");
+    let active_node_weak = {
+        let node_k = Arc::clone(active.root.children.get(&'a').unwrap().value());
+        Arc::downgrade(&node_k)
+    };
+    let mut active_iter = active.iter_entries();
+    assert_eq!(active_iter.next().expect("root entry").0, "");
+    assert_eq!(active_iter.next().expect("K entry").0, big);
+    active.insert_text(&big[..big.len() - 1], "t_big");
+    active.remove_tenant_all(&tenant("t_big"));
+    assert!(
+        active_node_weak.upgrade().is_none(),
+        "paused iterator active frame must not retain evicted split node"
+    );
+    let tail: Vec<String> = active_iter.map(|(p, _)| p).collect();
+    assert_eq!(tail, vec!["beta"]);
+}
+
+struct SetOnDrop<'a>(&'a AtomicBool);
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() {
+    let tree = Tree::new();
+    tree.insert_text("0lpha", "t_a");
+    tree.insert_text("bcde", "t_b");
+    let blk = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+    let tgt = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+    assert_eq!(Arc::strong_count(&blk), 2);
+    let done = AtomicBool::new(false);
+    let snap = thread::scope(|scope| {
+        let hold = blk.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            tree.snapshot()
+        });
+        assert!(
+            wait_until(|| Arc::strong_count(&blk) >= 3 || done.load(Ordering::Acquire)),
+            "snapshot did not park on '0' text lock"
+        );
+        assert!(!done.load(Ordering::Acquire));
+        assert!(
+            !tree.root.children.try_get_mut(&'b').is_locked(),
+            "'b' shares the parked '0' shard; the insert would deadlock"
+        );
+        tree.insert_text("bcX", "t_split");
+        assert_eq!(tgt.text.read().as_str(), "de");
+        drop(hold);
+        handle.join().unwrap()
+    });
+    assert_eq!(
+        snap,
+        tree.snapshot(),
+        "snapshot must be one point-in-time capture"
+    );
+    let restored = Tree::from_snapshot(&snap);
+    assert!(restored.root.children.get(&'d').is_none());
+    assert_eq!(
+        restored.match_prefix_with_counts("de").matched_char_count,
+        0
+    );
+    assert_eq!(
+        restored.match_prefix_with_counts("bcde").matched_char_count,
+        4
+    );
+    assert_eq!(
+        restored.match_prefix_with_counts("bcX").matched_char_count,
+        3
+    );
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("0lpha")
+            .matched_char_count,
+        5
+    );
+    assert_tenant_counts_match(&restored);
+
+    let purge_tree = Tree::new();
+    purge_tree.insert_text("0lpha", "t_a");
+    purge_tree.insert_text("carpet", "A");
+    let p_blk = Arc::clone(purge_tree.root.children.get(&'0').unwrap().value());
+    assert_eq!(Arc::strong_count(&p_blk), 2);
+    let p_done = AtomicBool::new(false);
+    let p_snap = thread::scope(|scope| {
+        let hold = p_blk.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&p_done);
+            purge_tree.snapshot()
+        });
+        assert!(
+            wait_until(|| Arc::strong_count(&p_blk) >= 3 || p_done.load(Ordering::Acquire)),
+            "snapshot did not park on '0' text lock"
+        );
+        assert!(!p_done.load(Ordering::Acquire));
+        assert!(
+            !purge_tree.root.children.try_get_mut(&'c').is_locked(),
+            "'c' shares the parked '0' shard; the insert would deadlock"
+        );
+        purge_tree.insert_text("car", "B");
+        purge_tree.remove_tenant_all(&tenant("A"));
+        drop(hold);
+        handle.join().unwrap()
+    });
+    assert_eq!(
+        p_snap,
+        purge_tree.snapshot(),
+        "snapshot must be one point-in-time capture"
+    );
+    let p_restored = Tree::from_snapshot(&p_snap);
+    assert_eq!(p_restored.prefix_match_tenant("car", "B"), "car");
+    assert_eq!(p_restored.tenant_char_size(&tenant("A")), 0);
+    assert_tenant_counts_match(&p_restored);
+
+    let pfx_tree = Tree::new();
+    pfx_tree.insert_text("0lpha", "t_a");
+    pfx_tree.insert_text("a", "A");
+    pfx_tree.insert_text("acde", "X");
+    pfx_tree.insert_text("acdef", "X");
+    let x_blk = Arc::clone(pfx_tree.root.children.get(&'0').unwrap().value());
+    assert_eq!(Arc::strong_count(&x_blk), 2);
+    let x_done = AtomicBool::new(false);
+    let x_snap = thread::scope(|scope| {
+        let hold = x_blk.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&x_done);
+            pfx_tree.snapshot()
+        });
+        assert!(
+            wait_until(|| Arc::strong_count(&x_blk) >= 3 || x_done.load(Ordering::Acquire)),
+            "snapshot did not park on '0' text lock"
+        );
+        assert!(!x_done.load(Ordering::Acquire));
+        assert!(
+            !pfx_tree.root.children.try_get_mut(&'a').is_locked(),
+            "'a' shares the parked '0' shard; the insert would deadlock"
+        );
+        pfx_tree.insert_text("ac", "X");
+        pfx_tree.evict_by_tenant(&tenant("X"), NODE_WEIGHT + 1);
+        drop(hold);
+        handle.join().unwrap()
+    });
+    let x_restored = Tree::from_snapshot(&x_snap);
+    let matched_ac = x_restored.match_prefix_with_counts("ac");
+    assert_eq!(matched_ac.matched_char_count, 2);
+    assert!(
+        matched_ac.matched_tenants.contains(&tenant("X")),
+        "expected split prefix `ac` to retain tenant X, got {:?}",
+        matched_ac.matched_tenants
+    );
+    assert_eq!(x_restored.tenant_char_size(&tenant("X")), NODE_WEIGHT + 1);
+    assert_tenant_counts_match(&x_restored);
+
+    let churn_tree = Tree::new();
+    churn_tree.insert_text("a", "A");
+    churn_tree.insert_text("ab", "A");
+    let stop = AtomicBool::new(false);
+    let writer_done = AtomicBool::new(false);
+    let rounds = AtomicU64::new(0);
+    let snaps: Vec<TreeSnapshot> = thread::scope(|scope| {
+        let _stop = SetOnDrop(&stop);
+        let writer = scope.spawn(|| {
+            let _done = SetOnDrop(&writer_done);
+            let mut round = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let name = format!("T{}", round % 4);
+                churn_tree.insert_text("abdsz", &name);
+                churn_tree.remove_tenant_all(&tenant(&name));
+                churn_tree.insert_text("abdsz", &name);
+                round += 1;
+                rounds.store(round, Ordering::Release);
+            }
+        });
+        assert!(
+            wait_until(|| {
+                rounds.load(Ordering::Acquire) >= 1 || writer_done.load(Ordering::Acquire)
+            }),
+            "churn writer did not start"
+        );
+        assert!(
+            !writer_done.load(Ordering::Acquire),
+            "churn writer exited prematurely"
+        );
+        let mut out = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let before = rounds.load(Ordering::Acquire);
+            out.push(churn_tree.snapshot());
+            assert!(
+                wait_until(|| {
+                    rounds.load(Ordering::Acquire) > before || writer_done.load(Ordering::Acquire)
+                }),
+                "churn writer made no progress during snapshot collection"
+            );
+            assert!(
+                !writer_done.load(Ordering::Acquire),
+                "churn writer exited during snapshot collection"
+            );
+        }
+        drop(_stop);
+        writer.join().unwrap();
+        out
+    });
+    for s in &snaps {
+        let r = Tree::from_snapshot(s);
+        assert_eq!(r.prefix_match_tenant("ab", "A"), "ab");
+        let mut present = 0usize;
+        for i in 0..4 {
+            let name = format!("T{i}");
+            let sz = r.tenant_char_size(&tenant(&name));
+            let matched = r.prefix_match_tenant("abdsz", &name);
+            if matched == "abdsz" {
+                assert!(sz > 0, "tenant {name} matched with zero size");
+                present += 1;
+            } else {
+                assert!(
+                    sz == 0 && matched.is_empty(),
+                    "tenant {name} broke prefix closure: size={sz}, matched={matched:?}"
+                );
+            }
+        }
+        assert!(present > 0, "snapshot missed all active churn tenants");
+        assert_tenant_counts_match(&r);
+    }
+
+    let root_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: "root".to_string(),
+                tenants: vec![("t1".to_string(), 1)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "leaf".to_string(),
+                tenants: vec![("t1".to_string(), 2)],
+                child_count: 0,
+            },
+        ],
+    };
+    let root_tree = Tree::from_snapshot(&root_snap);
+    assert_eq!(root_tree.root.text.read().as_str(), "root");
+    assert_eq!(root_tree.root.text.read().char_count(), 4);
+    assert_eq!(
+        root_tree.tenant_char_size(&tenant("t1")),
+        4 + 4 + NODE_WEIGHT
+    );
+    root_tree.clear();
+    assert_eq!(root_tree.root.text.read().as_str(), "");
+    assert_eq!(root_tree.root.text.read().char_count(), 0);
+}
+
+#[test]
+fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
+    let tree = Tree::new();
+    tree.insert_text("abcd", "T");
+    let t = intern_tenant("T");
+    let abcd = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let done = AtomicBool::new(false);
+
+    let matched = thread::scope(|scope| {
+        let Entry::Occupied(occ) = abcd.tenant_last_access_time.entry(TenantKey::clone(&t)) else {
+            panic!("expected T on abcd");
+        };
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            tree.prefix_match_tenant("abcd", "T")
+        });
+        assert!(
+            wait_until(|| Arc::strong_count(&abcd) >= 3 || done.load(Ordering::Acquire)),
+            "prefix_match_tenant did not capture abcd"
+        );
+        assert!(
+            !done.load(Ordering::Acquire),
+            "prefix_match_tenant returned without capturing abcd"
+        );
+        let ab_tenants = new_tenant_map();
+        ab_tenants.insert(TenantKey::clone(&t), get_epoch());
+        let ab = Arc::new(Node {
+            children: new_children_map(),
+            text: RwLock::new(NodeText::new("ab")),
+            tenant_last_access_time: ab_tenants,
+            parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+            parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
+            last_tenant: RwLock::new(Some(TenantKey::clone(&t))),
+            leaf_state: AtomicU32::new(0),
+            path_hash: AtomicU64::new(0),
+        });
+        let mut text_guard = abcd.text.write();
+        ab.children.insert('c', Arc::clone(&abcd));
+        *abcd.parent.write() = Some(Arc::downgrade(&ab));
+        abcd.parent_ptr
+            .store(Arc::as_ptr(&ab) as usize, Ordering::Release);
+        *text_guard = NodeText::new("cd");
+        drop(text_guard);
+        tree.root.children.insert('a', Arc::clone(&ab));
+        occ.remove();
+        handle.join().unwrap()
+    });
+    assert_eq!(matched, "ab");
+
+    for _ in 0..50 {
+        let live = Tree::new();
+        live.insert_text("abcd", "T");
+        let t = tenant("T");
+        let res = thread::scope(|scope| {
+            let reader = scope.spawn(|| live.prefix_match_tenant("abcd", "T"));
+            live.insert_text("ab", "T");
+            live.evict_by_tenant(&t, 2 + NODE_WEIGHT);
+            reader.join().unwrap()
+        });
+        assert!(res == "ab" || res == "abcd", "unexpected match: {res:?}");
+    }
+}
+
+#[test]
+fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
+    enum TouchMode {
+        TenantMatch,
+        SampledMatch,
+        MatchAndInsertSkip,
+    }
+
+    for mode in [
+        TouchMode::TenantMatch,
+        TouchMode::SampledMatch,
+        TouchMode::MatchAndInsertSkip,
+    ] {
+        let tree = Tree::new();
+        tree.insert_text("0", "other");
+        tree.insert_text("0x", "other");
+        tree.insert_text("ab", "T");
+        tree.insert_text("a", "T");
+        tree.insert_text("c", "T");
+
+        let n0 = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+        let n0x = Arc::clone(n0.children.get(&'x').unwrap().value());
+        let na = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        let nb = Arc::clone(na.children.get(&'b').unwrap().value());
+        let nc = Arc::clone(tree.root.children.get(&'c').unwrap().value());
+
+        let ts_a = *na.tenant_last_access_time.get("T").unwrap();
+        let ts_b = *nb.tenant_last_access_time.get("T").unwrap();
+        let ts_c = *nc.tenant_last_access_time.get("T").unwrap();
+        assert!(ts_b < ts_a && ts_a < ts_c);
+
+        let done = AtomicBool::new(false);
+        assert_eq!(Arc::strong_count(&n0x), 2);
+        let snap = thread::scope(|scope| {
+            let hold = n0x.text.write();
+            let handle = scope.spawn(|| {
+                let _done = SetOnDrop(&done);
+                tree.snapshot()
+            });
+            assert!(
+                wait_until(|| Arc::strong_count(&n0x) >= 3 || done.load(Ordering::Acquire)),
+                "snapshot did not park on '0'/'x' text lock"
+            );
+            assert!(!done.load(Ordering::Acquire));
+
+            match mode {
+                TouchMode::TenantMatch => {
+                    assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+                    assert_eq!(tree.prefix_match_tenant("ab", "T"), "ab");
+                }
+                TouchMode::SampledMatch | TouchMode::MatchAndInsertSkip => {
+                    let touch = |text: &str, node: &NodeRef, prev_ts: u64| {
+                        for _ in 0..TOUCH_SAMPLE_MAX_GAP {
+                            if matches!(mode, TouchMode::SampledMatch) {
+                                let _ = tree.match_prefix_with_counts(text);
+                            } else {
+                                let _ = tree.match_and_insert_with(text, |_| None);
+                            }
+                            let now = *node.tenant_last_access_time.get("T").unwrap();
+                            if now > prev_ts {
+                                return;
+                            }
+                        }
+                        panic!("sampled lookup did not touch `{text}`");
+                    };
+                    touch("a", &na, ts_a);
+                    touch("ab", &nb, ts_b);
+                }
+            }
+
+            let new_a = *na.tenant_last_access_time.get("T").unwrap();
+            let new_b = *nb.tenant_last_access_time.get("T").unwrap();
+            assert!(ts_c < new_a && new_a < new_b);
+            drop(hold);
+            handle.join().unwrap()
+        });
+
+        let restored = Tree::from_snapshot(&snap);
+        let t = tenant("T");
+        assert_eq!(restored.tenant_char_size(&t), 3 * (1 + NODE_WEIGHT));
+        restored.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        assert_eq!(restored.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(restored.prefix_match_tenant("ab", "T"), "ab");
+        assert_eq!(restored.prefix_match_tenant("c", "T"), "");
+        assert_tenant_counts_match(&restored);
+    }
+
+    let probe = Tree::new();
+    probe.insert_text("abcd", "T");
+    let leaf = Arc::clone(probe.root.children.get(&'a').unwrap().value());
+    let empty_key = intern_tenant("empty");
+    leaf.tenant_last_access_time
+        .insert(TenantKey::clone(&empty_key), 0);
+    for _ in 0..64 {
+        let _ = probe.finish_match(&leaf, TenantKey::clone(&empty_key), false, 4, 4);
+    }
+    assert_eq!(*leaf.tenant_last_access_time.get("empty").unwrap(), 0);
+    leaf.tenant_last_access_time.remove("empty");
+
+    let ts_other = *leaf.tenant_last_access_time.get("T").unwrap();
+    let mut touched_other = false;
+    for _ in 0..TOUCH_SAMPLE_MAX_GAP {
+        let _ = probe.match_and_insert_with("abcd", |_| Some("U"));
+        let now = *leaf.tenant_last_access_time.get("T").unwrap();
+        if now > ts_other {
+            touched_other = true;
+            break;
+        }
+    }
+    assert!(touched_other, "hit_other must still touch matched tenant");
+
+    let mut touched_partial = false;
+    for i in 0..TOUCH_SAMPLE_MAX_GAP {
+        let partial_tree = Tree::new();
+        partial_tree.insert_text("abcd", "T");
+        let node = Arc::clone(partial_tree.root.children.get(&'a').unwrap().value());
+        let before = *node.tenant_last_access_time.get("T").unwrap();
+        let _ = partial_tree.match_and_insert(&format!("abX{i}"), "T");
+        let after = *node.tenant_last_access_time.get("T").unwrap();
+        if after > before {
+            touched_partial = true;
+            break;
+        }
+    }
+    assert!(
+        touched_partial,
+        "partial same-tenant match_and_insert must still touch split suffix"
+    );
+}
+
+#[test]
+fn delayed_sampled_touch_preserves_newer_lru_timestamp() {
+    let tree = Tree::new();
+    tree.insert_text("a", "T");
+    tree.insert_text("b", "T");
+    let na = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let nb = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+    let t_key = intern_tenant("T");
+
+    let mut entered = false;
+    let mut ts_after_update = 0;
+    for _ in 0..TOUCH_SAMPLE_MAX_GAP {
+        Tree::touch_sampled(&na, &t_key, || {
+            entered = true;
+            tree.insert_text("b", "T");
+            tree.insert_text("a", "T");
+            ts_after_update = *na.tenant_last_access_time.get("T").unwrap();
+            tree.enter_mutation()
+        });
+        if entered {
+            break;
+        }
+    }
+    assert!(entered, "touch_sampled did not sample within one period");
+
+    let ts_a = *na.tenant_last_access_time.get("T").unwrap();
+    let ts_b = *nb.tenant_last_access_time.get("T").unwrap();
+    assert!(
+        ts_a >= ts_after_update,
+        "delayed sampled touch regressed a ({ts_a}) below post-enter stamp ({ts_after_update})"
+    );
+    assert!(
+        ts_a > ts_b,
+        "delayed sampled touch regressed a ({ts_a}) below b ({ts_b})"
+    );
+
+    tree.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&tree);
+}
+
+#[test]
+fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
+    let tree = Tree::new();
+    tree.insert_text("0", "t");
+    tree.insert_text("0x", "t");
+    tree.insert_text("1", "t");
+    tree.insert_text("1y", "t");
+    let n0 = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+    let n0x = Arc::clone(n0.children.get(&'x').unwrap().value());
+    let n1 = Arc::clone(tree.root.children.get(&'1').unwrap().value());
+    let n1y = Arc::clone(n1.children.get(&'y').unwrap().value());
+    let s0 = tree.quiesce.mutations_started.load(Ordering::Acquire);
+
+    let captured =
+        Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, s0)))
+            .expect("uncontended capture succeeds");
+    assert_eq!(captured.len(), 5);
+
+    assert!(Tree::capture_remote_tree(
+        &tree.root,
+        Some((&*tree.quiesce.mutations_started, s0.wrapping_sub(1))),
+    )
+    .is_none());
+
+    let done = AtomicBool::new(false);
+    assert_eq!(Arc::strong_count(&n0x), 2);
+    let (parked, still_running, completed_before_release, aborted) = thread::scope(|scope| {
+        let hold_0x = n0x.text.write();
+        let hold_1y = n1y.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, s0)))
+        });
+        let parked = wait_until(|| Arc::strong_count(&n0x) >= 3 || done.load(Ordering::Acquire));
+        let still_running = !done.load(Ordering::Acquire);
+        if parked && still_running {
+            tree.insert_text("z", "t");
+        }
+        drop(hold_0x);
+        let completed_before_release = wait_until(|| done.load(Ordering::Acquire));
+        drop(hold_1y);
+        let aborted = handle.join().unwrap();
+        (parked, still_running, completed_before_release, aborted)
+    });
+    assert!(parked, "capture did not park on '0'/'x' text lock");
+    assert!(still_running, "capture finished before mutation");
+    assert!(
+        completed_before_release,
+        "capture did not abort before reaching '1'/'y'"
+    );
+    assert!(aborted.is_none());
+}
+
+#[test]
+fn sampled_lookup_refreshes_while_alternating_with_same_tenant_match_and_insert() {
+    let t = tenant("T");
+    thread::spawn(|| {
+        let cadence_tree = Tree::new();
+        cadence_tree.insert_text("a", "T");
+        let na = Arc::clone(cadence_tree.root.children.get(&'a').unwrap().value());
+        let mut prev = *na.tenant_last_access_time.get("T").unwrap();
+        let mut touch_indices = Vec::new();
+        for idx in 0..64usize {
+            let _ = cadence_tree.match_prefix_with_counts("a");
+            let now = *na.tenant_last_access_time.get("T").unwrap();
+            if now > prev {
+                touch_indices.push(idx);
+                prev = now;
+            }
+        }
+        assert!(touch_indices.len() >= 8);
+        let gaps: Vec<usize> = touch_indices.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.iter().all(|&g| g == 7 || g == 8),
+            "unexpected touch gaps: {gaps:?}"
+        );
+        assert!(gaps.contains(&7) && gaps.contains(&8), "gaps={gaps:?}");
+    })
+    .join()
+    .unwrap();
+
+    for cycle in [7usize, 8usize] {
+        thread::spawn(move || {
+            let tree = Tree::new();
+            tree.insert_text("a", "T");
+            tree.insert_text("b", "T");
+            tree.insert_text("c", "T");
+            for _ in 0..8 {
+                let _ = tree.match_prefix_with_counts("c");
+                for _ in 0..(cycle - 1) {
+                    let _ = tree.match_prefix_with_counts("a");
+                }
+            }
+            tree.evict_by_tenant(&tenant("T"), 2 * (1 + NODE_WEIGHT));
+            assert_eq!(
+                tree.prefix_match_tenant("a", "T"),
+                "a",
+                "hot `a` was evicted in {cycle}-lookup cycle"
+            );
+            assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+            assert_eq!(tree.prefix_match_tenant("c", "T"), "c");
+            assert_tenant_counts_match(&tree);
+        })
+        .join()
+        .unwrap();
+    }
+
+    for phase in 0..TOUCH_SAMPLE_MAX_GAP {
+        LOOKUP_SAMPLE_STATE.with(|s| s.set((phase, 1)));
+        let tree = Tree::new();
+        tree.insert_text("a", "T");
+        tree.insert_text("b", "T");
+        tree.insert_text("c", "T");
+
+        for _ in 0..(3 * usize::from(TOUCH_SAMPLE_MAX_GAP)) {
+            let _ = tree.match_prefix_with_counts("a");
+            let _ = tree.match_and_insert("c", "T");
+        }
+
+        tree.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        assert_eq!(
+            tree.prefix_match_tenant("a", "T"),
+            "a",
+            "hot `a` was evicted at phase={phase}"
+        );
+        assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+        assert_eq!(tree.prefix_match_tenant("c", "T"), "c");
+        assert_tenant_counts_match(&tree);
+    }
+
+    for phase in 0..TOUCH_SAMPLE_MAX_GAP {
+        LOOKUP_SAMPLE_STATE.with(|s| s.set((phase, 1)));
+        let tree = Tree::new();
+        tree.insert_text("a", "T");
+        tree.insert_text("b", "T");
+        tree.insert_text("c", "T");
+
+        for _ in 0..(3 * usize::from(TOUCH_SAMPLE_MAX_GAP)) {
+            let _ = tree.match_prefix_with_counts("a");
+            let _ = tree.match_prefix_with_counts("c");
+        }
+
+        tree.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+        assert_eq!(tree.prefix_match_tenant("c", "T"), "c");
+        assert_tenant_counts_match(&tree);
+    }
+
+    thread::spawn(|| {
+        let empty = Tree::new();
+        let tree = Tree::new();
+        tree.insert_text("a", "T");
+        tree.insert_text("b", "T");
+        let before = LOOKUP_SAMPLE_STATE.with(Cell::get);
+        let _ = empty.match_prefix_with_counts("a");
+        assert_eq!(
+            LOOKUP_SAMPLE_STATE.with(Cell::get),
+            before,
+            "synthetic empty miss must not advance LOOKUP_SAMPLE_STATE"
+        );
+        for _ in 0..2 {
+            let _ = empty.match_prefix_with_counts("a");
+            for _ in 0..(TOUCH_SAMPLE_MAX_GAP - 1) {
+                let _ = tree.match_prefix_with_counts("a");
+            }
+        }
+        tree.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+        assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+        assert_tenant_counts_match(&tree);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn match_and_insert_completes_sampled_touch_before_select_callback() {
+    for select_other in [false, true] {
+        thread::spawn(move || {
+            let tree = Tree::new();
+            let t = tenant("T");
+            tree.insert_text("a", "T");
+            let na_before = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+            let mutations_before = tree.quiesce.mutations_started.load(Ordering::Acquire);
+
+            let res = tree.match_and_insert_with("a", |matched| {
+                assert_eq!(matched.matched_char_count, 1);
+                assert_eq!(matched.tenant.as_ref(), "T");
+                let started = tree.quiesce.mutations_started.load(Ordering::Acquire);
+                let finished = tree.quiesce.mutations_finished.load(Ordering::Acquire);
+                assert_eq!(
+                    started, finished,
+                    "sampled touch must drop its MutationGuard before select runs"
+                );
+                assert_eq!(started, mutations_before + 1);
+                let _ = tree.snapshot();
+                tree.evict_by_tenant(&t, 0);
+                assert_eq!(tree.tenant_char_size(&t), 0);
+                assert!(!na_before.tenant_last_access_time.contains_key("T"));
+                assert_eq!(tree.prefix_match_tenant("a", "T"), "");
+                tree.insert_text("a", "T");
+                tree.insert_text("b", "T");
+                select_other.then_some("U")
+            });
+            assert_eq!(res.matched_char_count, 1);
+
+            let na = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+            assert!(Arc::ptr_eq(&na_before, &na));
+            let nb = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+            let ts_a = *na.tenant_last_access_time.get("T").unwrap();
+            let ts_b = *nb.tenant_last_access_time.get("T").unwrap();
+            assert!(
+                ts_a < ts_b,
+                "deferred sampled touch promoted replacement `a` ({ts_a}) above `b` ({ts_b})"
+            );
+
+            tree.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+            assert_eq!(tree.prefix_match_tenant("a", "T"), "");
+            assert_eq!(tree.prefix_match_tenant("b", "T"), "b");
+            if select_other {
+                assert_eq!(tree.prefix_match_tenant("a", "U"), "a");
+            }
+            assert_tenant_counts_match(&tree);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
+fn zero_char_misses_on_populated_tree_do_not_consume_lru_samples() {
+    for fused in [false, true] {
+        thread::spawn(move || {
+            let tree = Tree::new();
+            let t = tenant("T");
+            tree.insert_text("a", "T");
+            tree.insert_text("b", "T");
+
+            let before = LOOKUP_SAMPLE_STATE.with(Cell::get);
+            let miss = if fused {
+                tree.match_and_insert_with("z", |_| None)
+            } else {
+                tree.match_prefix_with_counts("z")
+            };
+            assert_eq!(miss.matched_char_count, 0);
+            assert_eq!(
+                LOOKUP_SAMPLE_STATE.with(Cell::get),
+                before,
+                "zero-char miss on populated tree must not advance LOOKUP_SAMPLE_STATE"
+            );
+
+            for _ in 0..2 {
+                if fused {
+                    let _ = tree.match_and_insert_with("z", |_| None);
+                } else {
+                    let _ = tree.match_prefix_with_counts("z");
+                }
+                for _ in 0..(TOUCH_SAMPLE_MAX_GAP - 1) {
+                    if fused {
+                        let _ = tree.match_and_insert_with("a", |_| None);
+                    } else {
+                        let _ = tree.match_prefix_with_counts("a");
+                    }
+                }
+            }
+
+            tree.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+            assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+            assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+            assert_tenant_counts_match(&tree);
+        })
+        .join()
+        .unwrap();
+    }
+
+    thread::spawn(|| {
+        let tree = Tree::new();
+        let t = tenant("T");
+        tree.insert_text("a", "T");
+        tree.insert_text("b", "T");
+        let before = LOOKUP_SAMPLE_STATE.with(Cell::get);
+        let miss = tree.match_and_insert_with("z", |_| Some("U"));
+        assert_eq!(miss.matched_char_count, 0);
+        assert_eq!(LOOKUP_SAMPLE_STATE.with(Cell::get), before);
+        for _ in 0..(TOUCH_SAMPLE_MAX_GAP - 1) {
+            let _ = tree.match_prefix_with_counts("a");
+        }
+        let _ = tree.match_and_insert_with("y", |_| Some("U"));
+        let _ = tree.match_prefix_with_counts("a");
+        tree.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+        assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+        assert_tenant_counts_match(&tree);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn single_namespace_epochs_preserve_snapshot_merge_lookup_and_eviction_invariants() {
+    let m = u64::MAX;
+    let snap_of = |root_tenants: &[(&str, u64)], leaves: &[(&str, &str, u64)]| TreeSnapshot {
+        nodes: std::iter::once(SnapshotNode {
+            edge: String::new(),
+            tenants: root_tenants
+                .iter()
+                .map(|&(who, epoch)| (who.to_string(), epoch))
+                .collect(),
+            child_count: leaves.len() as u32,
+        })
+        .chain(leaves.iter().map(|&(edge, who, epoch)| SnapshotNode {
+            edge: edge.to_string(),
+            tenants: vec![(who.to_string(), epoch)],
+            child_count: 0,
+        }))
+        .collect(),
+    };
+    let read_ts = |tree: &Tree, ch: char, who: &str| {
+        *tree
+            .root
+            .children
+            .get(&ch)
+            .unwrap()
+            .value()
+            .tenant_last_access_time
+            .get(who)
+            .unwrap()
+    };
+
+    assert!(
+        size_of::<Node>() <= 144,
+        "Node grew past baseline 144-byte layout: {}",
+        size_of::<Node>()
+    );
+
+    let ordinary_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let restored = Tree::from_snapshot(&snap_of(
+        &[("T", ordinary_base)],
+        &[("a", "T", ordinary_base), ("b", "T", ordinary_base + 1)],
+    ));
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) > ordinary_base + 1);
+    for _ in 0..(2 * TOUCH_SAMPLE_MAX_GAP) {
+        let _ = restored.match_prefix_with_counts("b");
+    }
+    assert_eq!(read_ts(&restored, 'a', "T"), ordinary_base);
+    assert!(read_ts(&restored, 'b', "T") > ordinary_base + 1);
+    restored.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(restored.prefix_match_tenant("a", "T"), "");
+    assert_eq!(restored.prefix_match_tenant("b", "T"), "b");
+    assert_tenant_counts_match(&restored);
+
+    let older_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let older_hit = Tree::from_snapshot(&snap_of(
+        &[("T", older_base)],
+        &[("a", "T", older_base), ("b", "T", older_base + 1)],
+    ));
+    for _ in 0..TOUCH_SAMPLE_MAX_GAP {
+        let _ = older_hit.match_prefix_with_counts("a");
+    }
+    assert_eq!(read_ts(&older_hit, 'b', "T"), older_base + 1);
+    assert!(read_ts(&older_hit, 'a', "T") > older_base + 1);
+    older_hit.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(older_hit.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(older_hit.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&older_hit);
+
+    let insert_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let post_insert = Tree::from_snapshot(&snap_of(
+        &[("T", insert_base)],
+        &[("a", "T", insert_base), ("b", "T", insert_base + 1)],
+    ));
+    post_insert.insert_text("c", "T");
+    assert_eq!(read_ts(&post_insert, 'a', "T"), insert_base);
+    assert_eq!(read_ts(&post_insert, 'b', "T"), insert_base + 1);
+    assert!(read_ts(&post_insert, 'c', "T") > insert_base + 1);
+    let has_tenant = |tree: &Tree, ch: char, who: &str| {
+        tree.root
+            .children
+            .get(&ch)
+            .is_some_and(|n| n.value().tenant_last_access_time.contains_key(who))
+    };
+    post_insert.evict_by_tenant(&tenant("T"), 2 * (1 + NODE_WEIGHT));
+    assert!(!has_tenant(&post_insert, 'a', "T"));
+    assert!(has_tenant(&post_insert, 'b', "T"));
+    assert!(has_tenant(&post_insert, 'c', "T"));
+    post_insert.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert!(!has_tenant(&post_insert, 'b', "T"));
+    assert_eq!(post_insert.prefix_match_tenant("c", "T"), "c");
+    assert_tenant_counts_match(&post_insert);
+
+    let mixed_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let mixed_cap = Tree::from_snapshot(&snap_of(
+        &[("T", mixed_base), ("U", m)],
+        &[("a", "T", mixed_base), ("z", "U", m)],
+    ));
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) > mixed_base);
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < MAX_ADOPTED_EPOCH);
+    mixed_cap.insert_text("b", "T");
+    assert!(read_ts(&mixed_cap, 'b', "T") > mixed_base);
+    assert_eq!(read_ts(&mixed_cap, 'z', "U"), m);
+
+    let cap_base = MAX_ADOPTED_EPOCH;
+    let capped = Tree::from_snapshot(&snap_of(
+        &[("T", cap_base)],
+        &[("a", "T", cap_base), ("b", "T", cap_base + 1)],
+    ));
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < cap_base);
+    for _ in 0..(2 * TOUCH_SAMPLE_MAX_GAP) {
+        let _ = capped.match_prefix_with_counts("b");
+    }
+    assert_eq!(read_ts(&capped, 'a', "T"), cap_base);
+    assert_eq!(read_ts(&capped, 'b', "T"), cap_base + 1);
+    capped.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(capped.prefix_match_tenant("a", "T"), "");
+    assert_eq!(capped.prefix_match_tenant("b", "T"), "b");
+    assert_eq!(read_ts(&capped, 'b', "T"), cap_base + 1);
+    assert_tenant_counts_match(&capped);
+
+    let local_snap = snap_of(&[("T", 0)], &[("a", "T", m - 2), ("b", "T", m - 1)]);
+    let remote_snap = snap_of(&[("T", 0)], &[("a", "T", m)]);
+    let local_direct = Tree::from_snapshot(&local_snap);
+    let local_via_snap = Tree::from_snapshot(&local_snap);
+    let remote = Tree::from_snapshot(&remote_snap);
+    assert_eq!(remote.snapshot(), remote_snap);
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < m / 2);
+
+    local_direct.merge_tree(&remote);
+    local_via_snap.merge_snapshot(&remote.snapshot());
+    for target in [&local_direct, &local_via_snap] {
+        assert_eq!(read_ts(target, 'a', "T"), m);
+        assert_eq!(read_ts(target, 'b', "T"), m - 1);
+        target.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+        assert_eq!(target.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(target.prefix_match_tenant("b", "T"), "");
+        assert_tenant_counts_match(target);
+    }
+
+    let order_remote =
+        Tree::from_snapshot(&snap_of(&[("T", 0)], &[("a", "T", m), ("b", "T", m - 1)]));
+    let order_local = Tree::from_snapshot(&snap_of(
+        &[("T", 0)],
+        &[("a", "T", m - 2), ("b", "T", m - 3)],
+    ));
+    order_local.merge_tree(&order_remote);
+    assert_eq!(read_ts(&order_local, 'a', "T"), m);
+    assert_eq!(read_ts(&order_local, 'b', "T"), m - 1);
+    order_local.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(order_local.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(order_local.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&order_local);
+
+    let ooo = Tree::from_snapshot(&snap_of(&[("T", 0)], &[("a", "T", m - 1), ("b", "T", m)]));
+    ooo.merge_snapshot(&snap_of(&[("T", 0)], &[("a", "T", m - 2)]));
+    assert_eq!(read_ts(&ooo, 'a', "T"), m - 1);
+    ooo.merge_snapshot(&snap_of(&[("T", 0)], &[("a", "T", m - 1)]));
+    assert_eq!(read_ts(&ooo, 'a', "T"), m - 1);
+    assert_eq!(read_ts(&ooo, 'b', "T"), m);
+    ooo.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(ooo.prefix_match_tenant("a", "T"), "");
+    assert_eq!(ooo.prefix_match_tenant("b", "T"), "b");
+    assert_tenant_counts_match(&ooo);
+
+    let mixed_ord = Tree::from_snapshot(&snap_of(&[("T", 0)], &[("a", "T", 5), ("b", "T", m)]));
+    mixed_ord.merge_snapshot(&snap_of(&[("T", 0)], &[("a", "T", 100), ("b", "T", 200)]));
+    assert_eq!(read_ts(&mixed_ord, 'a', "T"), 100);
+    assert_eq!(read_ts(&mixed_ord, 'b', "T"), m);
+    mixed_ord.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(mixed_ord.prefix_match_tenant("a", "T"), "");
+    assert_eq!(mixed_ord.prefix_match_tenant("b", "T"), "b");
+    assert_tenant_counts_match(&mixed_ord);
+
+    let cross = Tree::from_snapshot(&snap_of(&[("T", 10)], &[("a", "T", 10), ("b", "T", 11)]));
+    cross.merge_snapshot(&snap_of(
+        &[("T", 0), ("U", 0)],
+        &[("a", "T", 12), ("z", "U", m)],
+    ));
+    assert_eq!(read_ts(&cross, 'a', "T"), 12);
+    assert_eq!(read_ts(&cross, 'b', "T"), 11);
+    assert_eq!(read_ts(&cross, 'z', "U"), m);
+    let cross_rt = Tree::from_snapshot(&cross.snapshot());
+    assert_eq!(read_ts(&cross_rt, 'a', "T"), 12);
+    assert_eq!(read_ts(&cross_rt, 'b', "T"), 11);
+    assert_eq!(read_ts(&cross_rt, 'z', "U"), m);
+    cross.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(cross.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(cross.prefix_match_tenant("b", "T"), "");
+    assert_eq!(cross.prefix_match_tenant("z", "U"), "z");
+    assert_tenant_counts_match(&cross);
+
+    let live_remote = Tree::new();
+    live_remote.insert_text("a", "T");
+    live_remote.insert_text("b", "T");
+    let live_local = Tree::new();
+    live_local.merge_tree(&live_remote);
+    assert_eq!(live_remote.prefix_match_tenant("a", "T"), "a");
+    live_local.merge_tree(&live_remote);
+    assert!(read_ts(&live_local, 'a', "T") > read_ts(&live_local, 'b', "T"));
+    live_local.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(live_local.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(live_local.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&live_local);
+}
+
+#[test]
+fn prefix_match_tenant_missing_tenant_miss_does_not_register_mutation() {
+    let tree = Tree::new();
+    tree.insert_text("a", "T");
+    let before = tree.quiesce.mutations_started.load(Ordering::Acquire);
+    let root_ts_before = *tree.root.tenant_last_access_time.get("T").unwrap();
+    assert_eq!(tree.prefix_match_tenant("a", "U"), "");
+    assert_eq!(tree.prefix_match_tenant("", "U"), "");
+    assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+    assert_eq!(tree.prefix_match_tenant("", "T"), "");
+    assert_eq!(
+        tree.quiesce.mutations_started.load(Ordering::Acquire),
+        before
+    );
+    assert_eq!(
+        *tree.root.tenant_last_access_time.get("T").unwrap(),
+        root_ts_before
+    );
+    let captured =
+        Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, before)));
+    assert!(captured.is_some());
+
+    assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(
+        tree.quiesce.mutations_started.load(Ordering::Acquire),
+        before + 1
+    );
+}
