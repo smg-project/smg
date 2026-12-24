@@ -17,6 +17,8 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
+#[doc(inline)]
+pub use super::scored::OverlapTable;
 pub use super::scored::{load_clock_packed, LoadKey, ScoredRow, ScoredRowTable, ScoredSummary};
 use super::{
     gauges::{EngineGauges, GaugeUpdate},
@@ -309,7 +311,7 @@ pub(super) struct Reading {
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
-    overlap: Option<Box<[OverlapRank]>>,
+    overlap: Option<Arc<[OverlapRank]>>,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -395,7 +397,7 @@ impl Reading {
                     }
                 })
                 .collect::<Vec<_>>()
-                .into_boxed_slice()
+                .into()
         });
         Self {
             load,
@@ -646,6 +648,11 @@ impl LoadEntry {
         })
     }
 
+    fn scored_overlap(&self) -> Option<Arc<[OverlapRank]>> {
+        let sample = self.sample.as_ref().filter(|s| s.scored())?;
+        sample.overlap.as_ref().map(Arc::clone)
+    }
+
     fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
         ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
     }
@@ -752,8 +759,8 @@ pub struct LoadSample<'a> {
 pub struct OverlapRank {
     /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).
     pub dp_rank: i32,
-    /// Gateway-clock observation instant: un-margined receipt minus age for pushed
-    /// non-ZMQ placeholders, and `sampled_at` for reported, ZMQ, and polled ranks.
+    /// Conservative gateway-clock observation anchor: un-margined `min(received_at, sent_by) - age`
+    /// for pushed non-ZMQ placeholders (may precede a burst sample), and `sampled_at` otherwise.
     pub observe_at: Instant,
     /// Row sample instant on the gateway clock (`SchedulerLoadSnapshot::sampled_at`), margin included.
     pub sampled_at: Instant,
@@ -1469,6 +1476,12 @@ impl LoadSnapshot {
         self.scored_rows.table()
     }
 
+    /// Borrow the placeholder overlap column once for O(1) lookups by [`LoadKey::slot`].
+    #[inline(always)]
+    pub fn overlap_table(&self) -> OverlapTable<'_> {
+        self.scored_rows.overlap_table()
+    }
+
     /// Precomputed scored load row for `worker` via its [`LoadKey`], verified against `worker`'s
     /// incarnation.
     #[inline]
@@ -1483,11 +1496,22 @@ impl LoadSnapshot {
     /// incarnation.
     #[inline]
     pub fn scored_row_for(&self, worker: &dyn Worker) -> Option<&ScoredRow> {
+        self.scored_row_with_slot_for(worker).map(|(row, _)| row)
+    }
+
+    /// Precomputed scored load row and slot for `worker` looked up by URL, verified against
+    /// `worker`'s incarnation.
+    #[inline]
+    pub fn scored_row_with_slot_for(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(&ScoredRow, NonZeroU32)> {
         let entry = self
             .entries
             .get(worker.url())
             .filter(|entry| entry.matches_worker(worker))?;
-        self.scored_rows.get_by_slot(entry.key.slot())
+        let slot = entry.key.slot()?;
+        Some((self.scored_rows.get_by_slot(Some(slot))?, slot))
     }
 
     /// The live or kept-for-scoring report, only if `worker` produced it, with its publication
@@ -1738,7 +1762,7 @@ impl LoadSnapshot {
 
 fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) {
     match entry.scored_cell() {
-        Some(cell) => scored_rows.set(entry.key.slot(), cell),
+        Some(cell) => scored_rows.set(entry.key.slot(), cell, entry.scored_overlap()),
         None => scored_rows.clear(entry.key.slot()),
     }
 }
