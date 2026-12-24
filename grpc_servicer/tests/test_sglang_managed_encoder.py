@@ -362,6 +362,10 @@ def test_plugin_register_hooks_by_role(monkeypatch, queue):
             "partial_req_types",
             "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
         ),
+        (
+            "class_without_release_features",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
         ("missing", None),
         ("non_class", None),
     ],
@@ -409,6 +413,17 @@ def test_plugin_resolves_mm_inputs_release_features_across_sglang_layouts(
         )
     elif layout == "partial_req_types":
         monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "class_without_release_features":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=type("MultimodalInputs", (), {})),
+        )
         monkeypatch.setitem(
             sys.modules,
             "sglang.srt.managers.schedule_batch",
