@@ -55,7 +55,6 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
-pub(crate) use crate::routers::grpc::common::stages::request_execution::DecodeRooms;
 use crate::{
     config::policy_document::extend_refusal_headers,
     middleware::{
@@ -89,7 +88,10 @@ use crate::{
             },
         },
         error,
-        grpc::utils::{error_reason_for_response, error_type_for_response},
+        grpc::{
+            common::stages::pd_protocol::PdProtocol,
+            utils::{error_reason_for_response, error_type_for_response},
+        },
     },
 };
 
@@ -156,7 +158,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub missed: Option<&'a OnceLock<ByHost>>,
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
-    pub decode_rooms: DecodeRooms,
+    pub one_decode_room: bool,
 }
 
 #[derive(Default)]
@@ -3400,7 +3402,7 @@ struct PairGates<'a> {
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
-    decode_rooms: DecodeRooms,
+    one_decode_room: bool,
 }
 
 impl fmt::Debug for PairGates<'_> {
@@ -3436,10 +3438,10 @@ impl PairAdmission for PairGates<'_> {
     }
 
     fn waits_for_room(&self, decode: usize) -> bool {
-        !pd_admission::admission_wait().is_zero()
+        self.one_decode_room
+            && !pd_admission::admission_wait().is_zero()
             && self.decodes.get(decode).is_some_and(|worker| {
-                self.decode_rooms
-                    .is_one_on(worker.metadata().spec.runtime_type)
+                PdProtocol::for_runtime(worker.metadata().spec.runtime_type).is_some()
                     && pd_admission::admission_window(worker.as_ref())
                         .is_some_and(|window| window >= 1)
             })
@@ -3527,7 +3529,7 @@ fn with_pair_request<'e, R>(
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
-        decode_rooms: inputs.decode_rooms,
+        one_decode_room: inputs.one_decode_room,
     };
     let claimed = claimed.map(|claimed| ClaimedGates {
         gates: &gates,

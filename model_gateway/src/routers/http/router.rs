@@ -93,7 +93,7 @@ use crate::{
             overload,
             place_request::Callers,
             placement,
-            placement::{CountAtSend, DecodeRooms, PlacementFailure, PlacementInputs, RefusalSite},
+            placement::{CountAtSend, PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
@@ -1249,7 +1249,7 @@ impl Router {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
-                    decode_rooms: DecodeRooms::Several,
+                    one_decode_room: false,
                 };
                 place(inputs, view.request)
             })
@@ -1935,7 +1935,7 @@ impl Router {
                 missed: None,
                 paid_admission: None,
                 paid_admission_kept: None,
-                decode_rooms: DecodeRooms::Several,
+                one_decode_room: false,
             })
         })
     }

@@ -33,7 +33,6 @@ use super::{
     context_length::{context_window_refused, output_budget, pair_context_length},
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
-    request_execution::{plan_sub_requests_on, DecodeRooms},
     ContextRequirements,
 };
 #[cfg(test)]
@@ -517,10 +516,14 @@ struct SelectionInputs<'a> {
     wire: Option<WireConstraint>,
     model_id: &'a str,
     paid_admission: Option<Arc<str>>,
-    decode_rooms: DecodeRooms,
+    one_decode_room: bool,
 }
 
-fn decode_rooms_of(request_type: &RequestType, prep: &PreparationOutput) -> DecodeRooms {
+fn one_decode_room(one_prompt: bool, sampling_n: u32) -> bool {
+    one_prompt && sampling_n <= 1
+}
+
+fn first_one_decode_room(request_type: &RequestType, prep: &PreparationOutput) -> bool {
     let one_prompt = match prep {
         PreparationOutput::Chat { .. }
         | PreparationOutput::Messages { .. }
@@ -529,12 +532,17 @@ fn decode_rooms_of(request_type: &RequestType, prep: &PreparationOutput) -> Deco
         PreparationOutput::Completion { items, .. } => items.len() == 1,
         PreparationOutput::Decisions { .. } | PreparationOutput::Embedding { .. } => false,
     };
-    if !one_prompt {
-        DecodeRooms::Several
-    } else if request_type.sampling_n() <= 1 {
-        DecodeRooms::One
-    } else {
-        DecodeRooms::OneUnlessParallel
+    one_decode_room(one_prompt, request_type.sampling_n())
+}
+
+fn plan_one_decode_room(plan: &ExecutionPlan) -> bool {
+    match plan {
+        ExecutionPlan::PrefillDecode(req) | ExecutionPlan::EncodePrefillDecode { request: req } => {
+            one_decode_room(true, req.sampling_n())
+        }
+        ExecutionPlan::Single(_)
+        | ExecutionPlan::Batch { .. }
+        | ExecutionPlan::EmbedBatch { .. } => one_decode_room(false, 0),
     }
 }
 
@@ -639,7 +647,7 @@ impl<'a> SelectionInputs<'a> {
             .tenant_request_meta
             .as_ref()
             .and_then(take_paid_admission);
-        let decode_rooms = decode_rooms_of(&input.request_type, prep);
+        let one_decode_room = first_one_decode_room(&input.request_type, prep);
         Self {
             intermediate,
             media_refs,
@@ -659,7 +667,7 @@ impl<'a> SelectionInputs<'a> {
             wire,
             model_id,
             paid_admission,
-            decode_rooms,
+            one_decode_room,
         }
     }
 
@@ -715,7 +723,7 @@ impl<'a> SelectionInputs<'a> {
             missed: None,
             paid_admission: self.paid_admission.as_ref(),
             paid_admission_kept: None,
-            decode_rooms: self.decode_rooms,
+            one_decode_room: self.one_decode_room,
         }
     }
 }
@@ -1298,11 +1306,7 @@ impl WorkerSelectionStage {
                     None
                 };
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
-                let decode_rooms = if plan_sub_requests_on(plan, Some(ctx.wire.runtime)) == 1 {
-                    DecodeRooms::One
-                } else {
-                    DecodeRooms::Several
-                };
+                let one_decode_room = plan_one_decode_room(plan);
                 let inputs = PlacementInputs {
                     text,
                     tokens,
@@ -1316,7 +1320,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
-                    decode_rooms,
+                    one_decode_room,
                     ..Default::default()
                 };
                 let pd_stated = ctx.pd_stated;
@@ -3074,7 +3078,7 @@ impl WorkerSelectionStage {
                 missed: None,
                 paid_admission,
                 paid_admission_kept: None,
-                decode_rooms: DecodeRooms::Several,
+                one_decode_room: false,
             },
             stated,
             answer,
@@ -8284,8 +8288,7 @@ mod tests {
         }
 
         #[test]
-        fn a_sequential_pd_pair_with_two_samples_keeps_controller_pick_on_first_attempt_and_retry()
-        {
+        fn a_sequential_pd_pair_with_two_samples_gives_up_full_target_on_first_attempt_and_retry() {
             counted_alone(|counted| async move {
                 const PAIR: [&str; 2] = ["grpc://127.0.0.1:8496", "grpc://127.0.0.1:8497"];
                 let _on = pd_admission::disable_for_thread(false);
@@ -8339,6 +8342,32 @@ mod tests {
                         panic!("occupying decode slot");
                     };
 
+                    let one_retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(
+                            Box::new(vllm::GenerateRequest {
+                                sampling_params: Some(vllm::SamplingParams {
+                                    n: 1,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("vllm n=1 retry kept on full decode");
+                        assert!(
+                            asked > 0 && own == 0,
+                            "n=1 retry kept controller pick: ({asked}, {own})"
+                        );
+                        assert_eq!(store.live(gw), 1);
+                    }
+                    released_before_ttl("n=1 retry lease released", &store, gw, one_retry_started)
+                        .await;
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
                     let first_started = Instant::now();
                     {
                         let body = serde_json::json!({
@@ -8350,17 +8379,23 @@ mod tests {
                         assert_eq!(ctx.input.request_type.sampling_n(), 2);
                         let (asked, own) = execute_recorded(&stage, &mut ctx)
                             .await
-                            .expect("vllm n=2 kept on full decode");
+                            .expect("local fallback places vllm n=2");
                         assert!(
-                            asked > 0 && own == 0,
-                            "first attempt kept controller pick: ({asked}, {own})"
+                            asked == 0 && own > 0,
+                            "vllm n=2 first attempt must give up full target: ({asked}, {own})"
                         );
-                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
-                        assert_eq!([prefill.as_str(), decode.url()], PAIR);
-                        assert_eq!(store.live(gw), 1);
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
                     }
                     released_before_ttl("first attempt lease released", &store, gw, first_started)
                         .await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
 
                     let retry_started = Instant::now();
                     {
@@ -8376,19 +8411,416 @@ mod tests {
                         let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
                         let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
                             .await
-                            .expect("vllm n=2 retry kept on full decode");
+                            .expect("local fallback places vllm n=2 retry");
                         assert!(
-                            asked > 0 && own == 0,
-                            "retry kept controller pick: ({asked}, {own})"
+                            asked == 0 && own > 0,
+                            "vllm n=2 retry must give up full target: ({asked}, {own})"
                         );
-                        let (prefill, decode) = selected_pair(retry_ctx.workers.take());
-                        assert_eq!([prefill.as_str(), decode.url()], PAIR);
-                        assert_eq!(store.live(gw), 1);
+                        let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
                     }
                     released_before_ttl("retry lease released", &store, gw, retry_started).await;
                     assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        2
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_vllm_push_epd_request_with_two_samples_gives_up_full_target() {
+            use smg_grand_central::store::EncodeHandoff as StoreHandoff;
+
+            counted_alone(|counted| async move {
+                const ENCODE: &str = "grpc://127.0.0.1:8501";
+                const PREFILL: &str = "grpc://127.0.0.1:8502";
+                const DECODE: &str = "grpc://127.0.0.1:8503";
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+                    .expect("epd spec");
+                let (controller, _spec) = controller_with_pair_spec(&spec).await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let tell_push = |url: &str, role: Role, labels: &[(&str, &str)]| {
+                    let mut stated = WorkerFacts {
+                        key: url.to_owned(),
+                        engine: url.to_owned(),
+                        incarnation: 1,
+                        role,
+                        models: vec![MODEL.to_owned()],
+                        dp_size: 1,
+                        wire_modes: WireModes::GRPC,
+                        engine_kind: "vllm".to_owned(),
+                        vision: true,
+                        labels: labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                        health: HealthPolicy {
+                            probes: false,
+                            ..HealthPolicy::default()
+                        },
+                        ..WorkerFacts::default()
+                    };
+                    if role != Role::Decode {
+                        stated.encode.handoff = StoreHandoff::Push;
+                        stated.encode.producer = role == Role::Encode;
+                        stated.encode.consumer = role == Role::Prefill;
+                        stated.encode.connector = Some("ECCPUConnector".to_owned());
+                    }
+                    let id = holder
+                        .upsert(&store, stated, Registrant::Control)
+                        .expect("store takes row")
+                        .id();
+                    let revision = holder.read_row(id).expect("row stands").revision;
+                    holder.connect_row(&store, id, revision);
+                };
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_push(
+                        PREFILL,
+                        Role::Prefill,
+                        &[
+                            ("supports_ec_transfer", "true"),
+                            ("ec_connector", "ECCPUConnector"),
+                            ("ec_role", "ec_consumer"),
+                        ],
+                    );
+                    tell_push(DECODE, Role::Decode, &[("max_running_requests", "1")]);
+                    let app = gateway_following_a_pair(address, [PREFILL, DECODE]).await;
+                    tell_push(
+                        ENCODE,
+                        Role::Encode,
+                        &[
+                            ("supports_ec_transfer", "true"),
+                            ("ec_connector", "ECCPUConnector"),
+                            ("ec_role", "ec_producer"),
+                        ],
+                    );
+                    until("all three epd workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 3 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force_for(&app, &spec).await;
+                    let stage = WorkerSelectionStage::new(
+                        Arc::clone(&app.worker_registry),
+                        Arc::clone(&app.policy_registry),
+                        WorkerSelectionMode::EncodePrefillDecode,
+                        None,
+                    );
+                    let decode_worker = app.worker_registry.get_by_url(DECODE).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        stage.execute(&mut ctx).await.expect("warm epd");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let one_started = Instant::now();
+                    {
+                        let mut ctx = generate_ctx(&app);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("n=1 push epd kept");
+                        assert_eq!(
+                            asked, 2,
+                            "vllm push epd n=1 kept controller pick: ({asked}, {own})"
+                        );
+                        assert_eq!(store.live(gw), 1);
+                    }
+                    released_before_ttl("n=1 epd lease released", &store, gw, one_started).await;
+                    assert_eq!(
                         placed_without_controller(&app, &["reason=\"no-target-held\""]),
-                        0
+                        before_no_target
+                    );
+
+                    let two_started = Instant::now();
+                    {
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places vllm push epd n=2");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "vllm push epd n=2 must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("n=2 epd lease released", &store, gw, two_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_tokenspeed_multimodal_pair_with_two_samples_gives_up_full_target_on_first_attempt_and_retry(
+        ) {
+            use smg_grpc_client::tokenspeed_proto as ts;
+
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8504", "grpc://127.0.0.1:8505"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let tell_ts = |url: &str, role: Role, window: Option<&str>| {
+                    let mut stated = WorkerFacts {
+                        key: url.to_owned(),
+                        engine: url.to_owned(),
+                        incarnation: 1,
+                        role,
+                        models: vec![MODEL.to_owned()],
+                        dp_size: 1,
+                        wire_modes: WireModes::GRPC,
+                        engine_kind: "tokenspeed".to_owned(),
+                        vision: true,
+                        labels: window
+                            .into_iter()
+                            .map(|w| ("max_running_requests".to_owned(), w.to_owned()))
+                            .collect(),
+                        health: HealthPolicy {
+                            probes: false,
+                            ..HealthPolicy::default()
+                        },
+                        ..WorkerFacts::default()
+                    };
+                    stated.demand_facts.runtime = 0;
+                    let id = holder
+                        .upsert(&store, stated, Registrant::Control)
+                        .expect("store takes row")
+                        .id();
+                    let revision = holder.read_row(id).expect("row stands").revision;
+                    holder.connect_row(&store, id, revision);
+                };
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_ts(PAIR[0], Role::Prefill, None);
+                    tell_ts(PAIR[1], Role::Decode, Some("1"));
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        decode_worker.metadata().spec.runtime_type,
+                        RuntimeType::TokenSpeed
+                    );
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let first_started = Instant::now();
+                    {
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places tokenspeed multimodal n=2");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "tokenspeed multimodal n=2 first attempt must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("first attempt lease released", &store, gw, first_started)
+                        .await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+
+                    let retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(
+                            Box::new(ts::GenerateRequest {
+                                sampling_params: Some(ts::SamplingParams {
+                                    n: 2,
+                                    ..Default::default()
+                                }),
+                                mm_inputs: Some(ts::MultimodalInputs::default()),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::TokenSpeed));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("local fallback places tokenspeed multimodal n=2 retry");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "tokenspeed multimodal n=2 retry must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("retry lease released", &store, gw, retry_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        2
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_runtime_without_pd_protocol_gives_up_full_target() {
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8506", "grpc://127.0.0.1:8507"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "trtllm");
+                    tell_labelled(
+                        &holder,
+                        &store,
+                        PAIR[1],
+                        Role::Decode,
+                        ("trtllm", 0),
+                        Some(("max_running_requests", "1")),
+                    );
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        decode_worker.metadata().spec.runtime_type,
+                        RuntimeType::Trtllm
+                    );
+                    assert!(PdProtocol::for_runtime(RuntimeType::Trtllm).is_none());
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let started = Instant::now();
+                    {
+                        let mut ctx = generate_ctx(&app);
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places unsupported pd runtime");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "runtime without PD protocol must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("trtllm lease released", &store, gw, started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
                     );
 
                     stop.send(()).expect("the controller still serves");
@@ -8481,12 +8913,13 @@ mod tests {
         }
 
         #[test]
-        fn decode_rooms_matches_plan_sub_requests_on() {
+        fn first_placement_and_retry_agree_on_one_decode_room() {
             use openai_protocol::completion::CompletionRequest;
-            use smg_grpc_client::sglang_proto as sglang;
+            use smg_grpc_client::{sglang_proto as sglang, tokenspeed_proto as ts};
 
-            use crate::routers::grpc::context::{
-                CompletionItem, EmbeddingInput, ExecutionPlanKind,
+            use crate::routers::grpc::{
+                context::{CompletionItem, EmbeddingInput, ExecutionPlanKind},
+                proto_wrapper::ProtoRequest,
             };
 
             let gen_req = |n: u32| -> RequestType {
@@ -8502,96 +8935,139 @@ mod tests {
                 original_text: Some("Hi".to_owned()),
                 token_ids: vec![1],
             };
-            let vllm_proto = |n: u32| {
+            let vllm_proto = |n: u32, mm: bool| {
                 ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
                     sampling_params: Some(vllm::SamplingParams {
                         n,
                         ..Default::default()
                     }),
+                    mm_inputs: mm.then(vllm::MultimodalInputs::default),
                     ..Default::default()
                 }))
             };
-            let sglang_proto = |n: u32| {
+            let sglang_proto = |n: u32, mm: bool| {
                 ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
                     sampling_params: Some(sglang::SamplingParams {
                         n,
                         ..Default::default()
                     }),
+                    mm_inputs: mm.then(Box::default),
+                    ..Default::default()
+                }))
+            };
+            let ts_proto = |n: u32, mm: bool| {
+                ProtoGenerateRequest::TokenSpeed(Box::new(ts::GenerateRequest {
+                    sampling_params: Some(ts::SamplingParams {
+                        n,
+                        ..Default::default()
+                    }),
+                    mm_inputs: mm.then(ts::MultimodalInputs::default),
                     ..Default::default()
                 }))
             };
 
             let cases = [
                 (
-                    "pd n=1 sequential",
-                    RuntimeType::Vllm,
+                    "pd n=1 vllm",
                     1,
-                    ExecutionPlan::PrefillDecode(vllm_proto(1)),
+                    ExecutionPlan::PrefillDecode(vllm_proto(1, false)),
                     true,
                 ),
                 (
-                    "pd n=1 parallel",
-                    RuntimeType::Sglang,
+                    "pd n=1 sglang",
                     1,
-                    ExecutionPlan::PrefillDecode(sglang_proto(1)),
+                    ExecutionPlan::PrefillDecode(sglang_proto(1, false)),
                     true,
                 ),
                 (
-                    "pd n=2 sequential",
-                    RuntimeType::Vllm,
-                    2,
-                    ExecutionPlan::PrefillDecode(vllm_proto(2)),
+                    "pd n=1 tokenspeed mm",
+                    1,
+                    ExecutionPlan::PrefillDecode(ts_proto(1, true)),
                     true,
                 ),
                 (
-                    "pd n=2 parallel",
-                    RuntimeType::Sglang,
+                    "pd n=2 vllm text",
                     2,
-                    ExecutionPlan::PrefillDecode(sglang_proto(2)),
+                    ExecutionPlan::PrefillDecode(vllm_proto(2, false)),
                     false,
                 ),
                 (
-                    "epd n=1 sequential",
-                    RuntimeType::Vllm,
+                    "pd n=2 vllm mm",
+                    2,
+                    ExecutionPlan::PrefillDecode(vllm_proto(2, true)),
+                    false,
+                ),
+                (
+                    "pd n=2 sglang text",
+                    2,
+                    ExecutionPlan::PrefillDecode(sglang_proto(2, false)),
+                    false,
+                ),
+                (
+                    "pd n=2 sglang mm",
+                    2,
+                    ExecutionPlan::PrefillDecode(sglang_proto(2, true)),
+                    false,
+                ),
+                (
+                    "pd n=2 tokenspeed text",
+                    2,
+                    ExecutionPlan::PrefillDecode(ts_proto(2, false)),
+                    false,
+                ),
+                (
+                    "pd n=2 tokenspeed mm",
+                    2,
+                    ExecutionPlan::PrefillDecode(ts_proto(2, true)),
+                    false,
+                ),
+                (
+                    "epd n=1 vllm push mm",
                     1,
                     ExecutionPlan::EncodePrefillDecode {
-                        request: vllm_proto(1),
+                        request: vllm_proto(1, true),
                     },
                     true,
                 ),
                 (
-                    "epd n=1 parallel",
-                    RuntimeType::Sglang,
+                    "epd n=2 vllm push mm",
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: vllm_proto(2, true),
+                    },
+                    false,
+                ),
+                (
+                    "epd n=2 sglang prepared",
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: sglang_proto(2, false),
+                    },
+                    false,
+                ),
+                (
+                    "epd n=2 tokenspeed mm",
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: ts_proto(2, true),
+                    },
+                    false,
+                ),
+                (
+                    "single n=1",
                     1,
-                    ExecutionPlan::EncodePrefillDecode {
-                        request: sglang_proto(1),
-                    },
-                    true,
-                ),
-                (
-                    "epd n=2 sequential",
-                    RuntimeType::Vllm,
-                    2,
-                    ExecutionPlan::EncodePrefillDecode {
-                        request: vllm_proto(2),
-                    },
-                    true,
-                ),
-                (
-                    "epd n=2 parallel",
-                    RuntimeType::Sglang,
-                    2,
-                    ExecutionPlan::EncodePrefillDecode {
-                        request: sglang_proto(2),
-                    },
+                    ExecutionPlan::Single(ProtoRequest::Generate(vllm_proto(1, false))),
                     false,
                 ),
             ];
-            for (name, runtime, n, plan, expected) in cases {
-                let first_one = decode_rooms_of(&gen_req(n), &gen_prep).is_one_on(runtime);
-                let plan_one = plan_sub_requests_on(&plan, Some(runtime)) == 1;
-                assert_eq!(first_one, expected, "{name}: first placement");
-                assert_eq!(plan_one, expected, "{name}: plan_sub_requests_on");
+            for (name, n, plan, expected) in cases {
+                let plan_one = plan_one_decode_room(&plan);
+                assert_eq!(plan_one, expected, "{name}: plan_one_decode_room");
+                if !matches!(plan, ExecutionPlan::Single(_)) {
+                    let first_one = first_one_decode_room(&gen_req(n), &gen_prep);
+                    assert_eq!(first_one, expected, "{name}: first_one_decode_room");
+                    assert_eq!(first_one, plan_one, "{name}: first/retry parity");
+                }
             }
 
             let cmpl_one: CompletionRequest =
@@ -8613,45 +9089,34 @@ mod tests {
                 items: Vec::new(),
                 joined_routing_text: None,
             };
-            let batch_cases = [
-                (RuntimeType::Vllm, vec![vllm_proto(1), vllm_proto(1)]),
-                (RuntimeType::Sglang, vec![sglang_proto(1), sglang_proto(1)]),
-            ];
-            for (runtime, requests) in batch_cases {
-                let batch_plan = ExecutionPlan::Batch {
-                    kind: ExecutionPlanKind::PrefillDecode,
-                    shared_request_id: "batch".to_owned(),
-                    requests,
-                };
-                assert!(decode_rooms_of(
-                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                    &single_cmpl
-                )
-                .is_one_on(runtime));
-                let batch_first = decode_rooms_of(
-                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                    &batch_cmpl,
-                )
-                .is_one_on(runtime);
-                let batch_dispatch = plan_sub_requests_on(&batch_plan, Some(runtime)) == 1;
-                assert!(!batch_first);
-                assert_eq!(batch_first, batch_dispatch);
-                assert!(!decode_rooms_of(
-                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                    &empty_cmpl
-                )
-                .is_one_on(runtime));
-            }
+            let batch_plan = ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::PrefillDecode,
+                shared_request_id: "batch".to_owned(),
+                requests: vec![vllm_proto(1, false), vllm_proto(1, false)],
+            };
+            assert!(first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &single_cmpl
+            ));
+            assert!(!first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &batch_cmpl
+            ));
+            assert!(!plan_one_decode_room(&batch_plan));
+            assert!(!first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &empty_cmpl
+            ));
             let embed = PreparationOutput::Embedding {
                 inputs: vec![EmbeddingInput {
                     text: Some("Hi".to_owned()),
                     token_ids: vec![1],
                 }],
             };
-            assert!(
-                !decode_rooms_of(&RequestType::Completion(Arc::new(cmpl_one)), &embed)
-                    .is_one_on(RuntimeType::Vllm)
-            );
+            assert!(!first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one)),
+                &embed
+            ));
         }
     }
 

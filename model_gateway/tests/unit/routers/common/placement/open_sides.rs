@@ -154,7 +154,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
-            decode_rooms: DecodeRooms::Several,
+            one_decode_room: false,
         };
         let claimed = ClaimedGates {
             gates: &gates,
@@ -172,7 +172,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
-            decode_rooms: DecodeRooms::Several,
+            one_decode_room: false,
         };
         let claimed = ClaimedGates {
             gates: &gates,
@@ -193,7 +193,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
-                    decode_rooms: DecodeRooms::Several,
+                    one_decode_room: false,
                 };
                 assert_eq!(gates.open_sides(), (false, true));
                 assert_eq!(scan_with(engine, &pairs, &gates), (4, 0));
@@ -204,7 +204,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
-                    decode_rooms: DecodeRooms::Several,
+                    one_decode_room: false,
                 };
                 assert_eq!(gates.open_sides(), (false, false));
                 assert_eq!(scan_with(engine, &pairs, &gates), (4, 4));
@@ -375,7 +375,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
-            decode_rooms: DecodeRooms::Several,
+            one_decode_room: false,
         };
         assert_eq!(gates.open_sides(), (true, true));
         assert!(
@@ -432,7 +432,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
-            decode_rooms: DecodeRooms::Several,
+            one_decode_room: false,
         };
         assert_eq!(gates.open_sides(), (true, true));
         assert!(
@@ -499,7 +499,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
-        decode_rooms: DecodeRooms::Several,
+        one_decode_room: false,
     };
     assert_eq!(gates.open_sides(), (true, false));
 
@@ -551,6 +551,13 @@ fn pair_and_claimed_gates_follow_admission_wait() {
             Some(1),
         ))
         .expect("d3 registers");
+    registry
+        .register(decode_with_runtime(
+            "grpc://d:4",
+            RuntimeType::Trtllm,
+            Some(1),
+        ))
+        .expect("d4 registers");
     let policies = pair_engine(DecodePick::WithPrefill);
     let pairs = pairs_of(&registry, &policies);
     let ([prefill, decode], _) = pairs.lent();
@@ -564,12 +571,13 @@ fn pair_and_claimed_gates_follow_admission_wait() {
     let vllm_bounded = idx("grpc://d:1");
     let windowless = idx("grpc://d:2");
     let sglang_bounded = idx("grpc://d:3");
+    let trtllm_bounded = idx("grpc://d:4");
     let claimed_guard = WorkerLoadGuard::with_key(Arc::clone(&decode.workers[vllm_bounded]), None);
     let gates = PairGates {
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
-        decode_rooms: DecodeRooms::One,
+        one_decode_room: true,
     };
     let claimed = ClaimedGates {
         gates: &gates,
@@ -585,6 +593,8 @@ fn pair_and_claimed_gates_follow_admission_wait() {
     assert!(gates.waits_for_room(sglang_bounded));
     assert!(!gates.waits_for_room(windowless));
     assert!(!claimed.waits_for_room(windowless));
+    assert!(!gates.waits_for_room(trtllm_bounded));
+    assert!(!claimed.waits_for_room(trtllm_bounded));
     assert!(!gates.waits_for_room(decode.workers.len()));
     {
         let _inner = pd_admission::wait_for_thread(Duration::ZERO);
@@ -597,27 +607,11 @@ fn pair_and_claimed_gates_follow_admission_wait() {
     assert!(claimed.waits_for_room(vllm_bounded));
     assert!(counted.waits_for_room(vllm_bounded));
 
-    let unless_parallel = PairGates {
-        prefills: prefill.workers,
-        decodes: decode.workers,
-        capacity: None,
-        decode_rooms: DecodeRooms::OneUnlessParallel,
-    };
-    let claimed_unless = ClaimedGates {
-        gates: &unless_parallel,
-        claimed: &claimed_guard,
-    };
-    assert!(unless_parallel.waits_for_room(vllm_bounded));
-    assert!(claimed_unless.waits_for_room(vllm_bounded));
-    assert!(!unless_parallel.waits_for_room(sglang_bounded));
-    assert!(!claimed_unless.waits_for_room(sglang_bounded));
-    assert!(!unless_parallel.waits_for_room(windowless));
-
     let multi_room = PairGates {
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
-        decode_rooms: DecodeRooms::Several,
+        one_decode_room: false,
     };
     let claimed_multi = ClaimedGates {
         gates: &multi_room,

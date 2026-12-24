@@ -82,8 +82,8 @@ use crate::{
             pair_index::{PdPairIndex, PdWire},
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
-                self, CandidateFilter, CountAtSend, DecodeRooms, PairFailure, Placed,
-                PlacementFailure, PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
+                self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
+                PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
@@ -972,7 +972,7 @@ impl PDRouter {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
-                    decode_rooms: DecodeRooms::Several,
+                    one_decode_room: false,
                 },
                 sticky_key,
                 move || {
