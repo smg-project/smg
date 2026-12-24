@@ -917,8 +917,7 @@ impl MessageAnswer {
         if stream {
             return Sse::new(self.events(model)).into_response();
         }
-        let pauses =
-            self.delay * u32::try_from(self.pieces.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let pauses = answer_pauses(self.delay, self.pieces.len());
         if !pauses.is_zero() {
             tokio::time::sleep(pauses).await;
         }
@@ -1332,10 +1331,14 @@ fn scripted_logprobs(
     }
 }
 
+fn answer_pauses(delay: Duration, frames: usize) -> Duration {
+    let gaps = u32::try_from(frames.saturating_sub(1)).unwrap_or(u32::MAX);
+    delay.saturating_mul(gaps)
+}
+
 fn buffered_pauses(answers: &[Answer]) -> Duration {
     answers.iter().fold(Duration::ZERO, |sum, answer| {
-        let gaps = u32::try_from(answer.text_frames().len().saturating_sub(1)).unwrap_or(u32::MAX);
-        sum.saturating_add(answer.delay.saturating_mul(gaps))
+        sum.saturating_add(answer_pauses(answer.delay, answer.text_frames().len()))
     })
 }
 
@@ -3819,7 +3822,18 @@ mod tests {
         let mut huge =
             Answer::parse(&json!({"output_text": ["a", "b", "c"]})).expect("three pieces");
         huge.answer.delay = Duration::MAX;
-        assert_eq!(buffered_pauses(&[huge.answer]), Duration::MAX);
+        assert_eq!(answer_pauses(Duration::MAX, 3), Duration::MAX);
+        assert_eq!(
+            buffered_pauses(std::slice::from_ref(&huge.answer)),
+            Duration::MAX
+        );
+        let msg = MessageAnswer::scripted(&huge.answer, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), msg.response("m", false))
+                .await
+                .is_err(),
+            "overflowing /v1/messages pause saturates and sleeps instead of panicking"
+        );
     }
 
     #[tokio::test]

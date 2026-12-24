@@ -28,7 +28,8 @@ Two modes:
   batch of ID lists is never answered from a script: a realistic worker refuses
   it with 412 ahead of any script, a worker without an engine refuses it with
   412 taking nothing whenever an answer could be taken for it now from its own
-  or `all` queue, its own or `all` marked answers, or keyed answers, and
+  or `all` queue, its own or `all` marked answers, or keyed answers a request
+  without an ask can take (a recorder's ask-named lines do not count), and
   answers canned otherwise, counting a miss if scripting was activated) and
   answer in the native shape (`text`, `output_ids`, `meta_info` — one object,
   or a JSON array for several scripted choices; streamed: one frame per token
@@ -1010,7 +1011,8 @@ synthetic ids, one per whitespace word of the prompt text
 where it stands (on `/generate`, a flat `input_ids` list of 32-bit IDs stands
 ahead of `text`; a batch of lists is never answered from a script — refused
 with 412 taking nothing whenever an answer could be taken for that worker now
-or the worker runs the realistic engine, and answered canned otherwise). An answer
+without an ask, excluding a recorder's ask-named lines, or the worker runs the
+realistic engine, and answered canned otherwise). An answer
 without `output_ids` is encoded on the token wires with the worker's
 `--tokenizer`, which must then name local tokenizer files (a directory with
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an

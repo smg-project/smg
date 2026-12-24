@@ -2484,18 +2484,33 @@ async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow:
     Ok(())
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+static SUBPROCESS_BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn free_ports<const N: usize>() -> anyhow::Result<[u16; N]> {
+    let mut listeners = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
+        *slot = listener.local_addr().context("listener address")?.port();
+        listeners.push(listener);
+    }
+    drop(listeners);
+    Ok(ports)
+}
+
 #[tokio::test]
 async fn http_generate_batch_refusal_follows_live_script_sources() -> anyhow::Result<()> {
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let http_port = free_port()?;
-    let admin_port = free_port()?;
+    let bind_guard = SUBPROCESS_BIND.lock().await;
+    let [http_port, admin_port] = free_ports()?;
     let _child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_mock-worker"))
             .args([
@@ -2540,6 +2555,7 @@ async fn http_generate_batch_refusal_follows_live_script_sources() -> anyhow::Re
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    drop(bind_guard);
 
     let batch = json!({"input_ids": [[1, 2], [3, 4]]});
     let status_of = |scope: String| {
@@ -2640,6 +2656,127 @@ async fn http_generate_batch_refusal_follows_live_script_sources() -> anyhow::Re
     assert_refused_batch(&worker, "keyed", 6).await?;
     let keyed = post_json(format!("{base}/generate"), &json!({"input_ids": [9, 9]})).await?;
     assert_eq!(keyed["text"], "keyed", "{keyed}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_generate_batch_ignores_grpc_only_recording() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir().context("temp dir")?;
+    let asked = json!({
+        "stream": false,
+        "max_new_tokens": null,
+        "n": 0,
+        "temperature": null,
+        "top_p": null,
+        "top_k": null,
+        "seed": null,
+        "stop": [],
+        "stop_token_ids": [],
+        "logprobs": null,
+        "media": 0,
+        "media_ids": [],
+        "constraint": null,
+    });
+    let record = script_file(
+        dir.path(),
+        "recorded.jsonl",
+        &[json!({
+            "input_ids": [5, 6, 7],
+            "output_ids": [41, 42],
+            "finish_reason": "stop",
+            "recorded": {"asked": asked},
+        })],
+    )?;
+
+    let bind_guard = SUBPROCESS_BIND.lock().await;
+    let [http_port, grpc_port, admin_port] = free_ports()?;
+    let _child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_mock-worker"))
+            .args([
+                "--http-base-port",
+                &http_port.to_string(),
+                "--http-count",
+                "1",
+                "--grpc-base-port",
+                &grpc_port.to_string(),
+                "--grpc-count",
+                "1",
+                "--admin-port",
+                &admin_port.to_string(),
+                "--model",
+                MODEL,
+            ])
+            .arg("--script")
+            .arg(&record)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn mock-worker")?,
+    );
+
+    let http = common::http_client();
+    let base = format!("http://127.0.0.1:{http_port}");
+    let http_worker = format!("http:{http_port}");
+    let grpc_worker = format!("grpc:{grpc_port}");
+    let admin = |scope: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{scope}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = loop {
+        let http_ok = matches!(
+            http.get(format!("{base}/health")).send().await,
+            Ok(r) if r.status().is_success()
+        );
+        let admin_ok = matches!(
+            http.get(admin(&http_worker)).send().await,
+            Ok(r) if r.status().is_success()
+        );
+        if http_ok && admin_ok {
+            if let Ok(client) =
+                TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{grpc_port}")).await
+            {
+                break client;
+            }
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "mock-worker did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    drop(bind_guard);
+
+    let resp = http
+        .post(format!("{base}/generate"))
+        .json(&json!({"input_ids": [[1, 2], [3, 4]]}))
+        .send()
+        .await
+        .context("post batch")?;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.context("canned json")?;
+    assert_eq!(body["text"], "mock", "{body}");
+    let http_st: Value = http.get(admin(&http_worker)).send().await?.json().await?;
+    assert_eq!(
+        (&http_st["misses"], &http_st["keyed"]),
+        (&json!(1), &json!(1)),
+        "{http_st}"
+    );
+
+    let frames = generate(&client, grpc_request("rec", &[5, 6, 7], false, false))
+        .await
+        .context("grpc recorded call")?;
+    assert!(
+        matches!(
+            frames.last().and_then(|f| f.response.as_ref()),
+            Some(GenResp::Complete(c)) if c.output_ids == vec![41, 42]
+        ),
+        "recorded line stays available for gRPC: {frames:?}"
+    );
+    let grpc_st: Value = http.get(admin(&grpc_worker)).send().await?.json().await?;
+    assert_eq!(
+        (&grpc_st["hits"], &grpc_st["misses"]),
+        (&json!(1), &json!(0)),
+        "{grpc_st}"
+    );
     Ok(())
 }
 

@@ -1040,7 +1040,10 @@ impl Store {
         [worker, ALL].iter().any(|scope| {
             self.queues.get(*scope).is_some_and(|q| !q.is_empty())
                 || self.marked.get(*scope).is_some_and(|m| !m.is_empty())
-        }) || self.keyed.values().any(|(listed, _)| !listed.is_empty())
+        }) || self
+            .keyed
+            .iter()
+            .any(|(key, (listed, _))| !names_an_ask(key) && !listed.is_empty())
     }
 
     fn refuses_batch_or_misses(&mut self, worker: &str) -> bool {
@@ -1936,11 +1939,25 @@ mod tests {
 
         store.enqueue(
             worker,
+            vec![parse(
+                r#"{"input_ids": [9, 9], "output_ids": [1], "recorded": {"asked": {"stream": false}}}"#,
+            )
+            .unwrap()],
+        );
+        assert!(
+            !store.refuses_batch_or_misses(worker),
+            "an ask-named recording cannot be taken without an ask"
+        );
+        assert_eq!(store.status(worker)["keyed"], 1);
+        assert_eq!(misses(&store), Some(8));
+
+        store.enqueue(
+            worker,
             vec![parse(r#"{"input_ids": [9, 9], "output_text": "keyed"}"#).unwrap()],
         );
         assert!(store.refuses_batch_or_misses(worker));
-        assert_eq!(store.status(worker)["keyed"], 1);
-        assert_eq!(misses(&store), Some(7));
+        assert_eq!(store.status(worker)["keyed"], 2);
+        assert_eq!(misses(&store), Some(8));
     }
 
     #[test]
