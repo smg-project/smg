@@ -311,13 +311,31 @@ fn push_grounding_text<S: PromptSink>(prompt: &mut S, text: &str) {
 static IMAGE_PLACEHOLDER_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 static IMAGE_TOKEN_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 
+const _: () = assert!(!IMAGE_PLACEHOLDER.is_empty() && !IMAGE.is_empty());
+
+#[cfg(test)]
+thread_local! {
+    static PLACEHOLDER_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn contains_lit(lock: &OnceLock<memmem::Finder<'static>>, needle: &'static str, s: &str) -> bool {
-    s.len() >= needle.len()
-        && lock
-            .get_or_init(|| memmem::Finder::new(needle.as_bytes()))
-            .find(s.as_bytes())
-            .is_some()
+    let nb = needle.as_bytes();
+    let Some(&lead) = nb.first() else {
+        return true;
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() < nb.len() {
+        return false;
+    }
+    let Some(pos) = memchr::memchr(lead, &bytes[..bytes.len() - nb.len() + 1]) else {
+        return false;
+    };
+    #[cfg(test)]
+    PLACEHOLDER_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    lock.get_or_init(|| memmem::Finder::new(nb))
+        .find(&bytes[pos..])
+        .is_some()
 }
 
 #[inline]
@@ -2924,31 +2942,143 @@ pub(crate) mod tests {
 
     #[test]
     fn image_placeholder_and_token_memmem_match_str_contains() {
-        for (needle, check) in [
+        for (needle, check, lead_decoy) in [
             (
                 IMAGE_PLACEHOLDER,
                 contains_image_placeholder as fn(&str) -> bool,
+                "<",
             ),
-            (IMAGE, contains_image_token as fn(&str) -> bool),
+            (IMAGE, contains_image_token as fn(&str) -> bool, "\u{FFFD}"),
         ] {
+            let finder = memmem::Finder::new(needle.as_bytes());
             let cut_end = &needle[..needle.len() - needle.chars().next_back().unwrap().len_utf8()];
             let cut_start = &needle[needle.chars().next().unwrap().len_utf8()..];
             let cases = [
                 String::new(),
                 "hi".to_string(),
                 "Hello, how are you today?".to_string(),
+                lead_decoy.to_string(),
+                format!("{}{lead_decoy}", "a".repeat(needle.len() + 4)),
                 needle.to_string(),
                 format!("{needle}tail"),
                 format!("head{needle}"),
+                format!("{lead_decoy}{needle}"),
+                format!("{lead_decoy}mid{needle}"),
                 format!("日本語{needle}😀"),
                 format!("{needle}mid{needle}"),
                 cut_end.to_string(),
                 format!("pre{cut_end}post"),
                 cut_start.to_string(),
                 format!("pre{cut_start}post"),
+                format!("\u{FDCF}{IMAGE_PLACEHOLDER}\u{FDD2}"),
+                format!("\u{FDD1}{IMAGE_PLACEHOLDER}\u{FDD0}"),
+                format!("\u{F000}｜\u{FFFD}{needle}"),
             ];
             for s in &cases {
-                assert_eq!(check(s), s.contains(needle), "needle={needle:?} s={s:?}");
+                let want = finder.find(s.as_bytes()).is_some();
+                assert_eq!(want, s.contains(needle), "needle={needle:?} s={s:?}");
+                assert_eq!(check(s), want, "needle={needle:?} s={s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_placeholder_and_token_prefilter_100k_generated_and_tail_bounds() {
+        for (needle, check, lead_decoy) in [
+            (
+                IMAGE_PLACEHOLDER,
+                contains_image_placeholder as fn(&str) -> bool,
+                "<",
+            ),
+            (IMAGE, contains_image_token as fn(&str) -> bool, "\u{FFFD}"),
+        ] {
+            let finder = memmem::Finder::new(needle.as_bytes());
+
+            let plain = "a".repeat(256);
+            PLACEHOLDER_FINDER_CALLS.with(|c| c.set(0));
+            assert!(
+                !check(&plain),
+                "plain text matched needle={needle:?} len={}",
+                plain.len()
+            );
+            assert_eq!(
+                PLACEHOLDER_FINDER_CALLS.with(std::cell::Cell::get),
+                0,
+                "plain text without lead byte must skip memmem for needle={needle:?} len={}",
+                plain.len()
+            );
+
+            // Lead byte only in trailing `needle.len() - 1` bytes (including last byte): skip finder.
+            let tail_pad = "a".repeat(needle.len() - lead_decoy.len());
+            let tail_start = format!(
+                "{}{lead_decoy}{}",
+                "b".repeat(32),
+                "c".repeat(needle.len() - lead_decoy.len() - 1)
+            );
+            let tail_last = format!("{tail_pad}{lead_decoy}");
+            for s in [&tail_start, &tail_last] {
+                PLACEHOLDER_FINDER_CALLS.with(|c| c.set(0));
+                assert!(
+                    !check(s),
+                    "tail-only lead must not match needle={needle:?} s={s:?}"
+                );
+                assert_eq!(
+                    PLACEHOLDER_FINDER_CALLS.with(std::cell::Cell::get),
+                    0,
+                    "tail-only lead must skip memmem needle={needle:?} s={s:?}"
+                );
+            }
+
+            let at_end = format!("{}{needle}", "z".repeat(37));
+            PLACEHOLDER_FINDER_CALLS.with(|c| c.set(0));
+            assert!(
+                check(&at_end),
+                "needle at very end must match needle={needle:?} s={at_end:?}"
+            );
+            assert_eq!(
+                PLACEHOLDER_FINDER_CALLS.with(std::cell::Cell::get),
+                1,
+                "needle at very end must invoke finder once needle={needle:?} s={at_end:?}"
+            );
+
+            let mut rng = 0x517c_c1b7_2722_0a95u64 ^ (needle.len() as u64);
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let atoms = [
+                "a",
+                "bcde",
+                lead_decoy,
+                "<",
+                "\u{FDD0}",
+                "\u{FDD1}",
+                "｜",
+                "\u{FFFD}",
+                &needle[..needle.len() / 2],
+                &needle[needle.len() / 2..],
+                needle,
+            ];
+            for case in 0..50_000usize {
+                let mut s = String::new();
+                let parts = match case % 4 {
+                    0 => 0,
+                    1 => (next() % 5) as usize,
+                    2 => 1 + (next() % 12) as usize,
+                    _ => 4 + (next() % 20) as usize,
+                };
+                for _ in 0..parts {
+                    let idx = match case % 5 {
+                        0 => (next() % 2) as usize,           // lead absent
+                        1 => (next() % 8) as usize,           // dense lead decoys
+                        _ => (next() as usize) % atoms.len(), // mixed + split/full needles
+                    };
+                    s.push_str(atoms[idx]);
+                }
+                let want = finder.find(s.as_bytes()).is_some();
+                assert_eq!(check(&s), want, "case={case} needle={needle:?} s={s:?}");
             }
         }
     }
