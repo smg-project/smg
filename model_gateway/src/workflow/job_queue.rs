@@ -281,13 +281,30 @@ pub(crate) async fn cancel_registration(
     // The job may have saved its state since the listing above: a second listing catches that, and
     // the job's own read after its save catches the rest.
     queue.set_cancel_mark(worker_id);
-    let found = cancel_registration_states(&context, worker_url, worker_id).await;
+    cancel_registration_marked(queue, &context, worker_url, worker_id).await
+}
+
+/// The second listing of a `DELETE`, made with its mark set.
+async fn cancel_registration_marked(
+    queue: &JobQueue,
+    context: &AppContext,
+    worker_url: &str,
+    worker_id: &WorkerId,
+) -> Result<Option<usize>, String> {
+    let found = cancel_registration_states(context, worker_url, worker_id).await;
     // The mark stays for the job when this listing ended nothing and the job is still to start.
     if matches!(found, Ok(Some((0, false)))) && add_worker_in_flight(queue, worker_url) {
         return Ok(Some(1));
     }
-    queue.clear_cancel_mark(worker_id);
-    Ok(found?.map(|(cancelled, _)| cancelled))
+    // A mark that is gone was taken by the job or by its end: this `DELETE` ended that
+    // registration, also when the job has released the id by now.
+    let taken = !queue.take_back_cancel_mark(worker_id);
+    let ended = found?.map(|(cancelled, _)| cancelled);
+    Ok(if taken {
+        Some(ended.unwrap_or(0).max(1))
+    } else {
+        ended
+    })
 }
 
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
@@ -317,7 +334,10 @@ async fn cancel_registration_states(
         .list_all()
         .await
         .map_err(|e| format!("Failed to list registration workflows: {e:?}"))?;
-    if context.worker_registry.get_url_by_id(worker_id).as_deref() != Some(worker_url) {
+    let named = context
+        .worker_registry
+        .get_id_by_url_or_reservation(worker_url);
+    if named.as_ref() != Some(worker_id) {
         return Ok(None);
     }
     let mut cancelled = 0;

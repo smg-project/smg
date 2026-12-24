@@ -254,6 +254,29 @@ fn validate_merged_labels(
     Ok(())
 }
 
+/// The ids a `DELETE` of `worker_id` removes at `url`, pinned at no revision: a worker rebuilt under
+/// its id meanwhile still goes, one registered under a fresh id stays. `None` when the id no longer
+/// names the URL: the workers read there are then another id's.
+fn removal_entries(
+    registry: &WorkerRegistry,
+    url: &str,
+    worker_id: &WorkerId,
+) -> Option<HashMap<String, Option<u64>>> {
+    let mut entries = find_workers_by_url(registry, url)
+        .into_iter()
+        .filter_map(|worker| {
+            let id = registry.get_id_by_url(worker.url())?;
+            Some((id.as_str().to_string(), None))
+        })
+        .collect::<HashMap<String, Option<u64>>>();
+    // Read after the workers: while the id still names the URL, the workers read above are its own.
+    if registry.get_id_by_url_or_reservation(url).as_ref() != Some(worker_id) {
+        return None;
+    }
+    entries.insert(worker_id.as_str().to_string(), None);
+    Some(entries)
+}
+
 fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerServiceError> {
     if labels.len() > MAX_WORKER_LABELS {
         return Err(bad_request(format!(
@@ -939,7 +962,6 @@ impl WorkerService {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            // Released while this request waited: nothing at the URL is this id's to remove.
             let Some(cancelled) = ended else {
                 return Err(WorkerServiceError::NotFound {
                     worker_id: worker_id_raw.to_string(),
@@ -950,18 +972,11 @@ impl WorkerService {
             }
         }
 
-        // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
-        // goes, one registered under a fresh id stays.
-        let mut entries = find_workers_by_url(&self.worker_registry, &url)
-            .into_iter()
-            .filter_map(|worker| {
-                let id = self.worker_registry.get_id_by_url(worker.url())?;
-                Some((id.as_str().to_string(), None))
-            })
-            .collect::<HashMap<String, Option<u64>>>();
-        // The named worker's own id, not one read back through the URL: a registration landing at
-        // the URL between the two reads is not this request's to remove.
-        entries.insert(worker_id.as_str().to_string(), None);
+        let Some(entries) = removal_entries(&self.worker_registry, &url, &worker_id) else {
+            return Err(WorkerServiceError::NotFound {
+                worker_id: worker_id_raw.to_string(),
+            });
+        };
         let job = Job::RemoveWorker {
             url: url.clone(),
             expected_revisions: Some(entries),

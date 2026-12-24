@@ -606,6 +606,28 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     assert_eq!(queue.mark_holders.len(), 1);
 }
 
+#[tokio::test]
+async fn a_take_back_tells_whether_its_mark_still_stood() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let marks = &queue.cancelled_before_start;
+    let id = WorkerId::new();
+
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id), "the mark stood");
+    assert!(marks.is_empty() && queue.mark_holders.is_empty());
+
+    // Two holders: the first leaves the mark to the second, and the job's end takes it.
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id));
+    assert!(marks.contains(&id));
+    Queue::end_mark(&DashMap::new(), marks, &id);
+    assert!(!queue.take_back_cancel_mark(&id), "the mark was taken");
+    assert!(queue.mark_holders.is_empty());
+    assert!(!queue.take_back_cancel_mark(&id), "no hold is left");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_port_states_the_callers_asker_on_the_job() {
     let ScriptQueue {

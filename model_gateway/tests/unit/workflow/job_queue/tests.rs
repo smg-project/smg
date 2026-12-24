@@ -1095,8 +1095,7 @@ async fn a_delete_of_a_released_id_ends_no_registration_at_its_address() {
     let url = format!("http://127.0.0.1:{}", refused.port());
     let context = live_app_context();
     let registry = &context.worker_registry;
-    // The id of a `POST` that is gone (its job failed, or its request went away), and the fresh
-    // id of the `POST` whose registration runs now.
+    // The id of a `POST` that is gone, and the fresh id of the `POST` whose registration runs.
     let released = registry.reserve_id_for_url(&url);
     registry.release_reservation_if_id(&url, &released);
     let standing = registry.reserve_id_for_url(&url);
@@ -1127,6 +1126,75 @@ async fn a_delete_of_a_released_id_ends_no_registration_at_its_address() {
         released_then_standing,
     );
     assert!(result.is_err(), "the cancelled registration fails");
+}
+
+#[tokio::test]
+async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released_id() {
+    use crate::app_context::testing::live_app_context;
+    let url = "http://127.0.0.1:9";
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let registry = &context.worker_registry;
+    let job = add_worker(url, WorkerRegistrationMode::CreateOnly);
+
+    // The job starts after the `DELETE` set its mark: it takes the mark, ends, releases its id.
+    let taken = registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&taken);
+    let marks = QueueTest::state(queue).cancelled_before_start;
+    let result = execute_job(&job, &context, marks, Some(&taken)).await;
+    assert_eq!(
+        result.unwrap_err(),
+        "Registration cancelled before it started"
+    );
+    context.failed_with_id(&job, Some(&taken));
+    assert_eq!(registry.get_id_by_url_or_reservation(url), None);
+    assert_eq!(
+        cancel_registration_marked(queue, &context, url, &taken).await,
+        Ok(Some(1)),
+        "the DELETE whose mark the job took ended that registration"
+    );
+
+    let left = registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&left);
+    registry.release_reservation_if_id(url, &left);
+    assert_eq!(
+        cancel_registration_marked(queue, &context, url, &left).await,
+        Ok(None),
+        "an id released with the mark still set was not ended by this DELETE"
+    );
+    assert!(!marks.contains(&left), "the mark is taken back");
+}
+
+#[tokio::test]
+async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() {
+    use crate::app_context::testing::live_app_context;
+    let url = "http://127.0.0.1:9";
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let registry = &context.worker_registry;
+    let released = registry.reserve_id_for_url(url);
+    registry.release_reservation_if_id(url, &released);
+    let standing = registry.reserve_id_for_url(url);
+    // The standing id's job is in flight and has saved no state yet.
+    QueueTest::hold_url_for_tests(queue, url, Job::REGISTRATION_TYPE);
+
+    let marks = QueueTest::state(queue).cancelled_before_start;
+    assert_eq!(cancel_registration(queue, url, &released).await, Ok(None));
+    assert!(marks.is_empty(), "no mark is left");
+
+    assert_eq!(
+        cancel_registration(queue, url, &standing).await,
+        Ok(Some(1)),
+        "the mark left for a job that is still to start counts as one ended"
+    );
+    assert!(marks.contains(&standing));
+    let job = add_worker(url, WorkerRegistrationMode::CreateOnly);
+    let result = execute_job(&job, &context, marks, Some(&standing)).await;
+    assert_eq!(
+        result.unwrap_err(),
+        "Registration cancelled before it started"
+    );
+    assert!(marks.is_empty(), "the job took the mark");
 }
 
 #[tokio::test]
