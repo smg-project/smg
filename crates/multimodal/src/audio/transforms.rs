@@ -123,12 +123,6 @@ impl PhaseSpan {
         self.tap_len as usize
     }
 
-    #[inline(always)]
-    const fn exact_unpacked_len(self, limbs: bool) -> usize {
-        assert!(!limbs, "scalar exact path requires unpacked PhaseSpan");
-        self.tap_len as usize
-    }
-
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     const fn raw_len(self) -> usize {
@@ -1199,7 +1193,7 @@ fn pack_exact_kernel_limbs(
         for &c in raw_taps {
             packed.push(pack_tap_limbs(c));
         }
-        // Keep 4-tap zero padding for convolve_exact_phase_general_avx2 and the 1..=3 remainder.
+        // Keep 4-tap zero padding for the stride-1/general AVX2 kernels and the 1..=3 remainder.
         packed.resize(packed.len() + (padded_len - len), 0);
     }
     kernel.taps = packed;
@@ -2532,6 +2526,27 @@ fn convolve_exact_strip_with_scratch(
         return;
     }
     let _ = deint_scratch;
+    convolve_exact_strip_scalar(
+        quantized,
+        kernel,
+        orig_freq,
+        new_freq,
+        blocks,
+        output_scale,
+        out,
+    );
+}
+
+#[inline(always)]
+fn convolve_exact_strip_scalar(
+    quantized: &[i64],
+    kernel: &PolyphaseKernel<i64>,
+    orig_freq: usize,
+    new_freq: usize,
+    blocks: usize,
+    output_scale: f64,
+    out: &mut [f32],
+) {
     assert!(
         !kernel.limbs,
         "scalar exact path requires unpacked PhaseSpan"
@@ -2548,7 +2563,7 @@ fn convolve_exact_strip_with_scratch(
             let (ts, wo, len) = (
                 span.tap_start as usize,
                 span.window_offset as usize,
-                span.exact_unpacked_len(kernel.limbs),
+                span.unpacked_len(),
             );
             let taps = &kernel.taps[ts..ts + len];
             let s0 = &quantized[base0 + wo..base0 + wo + len];
@@ -2584,7 +2599,7 @@ fn convolve_exact_strip_with_scratch(
             let (ts, wo, len) = (
                 span.tap_start as usize,
                 span.window_offset as usize,
-                span.exact_unpacked_len(kernel.limbs),
+                span.unpacked_len(),
             );
             let taps = &kernel.taps[ts..ts + len];
             let s = &quantized[base + wo..base + wo + len];
@@ -6072,9 +6087,14 @@ mod tests {
                     .unwrap()
                 };
                 let k_ref = mk(false);
-                let k_limbs = mk(exact_limbs_supported());
                 #[cfg(target_arch = "x86_64")]
-                let mut k_limbs = k_limbs;
+                let mut k_limbs = {
+                    let k = mk(true);
+                    assert!(k.limbs, "{label}: expected packed kernel on x86_64");
+                    k
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let k_limbs = mk(false);
                 #[cfg(target_arch = "x86_64")]
                 let poison_all_pads = |k: &mut PolyphaseKernel<i64>| {
                     for s in &k.phases {
@@ -6087,7 +6107,7 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 let poison_before_avx2 = poison_pad && blocks.is_multiple_of(4) && orig_freq == 2;
                 #[cfg(target_arch = "x86_64")]
-                if k_limbs.limbs {
+                {
                     let span = k_limbs.phases[phase_idx];
                     assert_eq!(span.raw_len(), raw_len, "{label}: raw_len mismatch");
                     assert_eq!(
@@ -6131,14 +6151,10 @@ mod tests {
                         .collect(),
                 };
                 #[cfg(target_arch = "x86_64")]
-                let mut packed_q: Vec<i64> = if k_limbs.limbs {
-                    raw_q
-                        .iter()
-                        .map(|&v| super::super::pack_sample_limbs(v))
-                        .collect()
-                } else {
-                    raw_q.clone()
-                };
+                let mut packed_q: Vec<i64> = raw_q
+                    .iter()
+                    .map(|&v| super::super::pack_sample_limbs(v))
+                    .collect();
                 #[cfg(not(target_arch = "x86_64"))]
                 let mut packed_q = raw_q.clone();
                 let pad = if k_limbs.limbs { 3 } else { 0 };
@@ -6193,7 +6209,7 @@ mod tests {
                 assert_eq!(bits(&out_got), bits(&out_ref), "{label}: parity mismatch");
 
                 #[cfg(target_arch = "x86_64")]
-                if k_limbs.limbs && poison_pad {
+                if poison_pad {
                     if !poison_before_avx2 {
                         poison_all_pads(&mut k_limbs);
                     }
@@ -6285,7 +6301,7 @@ mod tests {
                 }
             }
 
-            // Symmetric stride-1 and general-ratio kernels keep SYM_BIT clear here and trim portable pads.
+            // Stride-1 and general kernels keep SYM_BIT clear here and trim portable pads.
             for other_of in [1_usize, 3] {
                 let sym13 = make_sym_taps(13);
                 for blocks in [4_usize, 5] {
@@ -6359,7 +6375,7 @@ mod tests {
                 }
             }
 
-            // Extreme 4,095 & 4,096 tap inputs reaching +/- (2^63 - 2^32) in both 4- and 8-output folded lanes.
+            // Extreme 4,095/4,096-tap inputs hitting +/-(2^63 - 2^32) in 4- and 8-output lanes.
             const TAP_MAX: i64 = (1_i64 << 62) - 1;
             const TAP_MIN: i64 = -(1_i64 << 62) + (1_i64 << 31);
             for blocks in [4_usize, 8] {
@@ -6445,18 +6461,12 @@ mod tests {
                     phases: vec![PhaseSpan::unpadded(0, 0, over_len as u16)],
                     limbs: false,
                 },
-                exact_limbs_supported(),
+                true,
             )
             .unwrap();
             assert!(!over_kernel.limbs, "4,097-tap kernel must stay unpacked");
-            assert_eq!(
-                over_kernel.phases[0].exact_unpacked_len(over_kernel.limbs),
-                over_len
-            );
-            assert_eq!(
-                PhaseSpan::unpadded(0, 0, 10_000).exact_unpacked_len(false),
-                10_000
-            );
+            assert_eq!(over_kernel.phases[0].unpacked_len(), over_len);
+            assert_eq!(PhaseSpan::unpadded(0, 0, 10_000).unpacked_len(), 10_000);
 
             for (src, dst, want_s2_sym) in
                 [(48_000_usize, 24_000_usize, 32_usize), (16_000, 24_000, 32)]
@@ -6504,8 +6514,24 @@ mod tests {
 
         #[test]
         #[should_panic(expected = "scalar exact path requires unpacked PhaseSpan")]
-        fn phase_span_unpacked_len_refuses_packed_kernel() {
-            let _ = PhaseSpan::unpadded(0, 0, 4).exact_unpacked_len(true);
+        fn exact_scalar_strip_refuses_packed_kernel() {
+            let kernel = PolyphaseKernel {
+                key: (2, 1),
+                kernel_len: 4,
+                taps: vec![0_i64; 4],
+                phases: vec![PhaseSpan::unpadded(0, 0, 4)],
+                limbs: true,
+            };
+            let mut out = [0.0_f32; 4];
+            super::super::convolve_exact_strip_scalar(
+                &[0_i64; 16],
+                &kernel,
+                2,
+                1,
+                4,
+                2f64.powi(-102),
+                &mut out,
+            );
         }
 
         #[cfg(target_arch = "x86_64")]
