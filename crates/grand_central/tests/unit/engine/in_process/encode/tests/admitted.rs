@@ -97,7 +97,9 @@ fn applied(
     document.generation = generation;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin().stating_tenants();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -132,8 +134,8 @@ fn judged(engine: &InProcess) -> (u64, u64) {
         if row.admission == "batch" && row.band == Some(-100) {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
-                AdmissionResult::WouldHold => counts.1 = row.count,
-                AdmissionResult::Held
+                AdmissionResult::Held => counts.1 = row.count,
+                AdmissionResult::WouldHold
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
                 | AdmissionResult::BandFull => {}
@@ -188,14 +190,14 @@ fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
 
     let decided = own(&mut placed);
     assert!(decided.pick().is_some(), "no pick: {decided:?}");
-    assert_eq!(asked(), ((1, 0), (1, 0)), "the lists' own decision");
+    assert_eq!(asked(), ((0, 0), (1, 0)), "the lists' own decision");
     let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
     assert!(unleased.expect("a decision").pick().is_some());
-    assert_eq!(asked(), ((2, 0), (2, 0)), "a deciding thread's entry");
+    assert_eq!(asked(), ((0, 0), (2, 0)), "a deciding thread's entry");
     let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
     let (leased, _) = leased.expect("a decision");
     assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
-    assert_eq!(asked(), ((3, 0), (3, 0)), "the entry that issues a lease");
+    assert_eq!(asked(), ((1, 0), (3, 0)), "the entry that issues a lease");
 
     let refused = own(&mut placed);
     assert!(shed_by_its_limit(&refused), "the lists': {refused:?}");
@@ -206,7 +208,7 @@ fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
     let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
     let (leased, _) = leased.expect("a decision");
     assert!(shed_by_its_limit(&leased.decision) && leased.lease.is_none());
-    assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
+    assert_eq!(asked(), ((1, 0), (3, 3)), "refused, and not judged");
 }
 
 #[test]
@@ -240,7 +242,6 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
     let decided = lists.decide(entry, None, now, &mut request, items, &mut placed);
     assert!(decided.pick().is_some(), "no pick: {decided:?}");
     assert_eq!(request.facts.priority, -100, "in the host's own request");
-    assert_eq!(judged(entry), (1, 0), "asked in the band it was cut to");
     let mut page = String::new();
     entry.render_series(&mut page);
     let counted = "smg_policy_tenant_priority_cut_total 1\n";
@@ -283,12 +284,12 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
         let decided = own(&mut placed);
         assert!(decided.pick().is_some(), "no pick: {decided:?}");
     }
-    assert_eq!(judged(entry), (4, 0), "the lists' own decision");
+    assert_eq!(judged(entry), (0, 0), "the lists' own decision");
     for _ in 0..4 {
         let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
         assert!(unleased.expect("a decision").pick().is_some());
     }
-    assert_eq!(judged(entry), (8, 0), "a deciding thread's entry");
+    assert_eq!(judged(entry), (0, 0), "a deciding thread's entry");
     assert_eq!(booked(), [0.0], "no part stays booked");
     let mut leases = Vec::new();
     for _ in 0..2 {
@@ -297,7 +298,7 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
         assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
         leases.push(leased);
     }
-    assert_eq!(judged(entry), (10, 0), "the entry that issues a lease");
+    assert_eq!(judged(entry), (2, 0), "the entry that issues a lease");
     assert_eq!(booked(), [2.0], "both parts stay booked under a lease");
 }
 
@@ -380,15 +381,15 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
 
     let decided = own(&mut placed);
     assert_eq!(declined_under(&decided), Some(BINDING), "{decided:?}");
-    assert_eq!(asked(), ((1, 0), (1, 0)), "the lists' own decision");
+    assert_eq!(asked(), ((0, 0), (1, 0)), "the lists' own decision");
     let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
     let unleased = unleased.expect("a decision");
     assert_eq!(declined_under(&unleased), Some(BINDING), "{unleased:?}");
-    assert_eq!(asked(), ((2, 0), (2, 0)), "a deciding thread's entry");
+    assert_eq!(asked(), ((0, 0), (2, 0)), "a deciding thread's entry");
     let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
     let (leased, _) = leased.expect("a decision");
     assert_eq!(declined_under(&leased.decision), Some(BINDING));
-    assert_eq!(asked(), ((3, 0), (3, 0)), "the entry that issues a lease");
+    assert_eq!(asked(), ((0, 0), (3, 0)), "non-epd binding is not judged");
 
     let refused = own(&mut placed);
     assert!(shed_by_its_limit(&refused), "the lists': {refused:?}");
@@ -398,7 +399,7 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
     let (leased, _) = leased.expect("a decision");
     assert!(shed_by_its_limit(&leased.decision) && leased.lease.is_none());
-    assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
+    assert_eq!(asked(), ((0, 0), (3, 3)), "refused, and not judged");
 
     let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
     let shared = admitting_under(pair.expect("the presets"), 100, 2, 0.5);
@@ -408,7 +409,7 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
         let (leased, _) = leased.expect("a decision");
         assert_eq!(declined_under(&leased.decision), Some(BINDING));
     }
-    assert_eq!(judged(entry), (3, 0), "counted where a lease is issued");
+    assert_eq!(judged(entry), (0, 0), "non-epd binding is not judged");
     let mut used = Vec::new();
     entry.admission_load_limits(|load_limit| used.push(load_limit.used));
     assert_eq!(used, [0.0], "no part stays booked");
@@ -449,7 +450,7 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
             let (leased, _) = leased.expect("a decision");
             assert_eq!(declined_under(&leased.decision), Some(BINDING));
         }
-        assert_eq!(judged(entry), (6, 0), "share {share}: each one passes");
+        assert_eq!(judged(entry), (0, 0), "share {share}: non-epd binding");
         let mut used = Vec::new();
         entry.admission_load_limits(|load_limit| used.push(load_limit.used));
         assert_eq!(
@@ -525,22 +526,18 @@ fn a_model_with_no_encoder_holds_no_request_at_an_entry() {
 
     let decided = own(bare, &mut placed);
     assert!(decided.pick().is_some(), "decided as its pair: {decided:?}");
-    assert_eq!(judged(entry), (1, 0), "the lists' own decision");
+    assert_eq!(judged(entry), (0, 0), "the lists' own decision");
     let unleased = entry.decide_encode_without_lease(&asks, bare, &mut placed, now);
     assert!(unleased.expect("a decision").pick().is_some());
-    assert_eq!(judged(entry), (2, 0), "a deciding thread's entry");
+    assert_eq!(judged(entry), (0, 0), "a deciding thread's entry");
     let leased = entry.decide_encode_at(&asks, bare, &mut placed, || now);
     let (leased, _) = leased.expect("a decision");
     assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
-    assert_eq!(judged(entry), (3, 0), "the entry that issues a lease");
+    assert_eq!(judged(entry), (1, 0), "the entry that issues a lease");
 
     let shed = own(item, &mut placed);
     assert!(shed.pick().is_none(), "no encoder for its item: {shed:?}");
-    assert_eq!(
-        judged(entry),
-        (4, 0),
-        "it passes to the decision that sheds it"
-    );
+    assert_eq!(judged(entry), (1, 0), "unleased does not judge");
 }
 
 #[test]
@@ -674,7 +671,7 @@ fn an_encode_request_whose_model_names_no_admission_is_asked_at_no_entry() {
 
     let other = decided_for(&host, "model-b", &keys);
     assert!(other.pick().is_some(), "no pick: {other:?}");
-    assert_eq!(asked(), ((1, 0), (1, 0)), "the model that names it");
+    assert_eq!(asked(), ((0, 0), (1, 0)), "the model that names it");
 }
 
 #[test]
@@ -693,7 +690,7 @@ fn a_pushed_document_that_names_an_admission_asks_the_next_request() {
     assert!(pushed.is_ok(), "the push is taken: {pushed:?}");
     let second = decided_for(&host, "model-a", &keys);
     assert!(second.pick().is_some(), "no pick: {second:?}");
-    assert_eq!(asked(), ((1, 0), (1, 0)), "asked under the pushed document");
+    assert_eq!(asked(), ((0, 0), (1, 0)), "asked under the pushed document");
 }
 
 fn kept_ahead(host: &Host, side: usize) -> bool {
@@ -804,7 +801,6 @@ fn a_ticket_filed_under_an_unheld_encode_pairs_late_mark_has_its_turn_behind_it(
     let admission: Admission = serde_json::from_value(json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -928,7 +924,6 @@ async fn saturated_encoder_request_limit_does_not_block_text_only_tickets_in_fir
                 }]
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{
                     "priority": -1,

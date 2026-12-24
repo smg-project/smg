@@ -9,7 +9,7 @@ use std::{
 };
 
 use engine_zmq_client::{
-    mock_engine::{connect_to_frontend, default_ready_response, EngineInbound},
+    mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MockEngine},
     protocol::vllm::output::{
         EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
     },
@@ -186,6 +186,25 @@ async fn wait_started(server: &JoinHandle<Result<(), ServicerError>>, rt_slot: &
     }
 }
 
+async fn connect_mock_engine(handshake: &str, handle: &VllmInProcessHandle) -> MockEngine {
+    let engine = connect_to_frontend(
+        handshake,
+        EngineId::from_engine_index(0),
+        default_ready_response(),
+    )
+    .bounded()
+    .await
+    .expect("handshake");
+    async {
+        while !handle.engine_ready() {
+            tokio::task::yield_now().await;
+        }
+    }
+    .bounded()
+    .await;
+    engine
+}
+
 async fn health_status(client: &mut HealthClient<Channel>, service: &str) -> ServingStatus {
     let response = client
         .check(HealthCheckRequest {
@@ -235,7 +254,10 @@ async fn cancel_io_forwards_io_and_returns_broken_pipe_after_cancel() {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
-    assert!(conn_rx.try_recv().is_err());
+    assert!(matches!(
+        conn_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     drop(io);
     assert!(conn_rx.recv().await.is_none());
 }
@@ -682,7 +704,9 @@ async fn force_closes_open_stream_after_zero_drain_grace_and_releases_ipc_files(
 #[tokio::test]
 async fn aborting_mid_handshake_cleans_tasks_ipc_sockets_and_revokes_relay() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = test_config(dir.path());
+    let mut config = test_config(dir.path());
+    // Exceed MOCK_DEADLINE so dropping `connect_task.abort()` in TeardownGuard genuinely fails.
+    config.servicer.engine_startup_timeout = Duration::from_secs(60);
     let handshake_path = dir.path().join("handshake");
     let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
     let handle = servicer.handle();
@@ -827,6 +851,50 @@ async fn aborting_mid_handshake_cleans_tasks_ipc_sockets_and_revokes_relay() {
     drop(incoming_tx);
 }
 
+#[tokio::test]
+async fn graceful_mid_handshake_stop_cleans_tasks_and_ipc_sockets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.servicer.engine_startup_timeout = Duration::from_secs(60);
+    let handshake_path = dir.path().join("handshake");
+    let ipc_base = dir.path().join("engine");
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let rt_slot = Arc::clone(&servicer.runtime);
+    let weak = Arc::downgrade(&servicer.state);
+    let (_incoming_tx, incoming_rx) =
+        mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+    async {
+        while !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Serving(_))
+            || !handshake_path.exists()
+        {
+            assert!(!server.is_finished(), "servicer exited before handshake");
+            tokio::task::yield_now().await;
+        }
+    }
+    .bounded()
+    .await;
+
+    let _ = shutdown_tx.send(Duration::ZERO);
+    server
+        .bounded()
+        .await
+        .expect("join")
+        .expect("graceful mid-handshake stop");
+    assert!(!handshake_path.exists());
+    assert!(!Path::new(&format!("{}-in.sock", ipc_base.display())).exists());
+    assert!(!Path::new(&format!("{}-out.sock", ipc_base.display())).exists());
+    assert_eq!(weak.strong_count(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn paused_clock_last_error_state_release_and_stop_timeout() {
     // Sub-case A: handshake timeout records `last_error` under paused clock and stays readable.
@@ -939,9 +1007,9 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
         let handshake_path = dir.path().join("handshake");
         drop(UnixListener::bind(&stale_in).expect("bind stale -in.sock"));
         drop(UnixListener::bind(&stale_out).expect("bind stale -out.sock"));
-        assert!(own_ipc_data_path(&stale_in));
-        assert!(own_ipc_data_path(&stale_out));
-        assert!(!own_ipc_data_path(&dir.path().display().to_string()));
+        assert!(own_ipc_data_path(&stale_in).is_some_and(|prior| prior.is_some()));
+        assert!(own_ipc_data_path(&stale_out).is_some_and(|prior| prior.is_some()));
+        assert!(own_ipc_data_path(&dir.path().display().to_string()).is_none());
 
         let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
         let handle = servicer.handle();
@@ -980,7 +1048,8 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
         let dir = tempfile::tempdir().expect("tempdir");
         let pre_existing_in = format!("{}-in.sock", dir.path().join("engine").display());
         std::fs::write(&pre_existing_in, b"unowned").expect("create pre-existing regular file");
-        assert!(!own_ipc_data_path(&pre_existing_in));
+        assert!(own_ipc_data_path(&pre_existing_in).is_none());
+        assert!(own_ipc_data_path(&format!("{pre_existing_in}/child.sock")).is_none());
 
         let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
         let handle = servicer.handle();
@@ -1017,15 +1086,19 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
         );
     }
 
-    // Sub-case C: genuinely retained Unix socket at an owned path returns `StopTimeout`.
+    // Sub-case C: retaining a connected `ZmqEngineClient` keeps the servicer's own bound data
+    // sockets alive past `HANDSHAKE_RELEASE_BOUND` without retaining `Arc<State>`.
     {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = test_config(dir.path());
-        config.servicer.engine_startup_timeout = Duration::from_millis(50);
+        let config = test_config(dir.path());
+        let handshake = config.servicer.handshake_address.clone();
+        let retained_in = format!("{}-in.sock", dir.path().join("engine").display());
         let retained_out = format!("{}-out.sock", dir.path().join("engine").display());
+
         let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
         let handle = servicer.handle();
         let rt_slot = Arc::clone(&servicer.runtime);
+        let weak = Arc::downgrade(&servicer.state);
         let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
         #[expect(clippy::disallowed_methods, reason = "awaited below")]
@@ -1037,21 +1110,87 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
                 .await
         });
         wait_started(&server, &rt_slot).bounded().await;
-        async {
-            while handle.last_error().is_none() || Path::new(&retained_out).exists() {
-                tokio::task::yield_now().await;
-            }
-        }
-        .bounded()
-        .await;
-        let _retained = UnixListener::bind(&retained_out).expect("bind retained socket");
+
+        let _engine = connect_mock_engine(&handshake, &handle).await;
+        let retained_client = weak
+            .upgrade()
+            .expect("state live")
+            .shared
+            .engine
+            .client
+            .get()
+            .cloned()
+            .expect("connected client");
+        assert!(Path::new(&retained_in).exists());
+        assert!(Path::new(&retained_out).exists());
+
         tokio::time::pause();
         let started = Instant::now();
         let _ = shutdown_tx.send(Duration::ZERO);
         let err = server.await.expect("join").expect_err("must time out");
         assert!(matches!(err, ServicerError::StopTimeout), "{err:?}");
         assert!(started.elapsed() >= servicer::HANDSHAKE_RELEASE_BOUND);
+        assert_eq!(weak.strong_count(), 0);
+
+        tokio::time::resume();
+        drop((retained_client, _engine));
+        assert!(
+            servicer::await_handshake_release(&retained_in, servicer::HANDSHAKE_RELEASE_BOUND)
+                .await
+        );
+        assert!(
+            servicer::await_handshake_release(&retained_out, servicer::HANDSHAKE_RELEASE_BOUND)
+                .await
+        );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_timeout() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = format!("{}-missing.sock", dir.path().join("engine").display());
+    assert_eq!(own_ipc_data_path(&missing), Some(None));
+    assert!(path_file_id(&missing).is_none());
+
+    let handshake_path = dir.path().join("handshake");
+    let handshake_str = handshake_path.display().to_string();
+    let stale_in = format!("{}-in.sock", dir.path().join("engine").display());
+    let stale_out = format!("{}-out.sock", dir.path().join("engine").display());
+    drop(UnixListener::bind(&handshake_path).expect("bind stale handshake"));
+    drop(UnixListener::bind(&stale_in).expect("bind stale -in.sock"));
+    drop(UnixListener::bind(&stale_out).expect("bind stale -out.sock"));
+    let prior_hs = path_file_id(&handshake_str);
+    let prior_in = path_file_id(&stale_in);
+    let prior_out = path_file_id(&stale_out);
+    assert!(prior_hs.is_some());
+    assert!(prior_in.is_some());
+    assert!(prior_out.is_some());
+    assert_ne!(prior_in, prior_out);
+    assert!(is_unchanged_prior(&stale_in, prior_in));
+
+    let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
+    let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let started = Instant::now();
+    servicer
+        .serve_with_incoming_shutdown(
+            UnboundedReceiverStream::new(rx),
+            std::future::ready(Duration::ZERO),
+        )
+        .await
+        .expect("unreplaced stale sockets must not trigger StopTimeout");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(path_file_id(&handshake_str), prior_hs);
+    assert_eq!(path_file_id(&stale_in), prior_in);
+    assert_eq!(path_file_id(&stale_out), prior_out);
+
+    let replacement_in = format!("{}-in-new.sock", dir.path().join("engine").display());
+    drop(UnixListener::bind(&replacement_in).expect("bind replacement -in.sock"));
+    std::fs::rename(&replacement_in, &stale_in).expect("replace stale -in.sock atomically");
+    assert_ne!(path_file_id(&stale_in), prior_in);
+    assert!(!is_unchanged_prior(&stale_in, prior_in));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1127,6 +1266,24 @@ async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while
     ));
 }
 
+fn simple_generate_req(id: &str) -> vllm::GenerateRequest {
+    vllm::GenerateRequest {
+        request_id: id.to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1, 2],
+            },
+        )),
+        sampling_params: Some(vllm::SamplingParams {
+            max_tokens: Some(8),
+            ..Default::default()
+        }),
+        stream: true,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn drain_hook_ends_open_generate_stream_with_unavailable_promptly() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1146,40 +1303,12 @@ async fn drain_hook_ends_open_generate_stream_with_unavailable_promptly() {
             .await
     });
 
-    let engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .bounded()
-    .await
-    .expect("handshake");
-    async {
-        while !handle.engine_ready() {
-            tokio::task::yield_now().await;
-        }
-    }
-    .bounded()
-    .await;
+    let engine = connect_mock_engine(&handshake, &handle).await;
 
     let (mut engine_in, mut engine_out) = engine.split();
     let mut client = VllmEngineClient::new(connect_channel(addr).await);
     let mut rpc = client
-        .generate(vllm::GenerateRequest {
-            request_id: "inproc-drain-1".to_string(),
-            input: Some(vllm::generate_request::Input::Tokenized(
-                vllm::TokenizedInput {
-                    original_text: String::new(),
-                    input_ids: vec![1, 2],
-                },
-            )),
-            sampling_params: Some(vllm::SamplingParams {
-                max_tokens: Some(8),
-                ..Default::default()
-            }),
-            stream: true,
-            ..Default::default()
-        })
+        .generate(simple_generate_req("inproc-drain-1"))
         .bounded()
         .await
         .expect("start generate")
@@ -1187,11 +1316,12 @@ async fn drain_hook_ends_open_generate_stream_with_unavailable_promptly() {
     let EngineInbound::Add(added) = engine_in.recv().bounded().await.expect("engine add") else {
         panic!("expected Add request");
     };
+    let req_id = added.request_id;
     engine_out
         .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 0,
             outputs: vec![EngineCoreOutput {
-                request_id: added.request_id.into(),
+                request_id: req_id.clone().into(),
                 new_token_ids: vec![7],
                 ..Default::default()
             }],
@@ -1219,12 +1349,202 @@ async fn drain_hook_ends_open_generate_stream_with_unavailable_promptly() {
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(status.message().contains("shutting down"), "{status}");
 
-    drop((rpc, client, engine_in, engine_out));
+    drop((rpc, client));
     timeout(Duration::from_secs(2), server)
         .await
         .expect("server must finish promptly before 5s grace")
         .expect("join")
         .expect("clean stop");
+    match engine_in.recv().bounded().await.expect("engine abort") {
+        EngineInbound::Abort(ids) => assert_eq!(ids, vec![req_id]),
+        other => panic!("expected EngineInbound::Abort, got {other:?}"),
+    }
+    drop((engine_in, engine_out));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_close_shutdown_flushes_engine_abort_for_open_generate_stream() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(dir.path());
+    let handshake = config.servicer.handshake_address.clone();
+    let ipc_base = dir.path().join("engine");
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let weak = Arc::downgrade(&servicer.state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(VllmInProcessServicer::tcp_incoming(listener), async {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+
+    let engine = connect_mock_engine(&handshake, &handle).await;
+
+    let (mut engine_in, mut engine_out) = engine.split();
+    let mut client = VllmEngineClient::new(connect_channel(addr).await);
+    let mut rpc = client
+        .generate(simple_generate_req("inproc-force-abort-1"))
+        .bounded()
+        .await
+        .expect("start generate")
+        .into_inner();
+    let EngineInbound::Add(added) = engine_in.recv().bounded().await.expect("engine add") else {
+        panic!("expected Add request");
+    };
+    let req_id = added.request_id;
+    engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: req_id.clone().into(),
+                new_token_ids: vec![7],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .bounded()
+        .await
+        .expect("send chunk");
+    let first = rpc
+        .message()
+        .bounded()
+        .await
+        .expect("first chunk ok")
+        .expect("first chunk");
+    assert!(matches!(
+        first.response,
+        Some(vllm::generate_response::Response::Chunk(_))
+    ));
+
+    // Zero drain grace force-closes the still-open Generate stream while engine_in stays live.
+    let _ = shutdown_tx.send(Duration::ZERO);
+    server
+        .bounded()
+        .await
+        .expect("join")
+        .expect("clean stop with abort flush");
+    match engine_in.recv().bounded().await.expect("engine abort") {
+        EngineInbound::Abort(ids) => assert_eq!(ids, vec![req_id]),
+        other => panic!("expected EngineInbound::Abort, got {other:?}"),
+    }
+    assert_eq!(weak.strong_count(), 0);
+    assert!(!dir.path().join("handshake").exists());
+    assert!(!Path::new(&format!("{}-in.sock", ipc_base.display())).exists());
+    assert!(!Path::new(&format!("{}-out.sock", ipc_base.display())).exists());
+    drop((rpc, client, engine_in, engine_out));
+}
+
+#[tokio::test]
+async fn stream_dropped_during_state_wait_flushes_abort_before_shutdown_drops_client() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(dir.path());
+    let handshake = config.servicer.handshake_address.clone();
+    let ipc_base = dir.path().join("engine");
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let rt_slot = Arc::clone(&servicer.runtime);
+    let ext_state = Arc::clone(&servicer.state);
+    let weak = Arc::downgrade(&servicer.state);
+    let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+    wait_started(&server, &rt_slot).bounded().await;
+
+    let engine = connect_mock_engine(&handshake, &handle).await;
+
+    let (mut engine_in, _engine_out) = engine.split();
+    let before = weak.strong_count();
+    let gen_stream = Box::pin(
+        super::super::generate::generate(
+            &ext_state,
+            simple_generate_req("inproc-late-abort"),
+            None,
+        )
+        .bounded(),
+    )
+    .await
+    .expect("start generate");
+    let stream_refs = weak.strong_count() - before;
+    assert!(stream_refs > 0);
+    drop(ext_state);
+    let EngineInbound::Add(added) = engine_in.recv().bounded().await.expect("engine add") else {
+        panic!("expected Add request");
+    };
+    let req_id = added.request_id;
+
+    let _ = shutdown_tx.send(Duration::ZERO);
+    async {
+        while weak.strong_count() > stream_refs {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+    }
+    .bounded()
+    .await;
+    assert!(
+        !server.is_finished(),
+        "servicer must still await last State"
+    );
+
+    drop(gen_stream);
+    server
+        .bounded()
+        .await
+        .expect("join")
+        .expect("clean stop after flushing late stream abort");
+    assert_eq!(weak.strong_count(), 0);
+    assert!(!dir.path().join("handshake").exists());
+    assert!(!Path::new(&format!("{}-in.sock", ipc_base.display())).exists());
+    assert!(!Path::new(&format!("{}-out.sock", ipc_base.display())).exists());
+
+    match timeout(Duration::from_secs(1), engine_in.recv()).await {
+        Ok(Ok(EngineInbound::Abort(ids))) => assert_eq!(ids, vec![req_id]),
+        other => panic!("expected EngineInbound::Abort flushed before Client::drop, got {other:?}"),
+    }
+    drop((engine_in, _engine_out));
+}
+
+#[tokio::test]
+async fn idle_connected_paused_stop_advances_zero_virtual_time() {
+    let config = tcp_test_config();
+    let handshake = config.servicer.handshake_address.clone();
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let rt_slot = Arc::clone(&servicer.runtime);
+    let weak = Arc::downgrade(&servicer.state);
+    let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+    wait_started(&server, &rt_slot).bounded().await;
+
+    let _engine = connect_mock_engine(&handshake, &handle).await;
+
+    tokio::time::pause();
+    let started = Instant::now();
+    let _ = shutdown_tx.send(Duration::ZERO);
+    server.await.expect("join").expect("idle connected stop");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(weak.strong_count(), 0);
+    drop(_engine);
 }
 
 #[tokio::test]
@@ -1248,21 +1568,7 @@ async fn drain_grace_window_keeps_admission_closed_despite_handle_set_serving() 
             .await
     });
 
-    let engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .bounded()
-    .await
-    .expect("handshake");
-    async {
-        while !handle.engine_ready() {
-            tokio::task::yield_now().await;
-        }
-    }
-    .bounded()
-    .await;
+    let engine = connect_mock_engine(&handshake, &handle).await;
 
     let (mut engine_in, mut engine_out) = engine.split();
     let mut client = VllmEngineClient::new(connect_channel(addr).await);
@@ -1275,23 +1581,8 @@ async fn drain_grace_window_keeps_admission_closed_despite_handle_set_serving() 
         .await
         .expect("open loads stream")
         .into_inner();
-    let make_req = |id: &str| vllm::GenerateRequest {
-        request_id: id.to_string(),
-        input: Some(vllm::generate_request::Input::Tokenized(
-            vllm::TokenizedInput {
-                original_text: String::new(),
-                input_ids: vec![1, 2],
-            },
-        )),
-        sampling_params: Some(vllm::SamplingParams {
-            max_tokens: Some(8),
-            ..Default::default()
-        }),
-        stream: true,
-        ..Default::default()
-    };
     let mut rpc = client
-        .generate(make_req("inproc-drain-reopen-1"))
+        .generate(simple_generate_req("inproc-drain-reopen-1"))
         .bounded()
         .await
         .expect("start generate")
@@ -1350,11 +1641,14 @@ async fn drain_grace_window_keeps_admission_closed_despite_handle_set_serving() 
         .is_none());
     assert!(!fresh.is_bound_or_revoked());
 
-    let rejected =
-        super::super::generate::generate(&ext_state, make_req("inproc-drain-reopen-2"), None)
-            .await
-            .err()
-            .expect("new generate request must stay rejected during drain");
+    let rejected = super::super::generate::generate(
+        &ext_state,
+        simple_generate_req("inproc-drain-reopen-2"),
+        None,
+    )
+    .await
+    .err()
+    .expect("new generate request must stay rejected during drain");
     assert_eq!(rejected.code(), tonic::Code::Unavailable);
     assert!(rejected.message().contains("draining"), "{rejected}");
 
@@ -1392,21 +1686,7 @@ async fn install_kv_relay_from_advanced_paused_runtime_uses_servicer_clock() {
     });
     wait_started(&server, &rt_slot).bounded().await;
 
-    let _engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .bounded()
-    .await
-    .expect("handshake");
-    async {
-        while !handle.engine_ready() {
-            tokio::task::yield_now().await;
-        }
-    }
-    .bounded()
-    .await;
+    let _engine = connect_mock_engine(&handshake, &handle).await;
 
     let unbound = format!("ipc://{}", dir.path().join("clock-unused.ipc").display());
     let mut relay_cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);

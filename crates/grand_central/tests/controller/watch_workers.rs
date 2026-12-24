@@ -109,6 +109,7 @@ fn spec(url: &str, model: &str) -> proto::WorkerSpec {
     worker_spec.wire = proto::WireMode::Grpc as i32;
     worker_spec.role = proto::Role::Single as i32;
     worker_spec.models = vec![model.to_owned()];
+    worker_spec.drain_settle_secs = Some(60);
     worker_spec
 }
 

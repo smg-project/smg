@@ -652,7 +652,7 @@ pub(crate) fn bound_admissions(spec: &Value) -> BTreeMap<&str, &Value> {
 }
 
 fn enforces(admission: &Value) -> bool {
-    admission["scheduler"]["mode"] == "enforce"
+    admission["scheduler"].is_object()
 }
 
 #[cfg(test)]

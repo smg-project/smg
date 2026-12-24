@@ -29,7 +29,12 @@ Two modes:
   chunk with empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
-  by `GET /admin/requests`
+  by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
+  the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
+  `stop`); realistic and scripted answers read the request's token limit from
+  the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
+  `sampling_params.max_new_tokens` that holds a non-negative integer that fits
+  in 32 bits (canned answers keep `--output-tokens`)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
@@ -459,7 +464,8 @@ experiments against it transfer to engines:
 | `--admin-port` | off | process-wide admin API (below) |
 | `--drain-timeout-secs` | 5 | on SIGTERM or SIGINT: stop accepting, let the requests in flight finish for this long, then exit 0 either way |
 | `--prefill-engine` | false | a gRPC worker in the prefill role runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled; such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
-| `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire (below) |
+| `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire; requires `--prefix-cache true`; alone uses stride-2 (`base+2i` PUB, `base+2i+1` ROUTER) (below) |
+| `--kv-events-zmq-replay-base-port` | off | paired with `--kv-events-zmq-base-port`, switches to contiguous DP layout (`pub_base+i` PUB, `replay_base+i` ROUTER) matching `engine_servicer` (below) |
 | `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores only the window tail ending at the prompt's aligned replay boundary and a Mamba group the one state block there (vLLM 0.31.0's default retention), a sparse store's `token_ids` on the vLLM wire spanning the whole step as the engine writes it, and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
 
 ```bash
@@ -486,8 +492,8 @@ prefill point table; malformed entries fail loudly instead of being ignored),
 interpolated linearly by the same rule as prefill (the first value below the
 first point, linear between points, and the last segment's slope clamped to at
 least zero beyond the last point) — when present it replaces the utilisation
-polynomial and makes that polynomial optional (the `calibrate` binary does not
-yet write this key); or, without the table, from
+polynomial and makes that polynomial optional (`calibrate --decode-batches`
+writes this key); or, without the table, from
 `decode_fit_vs_utilisation_ms` / `decode_ms` (`{"d","e","f"}` or `[d,e,f]`, ms
 over KV utilisation). A pass whose total modelled time (prefill, decode and
 shared-tier restore combined) is zero still takes the scheduler's 1 ms floor
@@ -525,8 +531,35 @@ A/B harness for policies and validate absolute numbers on GPUs.
 `--kv-events-zmq-base-port <port>` gives every realistic engine the publisher
 vLLM runs (`ZmqEventPublisher` in `vllm/distributed/kv_events.py`), so the
 servicers' relays (`crates/engine_servicer`, the Python servicer) can be
-exercised end to end without a GPU: worker `i` (gRPC workers by port offset,
-then ZMQ ranks) publishes on `base + 2i` and answers replay on `base + 2i + 1`.
+exercised end to end without a GPU. It requires `--prefix-cache true`, rejects
+`--grpc-dp-size > 1` (each gRPC worker publishes its single rank alone), and
+supports two port layouts over flat publisher slot `i` (single-rank gRPC workers
+first, then ZMQ ranks via `Config::try_kv_zmq_for`):
+
+- **Stride-2 (default when `--kv-events-zmq-base-port` is passed alone):**
+  slot `i` publishes on `base + 2i` (PUB) and answers replay on `base + 2i + 1`
+  (ROUTER).
+- **Contiguous DP (`--kv-events-zmq-base-port <pub_base>` +
+  `--kv-events-zmq-replay-base-port <replay_base>`):** matches
+  `engine_servicer::kv_events::rank_sources`; slot `i` publishes on
+  `pub_base + i` (PUB) and answers replay on `replay_base + i` (ROUTER).
+
+Validation for both layouts rejects `--prefix-cache false`, `--grpc-dp-size > 1`,
+zero bases, and `u16` port overflow across all configured slots; when
+`--zmq-start-index` splits one DP group across sibling processes on the same
+host, validation reserves slots `0..zmq_start_index` for the lower sibling ranks
+sharing those base ports. Contiguous DP additionally rejects any overlap between
+the PUB and replay port ranges (not checked with `--kv-events-replay false`,
+which binds no ROUTER).
+
+In-process Rust tests can bind sockets ahead of time (including race-free
+ephemeral sockets) with `kv_zmq::bind` or `kv_zmq::bind_ephemeral` returning
+an opaque `kv_zmq::BoundPublisher`, and drive publishing via `kv_zmq::run_on`
+or `kv_zmq::run_until` (which reject engines without prefix caching, invalid
+cache-group configurations, or multi-group engines on `Wire::Sglang`, and
+synchronously unbind both sockets on exit). `grpc::serve_until`,
+`grpc::serve_with_listener_until`, and `zmq::serve_until` validate engine
+compatibility and pre-bind KV-event sockets before registering or sending READY.
 
 - PUB frames: `[topic, sequence as u64 big-endian, msgpack]`, the sequence
   counting from 0 per publisher (`--kv-events-topic`, empty by default as
@@ -1426,9 +1459,60 @@ refuses `0`. For a model whose first generated token is hidden (for example a
 reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
 `--chat-template-kwargs '{"enable_thinking":false}'`.
 
+With `--decode-batches <B1,B2,...>` (at least two distinct integers in
+`1..=4096`, requiring at least two distinct `--lengths`) and `--decode-tokens
+<N>` (default `64`, minimum `4`; requires `--decode-batches`), `calibrate` also
+measures the decode step time against batch size and writes
+`decode_table_vs_batch_ms` (omitting `decode_fit_vs_utilisation_ms` when the
+table is written; without `--decode-batches`, the decode sweep does not run and
+output is unchanged). Point `--endpoint` directly at one idle engine: behind a
+router over `N` workers, the `b` streams split across engines so each decodes
+roughly `b / N` streams while the row is still labeled `b`, and a buffering
+proxy that delivers a stream in a few large bursts yields a coarse estimate (a
+single burst yields none). When a timed decode stream reports more than `1.1`
+completion tokens per visible event, `calibrate` prints one stderr note per run
+noting that the row assumes tokens are spread evenly over visible events, so
+unevenly distributed hidden tokens can bias the estimate either way (for
+example, a hidden reasoning prefix reads low, while hidden tokens inside the
+visible span can read high). For each batch size `b`, `calibrate` runs up to
+`--repeats` waves of `b` concurrent streaming requests with unique 16-word
+prompts (no prefix hit) and `max_tokens` set to `--decode-tokens`, adding up to
+`repeats * sum(decode_batches)` requests in total. For each decode stream, a
+chunk carrying a visible event opens a timed burst `(time, visible_events)`.
+Later chunks that are ready at once join it without waiting, and a chunk that
+becomes ready after one scheduler yield joins it if less than 1 ms has passed
+since the burst's stamp. Grouping is best effort: chunked frames from one server
+write can still split into bursts microseconds apart, which shifts the estimate
+when a burst at either end of the window splits (the prefill sweep reads
+chunk by chunk with a fresh timestamp per chunk and no burst draining). Because
+the reader stamps when it can take a chunk rather than when the chunk reached
+the socket, time the client spends elsewhere (other streams of a large batch or
+a busy host) counts as arrival time; over a window this shifts only the two
+ends. Within each repeat, the overlap window is `[max(first_burst),
+min(last_burst)]`; each stream requires at least two bursts inside that window
+(and known `completion_tokens >= 2`) and computes its window mean
+`(last_inside - first_inside) / (later_inside_events * completion_tokens /
+total_visible_events)` (falling back to one token per visible event with a
+stderr note when `usage` is absent). The repeat takes the median across streams,
+and the batch takes the median across repeats — that median across repeats is
+what absorbs a single slow pass (fewer than 3 repeats gives no such protection).
+Because only burst-time differences on the same stream are used, constant client
+or network delay cancels out. Any batch size above the endpoint's running limit
+either fails the overlap check or fails a wave with an HTTP, timeout, or stream
+error; in either case that batch size is left out with a stderr note stating the
+cause (a failed wave drains its in-flight requests and skips remaining repeats
+of that batch size, while keeping the prefill sweep and continuing to the next
+batch size) rather than writing a point measured at lower concurrency. If fewer
+than two batch sizes survive (or fewer than two distinct uncached prefill
+lengths were measured), `calibrate` still writes the file with the prefill table
+and the default decode polynomial so it loads with `--timing fit:`, then exits
+non-zero with a message naming the cause and stating that the file holds no
+`decode_table_vs_batch_ms`.
+
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
-  --lengths 128,512,1024,4096 --repeats 3 --out /tmp/calibration.json
+  --lengths 128,512,1024,4096 --decode-batches 1,2,4,8 --decode-tokens 64 \
+  --repeats 3 --out /tmp/calibration.json
 target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
   --timing fit:/tmp/calibration.json
 ```

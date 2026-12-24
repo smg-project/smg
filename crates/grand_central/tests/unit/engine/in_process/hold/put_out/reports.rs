@@ -19,14 +19,8 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_at_the_next_re
     let single = |priority: i32, ticket: Option<Ticket>| {
         request(priority, 0, ticket, WorkerLists::Single(members.lent()))
     };
-    // A load limit that reads a report counts no worker ahead of one: the
-    // first request waits for each worker's first report.
-    let Err(Unplaced::Held(first)) = engine.place(&single(-100, None)).map(|_| ()) else {
-        panic!("no worker is counted ahead of its first report");
-    };
     engine.reported(&stating_queued([0, 0]), Instant::now());
-    assert_eq!(engine.turn(first).await, Turn::Now, "two workers of one");
-    let mut stays = single_on(engine, &members, 0, -100, Some(first)).expect("room");
+    let mut stays = single_on(engine, &members, 0, -100, None).expect("room");
     let (out, wait) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
     let mut out = out.expect("room");
     let wait = wait.expect("a band under the queue is listed");

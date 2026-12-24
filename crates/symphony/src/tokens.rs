@@ -28,14 +28,6 @@ impl Ledger {
         !self.uncounted
     }
 
-    pub(crate) fn received(&self) -> usize {
-        self.received
-    }
-
-    pub(crate) fn emitted(&self) -> usize {
-        self.emitted
-    }
-
     /// Take note of a delta's tokens before its text is parsed.
     pub fn note(&mut self, text: &str, spans: &[TokenSpan]) {
         let at = self.received;

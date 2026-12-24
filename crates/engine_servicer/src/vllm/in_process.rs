@@ -102,6 +102,16 @@ struct TeardownGuard {
     state: Option<Arc<State>>,
 }
 
+impl TeardownGuard {
+    fn stop_state(state: &State) {
+        state.shared.set_serving(false);
+        if let Err(error) = state.shared.registry.cancel_all() {
+            tracing::warn!(%error, "could not cancel active in-process requests");
+        }
+        state.shared.disable_kv_relay();
+    }
+}
+
 impl Drop for TeardownGuard {
     fn drop(&mut self) {
         if let Some(task) = self.connect_task.take() {
@@ -113,11 +123,7 @@ impl Drop for TeardownGuard {
         drop(self.cancel_tx.take());
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
         if let Some(state) = self.state.take() {
-            state.shared.set_serving(false);
-            if let Err(error) = state.shared.registry.cancel_all() {
-                tracing::warn!(%error, "could not cancel active in-process requests");
-            }
-            state.shared.disable_kv_relay();
+            Self::stop_state(&state);
             drop(state);
         }
     }
@@ -137,16 +143,45 @@ impl Drop for PanicRecorder {
     }
 }
 
-fn own_ipc_data_path(path: &str) -> bool {
+#[cfg(unix)]
+type FileId = (u64, u64, i64, i64);
+#[cfg(not(unix))]
+type FileId = ();
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> FileId {}
+
+fn path_file_id(path: &str) -> Option<FileId> {
+    std::fs::symlink_metadata(path).ok().map(|m| file_id(&m))
+}
+
+fn own_ipc_data_path(path: &str) -> Option<Option<FileId>> {
     match std::fs::symlink_metadata(path) {
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
         #[cfg(unix)]
         Ok(meta) => {
             use std::os::unix::fs::FileTypeExt;
-            meta.file_type().is_socket()
+            meta.file_type().is_socket().then(|| Some(file_id(&meta)))
         }
-        #[cfg(not(unix))]
-        Ok(_) => false,
+        _ => None,
+    }
+}
+
+fn is_unchanged_prior(path: &str, prior: Option<FileId>) -> bool {
+    #[cfg(unix)]
+    {
+        prior.is_some_and(|id| path_file_id(path) == Some(id))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, prior);
+        false
     }
 }
 
@@ -321,7 +356,10 @@ impl VllmInProcessServicer {
         F: Future<Output = Duration> + Send + 'static,
     {
         let mut ipc = Vec::new();
-        ipc.extend(servicer::own_handshake_endpoint(&self.inputs.handshake_address).await);
+        if let Some(path) = servicer::own_handshake_endpoint(&self.inputs.handshake_address).await {
+            let prior = path_file_id(&path);
+            ipc.push((path, prior));
+        }
         if let Some(base) = self
             .inputs
             .ipc_base_url
@@ -330,8 +368,8 @@ impl VllmInProcessServicer {
         {
             for suffix in ["-in.sock", "-out.sock"] {
                 let path = format!("{base}{suffix}");
-                if own_ipc_data_path(&path) {
-                    ipc.push(path);
+                if let Some(prior) = own_ipc_data_path(&path) {
+                    ipc.push((path, prior));
                 }
             }
         }
@@ -402,27 +440,45 @@ impl VllmInProcessServicer {
         let result = servicer::serve_with_grace(graceful, shutdown).await;
         let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
         let rem = || deadline.saturating_duration_since(Instant::now());
-        let tasks = [guard.connect_task.take(), guard.stats_task.take()];
-        for task in tasks.iter().flatten() {
-            task.abort();
+        let tasks = [
+            ("connect", guard.connect_task.take()),
+            ("stats", guard.stats_task.take()),
+        ];
+        for (_, task) in &tasks {
+            if let Some(task) = task {
+                task.abort();
+            }
         }
+        let state = guard.state.take();
         drop(guard);
+        if let Some(state) = &state {
+            TeardownGuard::stop_state(state);
+        }
         let mut timed_out = false;
         let mut task_panic = None;
-        for task in tasks.into_iter().flatten() {
+        for (name, task) in tasks {
+            let Some(task) = task else { continue };
             match timeout(rem(), task).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) if err.is_panic() => {
                     task_panic.get_or_insert_with(|| err.into_panic());
                 }
                 Ok(Err(_)) => {}
-                Err(_) => timed_out = true,
+                Err(_) => {
+                    tracing::warn!(task = name, "in-process servicer task outlived shutdown");
+                    timed_out = true;
+                }
             }
         }
+        let client = state
+            .as_ref()
+            .and_then(|s| s.shared.engine.client.get().cloned());
+        drop(state);
         if timeout(rem(), async { while conn_rx.recv().await.is_some() {} })
             .await
             .is_err()
         {
+            tracing::warn!("in-process servicer connections outlived shutdown");
             timed_out = true;
         }
         if timeout(rem(), async {
@@ -436,7 +492,17 @@ impl VllmInProcessServicer {
             tracing::warn!("in-process servicer state outlived shutdown");
             timed_out = true;
         }
-        for path in &ipc {
+        if let Some(client) = client {
+            if timeout(rem(), client.flush_aborts()).await.is_err() {
+                timed_out = true;
+                tracing::warn!("in-process servicer stop timed out flushing pending engine aborts");
+            }
+            drop(client);
+        }
+        for (path, prior) in &ipc {
+            if is_unchanged_prior(path, *prior) {
+                continue;
+            }
             if !servicer::await_handshake_release(path, rem()).await {
                 timed_out = true;
             }

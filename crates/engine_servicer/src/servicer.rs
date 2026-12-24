@@ -350,6 +350,16 @@ impl Shared {
         let _replaced = self.replace_kv_relay(KvRelayState::Disabled);
     }
 
+    pub(crate) fn disable_kv_relay_if_pending(&self) {
+        let mut slot = self
+            .kv_relay
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*slot, KvRelayState::Pending) {
+            *slot = KvRelayState::Disabled;
+        }
+    }
+
     /// Returns `false` while `Pending`; the lifecycle owner holds its planned warm-up until this is
     /// `true`.
     pub(crate) fn kv_relay_subscribed(&self) -> bool {

@@ -129,14 +129,10 @@ An admission states load limits, rate limits or both.
 An SMG gateway, the standalone service and a host that links the library run one that is on.
 Its queues and counts read the same [priority after the tenant's cap](docs/policy-spec.md#tenants) as the binding.
 
-Under `mode: count-only` the engine judges and counts, and holds no request.
-Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
-At a `share` under 1, and under `auto` in a host that states its count of hosts, a request that passes keeps its part booked until its send.
-The standalone service judges at the whole `share`, whatever the spec states.
-
-Under `enforce` the engine holds a request, where the host says it holds requests.
-An SMG gateway says so where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
-Beside its priority scheduler it refuses `enforce` by the mode's path, at its start and in a pushed spec.
+A written `scheduler` always enforces and holds requests, where the host says it holds requests.
+An admission with `load_limits` and no `scheduler` steers placement without holding requests.
+An SMG gateway says it holds requests where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
+Beside its priority scheduler it refuses a written `scheduler` by its path, at its start and in a pushed spec.
 Under a controller its route asks the controller again with the ticket, at the turn the controller tells.
 With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
 A request that has a ticket keeps it: the ticket keeps an ask that is still out, and the gateway asks again where none is.
@@ -459,7 +455,7 @@ Each refusal that prints "is not in this build" has an item here.
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
-  A scheduler's `mode: enforce` needs `StageRegistry::holding_requests` and prints "an admission in `enforce`, under a host that holds no request".
+  A written `scheduler` needs `StageRegistry::holding_requests` and prints "a scheduler, under a host that holds no request".
   A per-tenant rate limit needs `StageRegistry::stating_tenants`.
   Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.

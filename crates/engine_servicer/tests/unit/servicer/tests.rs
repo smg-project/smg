@@ -749,6 +749,141 @@ fn store_kv_relay_without_load_source_rejects_bound_and_revoked_relays() {
     ));
 }
 
+#[test]
+fn disable_kv_relay_if_pending_disables_pending_and_preserves_ready_relay() {
+    let metrics = || {
+        ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+            },
+            false,
+        )
+        .expect("metrics")
+    };
+    let pending = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Pending));
+    assert!(!pending.kv_relay_subscribed());
+    pending.disable_kv_relay_if_pending();
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
+    assert!(pending.kv_relay_subscribed());
+    assert!(pending.kv_relay().is_none());
+    pending.disable_kv_relay_if_pending();
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
+
+    let ready_state = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    ready_state.set_kv_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    }));
+    let relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        "ipc:///tmp/unused",
+        None,
+        "kv",
+        1,
+    ));
+    assert!(ready_state
+        .store_kv_relay(Arc::clone(&relay))
+        .expect("install relay")
+        .is_none());
+    ready_state.disable_kv_relay_if_pending();
+    assert!(Arc::ptr_eq(
+        &ready_state.kv_relay().expect("ready relay preserved"),
+        &relay
+    ));
+    assert!(relay.load_for_test(None).is_some());
+}
+
+#[tokio::test]
+async fn install_handshake_relay_tcp_none_reported_preserves_installed_relay_and_disables_pending()
+{
+    use engine_zmq_adapter::EosTokenIds;
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::kv_events::{install_handshake_relay, EndpointLocality};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let (client, engine) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            1usize,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(
+            &hs,
+            EngineId::from_engine_index(0),
+            default_ready_response(),
+        ),
+    );
+    let client = client.expect("connect");
+    let _engine = engine.expect("mock engine");
+
+    let metrics = || {
+        ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+            },
+            false,
+        )
+        .expect("metrics")
+    };
+    let pending = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    install_handshake_relay(&pending, &client, EndpointLocality::LoopbackTcp, "", "", "");
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
+
+    let ready_state = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    ready_state.set_kv_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    }));
+    let relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        "ipc:///tmp/unused",
+        None,
+        "kv",
+        1,
+    ));
+    ready_state
+        .store_kv_relay(Arc::clone(&relay))
+        .expect("install relay");
+    install_handshake_relay(
+        &ready_state,
+        &client,
+        EndpointLocality::LoopbackTcp,
+        "",
+        "",
+        "",
+    );
+    assert!(Arc::ptr_eq(
+        &ready_state.kv_relay().expect("installed relay preserved"),
+        &relay
+    ));
+    assert!(relay.load_for_test(None).is_some());
+}
+
 #[tokio::test]
 async fn grpc_server_builder_advertises_16_mib_stream_window_and_1_mib_frame_size() {
     use tokio::{

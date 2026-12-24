@@ -4,26 +4,28 @@
 )]
 
 use std::{
+    collections::VecDeque,
     io,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::ThreadId,
     time::Duration,
 };
 
+use bytes::Bytes;
 use engine_servicer::{
     kv_events::RankSource,
     vllm::{VllmModelInfo, VllmServicerConfig},
-    KvEventRelay, LoadSample, LoadSource, RelayConfig, ServicerConfig, VllmInProcessHandle,
-    VllmInProcessServicer,
+    FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig, ReplayFrameStream,
+    ServicerConfig, SubFrameStream, VllmInProcessHandle, VllmInProcessServicer, ZmqFrameTransport,
 };
 use engine_zmq_client::{
     mock_engine::{connect_to_frontend, default_ready_response},
     EngineId,
 };
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 use serde_json::json;
 use smg_grpc_client::{
     common_proto as common,
@@ -55,7 +57,7 @@ async fn connect_vllm(
     VllmEngineClient::from_channel(channel, Arc::new(NoopTraceInjector))
 }
 
-fn kv_frame(seq: u64) -> ZmqMessage {
+fn kv_payload(seq: u64) -> Vec<u8> {
     let events = vec![json!({
         "type": "BlockStored",
         "block_hashes": [i64::try_from(seq + 1).expect("hash")],
@@ -68,10 +70,13 @@ fn kv_frame(seq: u64) -> ZmqMessage {
         "group_idx": 0,
         "kv_cache_spec_kind": "full_attention",
     })];
-    let body = rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encode");
+    rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encode")
+}
+
+fn kv_frame(seq: u64) -> ZmqMessage {
     let mut msg = ZmqMessage::from(b"kv".to_vec());
     msg.push_back(seq.to_be_bytes().to_vec().into());
-    msg.push_back(body.into());
+    msg.push_back(kv_payload(seq).into());
     msg
 }
 
@@ -568,6 +573,10 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
         .expect("ok")
         .expect("seq 0");
     assert_eq!(first.sequence_number, 0);
+    assert!(
+        first.replayed,
+        "startup history catch-up is marked replayed"
+    );
     assert_eq!(first.load.expect("seq 0 load").running_requests, 5);
 
     // Burst past live_channel_capacity=2 before reading to trigger lag refill from history.
@@ -593,6 +602,10 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
             if batch.load.as_ref().is_some_and(|load| load.load_only) {
                 continue;
             }
+            assert!(
+                !batch.replayed,
+                "a lag refill carries no mark: its age is the subscriber's own delay"
+            );
             assert_eq!(batch.load.expect("burst load").running_requests, 5);
             seqs.push(batch.sequence_number);
         }
@@ -621,6 +634,166 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
 fn with_live_channel_capacity_rejects_zero() {
     let cfg = RelayConfig::for_publisher("ipc:///tmp/unused", None, "kv", 1);
     let _ = KvEventRelay::with_live_channel_capacity(cfg, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_clock() {
+    struct ChannelSub(mpsc::UnboundedReceiver<Result<FrameMessage, String>>);
+    impl SubFrameStream for ChannelSub {
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>> {
+            Box::pin(async move {
+                match self.0.recv().await {
+                    Some(item) => item,
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    struct VecReplay(VecDeque<Result<FrameMessage, String>>);
+    impl ReplayFrameStream for VecReplay {
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>> {
+            let next = self.0.pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(item) => item,
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    struct SmokeTransport {
+        sub_rx: Mutex<Option<mpsc::UnboundedReceiver<Result<FrameMessage, String>>>>,
+        gap_frame: FrameMessage,
+        end_marker: FrameMessage,
+    }
+    impl ZmqFrameTransport for SmokeTransport {
+        fn subscribe(
+            &self,
+            _endpoint: &str,
+            _topic: &str,
+        ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>> {
+            let rx = self.sub_rx.lock().expect("lock").take();
+            Box::pin(async move {
+                rx.map(|rx| Box::new(ChannelSub(rx)) as Box<dyn SubFrameStream>)
+                    .ok_or_else(|| Status::failed_precondition("duplicate subscribe"))
+            })
+        }
+
+        fn open_replay(
+            &self,
+            _endpoint: &str,
+            from: u64,
+        ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
+            let frames = match from {
+                0 => vec![Ok(self.end_marker.clone())],
+                1 => vec![Ok(self.gap_frame.clone()), Ok(self.end_marker.clone())],
+                other => return Box::pin(async move { Err(format!("unexpected from {other}")) }),
+            };
+            Box::pin(
+                async move { Ok(Box::new(VecReplay(frames.into())) as Box<dyn ReplayFrameStream>) },
+            )
+        }
+    }
+
+    let start = tokio::time::Instant::now();
+    let (live_tx, live_rx) = mpsc::unbounded_channel();
+    let end_marker = vec![
+        Bytes::new(),
+        Bytes::new(),
+        Bytes::from_static(&[0xff; 8]),
+        Bytes::new(),
+    ];
+    let gap_frame = vec![
+        Bytes::new(),
+        Bytes::new(),
+        Bytes::copy_from_slice(&1u64.to_be_bytes()),
+        Bytes::from(kv_payload(1)),
+    ];
+    let transport = Arc::new(SmokeTransport {
+        sub_rx: Mutex::new(Some(live_rx)),
+        gap_frame,
+        end_marker,
+    });
+
+    let cfg = RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 0,
+            endpoint: "inproc://smoke-live".into(),
+            replay_endpoint: Some("inproc://smoke-replay".into()),
+            topic: None,
+        }],
+        "kv",
+    );
+    let relay = KvEventRelay::with_transport(cfg, None, transport);
+    relay.start();
+    for _ in 0..1_000 {
+        if relay.subscribed() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(relay.subscribed());
+
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let svc = VllmEngineServer::new(RelayOnlyVllm {
+        relay: Arc::clone(&relay),
+    });
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let client = timed("connect vllm", connect_vllm(incoming_tx.clone())).await;
+    let mut stream = timed("subscribe inproc", client.subscribe_kv_events(0))
+        .await
+        .expect("subscribe");
+
+    let live_msg = |seq: u64| {
+        vec![
+            Bytes::from_static(b"kv"),
+            Bytes::copy_from_slice(&seq.to_be_bytes()),
+            Bytes::from(kv_payload(seq)),
+        ]
+    };
+    live_tx.send(Ok(live_msg(0))).expect("seq 0");
+    live_tx.send(Ok(live_msg(2))).expect("seq 2");
+
+    let mut seqs = Vec::with_capacity(3);
+    let mut stored_hashes = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let batch = timed("read inproc batch", stream.message())
+            .await
+            .expect("ok")
+            .expect("batch");
+        seqs.push(batch.sequence_number);
+        assert_eq!(batch.events.len(), 1, "expected 1 event in {batch:?}");
+        let Some(common::kv_cache_event::Data::Stored(stored)) = &batch.events[0].data else {
+            panic!("expected Stored event, got {:?}", batch.events[0].data);
+        };
+        let hashes: Vec<i64> = stored.blocks.iter().map(|b| b.block_hash).collect();
+        stored_hashes.push(hashes);
+    }
+    assert_eq!(seqs, vec![0, 1, 2]);
+    assert_eq!(stored_hashes, vec![vec![1], vec![2], vec![3]]);
+    assert_eq!(relay.counts().gap_batches_recovered, 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    drop(stream);
+    drop(client);
+    drop(incoming_tx);
+    let _ = shutdown_tx.send(());
+    timed("inproc server shutdown", server)
+        .await
+        .expect("server join")
+        .expect("clean exit");
 }
 
 #[tokio::test]

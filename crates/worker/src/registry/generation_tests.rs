@@ -2357,6 +2357,152 @@ fn of_model_receives_exact_model_index_key() {
 }
 
 #[test]
+fn concurrent_identical_refresh_models_publishes_pending_fleet_cards() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://refresh-race:8000", "old-model");
+    registry.register(Arc::clone(&worker)).expect("registered");
+
+    let cards = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    registry.pause_after_card_write(reached, paused);
+
+    thread::scope(|scope| {
+        let first = scope.spawn(|| registry.refresh_models(&worker, cards.clone()));
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first refresh pauses after writing cards");
+
+        assert!(
+            !registry.refresh_models(&worker, cards.clone()),
+            "second identical refresh observes already-written cards"
+        );
+        let fleet = registry.global_generation();
+        let found: Vec<&str> = fleet
+            .eligible_for_model(
+                "new-model",
+                (None, None, None),
+                None::<fn(Option<&ProviderType>) -> bool>,
+            )
+            .expect("fleet snapshot carries provider index")
+            .map(|w| w.url())
+            .collect();
+        resume.send(()).expect("resume first refresh");
+        assert!(first.join().expect("first refresh finishes"));
+        assert_eq!(
+            found,
+            vec!["http://refresh-race:8000"],
+            "unchanged refresh must publish pending card changes before returning"
+        );
+    });
+}
+
+#[test]
+fn an_unchanged_refresh_leaves_an_atomic_batch_to_publish_at_its_end() {
+    use std::{thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://batch-refresh:8000", "old-model");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let cards = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
+    let serving_new = || {
+        registry
+            .global_generation()
+            .eligible_for_model(
+                "new-model",
+                (None, None, None),
+                None::<fn(Option<&ProviderType>) -> bool>,
+            )
+            .expect("fleet snapshot carries provider index")
+            .count()
+    };
+
+    let (started, at_start) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let before = registry.global_generation();
+        let other = registry.batch_membership_atomic(2, || {
+            assert!(registry.refresh_models(&worker, cards.clone()));
+            assert!(!registry.refresh_models(&worker, cards.clone()));
+            let other = scope.spawn(|| {
+                started.send(()).expect("the batch's thread listens");
+                assert!(!registry.refresh_models(&worker, cards.clone()));
+                let count = serving_new();
+                let _ = done_tx.send(count);
+                count
+            });
+            at_start
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the other thread starts");
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "an unchanged refresh on another thread must wait for the atomic batch"
+            );
+            assert!(
+                Arc::ptr_eq(&registry.global_generation(), &before),
+                "an unchanged refresh must not publish inside an atomic batch"
+            );
+            other
+        });
+        assert_eq!(
+            other.join().expect("the other refresh finishes"),
+            1,
+            "an unchanged refresh returns only after the batch has published its cards"
+        );
+    });
+}
+
+#[test]
+fn a_refresh_that_waited_for_an_atomic_batch_writes_cards_that_the_batch_took_back() {
+    use std::{thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://batch-takes-back:8000", "old-model");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let old = vec![ModelCard::new("old-model")];
+    let new = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
+
+    // The other refresh stops just ahead of the gate, so the batch takes the cards back at a known
+    // point of that call, with no timing.
+    let (reached, at_gate) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    thread::scope(|scope| {
+        let other = registry.batch_membership_atomic(2, || {
+            assert!(registry.refresh_models(&worker, new.clone()));
+            registry.transition_test_hooks.lock().before_refresh_gate = Some((reached, paused));
+            let other = scope.spawn(|| registry.refresh_models(&worker, new.clone()));
+            at_gate
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the other refresh reaches the gate while the cards read `new`");
+            assert!(registry.refresh_models(&worker, old.clone()));
+            resume
+                .send(())
+                .expect("the other refresh waits ahead of the gate");
+            other
+        });
+        assert!(
+            other.join().expect("the other refresh finishes"),
+            "a refresh that waited for the batch must write its cards: the batch took them back"
+        );
+    });
+    let serving_new = registry
+        .global_generation()
+        .eligible_for_model(
+            "new-model",
+            (None, None, None),
+            None::<fn(Option<&ProviderType>) -> bool>,
+        )
+        .expect("fleet snapshot carries provider index")
+        .count();
+    assert_eq!(
+        serving_new, 1,
+        "the fleet index serves the cards of the refresh that waited"
+    );
+}
+
+#[test]
 fn atomic_batch_publishes_replacements_and_model_moves_once_at_end() {
     let registry = WorkerRegistry::<Counted>::new();
     let old_a = ready_worker("http://a:8000", "m");

@@ -8,7 +8,7 @@ repository = "https://github.com/smg-project/smg"
 
 [features]
 default = []
-test-util = ["smg-grpc-client/test-util"]
+test-util = ["smg-grpc-client/test-util", "engine-zmq-adapter/test-util"]
 
 [dependencies]
 engine-zmq-adapter.workspace = true
@@ -53,6 +53,7 @@ zip = "9.0"
 zeromq.workspace = true
 
 [dev-dependencies]
+engine-zmq-adapter = { workspace = true, features = ["test-util"] }
 engine-zmq-client = { workspace = true, features = ["mock-engine"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # The normalized KV-event streams' round trip into the gateway's reference index.

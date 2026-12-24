@@ -27,6 +27,9 @@ use crate::{
     transport::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL},
 };
 
+#[path = "flush_aborts_tests.rs"]
+mod flush_aborts_tests;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn connect() -> (EngineCoreClient, MockEngine, IpcNamespace) {

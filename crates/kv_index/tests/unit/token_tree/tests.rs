@@ -10305,3 +10305,119 @@ fn concurrent_insert_evict_by_size_and_purge_match_reachable_tokens() {
     assert_eq!(tree.total_token_size(), 0);
     assert!(tree.get_tenant_token_counts().is_empty());
 }
+
+#[test]
+fn eviction_drops_zero_count_when_tenant_is_absent_from_root() {
+    let t1 = tenant("t1");
+    let t1_key = intern_tenant("t1");
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    tree.root.tenant_last_access_time.remove(t1.as_ref());
+    tree.evict_tenant(&t1, 0);
+    assert!(!tree.get_tenant_token_counts().contains_key("t1"));
+    assert!(!tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.total_token_size(), 0);
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    tree.root.tenant_last_access_time.remove(t1.as_ref());
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.get_tenant_token_counts().contains_key("t1"));
+    assert!(!tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.total_token_size(), 0);
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    tree.insert_tokens(&make_tokens(1_000, 1), "t1");
+    tree.clear_root_row(t1.as_ref());
+    tree.evict_tenant(&t1, PAGE_SIZE);
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&PAGE_SIZE));
+    tree.evict_tenant(&t1, 0);
+    assert!(!tree.get_tenant_token_counts().contains_key("t1"));
+    assert_eq!(tree.total_token_size(), 0);
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    tree.insert_tokens(&make_tokens(1_000, 1), "t1");
+    tree.clear_root_row(t1.as_ref());
+    tree.evict_tenant_by_size(PAGE_SIZE);
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&PAGE_SIZE));
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.get_tenant_token_counts().contains_key("t1"));
+    assert_eq!(tree.total_token_size(), 0);
+}
+
+#[test]
+fn eviction_keeps_zero_count_when_tenant_was_on_root() {
+    let t1 = tenant("t1");
+    let t1_key = intern_tenant("t1");
+    let tree = TokenTree::new();
+
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    tree.evict_tenant(&t1, 0);
+    assert!(tree.root.tenant_last_access_time.contains_key("t1"));
+    assert!(tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&0));
+
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.root.tenant_last_access_time.contains_key("t1"));
+    assert!(!tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&0));
+
+    tree.insert_tokens(&make_tokens(1, 1), "t1");
+    assert_eq!(
+        tree.remove_tenant_tokens(&tree.root, t1.as_ref(), Debit::KeepRoot, |_| true)
+            .map(|(len, _)| len),
+        Some(0)
+    );
+    assert!(!tree.root.tenant_last_access_time.contains_key("t1"));
+    assert!(!tree.root_tenants.contains(t1_key.slot()));
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&PAGE_SIZE));
+
+    let leaf = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    tree.tenant_token_count.remove(t1.as_ref());
+    assert!(tree
+        .remove_tenant_tokens(&leaf, t1.as_ref(), Debit::KeepRoot, |c| c > 0)
+        .is_none());
+    assert!(leaf.tenant_last_access_time.contains_key("t1"));
+    assert_eq!(
+        tree.remove_tenant_tokens(&leaf, t1.as_ref(), Debit::KeepRoot, |_| true)
+            .map(|(len, _)| len),
+        Some(PAGE_SIZE)
+    );
+    assert!(!leaf.tenant_last_access_time.contains_key("t1"));
+}
+
+#[test]
+fn concurrent_evict_tenant_and_size_sweep_keep_zero_count_row() {
+    let t1 = tenant("t1");
+    let tree = TokenTree::new();
+    let p1 = make_tokens(1, 1);
+    let p2 = make_tokens(1_000, 1);
+    tree.insert_tokens(&p1, "t1");
+    let start = std::sync::Barrier::new(2);
+
+    thread::scope(|s| {
+        s.spawn(|| {
+            start.wait();
+            for _ in 0..200 {
+                tree.insert_tokens(&p1, "t1");
+                tree.evict_tenant(&t1, 0);
+                assert!(tree.get_tenant_token_counts().contains_key("t1"));
+            }
+        });
+        s.spawn(|| {
+            start.wait();
+            for _ in 0..200 {
+                tree.insert_tokens(&p2, "t1");
+                tree.evict_tenant_by_size(0);
+                assert!(tree.get_tenant_token_counts().contains_key("t1"));
+            }
+        });
+    });
+
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&0));
+    assert_eq!(tree.total_token_size(), 0);
+}

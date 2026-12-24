@@ -427,7 +427,7 @@ async fn http_counts_streams_closed_by_the_client_once_each() -> anyhow::Result<
         } else {
             assert_eq!(
                 serde_json::from_str::<Value>(&answer)?["choices"][0]["finish_reason"],
-                "stop"
+                "length"
             );
         }
     }
