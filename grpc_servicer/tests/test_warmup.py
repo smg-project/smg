@@ -1883,7 +1883,9 @@ def test_unexpected_standin_probe_failure_logs_the_cause_and_keeps_the_small_pla
 
 
 def test_standin_probe_detects_unconditional_send_kv_without_predicate(monkeypatch, caplog):
-    """SGLang v1.0.1+ dropped should_send_kv_chunk when send_kv replaced send_kv_chunk."""
+    """Without should_send_kv_chunk, standin_kv_freed falls back to the send_kv mixin check."""
+    import importlib
+
     from smg_grpc_servicer.sglang import compat
 
     fake_mod = "sglang.srt.disaggregation.fake.conn"
@@ -1923,11 +1925,14 @@ def test_standin_probe_detects_unconditional_send_kv_without_predicate(monkeypat
         def send_kv(self, req, end_idx=None):
             return None
 
+    caplog.set_level(logging.DEBUG, logger="smg_grpc_servicer.sglang.compat")
     monkeypatch.setitem(
         sys.modules, fake_mod, SimpleNamespace(FakeKVSender=UnconditionalFakeSender)
     )
     monkeypatch.setitem(sys.modules, prefill_mod, None)
+    caplog.clear()
     assert not compat.standin_kv_freed()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     for mixin in (LegacyMixin, AmbiguousMixin, NonCallableMixin, ModernMixin):
         monkeypatch.setitem(
@@ -1935,7 +1940,6 @@ def test_standin_probe_detects_unconditional_send_kv_without_predicate(monkeypat
         )
         assert compat.standin_kv_freed() is (mixin is ModernMixin), mixin
 
-    # Even with the modern prefill mixin, incomplete or rejecting senders stay False.
     monkeypatch.setitem(
         sys.modules, prefill_mod, SimpleNamespace(SchedulerDisaggregationPrefillMixin=ModernMixin)
     )
@@ -1943,41 +1947,101 @@ def test_standin_probe_detects_unconditional_send_kv_without_predicate(monkeypat
         monkeypatch.setitem(sys.modules, fake_mod, SimpleNamespace(FakeKVSender=sender))
         assert not compat.standin_kv_freed(), sender
 
-    class BrokenPrefillModule:
-        def __getattr__(self, name):
-            raise RuntimeError("prefill import broken")
-
+    # Transitive missing deps and import-time TypeError warn with traceback instead of DEBUG.
     monkeypatch.setitem(
         sys.modules, fake_mod, SimpleNamespace(FakeKVSender=UnconditionalFakeSender)
     )
-    monkeypatch.setitem(sys.modules, prefill_mod, BrokenPrefillModule())
-    caplog.clear()
-    assert not compat.standin_kv_freed()
-    assert "RuntimeError: prefill import broken" in caplog.text
+    real_import = importlib.import_module
+    for exc in (
+        ModuleNotFoundError("No module named 'broken_dep'", name="broken_dep"),
+        TypeError("prefill init type error"),
+    ):
+
+        def _failing_import(name, package=None, *, _exc=exc):
+            if name == prefill_mod:
+                raise _exc
+            return real_import(name, package)
+
+        monkeypatch.setattr(importlib, "import_module", _failing_import)
+        caplog.clear()
+        assert not compat.standin_kv_freed()
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1 and warnings[0].exc_info is not None
+        assert str(exc) in caplog.text
 
 
 def test_standin_probe_matches_installed_sglang_release():
     """Verify standin_kv_freed against a real installed SGLang release."""
     pytest.importorskip("sglang")
-    import numpy as np
-    from sglang.srt.disaggregation.base.conn import KVPoll
-    from sglang.srt.disaggregation.fake.conn import FakeKVSender
-    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+    from importlib.metadata import version
+
+    from packaging.version import Version
     from smg_grpc_servicer.sglang import compat
 
-    if hasattr(FakeKVSender, "should_send_kv_chunk"):
-        expected = FakeKVSender.__new__(FakeKVSender).should_send_kv_chunk(0, True) is True
-        assert compat.standin_kv_freed() is expected
-    elif callable(getattr(SchedulerDisaggregationPrefillMixin, "send_kv", None)) and not hasattr(
-        SchedulerDisaggregationPrefillMixin, "send_kv_chunk"
-    ):
-        assert compat.standin_kv_freed() is True
-        sender = FakeKVSender(mgr=None, bootstrap_addr="2.2.2.2:0", bootstrap_room=0)
-        sender.init(0, 0)
-        sender.send(np.array([], dtype=np.int32))
+    release = Version(version("sglang")).release
+    assert compat.standin_kv_freed() is (release >= (0, 5, 21))
+
+    if release >= (1, 0, 1):
+        import torch
+        from sglang.srt.disaggregation.base.conn import KVPoll
+        from sglang.srt.disaggregation.fake.conn import FakeKVSender
+        from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+        from sglang.srt.disaggregation.utils import DisaggregationMode, TransferBackend
+
+        class RecordingFakeSender(FakeKVSender):
+            def __init__(self):
+                super().__init__(mgr=None, bootstrap_addr="2.2.2.2:0", bootstrap_room=0)
+                self.init(0, 0)
+                self.sent_lengths: list[int] = []
+
+            def send(self, kv_indices, state_indices=None, **kwargs):
+                self.sent_lengths.append(len(kv_indices))
+                return super().send(kv_indices, state_indices)
+
+        sender = RecordingFakeSender()
+        req = SimpleNamespace(
+            rid="warmup-0",
+            bootstrap_host="2.2.2.2",
+            origin_input_ids=[1, 2, 3, 4],
+            extend_end=4,
+            start_send_idx=4,
+            disagg_decode_prefix_len=4,
+            disagg_kv_sender=sender,
+            kv=SimpleNamespace(req_pool_idx=0),
+            kv_state_pool_idx=None,
+            is_retracted=False,
+            grammar=None,
+            output_ids=[],
+            sampling_params=SimpleNamespace(max_new_tokens=1),
+        )
+        scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(
+                page_size=1,
+                translate_kv_indices_for_transfer=lambda indices: indices,
+                storage=None,
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((1, 8), dtype=torch.int32)),
+            enable_staging=False,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            transfer_backend=TransferBackend.FAKE,
+            disagg_metadata_buffers=SimpleNamespace(
+                set_buf=lambda *a, **kw: None,
+                set_kv_checksum=lambda *a, **kw: None,
+            ),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(
+                kv_manager=SimpleNamespace(
+                    kv_args=SimpleNamespace(state_types=(), state_sub_pools=())
+                ),
+                kv_checksum_signature=0,
+            ),
+            kv_checksum_computer=None,
+            tree_cache=None,
+            _forget_early_sent_last_chunk=lambda r: False,
+        )
+        scheduler._send_kv = SchedulerDisaggregationPrefillMixin._send_kv.__get__(scheduler)
+        SchedulerDisaggregationPrefillMixin.send_kv(scheduler, req)
+        assert sender.sent_lengths == [0]
         assert sender.poll() == KVPoll.Success
-    else:
-        assert compat.standin_kv_freed() is False
 
 
 def test_auto_checks_empty_final_chunk_support(monkeypatch, caplog):
