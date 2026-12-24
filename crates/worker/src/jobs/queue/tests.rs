@@ -625,6 +625,16 @@ async fn a_take_back_tells_whether_its_mark_still_stood() {
     assert!(!queue.take_back_cancel_mark(&id), "the mark was taken");
     assert!(queue.mark_holders.is_empty());
     assert!(!queue.take_back_cancel_mark(&id), "no hold is left");
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    Queue::end_mark(&DashMap::new(), marks, &id);
+    assert!(
+        !queue.take_back_cancel_mark(&id),
+        "the first of two holders learns that the mark was taken"
+    );
+    assert!(!queue.take_back_cancel_mark(&id), "and so does the second");
+    assert!(queue.mark_holders.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
