@@ -22,11 +22,15 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic `/generate` answers
+  in the native shape (`text`, `output_ids`, `meta_info` — streamed: one frame
+  per token with the cumulative `text` so far and `finish_reason: null`, a final
+  frame with `output_ids: []`, `finish_reason`, counts and `e2e_latency`, then
+  `[DONE]`, with no separate usage chunk); with
   `stream_options.include_usage: true`, chat and text completion streams (and
-  realistic or scripted `/generate`, but not canned `/generate`'s native
-  `meta_info` frame or a prefill worker's prompt-side answer) append a final
-  chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  scripted `/generate`, but not realistic `/generate`, canned `/generate`'s
+  native `meta_info` frame, or a prefill worker's prompt-side answer) append a
+  final chunk with empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
   by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
@@ -403,7 +407,8 @@ experiments against it transfer to engines:
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
   prefill and reports `cached_tokens` (gRPC chunks, HTTP
-  `usage.prompt_tokens_details.cached_tokens`, ZMQ
+  `usage.prompt_tokens_details.cached_tokens` on chat and completions and
+  `meta_info.cached_tokens` on `/generate`, ZMQ
   `prefill_stats.num_cached_tokens`).
 - **shared KV tier** — `--global-l3-blocks <n>` gives the process one LRU
   store of `n` blocks that every engine writes its completed blocks to, as
