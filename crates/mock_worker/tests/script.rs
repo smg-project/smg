@@ -2485,6 +2485,165 @@ async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow:
 }
 
 #[tokio::test]
+async fn http_generate_batch_refusal_follows_live_script_sources() -> anyhow::Result<()> {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let http_port = free_port()?;
+    let admin_port = free_port()?;
+    let _child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_mock-worker"))
+            .args([
+                "--http-base-port",
+                &http_port.to_string(),
+                "--http-count",
+                "1",
+                "--grpc-count",
+                "0",
+                "--admin-port",
+                &admin_port.to_string(),
+                "--model",
+                MODEL,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn mock-worker")?,
+    );
+
+    let http = common::http_client();
+    let base = format!("http://127.0.0.1:{http_port}");
+    let worker = format!("http:{http_port}");
+    let admin = |scope: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{scope}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let http_ok = matches!(
+            http.get(format!("{base}/health")).send().await,
+            Ok(r) if r.status().is_success()
+        );
+        let admin_ok = matches!(
+            http.get(admin(&worker)).send().await,
+            Ok(r) if r.status().is_success()
+        );
+        if http_ok && admin_ok {
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "mock-worker did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let batch = json!({"input_ids": [[1, 2], [3, 4]]});
+    let status_of = |scope: String| {
+        let http = &http;
+        let url = admin(&scope);
+        async move {
+            let resp = http.get(url).send().await.context("get script status")?;
+            anyhow::ensure!(resp.status().is_success(), "status: {}", resp.status());
+            resp.json::<Value>().await.context("status json")
+        }
+    };
+    let assert_canned_batch = |want_misses: u64| {
+        let http = &http;
+        let url = format!("{base}/generate");
+        let batch = &batch;
+        let worker = worker.clone();
+        async move {
+            let resp = http.post(url).json(batch).send().await.context("post")?;
+            assert_eq!(resp.status(), 200);
+            let body: Value = resp.json().await.context("json")?;
+            assert_eq!(body["text"], "mock", "{body}");
+            let st = status_of(worker).await?;
+            assert_eq!(st["misses"], want_misses, "{st}");
+            anyhow::Ok(())
+        }
+    };
+    let assert_refused_batch = |scope: &str, field: &str, want_misses: u64| {
+        let http = &http;
+        let url = format!("{base}/generate");
+        let batch = &batch;
+        let scope = scope.to_string();
+        let worker = worker.clone();
+        let field = field.to_string();
+        async move {
+            let resp = http.post(url).json(batch).send().await.context("post")?;
+            assert_eq!(resp.status(), 412, "scope={scope} field={field}");
+            let why = resp.text().await.context("text")?;
+            assert!(why.contains("batch") && why.contains("flat list"), "{why}");
+            let scope_st = status_of(scope).await?;
+            assert_eq!(scope_st[&field], 1, "source stays intact: {scope_st}");
+            let worker_st = status_of(worker).await?;
+            assert_eq!(worker_st["misses"], want_misses, "{worker_st}");
+            anyhow::Ok(())
+        }
+    };
+
+    assert_canned_batch(0).await?;
+
+    let empty = http.post(admin(&worker)).json(&json!([])).send().await?;
+    assert_eq!(empty.status(), 200);
+    assert_canned_batch(1).await?;
+
+    http.post(admin(&worker))
+        .json(&json!([{"output_text": "own"}]))
+        .send()
+        .await?;
+    assert_refused_batch(&worker, "queued", 1).await?;
+    let hit = post_json(format!("{base}/generate"), &json!({"text": "go"})).await?;
+    assert_eq!(hit["text"], "own", "{hit}");
+    assert_canned_batch(2).await?;
+
+    http.post(admin(&worker))
+        .json(&json!([{"output_text": "cleared"}]))
+        .send()
+        .await?;
+    assert_refused_batch(&worker, "queued", 2).await?;
+    http.delete(admin(&worker)).send().await?;
+    assert_canned_batch(3).await?;
+
+    http.post(admin("all"))
+        .json(&json!([{"output_text": "shared"}]))
+        .send()
+        .await?;
+    assert_refused_batch("all", "queued", 3).await?;
+    http.delete(admin("all")).send().await?;
+    assert_canned_batch(4).await?;
+
+    http.post(admin(&worker))
+        .json(&json!([{"prompt_contains": "apricot", "output_text": "m"}]))
+        .send()
+        .await?;
+    assert_refused_batch(&worker, "marked", 4).await?;
+    http.delete(admin(&worker)).send().await?;
+    assert_canned_batch(5).await?;
+
+    http.post(admin("all"))
+        .json(&json!([{"prompt_contains": "bramble", "output_text": "sm"}]))
+        .send()
+        .await?;
+    assert_refused_batch("all", "marked", 5).await?;
+    http.delete(admin("all")).send().await?;
+    assert_canned_batch(6).await?;
+
+    http.post(admin(&worker))
+        .json(&json!([{"input_ids": [9, 9], "output_text": "keyed"}]))
+        .send()
+        .await?;
+    assert_refused_batch(&worker, "keyed", 6).await?;
+    let keyed = post_json(format!("{base}/generate"), &json!({"input_ids": [9, 9]})).await?;
+    assert_eq!(keyed["text"], "keyed", "{keyed}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_completions_ignores_sampling_params_n() -> anyhow::Result<()> {
     let (base, worker) = start_http(config(None)).await?;
     enqueue_specs(

@@ -448,6 +448,7 @@ fn prompt_side_response(
 struct Incoming {
     parsed: Value,
     stream_requested: bool,
+    script_active: bool,
     prompt_text: String,
     prompt_ids: Vec<u32>,
 }
@@ -565,8 +566,9 @@ fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let script_active = script::active();
     let (prompt_text, prompt_ids) =
-        if script::active() || state.engine.is_some() || state.cfg.role == Some(Role::Prefill) {
+        if script_active || state.engine.is_some() || state.cfg.role == Some(Role::Prefill) {
             let text = extract_prompt_text(&parsed);
             let ids = prompt_token_ids(&parsed, &text, state.cfg.media_tokens_per_item);
             (text, ids)
@@ -576,6 +578,7 @@ fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
     Ok(Incoming {
         parsed,
         stream_requested,
+        script_active,
         prompt_text,
         prompt_ids,
     })
@@ -655,6 +658,7 @@ async fn completion_response(
     let Incoming {
         parsed,
         stream_requested,
+        script_active,
         prompt_text,
         prompt_ids,
     } = input;
@@ -673,63 +677,70 @@ async fn completion_response(
         );
     }
 
-    let prompt_ids =
-        if matches!(route, Route::Generate) && (script::active() || state.engine.is_some()) {
+    let (prompt_ids, batch_missed) =
+        if matches!(route, Route::Generate) && (script_active || state.engine.is_some()) {
             match extract_input_ids(&parsed) {
-                Ok(Some(ids)) => ids,
-                Ok(None) => prompt_ids,
+                Ok(Some(ids)) => (ids, false),
+                Ok(None) => (prompt_ids, false),
                 Err(why) => {
-                    tracing::error!("{}: {why}", state.ops.name());
-                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                    let refuse =
+                        state.engine.is_some() || script::refuses_batch_or_misses(state.ops.name());
+                    if refuse {
+                        tracing::error!("{}: {why}", state.ops.name());
+                        return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                    }
+                    (prompt_ids, true)
                 }
             }
         } else {
-            prompt_ids
+            (prompt_ids, false)
         };
 
-    match script::take_per_choice(
-        state.ops.name(),
-        &prompt_ids,
-        Some(&prompt_text),
-        extract_n(route, &parsed),
-    ) {
-        Ok(Some(answers)) => {
-            let limit = extract_max_tokens(&parsed);
-            if let Some(why) = answers
-                .iter()
-                .find_map(|answer| answer.http_cut_refusal(limit))
-            {
-                tracing::error!("{}: {why}", state.ops.name());
-                return (StatusCode::PRECONDITION_FAILED, why).into_response();
-            }
-            request.admit();
-            let answers = answers
-                .into_iter()
-                .map(|answer| answer.cut_to(limit))
-                .collect();
-            if matches!(route, Route::Generate) {
-                return scripted_generate_response(
+    if script_active && !batch_missed {
+        match script::take_per_choice(
+            state.ops.name(),
+            &prompt_ids,
+            Some(&prompt_text),
+            extract_n(route, &parsed),
+        ) {
+            Ok(Some(answers)) => {
+                let limit = extract_max_tokens(&parsed);
+                if let Some(why) = answers
+                    .iter()
+                    .find_map(|answer| answer.http_cut_refusal(limit))
+                {
+                    tracing::error!("{}: {why}", state.ops.name());
+                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                }
+                request.admit();
+                let answers = answers
+                    .into_iter()
+                    .map(|answer| answer.cut_to(limit))
+                    .collect();
+                if matches!(route, Route::Generate) {
+                    return scripted_generate_response(
+                        answers,
+                        prompt_ids.len(),
+                        stream_requested,
+                        started,
+                    )
+                    .await;
+                }
+                return scripted_response(
+                    endpoint,
+                    &state.cfg,
+                    &parsed,
                     answers,
                     prompt_ids.len(),
                     stream_requested,
-                    started,
                 )
                 .await;
             }
-            return scripted_response(
-                endpoint,
-                &state.cfg,
-                &parsed,
-                answers,
-                prompt_ids.len(),
-                stream_requested,
-            )
-            .await;
+            Ok(None) => {}
+            // A failed script precondition answers a status the gateway does not retry, so the reason
+            // reaches the test instead of a retry's canned choice.
+            Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
         }
-        Ok(None) => {}
-        // A failed script precondition answers a status the gateway does not retry, so the reason
-        // reaches the test instead of a retry's canned choice.
-        Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
     }
 
     let include_usage = wants_usage(&parsed);
@@ -782,6 +793,7 @@ async fn handle_messages(
     let Incoming {
         parsed,
         stream_requested,
+        script_active,
         prompt_text,
         prompt_ids,
     } = input;
@@ -805,25 +817,27 @@ async fn handle_messages(
         return answer.response(&model, stream_requested).await;
     }
 
-    match script::take_per_choice(state.ops.name(), &prompt_ids, Some(&prompt_text), 1) {
-        Ok(Some(answers)) => {
-            if let Some(answer) = answers.into_iter().next() {
-                let limit = extract_max_tokens(&parsed);
-                if let Some(why) = answer.http_cut_refusal(limit) {
-                    tracing::error!("{}: {why}", state.ops.name());
-                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
+    if script_active {
+        match script::take_per_choice(state.ops.name(), &prompt_ids, Some(&prompt_text), 1) {
+            Ok(Some(answers)) => {
+                if let Some(answer) = answers.into_iter().next() {
+                    let limit = extract_max_tokens(&parsed);
+                    if let Some(why) = answer.http_cut_refusal(limit) {
+                        tracing::error!("{}: {why}", state.ops.name());
+                        return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                    }
+                    request.admit();
+                    let answer = answer.cut_to(limit);
+                    if !answer.stall.is_zero() {
+                        tokio::time::sleep(answer.stall).await;
+                    }
+                    let answer = MessageAnswer::scripted(&answer, prompt_ids.len());
+                    return answer.response(&model, stream_requested).await;
                 }
-                request.admit();
-                let answer = answer.cut_to(limit);
-                if !answer.stall.is_zero() {
-                    tokio::time::sleep(answer.stall).await;
-                }
-                let answer = MessageAnswer::scripted(&answer, prompt_ids.len());
-                return answer.response(&model, stream_requested).await;
             }
+            Ok(None) => {}
+            Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
         }
-        Ok(None) => {}
-        Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
     }
 
     if let Some(engine) = &state.engine {
@@ -1318,6 +1332,13 @@ fn scripted_logprobs(
     }
 }
 
+fn buffered_pauses(answers: &[Answer]) -> Duration {
+    answers.iter().fold(Duration::ZERO, |sum, answer| {
+        let gaps = u32::try_from(answer.text_frames().len().saturating_sub(1)).unwrap_or(u32::MAX);
+        sum.saturating_add(answer.delay.saturating_mul(gaps))
+    })
+}
+
 async fn scripted_response(
     endpoint: Endpoint,
     cfg: &Config,
@@ -1350,13 +1371,7 @@ async fn scripted_response(
         ))
         .into_response();
     }
-    let pauses: Duration = answers
-        .iter()
-        .map(|answer| {
-            answer.delay
-                * u32::try_from(answer.text_frames().len().saturating_sub(1)).unwrap_or(u32::MAX)
-        })
-        .sum();
+    let pauses = buffered_pauses(&answers);
     if !pauses.is_zero() {
         tokio::time::sleep(pauses).await;
     }
@@ -1565,12 +1580,7 @@ async fn scripted_generate_response(
         return Sse::new(scripted_generate_frames(answers, prompt_len, id, started))
             .into_response();
     }
-    let pauses: Duration = answers
-        .iter()
-        .map(|a| {
-            a.delay * u32::try_from(a.text_frames().len().saturating_sub(1)).unwrap_or(u32::MAX)
-        })
-        .sum();
+    let pauses = buffered_pauses(&answers);
     if !pauses.is_zero() {
         tokio::time::sleep(pauses).await;
     }
@@ -1607,6 +1617,7 @@ fn scripted_generate_frames(
         frames: std::collections::VecDeque<script::Frame>,
         text: String,
         sent: u32,
+        sent_ids: usize,
         started: bool,
     }
     let multi = answers.len() > 1;
@@ -1624,6 +1635,7 @@ fn scripted_generate_frames(
             answer,
             text: String::new(),
             sent: 0,
+            sent_ids: 0,
             started: false,
         })
         .collect();
@@ -1640,7 +1652,8 @@ fn scripted_generate_frames(
                 a.cached_tokens,
             );
             let finish = Some((a.finish_reason.as_str(), started, a.matched_stop.as_ref()));
-            let f = scripted_generate_frame(&c.text, &[], &c.id, c.index, finish, counts);
+            let tail_ids = a.output_ids.get(c.sent_ids..).unwrap_or(&[]);
+            let f = scripted_generate_frame(&c.text, tail_ids, &c.id, c.index, finish, counts);
             return Some((Ok(Event::default().data(f.to_string())), (choices, false)));
         }
         let Some(c) = choices.front_mut() else {
@@ -1655,9 +1668,10 @@ fn scripted_generate_frames(
         c.sent = c
             .sent
             .saturating_add(u32::try_from(frame.pieces.len()).unwrap_or(u32::MAX));
+        c.sent_ids += frame.ids.len();
         let counts = (
             c.answer.prompt_tokens(prompt_len),
-            c.sent,
+            c.sent.min(c.answer.completion_tokens()),
             c.answer.cached_tokens,
         );
         let f = scripted_generate_frame(&c.text, &frame.ids, &c.id, c.index, None, counts);
@@ -3492,7 +3506,7 @@ mod tests {
         );
         assert_scripted_generate_frame(
             &whole_str[1],
-            ("hello world", &[]),
+            ("hello world", &[1, 2, 3]),
             (wid, None),
             (json!({"type": "stop"}), None),
             (1, 3, 0),
@@ -3509,7 +3523,7 @@ mod tests {
             let iid = ids_only[0]["meta_info"]["id"].as_str().expect("id");
             assert_scripted_generate_frame(
                 &ids_only[0],
-                ("", &[]),
+                ("", &[30, 31, 32]),
                 (iid, None),
                 (json!({"type": "stop"}), None),
                 (1, want_completion, 0),
@@ -3592,6 +3606,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scripted_generate_stream_delivers_all_output_ids_once_and_clamps_running_count() {
+        let name = "http:scripted-generate-stream-ids-and-clamp";
+        let state = state_of(None, None, name);
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+        let collect_ids = |chunks: &[Value]| -> Vec<u64> {
+            chunks
+                .iter()
+                .flat_map(|c| c["output_ids"].as_array().expect("output_ids"))
+                .map(|v| v.as_u64().expect("id"))
+                .collect()
+        };
+
+        let mut mismatched =
+            Answer::parse(&json!({"output_text": ["a", "b"]})).expect("two pieces");
+        mismatched.answer.output_ids = vec![1, 2, 3];
+        script::enqueue(
+            name,
+            vec![
+                Answer::parse(&json!({
+                    "output_ids": [10, 11, 12],
+                    "output_text": ["a", "b", "c"],
+                    "chunk_tokens": 2,
+                }))
+                .expect("aligned"),
+                Answer::parse(&json!({"output_ids": [30, 31, 32]})).expect("ids only"),
+                Answer::parse(&json!({"output_ids": [1, 2, 3], "output_text": "hello world"}))
+                    .expect("one string"),
+                mismatched,
+            ],
+        )
+        .expect("known worker");
+
+        let aligned = sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(
+            aligned.iter().map(|c| &c["output_ids"]).collect::<Vec<_>>(),
+            [&json!([10, 11]), &json!([12]), &json!([])]
+        );
+        assert_eq!(collect_ids(&aligned), vec![10, 11, 12]);
+
+        let ids_only =
+            sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(ids_only.len(), 1);
+        assert_eq!(ids_only[0]["output_ids"], json!([30, 31, 32]));
+
+        let one_str = sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(
+            one_str.iter().map(|c| &c["output_ids"]).collect::<Vec<_>>(),
+            [&json!([]), &json!([1, 2, 3])]
+        );
+
+        let diff_count =
+            sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+        assert_eq!(
+            diff_count
+                .iter()
+                .map(|c| &c["output_ids"])
+                .collect::<Vec<_>>(),
+            [&json!([]), &json!([]), &json!([1, 2, 3])]
+        );
+
+        script::enqueue(
+            name,
+            vec![
+                Answer::parse(&json!({"output_ids": [10, 11], "output_text": ["x", "y"]}))
+                    .expect("aligned choice"),
+                Answer::parse(&json!({"output_ids": [20, 21]})).expect("ids-only choice"),
+                Answer::parse(&json!({"output_ids": [30, 31], "output_text": "hi"}))
+                    .expect("string choice"),
+                Answer::parse(&json!({"output_text": ["a", "b"]})).expect("text-only choice"),
+            ],
+        )
+        .expect("known worker");
+
+        let mixed1 = sse_chunks(
+            &text_of(
+                post(json!({"text": "hi", "sampling_params": {"n": 2}, "stream": true})).await,
+            )
+            .await,
+        );
+        assert_eq!(mixed1.len(), 4, "{mixed1:?}");
+        assert_eq!(collect_ids(&mixed1[..3]), vec![10, 11]);
+        assert_eq!(mixed1[2]["output_ids"], json!([]));
+        assert_eq!(mixed1[3]["output_ids"], json!([20, 21]));
+        assert_eq!(mixed1[3]["index"], 1);
+
+        let mixed2 = sse_chunks(
+            &text_of(
+                post(json!({"text": "hi", "sampling_params": {"n": 2}, "stream": true})).await,
+            )
+            .await,
+        );
+        assert_eq!(mixed2.len(), 5, "{mixed2:?}");
+        assert_eq!(
+            mixed2.iter().map(|c| &c["output_ids"]).collect::<Vec<_>>(),
+            [
+                &json!([]),
+                &json!([30, 31]),
+                &json!([]),
+                &json!([]),
+                &json!([])
+            ]
+        );
+
+        script::enqueue(
+            name,
+            vec![
+                Answer::parse(&json!({
+                    "output_text": ["a", "b", "c"],
+                    "completion_tokens": 1,
+                }))
+                .expect("below"),
+                Answer::parse(&json!({
+                    "output_text": ["a", "b", "c"],
+                    "completion_tokens": 0,
+                }))
+                .expect("zero"),
+                Answer::parse(&json!({
+                    "output_text": ["a", "b"],
+                    "completion_tokens": 5,
+                }))
+                .expect("above"),
+            ],
+        )
+        .expect("known worker");
+
+        for expected in [&[1u64, 1, 1, 1][..], &[0, 0, 0, 0], &[1, 2, 5]] {
+            let chunks =
+                sse_chunks(&text_of(post(json!({"text": "hi", "stream": true})).await).await);
+            let counts: Vec<u64> = chunks
+                .iter()
+                .map(|c| c["meta_info"]["completion_tokens"].as_u64().expect("count"))
+                .collect();
+            assert_eq!(counts, expected, "{chunks:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn scripted_generate_paces_by_chunk_tokens_stall_and_delay() {
         let name = "http:scripted-generate-pacing";
         let state = state_of(None, None, name);
@@ -3658,6 +3815,11 @@ mod tests {
                 .is_some_and(|v| v >= 0.06),
             "{plain}"
         );
+
+        let mut huge =
+            Answer::parse(&json!({"output_text": ["a", "b", "c"]})).expect("three pieces");
+        huge.answer.delay = Duration::MAX;
+        assert_eq!(buffered_pauses(&[huge.answer]), Duration::MAX);
     }
 
     #[tokio::test]
@@ -4033,6 +4195,117 @@ mod tests {
             assert_eq!(body["text"], "by text", "bad={bad}: {body}");
             assert_eq!(body["meta_info"]["prompt_tokens"], 3, "bad={bad}: {body}");
         }
+    }
+
+    #[tokio::test]
+    async fn scripted_false_reading_skips_store_even_after_enqueue() {
+        let name = "http:scripted-false-reading";
+        let state = state_of(None, None, name);
+        script::enqueue(
+            name,
+            vec![Answer::parse(&json!({"output_text": "queued"})).expect("answer")],
+        )
+        .expect("known worker");
+        let call = |route: Route, body: Value| {
+            let state = Arc::clone(&state);
+            async move {
+                let mut input = incoming(&state, body).expect("incoming");
+                input.script_active = false;
+                let mut guard = RequestGuard {
+                    _drain: InFlight::enter(),
+                    state: Arc::clone(&state),
+                    abort_id: None,
+                    admitted: false,
+                };
+                completion_response(route, state, input, &mut guard, Instant::now()).await
+            }
+        };
+
+        let gen_batch = call(Route::Generate, json!({"input_ids": [[1, 2], [3, 4]]})).await;
+        assert_eq!(gen_batch.status(), StatusCode::OK);
+        assert_eq!(json_of(gen_batch).await["text"], "mock");
+
+        let gen_plain = call(Route::Generate, json!({"text": "hi"})).await;
+        assert_eq!(gen_plain.status(), StatusCode::OK);
+        assert_eq!(json_of(gen_plain).await["text"], "mock");
+
+        let chat = call(
+            Route::Chat,
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(chat.status(), StatusCode::OK);
+        assert_eq!(
+            json_of(chat).await["choices"][0]["message"]["content"],
+            "mock"
+        );
+
+        let cmpl = call(Route::Completions, json!({"prompt": "hi"})).await;
+        assert_eq!(cmpl.status(), StatusCode::OK);
+        assert_eq!(json_of(cmpl).await["choices"][0]["text"], "mock");
+
+        let mut msg_in = incoming(
+            &state,
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .expect("incoming");
+        msg_in.script_active = false;
+        let mut guard = RequestGuard {
+            _drain: InFlight::enter(),
+            state: Arc::clone(&state),
+            abort_id: None,
+            admitted: false,
+        };
+        let msg = super::handle_messages(Arc::clone(&state), msg_in, &mut guard).await;
+        assert_eq!(msg.status(), StatusCode::OK);
+        assert_eq!(json_of(msg).await["content"][0]["text"], "mock");
+
+        let status = script::status(name).expect("known worker");
+        assert_eq!(
+            (&status["queued"], &status["hits"], &status["misses"]),
+            (&json!(1), &json!(0), &json!(0)),
+            "a false reading touches nothing in the store: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn realistic_generate_refuses_batch_ahead_of_pending_script() {
+        let name = "http:realistic-generate-batch-ahead-of-script";
+        let state = realistic_state(name, 3);
+        script::enqueue(
+            name,
+            vec![Answer::parse(&json!({"output_text": "queued"})).expect("answer")],
+        )
+        .expect("known worker");
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        for stream in [false, true] {
+            let resp = post(json!({"input_ids": [[1, 2], [3, 4]], "stream": stream})).await;
+            assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+            let why = text_of(resp).await;
+            assert!(why.contains("batch") && why.contains("flat list"), "{why}");
+        }
+        assert_eq!(state.ops.status()["peak_in_flight"], 0);
+        let status = script::status(name).expect("known worker");
+        assert_eq!(
+            (&status["queued"], &status["hits"], &status["misses"]),
+            (&json!(1), &json!(0), &json!(0)),
+            "realistic batch refusal leaves pending script untouched: {status}"
+        );
+        let records = engine::records_since(0, 100_000)
+            .into_iter()
+            .filter(|r| r.worker == name)
+            .count();
+        assert_eq!(records, 0);
+
+        let hit = json_of(post(json!({"text": "go"})).await).await;
+        assert_eq!(hit["text"], "queued", "{hit}");
     }
 
     #[tokio::test]

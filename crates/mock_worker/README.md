@@ -24,18 +24,21 @@ Two modes:
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
   or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic and scripted
   `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
-  of `text` (refusing a batch of ID lists with 412, and falling back to `text`
-  for any other `input_ids`; a worker reads `input_ids` this way when it runs
-  the realistic engine or a script is loaded or queued in its process, so there
-  a batch is refused even when no scripted answer would match it, while a
-  canned worker in a process without scripts ignores `input_ids`) and answer in
-  the native shape (`text`,
-  `output_ids`, `meta_info` — one object, or a JSON array for several scripted
-  choices; streamed: one frame per token or `chunk_tokens` pieces with the
-  cumulative `text` so far and `finish_reason: null`, a final frame with
-  `output_ids: []`, `finish_reason`, counts, `e2e_latency` and any
-  `matched_stop`, then `[DONE]`, with no separate usage chunk; several streamed
-  choices carry top-level `index` and `meta_info.id` `<id>-<index>`); with
+  of `text` (falling back to `text` for any other non-batch `input_ids`; a
+  batch of ID lists is never answered from a script: a realistic worker refuses
+  it with 412 ahead of any script, a worker without an engine refuses it with
+  412 taking nothing whenever an answer could be taken for it now from its own
+  or `all` queue, its own or `all` marked answers, or keyed answers, and
+  answers canned otherwise, counting a miss if scripting was activated) and
+  answer in the native shape (`text`, `output_ids`, `meta_info` — one object,
+  or a JSON array for several scripted choices; streamed: one frame per token
+  or `chunk_tokens` pieces with the cumulative `text` so far, `finish_reason:
+  null`, and running `completion_tokens` capped at the final count, then a
+  final frame carrying `output_ids: []` when the text frames carried the ids or
+  all of the answer's `output_ids` otherwise, `finish_reason`, final counts,
+  `e2e_latency` and any `matched_stop`, then `[DONE]`, with no separate usage
+  chunk; several streamed choices carry top-level `index` and `meta_info.id`
+  `<id>-<index>`); with
   `stream_options.include_usage: true`, chat and text completion streams (not
   realistic or scripted `/generate`, canned `/generate`'s native `meta_info`
   frame, or a prefill worker's prompt-side answer) append a final chunk with
@@ -986,10 +989,13 @@ JSON body; on `/generate`: the native shape — `text`, `output_ids`,
 `meta_info`, one object or a JSON array for several choices, streamed as one
 SSE frame per `chunk_tokens` pieces carrying the cumulative `text` so far, the
 frame's `output_ids` when the answer holds one id per piece, `finish_reason:
-null` and running counts, then a last frame with `output_ids: []`,
-`finish_reason`, final counts, `e2e_latency` and any `matched_stop`, then
-`[DONE]`, with no usage chunk and no logprob keys, and top-level `index` plus
-`meta_info.id` `<id>-<index>` when streaming several choices; on `/v1/messages`
+null` and running `completion_tokens` (never exceeding the final count), then a
+last frame with `output_ids: []` when the text frames carried the ids or all of
+the answer's `output_ids` otherwise (so a streamed client gets every id the
+buffered body returns, once), `finish_reason`, final counts, `e2e_latency` and
+any `matched_stop`, then `[DONE]`, with no usage chunk and no logprob keys, and
+top-level `index` plus `meta_info.id` `<id>-<index>` when streaming several
+choices; on `/v1/messages`
 the pieces are
 `content_block_delta` events between `message_start` and `message_stop`, the
 `message_delta` carrying the stop reason, a text stop as `stop_sequence` (a
@@ -1002,7 +1008,9 @@ answer with it, while the completion routes and `/generate` pass a scripted
 synthetic ids, one per whitespace word of the prompt text
 (`http::synth_token_ids`) and `--media-tokens-per-item` for each media part
 where it stands (on `/generate`, a flat `input_ids` list of 32-bit IDs stands
-ahead of `text`, and a batch of lists is refused with 412). An answer
+ahead of `text`; a batch of lists is never answered from a script — refused
+with 412 taking nothing whenever an answer could be taken for that worker now
+or the worker runs the realistic engine, and answered canned otherwise). An answer
 without `output_ids` is encoded on the token wires with the worker's
 `--tokenizer`, which must then name local tokenizer files (a directory with
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
