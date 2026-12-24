@@ -2684,7 +2684,7 @@ impl Tickets {
         self.admit_with_aged_inner(asked, room, rooms, now, uncharged)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn admit_with_aged_inner(
         &self,
         asked: &Asked<'_>,
