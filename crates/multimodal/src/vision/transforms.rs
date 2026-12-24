@@ -3061,30 +3061,32 @@ mod avx2 {
         &row[at..at + 16].as_chunks::<16>().0[0]
     }
 
+    /// Near fours the fast loop may take: for `C == 3` the final four is held back when fewer than
+    /// four trailing bytes follow it in the row so 16-byte stores stay inside `out_a`/`out_b`.
+    #[inline(always)]
+    fn fast_fours_count<const C: usize>(
+        near_quads: usize,
+        tap_quads: usize,
+        out_len: usize,
+    ) -> usize {
+        near_quads
+            .min(tap_quads)
+            .min(out_len.saturating_sub(16 - 4 * C) / (4 * C))
+    }
+
+    /// Bytes touched by `fast_n` 16-byte stores of `fast_fours_count::<C>`.
+    #[inline(always)]
+    fn fast_fours_bytes<const C: usize>(fast_n: usize) -> usize {
+        if fast_n == 0 {
+            0
+        } else {
+            fast_n * (4 * C) + (16 - 4 * C)
+        }
+    }
+
     /// Writes `0..fours` for two rows of a one-group (`split.pairs / 2 == 1`) whole-tap pass.
     /// For `C == 3`, 16-byte stores write up to four trailing zero bytes past `fours * 3` inside
     /// `out_a`/`out_b`; the caller must write `fours..out_w` afterward.
-    /// Near fours the fast loop may take, and the bytes its 16-byte stores touch: for `C == 3`
-    /// the final four is held back when fewer than four bytes follow it in the row.
-    #[inline(always)]
-    fn fast_fours<const C: usize>(
-        near: usize,
-        fours: usize,
-        tap_quads: usize,
-        out_len: usize,
-    ) -> (usize, usize) {
-        let near = near.min(fours);
-        let n = (near / 4)
-            .min(tap_quads)
-            .min(out_len.saturating_sub(16 - 4 * C) / (4 * C));
-        let bytes = if n == 0 {
-            0
-        } else {
-            n * (4 * C) + (16 - 4 * C)
-        };
-        (n, bytes)
-    }
-
     #[target_feature(enable = "avx2")]
     #[inline(never)]
     fn h_whole_fours_pair_g1<const C: usize>(
@@ -3116,9 +3118,11 @@ mod avx2 {
             .0
             .as_chunks::<4>()
             .0;
-        let (fast_n, fast_bytes) = fast_fours::<C>(near, fours, taps_all.len(), out_a.len());
+        let near = near.min(fours);
+        let fast_n = fast_fours_count::<C>(near / 4, taps_all.len(), out_a.len());
         let near_fours = &split.fours[..fast_n];
         let (near_taps, far_taps) = taps_all.split_at(fast_n);
+        let fast_bytes = fast_fours_bytes::<C>(fast_n);
         let dst_a = &mut out_a[..fast_bytes];
         let dst_b = &mut out_b[..fast_bytes];
         for (idx, (four, [t01_a, t01_b, t23_a, t23_b])) in
@@ -3232,7 +3236,9 @@ mod avx2 {
             .as_chunks::<2>()
             .0
             .chunks_exact(2 * G);
-        let (fast_n, fast_bytes) = fast_fours::<C>(near, fours, taps.len(), out_a.len());
+        let near = near.min(fours);
+        let fast_n = fast_fours_count::<C>(near / 4, taps.len(), out_a.len());
+        let fast_bytes = fast_fours_bytes::<C>(fast_n);
         let dst_a = &mut out_a[..fast_bytes];
         let dst_b = &mut out_b[..fast_bytes];
 
