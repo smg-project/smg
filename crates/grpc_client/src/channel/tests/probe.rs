@@ -571,14 +571,24 @@ async fn probe_instance_id_rejects_transient_faults_explicit_grpc_on_404_and_ove
     let ch = connect_channel(&format!("grpc://{addr}"))
         .await
         .expect("channel");
-    for (label, _reply, expected_code) in cases {
+    let rows = cases.len();
+    for (row, (label, _reply, expected_code)) in cases.into_iter().enumerate() {
         let err = ch
             .probe_instance_id()
             .await
             .expect_err(&format!("{label}: must fail"));
         assert_eq!(err.code(), expected_code, "{label}: {err}");
         assert!(!is_transport_failure(&err), "{label}: {err:?}");
+        assert_eq!(
+            scripted.lock().expect("lock").len(),
+            rows - row - 1,
+            "{label}: the probe must reach the server"
+        );
     }
+    assert!(
+        scripted.lock().expect("lock").is_empty(),
+        "every row must reach the server"
+    );
     hold.notify_waiters();
     srv.abort();
 }
@@ -683,8 +693,10 @@ async fn probe_instance_id_on_closed_connection_fails_without_redialing() {
         .probe_instance_id()
         .await
         .expect_err("closed connection must fail without redialing");
-    assert_eq!(err.code(), Code::Unavailable, "{err}");
-    assert!(err.message().contains("no live connection"), "{err}");
+    assert!(
+        is_transport_failure(&err),
+        "a closed connection answers with its own failure: {err:?}"
+    );
     assert_eq!(peer_a.conns.load(Ordering::SeqCst), 1);
     assert_eq!(peer_b.conns.load(Ordering::SeqCst), 0);
     assert_eq!(ch.shared.dials.load(Ordering::Acquire), dials_before);
@@ -694,7 +706,7 @@ async fn probe_instance_id_on_closed_connection_fails_without_redialing() {
         .await
         .expect("probe must not wait on shared dial lock")
         .expect_err("still closed");
-    assert_eq!(err.code(), Code::Unavailable, "{err}");
+    assert!(is_transport_failure(&err), "{err:?}");
     assert_eq!(peer_b.conns.load(Ordering::SeqCst), 0);
     peer_b.close();
 }
@@ -936,8 +948,9 @@ async fn probe_instance_id_times_out_after_connect_timeout_when_answer_stalls() 
             }
         });
 
-        let ch = Channel::unconnected("grpc://in-memory.invalid:80", DEFAULT_CONNECT_TIMEOUT)
-            .expect("channel");
+        let timeout = Duration::from_secs(3);
+        assert_ne!(timeout, DEFAULT_CONNECT_TIMEOUT);
+        let ch = Channel::unconnected("grpc://in-memory.invalid:80", timeout).expect("channel");
         let conn = connection::connect_io(
             client_io,
             "in-memory.invalid:80".to_owned(),
@@ -962,8 +975,8 @@ async fn probe_instance_id_times_out_after_connect_timeout_when_answer_stalls() 
         );
         assert_eq!(
             started.elapsed(),
-            DEFAULT_CONNECT_TIMEOUT,
-            "{label}: probe must time out at connect_timeout"
+            timeout,
+            "{label}: probe must time out at the channel's connect timeout"
         );
         hold.notify_waiters();
         peer.abort();

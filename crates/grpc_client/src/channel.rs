@@ -625,13 +625,9 @@ impl Channel {
     pub async fn probe_instance_id(&self) -> Result<Option<String>, tonic::Status> {
         let connection = match &self.shared.pinned {
             Some(pinned) => pinned.clone(),
-            None => self
-                .shared
-                .live()
-                .filter(|conn| !conn.end.closed.load(Ordering::Acquire))
-                .ok_or_else(|| {
-                    tonic::Status::unavailable("channel has no live connection to probe")
-                })?,
+            None => self.shared.live().ok_or_else(|| {
+                tonic::Status::unavailable("channel has no live connection to probe")
+            })?,
         };
         let deadline = RequestDeadline::after(self.shared.connect_timeout);
         let id = tokio::time::timeout_at(deadline.at(), self.probe_id(connection))
