@@ -238,7 +238,7 @@ fn decide_epd(
             .0
     };
     let (id, placed) = buffers.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed, None);
+    let answer = wire::decided(id, 1, &decision, None, placed, None, None);
     (decision, answer.encode)
 }
 
@@ -763,9 +763,7 @@ fn spec_reloads_and_standby_follow_prefill_rotated_list_cells_with_parity() {
             WireModes::GRPC,
         );
     }
-    let event = door
-        .standing_sent()
-        .expect("leader has standing generation");
+    let event = door.standing_sent();
     standby
         .following(&event)
         .expect("standby accepts generation")
@@ -1858,4 +1856,102 @@ fn lagged_broadcast_eviction_recovers_via_warm_all_in_drain_and_run() {
         run.as_mut().poll(&mut cx).is_ready(),
         "run() must exit cleanly once stop is set"
     );
+}
+
+#[test]
+fn snapshot_restore_of_ring_policy_warms_rings_and_prefills_global_list_before_first_wildcard_decision(
+) {
+    use crate::{
+        service::{controller::replication::standby::Follower, replication::Log},
+        store::{Journal, Position, StoreCheckpoint},
+    };
+
+    let (leader_store, leader_objects, leader_door) = stating_controller();
+    ready(
+        &leader_store,
+        &leader_objects,
+        "rmm-a",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    ready(
+        &leader_store,
+        &leader_objects,
+        "rmm-b",
+        OTHER_MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    leader_door
+        .apply(CONSISTENT_HASHING_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("leader ring spec applies");
+    let told = leader_door.standing_sent();
+    let mut cut = leader_objects.checkpoint(&leader_store);
+    cut.at = Position { seq: 3, term: 1 };
+    let cut = StoreCheckpoint {
+        at: cut.at,
+        epoch: cut.epoch.max(1),
+        rows: cut.rows,
+    };
+
+    let log = Arc::new(Log::new(64));
+    let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
+    let standby_store = Arc::new(MemoryStore::journaled(journal));
+    let standby_objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(OVERLOAD_START),
+    );
+    let catalog = Arc::new(Controller::served_catalog(StageRegistry::builtin()));
+    let lag = Lag::new(Duration::ZERO).1;
+    let standby_door = Arc::new(Generations::stating(
+        Arc::clone(&standby_store),
+        catalog,
+        Arc::clone(&standby_objects),
+        None,
+        lag,
+    ));
+    let follower = Follower::new(
+        Arc::clone(&standby_store),
+        log,
+        Arc::clone(&standby_objects),
+    )
+    .through(standby_door);
+
+    assert_eq!(
+        follower.restore(cut, Some(&told), Default::default()),
+        Ok(true)
+    );
+    assert!(
+        model_gen(&standby_objects, MODEL).ring_weak().is_some(),
+        "model A ring must be pre-warmed on snapshot restore"
+    );
+    assert!(
+        model_gen(&standby_objects, OTHER_MODEL)
+            .ring_weak()
+            .is_some(),
+        "model B ring must be pre-warmed on snapshot restore"
+    );
+    let global = standby_objects.registry().global_generation();
+    assert!(
+        global.ring_weak().is_some(),
+        "fleet ring must be pre-warmed on snapshot restore"
+    );
+
+    let now = Instant::now();
+    let pos = standby_objects
+        .ring(&global, UNKNOWN_MODEL_ID)
+        .position("mm-fleet-k1");
+    let _ = take_made_of_calls();
+    let decided = decide_single(
+        &standby_store,
+        &standby_objects,
+        ring_frame(UNKNOWN_MODEL_ID, 3, "mm-fleet-k1", pos),
+        now,
+    );
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first wildcard decision after ring snapshot restore must perform zero made_of builds"
+    );
+    assert!(first_target(&decided).is_some());
 }

@@ -201,8 +201,13 @@ impl Memberships {
     }
 }
 
-fn add_copies(map: &mut KeyedMap<(SequenceHash, u8), u8>, hash: SequenceHash, g: u32, more: u8) {
-    let extra = map.entry((hash, g as u8)).or_insert(0);
+fn add_copies(
+    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    group: u32,
+    more: u8,
+) {
+    let extra = extra_copies.entry((hash, group as u8)).or_insert(0);
     *extra = extra.saturating_add(more).min(COPIES_CAP - 1);
 }
 
@@ -409,9 +414,10 @@ impl WorkerGroups {
     /// them.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
-        let by_engine = std::mem::take(&mut inner.by_engine);
-        let lingering = std::mem::take(&mut inner.lingering);
-        for (hash, named) in by_engine.into_iter().chain(lingering) {
+        let mut moving: Vec<_> = inner.by_engine.drain().collect();
+        moving.extend(inner.lingering.drain());
+        moving.sort_unstable_by_key(|(hash, _)| *hash);
+        for (hash, named) in moving {
             if named.mask != 0 {
                 inner.pend_mask(hash, named.mask);
             }

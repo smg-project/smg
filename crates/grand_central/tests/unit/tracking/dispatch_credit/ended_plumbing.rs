@@ -58,7 +58,8 @@ fn doc_with_delay(
         "bindings": [{ "profile": "p", "admission": "batch" }]
     }))
     .expect("valid spec");
-    AppliedSpec::validate(&spec).expect("spec validates")
+    let catalog = StageRegistry::builtin().holding_requests();
+    AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates")
 }
 
 fn facts_at(now_micros: u64) -> RequestFacts<'static> {

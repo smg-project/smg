@@ -18,8 +18,9 @@ use tracing::debug;
 
 use super::{
     common::{
-        ensure_root_rows, intern_tenant, MatchResult, SizeKey, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, SizeKey,
+        SizeMap, TenantBitset, TenantHashBuilder, TenantId, TenantKey, TenantMap,
+        MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -570,8 +571,6 @@ impl BranchTracker {
     }
 }
 
-const LEAF_EVICTING: u32 = 1 << 31;
-
 #[cfg(test)]
 type ReplayAfterParentHook = Box<dyn FnMut(&NodeRef)>;
 
@@ -590,33 +589,6 @@ thread_local! {
     static RETRY_ANCESTRY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLAY_AFTER_PARENT_CHECK: std::cell::RefCell<Option<ReplayAfterParentHook>> =
         const { std::cell::RefCell::new(None) };
-}
-
-#[cold]
-#[inline(never)]
-fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 {
-    let mut spins = 0u32;
-    loop {
-        if let Ok(prev) = state.try_update(Ordering::Acquire, Ordering::Relaxed, &step) {
-            return prev;
-        }
-        if spins < 16 {
-            spins += 1;
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
-}
-
-#[inline]
-fn acquire_leaf_state(state: &AtomicU32) {
-    if state
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
-    }
 }
 
 /// Borrowed counterpart to [`ExtendGuard`] for cold replay attach steps.
@@ -696,30 +668,6 @@ impl Drop for ExtendGuard {
     #[inline]
     fn drop(&mut self) {
         self.unlock();
-    }
-}
-
-/// Lock order: never lock a parent's `children` shard while held (see `ExtendGuard`).
-struct EvictGuard<'a>(&'a Node);
-
-impl<'a> EvictGuard<'a> {
-    fn lock(node: &'a Node) -> Self {
-        let prev = lock_leaf_state(&node.leaf_state, |s| {
-            (s & LEAF_EVICTING == 0).then_some(s | LEAF_EVICTING)
-        });
-        let guard = Self(node);
-        if prev != 0 {
-            lock_leaf_state(&node.leaf_state, |s| (s == LEAF_EVICTING).then_some(s));
-        }
-        guard
-    }
-}
-
-impl Drop for EvictGuard<'_> {
-    fn drop(&mut self) {
-        self.0
-            .leaf_state
-            .fetch_and(!LEAF_EVICTING, Ordering::Release);
     }
 }
 
@@ -2444,7 +2392,7 @@ impl TokenTree {
         SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
-        let _evict = EvictGuard::lock(node);
+        let _evict = EvictGuard::lock(&node.leaf_state);
         if Self::has_child_with_tenant(node, tenant_id) {
             return LeafRemoval::HasChild;
         }
@@ -2463,7 +2411,7 @@ impl TokenTree {
         SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
-        let _evict = EvictGuard::lock(node);
+        let _evict = EvictGuard::lock(&node.leaf_state);
         let blockers = Self::collect_tenant_blockers(node, tenant_id);
         if !blockers.is_empty() {
             return Err(blockers);
@@ -2800,37 +2748,58 @@ impl TokenTree {
         if !node.tenant_last_access_time.contains_key(tenant_id) {
             return Some((0, parent_snapshot));
         }
+        let strip = || {
+            let removed = if Arc::ptr_eq(node, &self.root) {
+                self.clear_root_row(tenant_id)
+            } else {
+                node.tenant_last_access_time.remove(tenant_id).is_some()
+            };
+            if removed {
+                tokens.len()
+            } else {
+                0
+            }
+        };
         // Hold `tenant_token_count` across ownership removal so no concurrent sweep sees the
         // stripped node while its tokens still count toward live budget.
-        let mut count = self.tenant_token_count.get_mut(tenant_id);
-        let cur_count = count.as_deref().copied().unwrap_or(0);
-        if !allow_remove(cur_count) {
-            return None;
-        }
-        // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
-        let removed = if Arc::ptr_eq(node, &self.root) {
-            node.tenant_last_access_time
-                .remove_if(tenant_id, |key, _| {
-                    self.root_tenants.remove(key.slot());
-                    true
-                })
-                .is_some()
-        } else {
-            node.tenant_last_access_time.remove(tenant_id).is_some()
-        };
-        let len = if removed { tokens.len() } else { 0 };
-        drop(tokens);
-        if len > 0 {
-            if let Some(count) = count.as_deref_mut() {
-                let dec = len.min(*count);
+        let mut allow_remove = Some(allow_remove);
+        let mut removed_len = None;
+        self.tenant_token_count
+            .remove_if_mut(tenant_id, |key, count| {
+                if !allow_remove.take().is_some_and(|f| f(*count)) {
+                    return false;
+                }
+                let len = strip();
+                removed_len = Some(len);
+                let dec = match len {
+                    0 => return false,
+                    len => len.min(*count),
+                };
                 *count -= dec;
                 self.total_token_count.fetch_sub(dec, Ordering::Relaxed);
-                if matches!(debit, Debit::ClearRootAtZero) && *count == 0 {
-                    self.clear_root_row(tenant_id);
+                // Only a purge takes the root row before the count reaches zero, so a tenant
+                // already off the root drops its zero row and a live tenant keeps it.
+                if *count == 0 {
+                    let drop_row = match debit {
+                        Debit::ClearRootAtZero => !self.clear_root_row(tenant_id),
+                        Debit::KeepRoot => {
+                            !self.root.tenant_last_access_time.contains_key(tenant_id)
+                        }
+                    };
+                    if drop_row {
+                        self.root_tenants.remove(key.slot());
+                        return true;
+                    }
                 }
+                false
+            });
+        if let Some(allow_remove) = allow_remove {
+            if !allow_remove(0) {
+                return None;
             }
+            removed_len = Some(strip());
         }
-        Some((len, parent_snapshot))
+        removed_len.map(|len| (len, parent_snapshot))
     }
 
     /// Remove empty nodes walking up via parent pointers.
@@ -2955,14 +2924,17 @@ impl TokenTree {
 
     /// Callers holding a `tenant_token_count` guard match `ensure_root_rows_cold` lock order:
     /// `tenant_token_count` then `root.tenant_last_access_time`.
-    fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q)
+    fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q) -> bool
     where
         TenantKey: Borrow<Q>,
     {
-        self.root.tenant_last_access_time.remove_if(tenant, |k, _| {
-            self.root_tenants.remove(k.slot());
-            true
-        });
+        self.root
+            .tenant_last_access_time
+            .remove_if(tenant, |k, _| {
+                self.root_tenants.remove(k.slot());
+                true
+            })
+            .is_some()
     }
 
     #[cfg(test)]

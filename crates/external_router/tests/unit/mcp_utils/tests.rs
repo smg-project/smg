@@ -1453,6 +1453,22 @@ async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
 }
 
 #[tokio::test]
+async fn the_gateway_manages_explicit_mcp_tools_but_only_configured_builtins() {
+    let (configured, _) = create_test_orchestrator_with_builtin().await;
+    let (plain, _) = create_test_orchestrator_no_builtin().await;
+    let search = ResponseTool::WebSearchPreview(WebSearchPreviewTool::default());
+    let explicit = serde_json::from_value(json!({"type":"mcp", "server_label":"docs"})).unwrap();
+    let function =
+        serde_json::from_value(json!({"type":"function", "name":"lookup", "parameters":{}}))
+            .unwrap();
+
+    assert!(is_gateway_managed(&plain, &explicit));
+    assert!(!is_gateway_managed(&plain, &search));
+    assert!(is_gateway_managed(&configured, &search));
+    assert!(!is_gateway_managed(&configured, &function));
+}
+
+#[tokio::test]
 async fn test_collect_builtin_routing_with_configured_server() {
     let (orchestrator, format_registry) = create_test_orchestrator_with_builtin().await;
 

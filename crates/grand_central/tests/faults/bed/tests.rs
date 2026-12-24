@@ -78,7 +78,7 @@ fn worker_churn_dates_only_departures_by_the_write_the_leader_acknowledged() {
 #[test]
 fn worker_churn_requires_the_requested_transition_on_the_departing_worker() {
     use proto::WorkerStatus::{Draining, Ready};
-    use Departure::{Drain, Remove, RemoveDrained};
+    use Departure::{Drain, Remove};
 
     let status = |worker, state: proto::WorkerStatus| {
         let mut change = proto::StatusChanged::default();
@@ -102,9 +102,6 @@ fn worker_churn_requires_the_requested_transition_on_the_departing_worker() {
         (Remove, removal(7, false), true),
         (Remove, removal(8, false), false),
         (Remove, status(7, Draining), false),
-        (RemoveDrained, removal(7, true), true),
-        (RemoveDrained, removal(7, false), false),
-        (RemoveDrained, None, false),
     ] {
         assert_eq!(
             step.confirm(7, event.as_ref()).is_ok(),
@@ -114,9 +111,9 @@ fn worker_churn_requires_the_requested_transition_on_the_departing_worker() {
     }
     for (step, state, expected) in [
         (Drain, Ready, true),
+        (Drain, Draining, false),
         (Remove, Ready, true),
-        (RemoveDrained, Ready, false),
-        (RemoveDrained, Draining, true),
+        (Remove, Draining, false),
     ] {
         let mut row = proto::WorkerRow::default();
         row.status = state.into();
