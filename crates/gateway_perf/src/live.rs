@@ -9,7 +9,7 @@ use crate::{
     cells::{run_client, ClientRun, Settings},
     counters::snapshot,
     hms,
-    paths::{answers, PathSpec},
+    paths::{answer, PathSpec},
     py_float, py_g, round3, SIDES,
 };
 
@@ -170,11 +170,8 @@ fn run_step(
 ) -> Result<Step> {
     enqueue(
         bed,
-        &answers(
-            spec,
-            (offered * (ramp.step_seconds + ramp.step_warmup + 2) as f64) as usize + 256,
-            settings.bed.fleet.wire(),
-        ),
+        &answer(spec, settings.bed.fleet.wire()),
+        (offered * (ramp.step_seconds + ramp.step_warmup + 2) as f64) as usize + 256,
     )?;
     thread::sleep(Duration::from_secs(1));
     let s0 = snapshot(bed)?;
