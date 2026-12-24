@@ -422,7 +422,12 @@ fn apply_group_stored<I: BlockIndex>(
     for group in (0..u16::BITS).filter(|group| mask & (1 << group) != 0) {
         view.learn(group, kind, width as u32);
     }
-    let (placed, unplaced) = worker_blocks.store_group_blocks(&view, mask, &stored.blocks);
+    let hashes: Vec<SequenceHash> = stored
+        .blocks
+        .iter()
+        .map(|block| SequenceHash::from(block.block_hash))
+        .collect();
+    let (placed, unplaced) = view.stored(mask, &hashes);
     worker_blocks.counters.group_stores += 1;
     worker_blocks.counters.group_blocks += placed as u64;
     worker_blocks.counters.group_unplaced += unplaced as u64;
@@ -439,7 +444,14 @@ fn apply_group_removed<H: HeldBlocks>(
         return;
     }
     worker_blocks.counters.group_removals += 1;
-    worker_blocks.remove_group_hashes(mask, &removed.block_hashes);
+    if let Some(view) = &worker_blocks.groups {
+        let hashes: Vec<SequenceHash> = removed
+            .block_hashes
+            .iter()
+            .map(|&hash| SequenceHash::from(hash))
+            .collect();
+        view.removed(mask, &hashes);
+    }
 }
 
 /// A removal names one tier; a block leaves the index only when no indexed copy remains on
@@ -454,7 +466,25 @@ fn apply_removed<I: BlockIndex>(
         worker_blocks.counters.untracked_tier += 1;
         return;
     };
-    worker_blocks.remove_from(&removed.block_hashes, tier, worker_id, indexer);
+
+    let hashes = removed.block_hashes.iter().map(|&h| SequenceHash::from(h));
+    let mut seq_hashes = std::mem::take(&mut worker_blocks.scratch_removed);
+    seq_hashes.clear();
+    if tier == IndexedTier::Device && worker_blocks.copies.is_empty() {
+        seq_hashes.extend(hashes);
+    } else {
+        seq_hashes.extend(hashes.filter(|&seq_hash| worker_blocks.release(seq_hash, tier)));
+    }
+
+    indexer.apply_removed(worker_id, &seq_hashes, &mut worker_blocks.blocks);
+    if let Some(view) = &worker_blocks.groups {
+        view.main_removed(&seq_hashes);
+    }
+    if seq_hashes.capacity() > SCRATCH_CAP {
+        seq_hashes.clear();
+        seq_hashes.shrink_to(SCRATCH_CAP);
+    }
+    worker_blocks.scratch_removed = seq_hashes;
 }
 
 fn main_group_shown<I: BlockIndex>(
@@ -944,7 +974,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     pub counters: WorkerIndexCounters,
     scratch_stored: Vec<StoredBlock>,
     scratch_indexed: Vec<bool>,
-    scratch_hashes: Vec<SequenceHash>,
+    scratch_removed: Vec<SequenceHash>,
 }
 
 const SCRATCH_CAP: usize = 1024;
@@ -1140,87 +1170,6 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 }
             },
         }
-    }
-
-    fn store_group_blocks(
-        &mut self,
-        view: &WorkerGroups,
-        mask: u16,
-        blocks: &[KvBlock],
-    ) -> (usize, usize) {
-        if blocks.len() > SCRATCH_CAP {
-            let hashes: Vec<SequenceHash> = blocks
-                .iter()
-                .map(|b| SequenceHash::from(b.block_hash))
-                .collect();
-            return view.stored(mask, &hashes);
-        }
-        let mut hashes = std::mem::take(&mut self.scratch_hashes);
-        hashes.clear();
-        hashes.extend(blocks.iter().map(|b| SequenceHash::from(b.block_hash)));
-        let counts = view.stored(mask, &hashes);
-        hashes.clear();
-        hashes.shrink_to(SCRATCH_CAP);
-        self.scratch_hashes = hashes;
-        counts
-    }
-
-    fn remove_group_hashes(&mut self, mask: u16, block_hashes: &[i64]) {
-        if let Some(view) = &self.groups {
-            if block_hashes.len() > SCRATCH_CAP {
-                let hashes: Vec<SequenceHash> = block_hashes
-                    .iter()
-                    .map(|&h| SequenceHash::from(h))
-                    .collect();
-                view.removed(mask, &hashes);
-                return;
-            }
-            let mut hashes = std::mem::take(&mut self.scratch_hashes);
-            hashes.clear();
-            hashes.extend(block_hashes.iter().map(|&h| SequenceHash::from(h)));
-            view.removed(mask, &hashes);
-            hashes.clear();
-            hashes.shrink_to(SCRATCH_CAP);
-            self.scratch_hashes = hashes;
-        }
-    }
-
-    fn remove_from<I: BlockIndex<Held = H>>(
-        &mut self,
-        block_hashes: &[i64],
-        tier: IndexedTier,
-        worker_id: u32,
-        indexer: &I,
-    ) {
-        let device_fast = tier == IndexedTier::Device && self.copies.is_empty();
-        if self.blocks.len() == 0 && self.groups.is_none() {
-            if !device_fast {
-                for &h in block_hashes {
-                    self.release(SequenceHash::from(h), tier);
-                }
-            }
-            return;
-        }
-
-        let mut seq_hashes = std::mem::take(&mut self.scratch_hashes);
-        seq_hashes.clear();
-        let hashes = block_hashes.iter().map(|&h| SequenceHash::from(h));
-        if device_fast {
-            seq_hashes.extend(hashes);
-        } else {
-            seq_hashes.extend(hashes.filter(|&seq_hash| self.release(seq_hash, tier)));
-        }
-        if !seq_hashes.is_empty() {
-            if self.blocks.len() != 0 {
-                indexer.apply_removed(worker_id, &seq_hashes, &mut self.blocks);
-            }
-            if let Some(view) = &self.groups {
-                view.main_removed(&seq_hashes);
-            }
-        }
-        seq_hashes.clear();
-        seq_hashes.shrink_to(SCRATCH_CAP);
-        self.scratch_hashes = seq_hashes;
     }
 }
 

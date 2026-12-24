@@ -1677,6 +1677,7 @@ fn realistic_frames(
                         prompt_tokens,
                         completion_tokens,
                         cached_tokens,
+                        ..
                     }) => {
                         let frame = final_chunk(endpoint, &request_id, &model, finish_reason);
                         let next = if include_usage {
@@ -1762,6 +1763,7 @@ async fn realistic_generate_completion(
                 prompt_tokens: p,
                 completion_tokens: c,
                 cached_tokens: h,
+                ..
             } => done = Some((r, (p, c, h))),
         }
     }
@@ -1799,6 +1801,7 @@ fn realistic_generate_frames(
                     token_id,
                     prompt_tokens: p,
                     cached_tokens: h,
+                    ..
                 }) => {
                     if let Some(status) = cut_after(&cut, served) {
                         let err = io::Error::other(format!("injected {status}"));
@@ -1814,6 +1817,7 @@ fn realistic_generate_frames(
                     prompt_tokens: p,
                     completion_tokens: c,
                     cached_tokens: h,
+                    ..
                 }) => {
                     let f = generate_frame(&text, &[], &id, Some((r, started)), (p, c, h));
                     (Event::default().data(f.to_string()), Stage::Closing)
@@ -2153,6 +2157,7 @@ mod tests {
             token_id: 7,
             prompt_tokens: 3,
             cached_tokens: 0,
+            scheduling: Vec::new(),
         }
     }
 
@@ -2162,6 +2167,7 @@ mod tests {
             prompt_tokens: 3,
             completion_tokens: tokens,
             cached_tokens: 0,
+            scheduling: Vec::new(),
         }
     }
 
@@ -2717,6 +2723,7 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 1,
                 cached_tokens: 0,
+                scheduling: Vec::new(),
             })
             .unwrap();
             rx
@@ -2953,6 +2960,7 @@ mod tests {
                 token_id,
                 prompt_tokens: p,
                 cached_tokens: h,
+                scheduling: Vec::new(),
             })
             .unwrap();
         }
@@ -2963,6 +2971,7 @@ mod tests {
                 prompt_tokens: p,
                 completion_tokens: c,
                 cached_tokens: h,
+                scheduling: Vec::new(),
             })
             .unwrap();
         }
@@ -3272,6 +3281,7 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 1,
                 cached_tokens: 0,
+                scheduling: Vec::new(),
             })
             .unwrap();
             rx

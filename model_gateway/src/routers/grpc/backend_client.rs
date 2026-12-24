@@ -38,6 +38,7 @@ use smg_worker::{
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
     },
+    metrics::writers::Metrics as WorkerMetrics,
     worker::EngineDial,
 };
 use tokio::sync::OnceCell;
@@ -992,7 +993,10 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     let BackendClient::Zmq(client) = client.as_ref() else {
         return Err(format!("encode worker {shown} is not a direct-ZMQ worker"));
     };
-    let at_send = &mut || std::mem::take(&mut count).count();
+    let at_send = &mut || {
+        WorkerMetrics::record_worker_request(worker);
+        std::mem::take(&mut count).count();
+    };
     client
         .encode_tokenspeed_at_send(request, rendezvous, at_send)
         .await
@@ -1059,6 +1063,7 @@ pub(crate) async fn send_sglang_encode_rpc(
             "encoder requires SGLang gRPC".into(),
         ));
     };
+    WorkerMetrics::record_worker_request(worker);
     count.count();
     client
         .encode_native(request, timeout)

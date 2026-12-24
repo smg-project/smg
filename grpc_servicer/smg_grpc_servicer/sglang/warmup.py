@@ -21,10 +21,13 @@ and no first request of a prompt-length class pays a kernel compile under the
 Router's prefill-liveness bound. The prefill side skips the decode staircase (:attr:`WarmupInputs.prefill_only`):
 its decode steps run on its peer. Under ``SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP``
 (default ``auto``), senders that accept an empty final KV chunk enable the
-full prefill ladder (bucket grid, length classes on ``full``, odd variants,
-multi-sequence prefill batches, logprob step, and second pass) while skipping
+full prefill ladder (optional repetition-penalty steps first, when
+``default_sampling_params_json`` sets a non-neutral ``repetition_penalty``;
+then bucket grid, length classes on ``full``, odd variants, multi-sequence
+prefill batches, logprob step, and second pass) while skipping
 the decode staircase; older or unconfirmed releases keep to one small stand-in
-request per rank (plus the media step when asked for) so held stand-in KV stays
+request per rank (carrying the default ``repetition_penalty`` when set, plus the
+media step when asked for) so held stand-in KV stays
 bounded, with ``on`` and ``off`` available as explicit overrides.
 The language side of an encode-disaggregated deployment (``--language-only``)
 plans as a single engine: a text warm-up request carries no media, so it
@@ -50,7 +53,10 @@ servicer.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
+import math
+import struct
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -64,6 +70,7 @@ from smg_grpc_servicer.warmup import (
     OFF_VALUES,
     WarmupInputs,
     WarmupRequest,
+    normalize_repetition_penalty,
     refused,
     unserved,
 )
@@ -100,6 +107,25 @@ DEFAULT_STEP_TOKENS = 16384
 CONTEXT_RESERVE_TOKENS = 6
 # The engine's own gRPC server sends messages up to this size.
 _MAX_MESSAGE_BYTES = 1024 * 1024 * 256
+# Fallback float32-representable penalties used only when a valid non-neutral
+# float64 penalty would round to 1.0 or underflow to 0.0 on the protobuf wire.
+_WIRE_PENALTY_ABOVE_ONE_FALLBACK = 1.05
+_WIRE_PENALTY_BELOW_ONE_FALLBACK = 0.95
+
+
+def _wire_repetition_penalty(value: float) -> float:
+    """Return a float32-representable penalty, preserving non-neutrality on the wire."""
+    if value == 1.0:
+        return 1.0
+    if not math.isfinite(value):
+        return _WIRE_PENALTY_ABOVE_ONE_FALLBACK
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:
+        f32 = float("inf")
+    if not math.isfinite(f32) or not (0.0 < f32 <= 2.0) or f32 == 1.0:
+        return _WIRE_PENALTY_ABOVE_ONE_FALLBACK if value > 1.0 else _WIRE_PENALTY_BELOW_ONE_FALLBACK
+    return f32
 
 
 def parse_prefill_step(text: str | None) -> str:
@@ -147,6 +173,20 @@ def resolve_prefill_step(setting: str | bool) -> bool:
     return enabled
 
 
+def _default_repetition_penalty(facts: Mapping[str, Any]) -> float | None:
+    """Return a non-neutral default repetition penalty from model facts, if any."""
+    raw = facts.get("default_sampling_params_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    return normalize_repetition_penalty(parsed.get("repetition_penalty"))
+
+
 def warmup_inputs(
     server_args: Any,
     facts: Mapping[str, Any],
@@ -155,7 +195,8 @@ def warmup_inputs(
     prefill_step: str | bool = DEFAULT_PREFILL_STEP,
 ) -> WarmupInputs | None:
     """What the planner needs, off the server arguments and the advertised
-    model facts (``is_generation``, ``max_context_length``, ``vocab_size``):
+    model facts (``is_generation``, ``max_context_length``, ``vocab_size``,
+    ``default_sampling_params_json``):
     the running window (``--max-running-requests``, divided by
     ``attention_dp_width`` on pinned plans where each rank receives its own
     decode staircase, and kept whole when ``pins_ranks=False`` because the
@@ -231,6 +272,7 @@ def warmup_inputs(
         prefill_only_step=prefill_only and resolve_prefill_step(prefill_step),
         prefill_batch_warmup=True,
         logprob_warmup=True,
+        repetition_penalty=_default_repetition_penalty(facts),
     )
 
 
@@ -353,7 +395,7 @@ class GrpcWire:
                 temperature=0.0,
                 top_p=1.0,
                 top_k=1,
-                repetition_penalty=1.0,
+                repetition_penalty=_wire_repetition_penalty(request.repetition_penalty),
                 n=1,
                 max_new_tokens=request.max_tokens,
                 ignore_eos=True,
