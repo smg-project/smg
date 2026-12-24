@@ -211,7 +211,7 @@ fn a_turn_taken_up_with_nothing_booked_tells_the_room_nothing() {
 
 #[test]
 fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
-    // Path 3: starved_ahead promotes a non-starved waiter behind a starved head without arming it.
+    // starved_ahead promotes a non-starved waiter behind a starved head without arming it.
     let entries = BandEntries::of([
         BandTerms {
             bands: (-10, -1),
@@ -256,7 +256,7 @@ fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
         "starved_ahead promotion must leave the promoted waiter unarmed"
     );
 
-    // Path 4: fits_behind (first-fit) promotes a lower-band waiter via defer_order without arming it.
+    // fits_behind (first-fit) promotes a lower-band waiter via defer_order without arming it.
     let ff_entries = BandEntries::of([
         BandTerms {
             bands: (-5, -1),
@@ -299,12 +299,19 @@ fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
         },
         ..asked(band, seed)
     };
-    let _f1 = held(tickets_ff.admit(&ask_tok(-1, 1, 10), ff_spec.pool(), &ff_spec, now));
-    let _f2 = held(tickets_ff.admit(&ask_tok(-8, 2, 50), ff_spec.pool(), &ff_spec, now));
+    let f1 = held(tickets_ff.admit(&ask_tok(-1, 1, 10), ff_spec.pool(), &ff_spec, now));
+    let f2 = held(tickets_ff.admit(&ask_tok(-8, 2, 50), ff_spec.pool(), &ff_spec, now));
     assert_eq!(seekers(&ff_spec), [-1]);
 
-    ff_spec.pool().free.set(10);
-    let _f3 = held(tickets_ff.admit(&ask_tok(-1, 3, 50), ff_spec.pool(), &ff_spec, now));
+    ff_spec.pool().free.set(60);
+    let f3 = held(tickets_ff.admit(&ask_tok(-1, 3, 50), ff_spec.pool(), &ff_spec, now));
+    assert_eq!(stands(&tickets_ff, f1), Some(Wait::Now), "f1 must turn");
+    assert_eq!(stands(&tickets_ff, f3), Some(Wait::Now), "f3 must turn");
+    assert_eq!(
+        tickets_ff.file.lock().held[ADMISSION].orders[MODEL].first(),
+        Some(&(Reverse(-6), f2)),
+        "f2 must be promoted to order head by fits_behind"
+    );
     ff_spec.pool().free.set(0);
     tickets_ff.wake_deferred_orders(&ff_spec, now);
     assert_eq!(
@@ -410,7 +417,97 @@ fn ineligible_filings_start_claimed_under_preempting_entries() {
 }
 
 #[test]
-fn requeued_stale_turn_stays_claimed_so_handed_room_cannot_arm_it() {
+fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
+    struct RequeueOnSeek<'a> {
+        pool: &'a Pool,
+        tickets: &'a Tickets,
+        spec: &'a Spec,
+        now: Instant,
+        ticket_id: &'a Cell<u64>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for RequeueOnSeek<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32) -> PutOut {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == 1 {
+                let id = self.ticket_id.get();
+                self.pool.free.set(1);
+                wake(self.tickets, ADMISSION, MODEL, self.pool, self.now);
+                self.pool.free.set(0);
+                assert!(matches!(
+                    self.tickets.admit(
+                        &again(-5, id),
+                        self.pool,
+                        self.spec,
+                        self.now + Duration::from_millis(5),
+                    ),
+                    Admitted::Held { id: requeued, filed: false, .. } if requeued == id
+                ));
+                return PutOut::Deferred;
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
     let entries = BandEntries::of([
         BandTerms {
             bands: (-10, -1),
@@ -435,18 +532,37 @@ fn requeued_stale_turn_stays_claimed_so_handed_room_cannot_arm_it() {
     ]);
     let spec = full(entries);
     let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().unbooking.set(true);
     let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
-    spec.pool().free.set(1);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    spec.pool().free.set(0);
-    assert!(matches!(
-        tickets.admit(&again(-5, t1), spec.pool(), &spec, now + Duration::from_millis(5)),
-        Admitted::Held { id, filed: false, .. } if id == t1
-    ));
+    spec.pool().unbooking.set(false);
+    assert_eq!(tickets.file.lock().tickets[&t1].seek, Seek::Deferred);
+
+    let (ticket_id, calls) = (Cell::new(t1), Cell::new(0));
+    let hook = RequeueOnSeek {
+        pool: spec.pool(),
+        tickets: &tickets,
+        spec: &spec,
+        now,
+        ticket_id: &ticket_id,
+        calls: &calls,
+    };
+    tickets.seek_deferred_on(t1, spec.number(), &hook, now);
+    assert_eq!(
+        calls.get(),
+        1,
+        "in-flight PutOut::Deferred must not re-arm a stale turn requeued by waits_again"
+    );
     assert_eq!(
         tickets.file.lock().tickets[&t1].seek,
-        Seek::Claimed,
-        "stale turn requeued by waits_again must stay Claimed so a handed room never re-arms it"
+        Seek::Idle,
+        "requeued stale turn must remain Idle so defer_seek rejects it"
+    );
+    assert!(
+        tickets.file.lock().tickets[&t1]
+            .waiter
+            .taken
+            .load(Ordering::Acquire),
+        "requeued stale turn keeps waiter.taken set so arm_promoted skips it"
     );
 }
 

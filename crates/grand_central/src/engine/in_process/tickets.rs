@@ -951,7 +951,8 @@ impl Counts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seek {
-    /// Fresh eligible waiter not yet attempted, or any ticket under a non-preempting spec.
+    /// Fresh eligible waiter not yet attempted, re-queued stale turn (`waiter.taken`), or any
+    /// ticket under a non-preempting spec.
     Idle,
     /// Holds or spent its one eviction attempt, or is ineligible to preempt (put-back, stated
     /// ticket, or a band without `can_preempt`).
@@ -1738,21 +1739,37 @@ impl File {
 
     #[cold]
     #[inline(never)]
-    fn arm_promoted(tickets: &mut FxHashMap<u64, Ticket>, order: &Order, under: u64) {
-        let Some(&(_, id)) = order.first() else {
+    fn arm_promoted(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        order: &Order,
+        prev: Option<Key>,
+        under: u64,
+    ) {
+        let Some(&head) = order.first() else {
             return;
         };
-        if let Some(ticket) = tickets.get_mut(&id) {
+        if Some(head) == prev {
+            return;
+        }
+        if let Some(ticket) = tickets.get_mut(&head.1) {
             if ticket.stands == Stands::Waiting
                 && ticket.under == under
                 && ticket.seek == Seek::Idle
+                && !ticket.waiter.taken.load(Ordering::Acquire)
             {
                 ticket.seek = Seek::Deferred;
             }
         }
     }
 
-    fn arm_promoted_for(&mut self, admission: &str, model: &str, lent: u64) {
+    fn head_of(&self, admission: &str, model: &str) -> Option<Key> {
+        self.held
+            .get(admission)
+            .and_then(|held| held.orders.get(model))
+            .and_then(|order| order.first().copied())
+    }
+
+    fn arm_promoted_for(&mut self, admission: &str, model: &str, prev: Option<Key>, lent: u64) {
         if lent != self.under {
             return;
         }
@@ -1763,7 +1780,7 @@ impl File {
         else {
             return;
         };
-        Self::arm_promoted(&mut self.tickets, order, self.under);
+        Self::arm_promoted(&mut self.tickets, order, prev, self.under);
     }
 
     #[cold]
@@ -2375,14 +2392,15 @@ impl File {
                     }
                     return;
                 }
-                let handed = Self::hand_owed_of(&room, |handed, passes| {
+                Self::hand_owed_of(&room, |handed, passes| {
+                    let prev = order.first().copied();
                     Self::wake_order(tickets, told, (order, waiting), handed, passes, now);
+                    if !handed.left.get() {
+                        Self::arm_promoted(tickets, order, prev, under);
+                    }
                 });
                 let passes = room.entries().passes();
                 Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
-                if handed {
-                    Self::arm_promoted(tickets, order, under);
-                }
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }
@@ -2405,12 +2423,15 @@ impl File {
                 return Vec::new();
             }
             for (adm, model, room) in to_refresh {
-                let owed = |h: &Handed<'_>, a| locked.wake(&adm, &model, h, a, under, now);
-                let handed = Self::hand_owed_of(&room, owed);
+                let owed = |h: &Handed<'_>, a| {
+                    let prev = locked.head_of(&adm, &model);
+                    locked.wake(&adm, &model, h, a, under, now);
+                    if !h.left.get() {
+                        locked.arm_promoted_for(&adm, &model, prev, under);
+                    }
+                };
+                Self::hand_owed_of(&room, owed);
                 locked.wake(&adm, &model, &room, room.entries().passes(), under, now);
-                if handed {
-                    locked.arm_promoted_for(&adm, &model, under);
-                }
                 let id = locked.deferred_for(&adm, &model, &room, under, now);
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
             }
@@ -2430,7 +2451,7 @@ impl File {
     ) -> Option<(u64, u64)> {
         let (admission, model) = (Arc::clone(&ticket.admission), Arc::clone(&ticket.model));
         let (part, pools, band) = (ticket.part, ticket.pools, ticket.band);
-        (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Claimed);
+        (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Idle);
         if ticket.counts == Counts::Aged {
             (ticket.counts, ticket.starved) = (Counts::End, false);
         }
@@ -2510,8 +2531,7 @@ impl File {
             .map(|seek_id| (seek_id, under))
     }
 
-    fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) -> bool {
-        let mut taken = false;
+    fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
         while let Some(owing) = room.owing() {
             let handed = Handed {
                 room: owing,
@@ -2524,9 +2544,7 @@ impl File {
                 }
                 break;
             }
-            taken = true;
         }
-        taken
     }
 }
 
@@ -3292,11 +3310,12 @@ impl Tickets {
             room,
             left: Cell::new(true),
         };
+        let prev = file.head_of(room.name(), model);
         let passes = room.hold().entries.passes();
         file.wake(room.name(), model, &handed, passes, rooms.number(), now);
         let taken = !handed.left.get();
         if taken {
-            file.arm_promoted_for(room.name(), model, rooms.number());
+            file.arm_promoted_for(room.name(), model, prev, rooms.number());
         }
         let deferred = file
             .deferred_for(room.name(), model, &lent, rooms.number(), now)
@@ -3421,14 +3440,15 @@ impl Tickets {
                         }
                     }
                     let file = &mut *locked;
-                    let handed = File::hand_owed_of(lent, |handed, passes| {
+                    File::hand_owed_of(lent, |handed, passes| {
+                        let prev = file.head_of(admission, back.model);
                         file.wake(admission, back.model, handed, passes, in_force, now);
+                        if !handed.left.get() {
+                            file.arm_promoted_for(admission, back.model, prev, in_force);
+                        }
                     });
                     let passes = lent.hold().entries.passes();
                     file.wake(admission, back.model, lent, passes, in_force, now);
-                    if handed {
-                        file.arm_promoted_for(admission, back.model, in_force);
-                    }
                     let deferred_lent = file
                         .deferred_for(admission, back.model, lent, in_force, now)
                         .map(|id| DeferredSeek(id, in_force, lent));
