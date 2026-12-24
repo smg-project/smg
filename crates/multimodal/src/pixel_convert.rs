@@ -6387,12 +6387,91 @@ pub(crate) mod tests {
 
         // Byte 51 in `fma_split` distinguishes fused from unfused in every chunk and tail lane.
         let (_, fma_scale, fma_offset, fma_divisor) = cases[3];
-        let (fma_slope, fma_intercept) = (fma_scale / fma_divisor, -fma_offset / fma_divisor);
-        assert_ne!(
+        let fma_recip = 1.0_f32 / fma_divisor;
+        let (fma_slope, fma_intercept) = (fma_scale * fma_recip, -fma_offset * fma_recip);
+        assert_eq!(
             want_word(51, fma_slope, fma_intercept, true),
-            want_word(51, fma_slope, fma_intercept, false),
-            "byte 51 must distinguish FMA from separate mul+add"
+            0x0034_u16.to_le_bytes(),
+            "fma_split byte 51 fused word"
         );
+        assert_eq!(
+            want_word(51, fma_slope, fma_intercept, false),
+            0x0000_u16.to_le_bytes(),
+            "fma_split byte 51 unfused word"
+        );
+        let one_disp = if use_fma {
+            kernel_probes::SplitCounts {
+                fma: 1,
+                avx2: 0,
+                scalar: 0,
+            }
+        } else if has_avx2_f16c {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+        let one_nofma = if has_avx2_f16c {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+        {
+            let src17: Vec<u8> = (0..17_usize)
+                .map(|i| ((i * 131 + 17) % 256) as u8)
+                .collect();
+            let want17_disp: Vec<u8> = src17
+                .iter()
+                .flat_map(|&b| want_word(b, fma_slope, fma_intercept, use_fma))
+                .collect();
+            let want17_sep: Vec<u8> = src17
+                .iter()
+                .flat_map(|&b| want_word(b, fma_slope, fma_intercept, false))
+                .collect();
+            let mut exact = vec![0x5a_u8; 17 * 2];
+            let before = kernel_probes::f16_counts();
+            avx2::write_f16_affine(&mut exact, &src17, fma_slope, fma_intercept);
+            let delta = kernel_probes::f16_counts().sub(before);
+            assert_eq!(delta, one_disp, "write_f16_affine exact-size 17 dispatch");
+            assert_eq!(exact, want17_disp, "write_f16_affine exact-size 17 parity");
+            disp_counts = disp_counts.add(delta);
+            disp_calls += 1;
+
+            let mut exact_nofma = vec![0x5a_u8; 17 * 2];
+            let before = kernel_probes::f16_counts();
+            avx2::write_f16_affine_nofma_for_test(
+                &mut exact_nofma,
+                &src17,
+                fma_slope,
+                fma_intercept,
+            );
+            let delta = kernel_probes::f16_counts().sub(before);
+            assert_eq!(
+                delta, one_nofma,
+                "write_f16_affine_nofma exact-size 17 dispatch"
+            );
+            assert_eq!(
+                exact_nofma, want17_sep,
+                "write_f16_affine_nofma exact-size 17 parity"
+            );
+            nofma_counts = nofma_counts.add(delta);
+            nofma_calls += 1;
+        }
         for n in 0..=63_usize {
             let src = vec![51_u8; n];
             let want_disp: Vec<u8> = src
@@ -6617,20 +6696,47 @@ pub(crate) mod tests {
             };
             v.to_le_bytes()
         };
-        let bcast_div = (((255_u32 * 0x0101_0101) >> 2) + 1) as f32;
         let cases = [
-            ("half_asym", 1.0_f32 / 255.0, 0.5_f32, 0.3_f32),
-            (
-                "clip_r",
-                1.0_f32 / 255.0,
-                0.481_454_66_f32,
-                0.268_629_54_f32,
-            ),
-            ("scaled", 0.75_f32 / 255.0, 0.37_f32, 0.61_f32),
+            ("half_asym", 1.0_f64, 0.5_f64, 0.3_f64),
+            ("clip_r", 1.0_f64, 0.481_454_66_f64, 0.268_629_54_f64),
+            ("scaled", 0.75_f64, 0.37_f64, 0.61_f64),
         ];
         let expect_avx2 =
             cfg!(not(target_feature = "avx2")) && std::arch::is_x86_feature_detected!("avx2");
         let use_fma = expect_avx2 && std::arch::is_x86_feature_detected!("fma");
+        let one_disp = if use_fma {
+            kernel_probes::SplitCounts {
+                fma: 1,
+                avx2: 0,
+                scalar: 0,
+            }
+        } else if expect_avx2 {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+        #[cfg(not(target_feature = "avx2"))]
+        let one_nofma = if expect_avx2 {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
 
         let mut fma_diff_bytes = 0usize;
         let mut disp_calls = 0usize;
@@ -6640,9 +6746,59 @@ pub(crate) mod tests {
         #[cfg(not(target_feature = "avx2"))]
         let mut nofma_counts = kernel_probes::SplitCounts::default();
 
-        for (name, scale, offset, divisor) in cases {
-            let slope = (scale * 255.0) / (divisor * bcast_div);
-            let intercept = -offset / divisor;
+        for (name, gain, offset, divisor) in cases {
+            let slope = (gain * 2.0_f64.powi(-30) / divisor) as f32;
+            let intercept = (-offset / divisor) as f32;
+            {
+                let src17: Vec<u8> = (0..17_usize)
+                    .map(|i| ((i * 131 + 17) % 256) as u8)
+                    .collect();
+                let want17_disp: Vec<u8> = src17
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, use_fma))
+                    .collect();
+                let mut exact = vec![0x5a_u8; 17 * 4];
+                let before = kernel_probes::f32_counts();
+                avx2::write_f32_broadcast_run(&mut exact, &src17, slope, intercept);
+                let delta = kernel_probes::f32_counts().sub(before);
+                assert_eq!(
+                    delta, one_disp,
+                    "write_f32_broadcast_run exact-size 17 dispatch {name}"
+                );
+                assert_eq!(
+                    exact, want17_disp,
+                    "write_f32_broadcast_run exact-size 17 parity {name}"
+                );
+                disp_counts = disp_counts.add(delta);
+                disp_calls += 1;
+
+                #[cfg(not(target_feature = "avx2"))]
+                {
+                    let want17_sep: Vec<u8> = src17
+                        .iter()
+                        .flat_map(|&b| want_word(b, slope, intercept, false))
+                        .collect();
+                    let mut exact_nofma = vec![0x5a_u8; 17 * 4];
+                    let before = kernel_probes::f32_counts();
+                    avx2::write_f32_broadcast_run_nofma_for_test(
+                        &mut exact_nofma,
+                        &src17,
+                        slope,
+                        intercept,
+                    );
+                    let delta = kernel_probes::f32_counts().sub(before);
+                    assert_eq!(
+                        delta, one_nofma,
+                        "write_f32_broadcast_run_nofma exact-size 17 dispatch {name}"
+                    );
+                    assert_eq!(
+                        exact_nofma, want17_sep,
+                        "write_f32_broadcast_run_nofma exact-size 17 parity {name}"
+                    );
+                    nofma_counts = nofma_counts.add(delta);
+                    nofma_calls += 1;
+                }
+            }
             for b in 0..=255_u8 {
                 if want_word(b, slope, intercept, true) != want_word(b, slope, intercept, false) {
                     fma_diff_bytes += 1;
