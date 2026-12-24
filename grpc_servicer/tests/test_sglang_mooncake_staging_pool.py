@@ -10,7 +10,7 @@ import logging
 import sys
 import threading
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -1334,30 +1334,43 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
         except ValueError as cause:
             raise RuntimeError("Mooncake memory deregistration failed") from cause
 
+    @contextmanager
+    def _isolate_epd_logger():
+        epd_logger = epd_encoder.logger
+        orig_handlers = list(epd_logger.handlers)
+        orig_propagate = epd_logger.propagate
+        epd_logger.handlers = [caplog.handler]
+        epd_logger.propagate = False
+        try:
+            yield epd_logger
+        finally:
+            epd_logger.handlers = orig_handlers
+            epd_logger.propagate = orig_propagate
+
     engine3.deregister = _raising_dereg3
     slab_ref3 = weakref.ref(pool3._buffer)
     pool_ref3 = weakref.ref(pool3)
     try:
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            asyncio.run(pool3.aclose(timeout=0.1))
-        assert engine3.deregister_calls == [pool3.base]
-        assert pool3._buffer is not None and pool3.contains_ptr(pool3.base) is True
-        assert pool3._deregistered is False and pool3._deregister_failed is True
-        assert "keeping slab pinned" in caplog.text
-        assert "ibv_dereg_mr failed on mlx5_3" in caplog.text
+        with _isolate_epd_logger() as epd_logger:
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger=epd_logger.name):
+                asyncio.run(pool3.aclose(timeout=0.1))
+            assert engine3.deregister_calls == [pool3.base]
+            assert pool3._buffer is not None and pool3.contains_ptr(pool3.base) is True
+            assert pool3._deregistered is False and pool3._deregister_failed is True
+            assert "keeping slab pinned" in caplog.text
+            assert "ibv_dereg_mr failed on mlx5_3" in caplog.text
 
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            asyncio.run(pool3.aclose(timeout=0.1))
-        assert engine3.deregister_calls == [pool3.base], "failed deregister must not retry blindly"
-        assert pool3._buffer is not None
-        assert "closing after failed deregistration" in caplog.text
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger=epd_logger.name):
+                asyncio.run(pool3.aclose(timeout=0.1))
+            assert engine3.deregister_calls == [pool3.base], (
+                "failed deregister must not retry blindly"
+            )
+            assert pool3._buffer is not None
+            assert "closing after failed deregistration" in caplog.text
 
-        caplog.clear()
-        for handler in logging.getLogger().handlers:
-            if hasattr(handler, "records"):
-                handler.records.clear()
+            caplog.clear()
         del enc3, pool3
         gc.collect()
         assert pool_ref3() is None, "pool and encoder should still be collectible"
@@ -1467,6 +1480,72 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
         del_release.set()
         worker6.join(timeout=2.0)
     assert not worker6.is_alive()
+
+    # 6. Mixed-slot shutdown timeout: slot 0 hits persistent query failure during aclose() while
+    #    slot 1 stays live past timeout (done=False); releasing slot 1 and collecting encoder+pool
+    #    must still keep the still-registered slab alive until process-lifetime quarantine clears.
+    class _FailingQueryEvent7:
+        def record(self, _stream):
+            pass
+
+        def query(self):
+            raise RuntimeError("persistent query failure during mixed timeout")
+
+        def synchronize(self):
+            pass
+
+    cuda_mod7 = SimpleNamespace(
+        Event=_FailingQueryEvent7,
+        current_stream=lambda dev: ("stream", dev),
+    )
+    torch7 = SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        device=_FakeDevice,
+        no_grad=nullcontext,
+        empty=lambda size, dtype="uint8", device="cpu": _FakeByteTensor(
+            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
+        ),
+        get_device_module=lambda kind: cuda_mod7 if kind == "cuda" else SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch7)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
+    engine7 = _FakeMooncakeEngine()
+    enc7 = _make_fake_encoder(engine7, device="cuda:0")
+    enc7._stage_embedding_batch = lambda batch: batch
+    pool7 = epd_encoder._install_mooncake_staging_pool(enc7)
+    assert pool7 is not None
+    dev7 = _FakeDevice("cuda", 0)
+    src7_0 = _FakeByteTensor(bytearray(b"0" * 256), 0, 256, dev7, dtype="f32")
+    src7_1 = _FakeByteTensor(bytearray(b"1" * 256), 0, 256, dev7, dtype="f32")
+    mm7_0 = SimpleNamespace(req_id="mixed-0", embedding=src7_0, _mr_ptr=None)
+    mm7_1 = SimpleNamespace(req_id="mixed-1", embedding=src7_1, _mr_ptr=None)
+    enc7._register_shared_mr(mm7_0, src7_0)
+    enc7._register_shared_mr(mm7_1, src7_1)
+    slab_ref7 = weakref.ref(pool7._buffer)
+    pool_ref7 = weakref.ref(pool7)
+    try:
+        with _isolate_epd_logger():
+            del mm7_0
+            gc.collect()
+            asyncio.run(pool7.aclose(timeout=0.03))
+            assert len(pool7._pinned_failed_slots) == 1
+            assert pool7.in_flight_slots == 2
+            assert engine7.deregister_calls == []
+            enc7._deregister_shared_mr(mm7_1)
+            caplog.clear()
+        del mm7_1, enc7, pool7
+        gc.collect()
+        assert pool_ref7() is None, "pool and encoder should still be collectible"
+        assert slab_ref7() is not None, (
+            "slab with permanently pinned slot must survive encoder+pool GC after aclose timeout"
+        )
+        assert engine7.deregister_calls == []
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+    gc.collect()
+    assert slab_ref7() is None
 
 
 def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
