@@ -1807,8 +1807,10 @@ mod tests {
                 None,
                 deepseek_v41::ThinkingMode::Chat,
                 &p41,
+                true,
             )
             .unwrap()
+            .0
             .to_owned();
             assert!(!after_panic.contains("stale-before-panic"));
 
@@ -1823,6 +1825,7 @@ mod tests {
                 None,
                 deepseek_v41::ThinkingMode::Chat,
                 &p41,
+                true,
             )
             .is_err());
             assert!(
@@ -1836,8 +1839,10 @@ mod tests {
                     None,
                     deepseek_v41::ThinkingMode::Chat,
                     &p41,
+                    true,
                 )
                 .unwrap()
+                .0
                 .to_owned()
             })
             .join()
@@ -1848,8 +1853,10 @@ mod tests {
                 None,
                 deepseek_v41::ThinkingMode::Chat,
                 &p41,
+                true,
             )
             .unwrap()
+            .0
             .to_owned();
             assert_eq!(after_v41_err, fresh_v41);
 
@@ -2367,8 +2374,9 @@ mod tests {
                     req_rf.clone(),
                     mode,
                     &params,
+                    true,
                 )
-                .map(|h| h.to_owned());
+                .map(|(h, _)| h.to_owned());
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
                 let fresh = deepseek_v41::render_messages(
@@ -2377,8 +2385,9 @@ mod tests {
                     req_rf,
                     mode,
                     &params,
+                    true,
                 )
-                .map(|h| h.to_owned());
+                .map(|(h, _)| h.to_owned());
                 PROMPT_SCRATCH.with(|c| c.set(saved));
                 match (warm, fresh) {
                     (Ok(w), Ok(f)) => {
