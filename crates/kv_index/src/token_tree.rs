@@ -762,8 +762,8 @@ impl MatchResult for PrefixMatchResult {
     }
 }
 
-/// Global timestamp counter for LRU ordering
-static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
+/// Zero denotes a membership without a local access.
+static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(1);
 
 fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
@@ -908,7 +908,7 @@ impl Node {
 
         let newly_attached = self.tenant_last_access_time.upsert_max(tenant, ts);
 
-        if ts & 0xF == 0 {
+        if ts & 0xF == 0 && ts != 0 {
             if let Some(mut guard) = self.last_tenant.try_write() {
                 *guard = Some(TenantKey::clone(tenant));
             }
@@ -1250,13 +1250,20 @@ impl TokenTree {
             &tenant_id,
         );
 
-        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        // touch_tenant merges timestamps with max, so zero preserves an existing age.
+        let (ts, track_lfu) = match naming {
+            Naming::UnlessNamed(_) => (0, false),
+            _ => (
+                next_timestamp(),
+                self.eviction_policy == EvictionPolicy::Lfu,
+            ),
+        };
 
         let ends_at = self.insert_from_crediting(
             ExtendGuard::unlocked(Arc::clone(&self.root)),
             tokens,
             tenant_id,
-            next_timestamp(),
+            ts,
             track_lfu,
             page_size,
         );
