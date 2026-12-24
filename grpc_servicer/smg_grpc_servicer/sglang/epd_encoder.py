@@ -1360,32 +1360,50 @@ class MooncakeStagingPool:
         query_errors = []
         newly_parked = []
         permanently_pinned = []
-        now = time.monotonic()
         next_idx = 0
         try:
-            for idx, (slot_id, event, fail_count, first_fail_time) in enumerate(pending):
+            for idx, (slot_id, event, fail_count, first_fail_time, next_retry_at) in enumerate(
+                pending
+            ):
                 if slot_id not in self._inflight:
+                    next_idx = idx + 1
+                    continue
+                if not self._closing and next_retry_at > 0.0 and time.monotonic() < next_retry_at:
+                    still_pending.append(
+                        (slot_id, event, fail_count, first_fail_time, next_retry_at)
+                    )
                     next_idx = idx + 1
                     continue
                 complete, err = _query_device_event(event)
                 if complete:
                     self._release_slot_locked(slot_id)
                 elif err is not None:
+                    failed_at = time.monotonic()
                     next_fails = fail_count + 1
                     if first_fail_time is None:
-                        first_fail_time = now
+                        first_fail_time = failed_at
                     if fail_count == 0:
                         query_errors.append((slot_id, err))
                     if next_fails >= _STAGING_POOL_MAX_QUERY_RETRIES and (
                         self._closing
-                        or (now - first_fail_time) >= _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS
+                        or (failed_at - first_fail_time) >= _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS
                     ):
                         self._pinned_failed_slots.add(slot_id)
                         permanently_pinned.append((slot_id, next_fails, err))
                     else:
-                        still_pending.append((slot_id, event, next_fails, first_fail_time))
+                        retry_at = (
+                            min(
+                                first_fail_time + _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS,
+                                failed_at + _STAGING_POOL_POLL_INTERVAL_SECONDS,
+                            )
+                            if next_fails >= _STAGING_POOL_MAX_QUERY_RETRIES
+                            else 0.0
+                        )
+                        still_pending.append(
+                            (slot_id, event, next_fails, first_fail_time, retry_at)
+                        )
                 else:
-                    still_pending.append((slot_id, event, fail_count, first_fail_time))
+                    still_pending.append((slot_id, event, fail_count, first_fail_time, 0.0))
                 next_idx = idx + 1
             while True:
                 try:
@@ -1401,14 +1419,20 @@ class MooncakeStagingPool:
                 if complete:
                     self._release_slot_locked(slot_id)
                 elif err is not None:
+                    failed_at = time.monotonic()
                     query_errors.append((slot_id, err))
-                    if _STAGING_POOL_MAX_QUERY_RETRIES <= 1:
+                    if _STAGING_POOL_MAX_QUERY_RETRIES <= 1 and self._closing:
                         self._pinned_failed_slots.add(slot_id)
                         permanently_pinned.append((slot_id, 1, err))
                     else:
-                        still_pending.append((slot_id, event, 1, now))
+                        retry_at = (
+                            failed_at + _STAGING_POOL_POLL_INTERVAL_SECONDS
+                            if _STAGING_POOL_MAX_QUERY_RETRIES <= 1
+                            else 0.0
+                        )
+                        still_pending.append((slot_id, event, 1, failed_at, retry_at))
                 else:
-                    still_pending.append((slot_id, event, 0, None))
+                    still_pending.append((slot_id, event, 0, None, 0.0))
                     newly_parked.append(slot_id)
         finally:
             if next_idx < len(pending):

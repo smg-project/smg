@@ -889,8 +889,10 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
 
     # Rapid back-to-back transient query errors within the retry window do not prematurely pin,
     # alternating query errors + pending False do not reset fail_count or re-log the warning,
-    # and steady-state failures past the retry window permanently pin without requiring aclose().
+    # slow queries on one slot do not backdate another slot's window, bulk persistent faults
+    # back off in O(N) instead of O(N^2), and steady-state failures past the window pin cleanly.
     real_monotonic = epd_encoder.time.monotonic
+    prev_pool_bytes = epd_encoder._mooncake_staging_pool_bytes
     fake_now = [1000.0]
     monkeypatch.setattr(epd_encoder.time, "monotonic", lambda: fake_now[0])
     try:
@@ -910,9 +912,11 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
                 True,
             ]
         )
+        alt_calls = {"count": 0}
 
         class _AlternatingQueryEvent(_DelayedEvent):
             def query(self):
+                alt_calls["count"] += 1
                 item = next(alt_seq)
                 if isinstance(item, Exception):
                     raise item
@@ -926,17 +930,192 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
         with caplog.at_level(logging.WARNING):
             del mm_qa
             gc.collect()  # poll 1: fault 1 at t=1000.0
-            for _ in range(5):  # polls 2..6: False, fault 2, False, fault 3, fault 4 (< 50 ms)
+            for _ in range(4):  # polls 2..5: False, fault 2, False, fault 3 (sets 5 ms backoff)
                 fake_now[0] += 0.002
                 assert pool_qalt.in_flight_slots == 1
+            assert alt_calls["count"] == 5
+            # Poll inside backoff window skips query() instead of spinning on every drain.
             fake_now[0] += 0.002
+            assert pool_qalt.in_flight_slots == 1
+            assert alt_calls["count"] == 5
+            # Past 5 ms backoff (still < 50 ms window): fault 4, then past next backoff: True.
+            fake_now[0] += epd_encoder._STAGING_POOL_POLL_INTERVAL_SECONDS
+            assert pool_qalt.in_flight_slots == 1
+            assert alt_calls["count"] == 6
+            fake_now[0] += epd_encoder._STAGING_POOL_POLL_INTERVAL_SECONDS
             assert pool_qalt.in_flight_slots == 0, "rapid burst within retry window must recover"
         assert len([r for r in caplog.records if "event.query() failed" in r.message]) == 1
         pool_qalt.close()
         assert engine_qalt.deregister_calls == [pool_qalt.base]
 
+        # Closing bypasses per-slot retry backoff so shutdown immediately polls backed-off slots.
+        engine_qclose_bo = _FakeMooncakeEngine()
+        enc_qclose_bo = _make_fake_encoder(engine_qclose_bo, device="cuda:0")
+        enc_qclose_bo._stage_embedding_batch = lambda batch: batch
+        pool_qclose_bo = epd_encoder._install_mooncake_staging_pool(enc_qclose_bo)
+        assert pool_qclose_bo is not None
+        bo_seq = iter(
+            [
+                RuntimeError("bo fault 1"),
+                RuntimeError("bo fault 2"),
+                RuntimeError("bo fault 3"),
+                True,
+            ]
+        )
+
+        class _BackoffCloseEvent(_DelayedEvent):
+            def query(self):
+                item = next(bo_seq)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        cuda_mod2.Event = _BackoffCloseEvent
+        src_qbo = _AsyncByteTensor(bytearray(b"Z" * 256), 0, 256, dev, dtype="f32")
+        mm_qbo = SimpleNamespace(req_id="query-bo-close", embedding=src_qbo, _mr_ptr=None)
+        enc_qclose_bo._register_shared_mr(mm_qbo, src_qbo)
+        del mm_qbo
+        gc.collect()  # fault 1
+        assert pool_qclose_bo.in_flight_slots == 1  # fault 2
+        assert pool_qclose_bo.in_flight_slots == 1  # fault 3 -> enters 5 ms backoff
+        assert pool_qclose_bo.in_flight_slots == 1  # skipped by backoff (fake_now unchanged)
+        pool_qclose_bo.close()  # bypasses backoff -> consumes True and deregisters immediately
+        assert engine_qclose_bo.deregister_calls == [pool_qclose_bo.base]
+
+        # Multi-slot isolation (both pending and deferred queues): a slow query (> 50 ms) on
+        # slot 0 must not backdate slot 1 (pending queue) or slot 2 (deferred queue) and
+        # prematurely pin either before its own 50 ms retry window elapses.
+        monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 768)
+        engine_qtwo = _FakeMooncakeEngine()
+        enc_qtwo = _make_fake_encoder(engine_qtwo, device="cuda:0")
+        enc_qtwo._stage_embedding_batch = lambda batch: batch
+        pool_qtwo = epd_encoder._install_mooncake_staging_pool(enc_qtwo)
+        assert pool_qtwo is not None
+        two_idx = {"n": 0}
+        slot0_state = {"done": False, "slow_once": False}
+        slot_seqs = {
+            1: iter(
+                [
+                    False,
+                    RuntimeError("slot1 fault 1"),
+                    False,
+                    RuntimeError("slot1 fault 2"),
+                    RuntimeError("slot1 fault 3"),
+                    True,
+                ]
+            ),
+            2: iter(
+                [
+                    RuntimeError("slot2 fault 1"),
+                    False,
+                    RuntimeError("slot2 fault 2"),
+                    RuntimeError("slot2 fault 3"),
+                    True,
+                ]
+            ),
+        }
+
+        class _TwoSlotEvent(_DelayedEvent):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self._which = two_idx["n"]
+                two_idx["n"] += 1
+
+            def query(self):
+                if self._which == 0:
+                    if slot0_state["slow_once"]:
+                        slot0_state["slow_once"] = False
+                        fake_now[0] += epd_encoder._STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS + 0.01
+                    return slot0_state["done"]
+                item = next(slot_seqs[self._which])
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        cuda_mod2.Event = _TwoSlotEvent
+        src_t0 = _AsyncByteTensor(bytearray(b"0" * 256), 0, 256, dev, dtype="f32")
+        src_t1 = _AsyncByteTensor(bytearray(b"1" * 256), 0, 256, dev, dtype="f32")
+        src_t2 = _AsyncByteTensor(bytearray(b"2" * 256), 0, 256, dev, dtype="f32")
+        mm_t0 = SimpleNamespace(req_id="two-0", embedding=src_t0, _mr_ptr=None)
+        mm_t1 = SimpleNamespace(req_id="two-1", embedding=src_t1, _mr_ptr=None)
+        mm_t2 = SimpleNamespace(req_id="two-2", embedding=src_t2, _mr_ptr=None)
+        enc_qtwo._register_shared_mr(mm_t0, src_t0)
+        enc_qtwo._register_shared_mr(mm_t1, src_t1)
+        enc_qtwo._register_shared_mr(mm_t2, src_t2)
+        lease0, event0 = mm_t0._smg_pool_lease, mm_t0._smg_staging_event
+        lease1, event1 = mm_t1._smg_pool_lease, mm_t1._smg_staging_event
+        lease2, event2 = mm_t2._smg_pool_lease, mm_t2._smg_staging_event
+        lease0._finalizer.detach()
+        lease1._finalizer.detach()
+        lease2._finalizer.detach()
+        # Drain 1: park slot 0 and slot 1 in _pending_event_releases (fail_count=0).
+        pool_qtwo._deferred_releases.append((lease0._slot_id, event0))
+        pool_qtwo._deferred_releases.append((lease1._slot_id, event1))
+        assert pool_qtwo.in_flight_slots == 3
+        # Drain 2: slot 0 stalls 60 ms in _pending_event_releases, followed by slot 1's first
+        # failure in _pending_event_releases and slot 2's first failure in _deferred_releases.
+        slot0_state["slow_once"] = True
+        pool_qtwo._deferred_releases.append((lease2._slot_id, event2))
+        del mm_t0, mm_t1, mm_t2, lease0, lease1, lease2
+        assert pool_qtwo.in_flight_slots == 3
+        for _ in range(3):  # slots 1 & 2: False, fault 2, fault 3 within ~6 ms of first error
+            fake_now[0] += 0.002
+            assert pool_qtwo.in_flight_slots == 3
+        # Past backoff (still well inside each slot's own 50 ms window): both recover.
+        fake_now[0] += epd_encoder._STAGING_POOL_POLL_INTERVAL_SECONDS
+        assert pool_qtwo.in_flight_slots == 1, (
+            "slow query on slot 0 must not backdate other slots into premature quarantine"
+        )
+        slot0_state["done"] = True
+        pool_qtwo.close()
+        assert engine_qtwo.deregister_calls == [pool_qtwo.base]
+
+        # Bulk persistent faults (256 dropped leases): per-slot retry backoff keeps total
+        # queries linear O(N) instead of quadratic O(N^2) during the grace window.
+        bulk_n = 256
+        monkeypatch.setattr(
+            epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: bulk_n * 256
+        )
+        engine_qbulk = _FakeMooncakeEngine()
+        enc_qbulk = _make_fake_encoder(engine_qbulk, device="cuda:0")
+        enc_qbulk._stage_embedding_batch = lambda batch: batch
+        pool_qbulk = epd_encoder._install_mooncake_staging_pool(enc_qbulk)
+        assert pool_qbulk is not None
+        bulk_calls = {"count": 0}
+
+        class _BulkFailingEvent(_DelayedEvent):
+            def query(self):
+                bulk_calls["count"] += 1
+                raise RuntimeError("bulk query fault")
+
+        cuda_mod2.Event = _BulkFailingEvent
+        bulk_items = []
+        for idx in range(bulk_n):
+            src_bi = _AsyncByteTensor(bytearray(b"B" * 256), 0, 256, dev, dtype="f32")
+            mm_bi = SimpleNamespace(req_id=f"bulk-{idx}", embedding=src_bi, _mr_ptr=None)
+            enc_qbulk._register_shared_mr(mm_bi, src_bi)
+            bulk_items.append(mm_bi)
+        del mm_bi
+        bulk_items.clear()
+        gc.collect()
+        assert bulk_calls["count"] <= bulk_n * epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES, (
+            f"bulk failing leases caused super-linear queries ({bulk_calls['count']} for {bulk_n})"
+        )
+        # Advance past retry window: remaining retries finish pinning all 256 slots, then 0 queries.
+        fake_now[0] += epd_encoder._STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS + 0.01
+        for _ in range(epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES):
+            assert pool_qbulk.in_flight_slots == bulk_n
+        pinned_calls = bulk_calls["count"]
+        for _ in range(3):
+            fake_now[0] += 0.01
+            assert pool_qbulk.in_flight_slots == bulk_n
+        assert bulk_calls["count"] == pinned_calls
+        pool_qbulk.close()
+        assert engine_qbulk.deregister_calls == []
+
         # Steady-state expiry (not closing): once elapsed >= retry window and >= max retries,
         # slot pins permanently, logs once, and stops polling.
+        monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", prev_pool_bytes)
         engine_qexp = _FakeMooncakeEngine()
         enc_qexp = _make_fake_encoder(engine_qexp, device="cuda:0")
         enc_qexp._stage_embedding_batch = lambda batch: batch
@@ -956,7 +1135,7 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
         caplog.clear()
         with caplog.at_level(logging.WARNING):
             del mm_qx
-            gc.collect()  # fail 1 at t=1000.012
+            gc.collect()  # fail 1
             fake_now[0] += 0.005
             assert pool_qexp.in_flight_slots == 1  # fail 2 (< 50 ms)
             fake_now[0] += epd_encoder._STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS + 0.01
@@ -971,6 +1150,7 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
         assert engine_qexp.deregister_calls == []
     finally:
         monkeypatch.setattr(epd_encoder.time, "monotonic", real_monotonic)
+        monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", prev_pool_bytes)
 
     # Persistent event.query() failures log once on first failure and once when permanently
     # pinned after bounded retries during close/expiry, then stop polling.
@@ -995,17 +1175,22 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
         del mm_qe
         gc.collect()
         asyncio.run(pool_qerr.aclose(timeout=0.05))
+        assert query_calls["count"] == epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES, (
+            "aclose() must pin persistent query failures before returning"
+        )
+        qerr_logs = [r.message for r in caplog.records if "event.query() failed" in r.message]
+        assert len(qerr_logs) == 1
+        assert "slot 0" in qerr_logs[0] and str(pool_qerr.device) in qerr_logs[0]
+        assert "injected device query fault" in qerr_logs[0]
+        assert any("permanently pinned after" in r.message for r in caplog.records), (
+            "aclose() must emit permanent-pin warning before returning"
+        )
+        assert engine_qerr.deregister_calls == []
         for _ in range(3):
             assert pool_qerr.in_flight_slots == 1
     assert query_calls["count"] == epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES, (
-        "persistent query failures must stop polling after bounded retries"
+        "subsequent pool reads must not re-poll permanently pinned slots"
     )
-    qerr_logs = [r.message for r in caplog.records if "event.query() failed" in r.message]
-    assert len(qerr_logs) == 1
-    assert "slot 0" in qerr_logs[0] and str(pool_qerr.device) in qerr_logs[0]
-    assert "injected device query fault" in qerr_logs[0]
-    assert any("permanently pinned after" in r.message for r in caplog.records)
-    assert engine_qerr.deregister_calls == []
 
     # Deregistration-only failure on [a, b]: a's sync raises and interrupts the rollback loop
     # before visiting b; neither a nor unvisited b may be recycled by GC while unconfirmed,
