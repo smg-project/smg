@@ -977,7 +977,6 @@ pub struct WorkerRuntime {
     /// One lock for the whole book: a request's end racing another's start would otherwise lose
     /// the busy interval.
     prefill: Mutex<PrefillBook>,
-    encoded_cold_start_answered: AtomicBool,
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
@@ -1000,6 +999,8 @@ pub struct EngineActivity {
     tracked_in_flight: AtomicUsize,
     producing_streams: AtomicUsize,
     last_load_sample: AtomicUsize,
+    encoded_cold_start_answered: AtomicBool,
+    encoded_cold_start: Mutex<ColdStartClock>,
 }
 
 impl EngineActivity {
@@ -1011,7 +1012,58 @@ impl EngineActivity {
             tracked_in_flight: AtomicUsize::new(0),
             producing_streams: AtomicUsize::new(0),
             last_load_sample: AtomicUsize::new(0),
+            encoded_cold_start_answered: AtomicBool::new(false),
+            encoded_cold_start: Mutex::new(ColdStartClock::default()),
         }
+    }
+
+    /// Whether this engine generation has answered a behind-encode prefill.
+    #[inline]
+    pub fn encoded_cold_start_answered(&self) -> bool {
+        self.encoded_cold_start_answered.load(Ordering::Acquire)
+    }
+
+    /// Record that a behind-encode prefill started on this engine generation.
+    pub fn note_encoded_cold_start_started(&self) {
+        self.note_encoded_cold_start_started_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_started`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_started_at(&self, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        self.encoded_cold_start.lock().started(now_ms);
+    }
+
+    /// Record that a behind-encode prefill finished on this engine generation.
+    pub fn note_encoded_cold_start_ended(&self, answered: bool) {
+        self.note_encoded_cold_start_ended_at(answered, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_ended`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_ended_at(&self, answered: bool, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        if self.encoded_cold_start.lock().ended(answered, now_ms) {
+            self.encoded_cold_start_answered
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Unanswered behind-encode time before this engine generation's first encoded answer, or
+    /// `None` once warm.
+    pub fn encoded_cold_start_unanswered_total(&self) -> Option<Duration> {
+        self.encoded_cold_start_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::encoded_cold_start_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn encoded_cold_start_unanswered_total_at(&self, now_ms: u64) -> Option<Duration> {
+        if self.encoded_cold_start_answered() {
+            return None;
+        }
+        self.encoded_cold_start.lock().unanswered_total(now_ms)
     }
 
     pub fn note_tracked_started(&self) {
@@ -1188,7 +1240,6 @@ struct PrefillBook {
     run_since_ms: u64,
     run_answered: bool,
     unanswered_ms: u64,
-    encoded_cold_start: ColdStartClock,
 }
 
 impl PrefillBook {
@@ -1506,7 +1557,6 @@ impl WorkerRuntime {
             divert_until_ms: AtomicU64::new(0),
             activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
             prefill: Mutex::new(PrefillBook::default()),
-            encoded_cold_start_answered: AtomicBool::new(false),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
@@ -2288,60 +2338,47 @@ impl WorkerRuntime {
         self.prefill.lock().unanswered_total(now_ms)
     }
 
-    /// Whether this worker has answered a behind-encode prefill.
+    /// Whether this worker's current engine generation has answered a behind-encode prefill.
     #[inline]
     pub fn encoded_cold_start_answered(&self) -> bool {
-        self.encoded_cold_start_answered.load(Ordering::Acquire)
+        self.activity.load().encoded_cold_start_answered()
     }
 
-    /// Record that a behind-encode prefill started on this worker.
+    /// Record that a behind-encode prefill started on this worker's current engine generation.
     pub fn note_encoded_cold_start_started(&self) {
-        self.note_encoded_cold_start_started_at(super::health::liveness::now_ms().max(1));
+        self.activity.load().note_encoded_cold_start_started();
     }
 
     /// [`Self::note_encoded_cold_start_started`] at `now_ms` on the gateway clock.
     pub fn note_encoded_cold_start_started_at(&self, now_ms: u64) {
-        if self.encoded_cold_start_answered() {
-            return;
-        }
-        self.prefill.lock().encoded_cold_start.started(now_ms);
+        self.activity
+            .load()
+            .note_encoded_cold_start_started_at(now_ms);
     }
 
-    /// Record that a behind-encode prefill finished on this worker.
+    /// Record that a behind-encode prefill finished on this worker's current engine generation.
     pub fn note_encoded_cold_start_ended(&self, answered: bool) {
-        self.note_encoded_cold_start_ended_at(answered, super::health::liveness::now_ms().max(1));
+        self.activity.load().note_encoded_cold_start_ended(answered);
     }
 
     /// [`Self::note_encoded_cold_start_ended`] at `now_ms` on the gateway clock.
     pub fn note_encoded_cold_start_ended_at(&self, answered: bool, now_ms: u64) {
-        if self.encoded_cold_start_answered() {
-            return;
-        }
-        if self
-            .prefill
-            .lock()
-            .encoded_cold_start
-            .ended(answered, now_ms)
-        {
-            self.encoded_cold_start_answered
-                .store(true, Ordering::Release);
-        }
+        self.activity
+            .load()
+            .note_encoded_cold_start_ended_at(answered, now_ms);
     }
 
-    /// Unanswered behind-encode time before this worker's first encoded answer, or `None` once warm.
+    /// Unanswered behind-encode time before this worker's current engine generation answers an
+    /// encoded prefill, or `None` once warm.
     pub fn encoded_cold_start_unanswered_total(&self) -> Option<Duration> {
-        self.encoded_cold_start_unanswered_total_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().encoded_cold_start_unanswered_total()
     }
 
     /// [`Self::encoded_cold_start_unanswered_total`] as of `now_ms` on the gateway clock.
     pub fn encoded_cold_start_unanswered_total_at(&self, now_ms: u64) -> Option<Duration> {
-        if self.encoded_cold_start_answered() {
-            return None;
-        }
-        self.prefill
-            .lock()
-            .encoded_cold_start
-            .unanswered_total(now_ms)
+        self.activity
+            .load()
+            .encoded_cold_start_unanswered_total_at(now_ms)
     }
 
     pub fn swap_waiting_reqs(&self, waiting: i64) -> i64 {

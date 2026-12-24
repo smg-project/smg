@@ -355,14 +355,14 @@ fn a_prefill_ticket_notes_its_start_and_its_answer_no_lower_than_stamp_one() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
     let state = worker.runtime_state().unwrap();
     let mut ticket = PrefillTicket::book_at(&worker, 2_001, 0).unwrap();
-    ticket.first_response_at(0, 0);
+    ticket.first_response_at(0, true, 0);
     assert_eq!(
         state.prefill_answered_ago_at(1),
         Some(std::time::Duration::ZERO),
         "answered at one: an answer at 0 reads as none"
     );
     let mut next = PrefillTicket::book_at(&worker, 2_001, 1).unwrap();
-    next.first_response_at(0, 2_001);
+    next.first_response_at(0, true, 2_001);
     assert_eq!(
         state.prefill_rate_tps(),
         2_001,
@@ -379,32 +379,35 @@ fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_o
     // Duplicate e1 and self-reference prefill are deduplicated to one cold encoder entry.
     let mut ticket =
         PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e1, &prefill], 35, 1_000).unwrap();
-    assert!(ticket.behind_encode, "cold prefill tracked");
+    assert!(ticket.prefill_encoded.is_some(), "cold prefill tracked");
     assert_eq!(ticket.cold_encoders.len(), 1, "e1 deduplicated once");
     assert_eq!(
-        e1.runtime_state()
+        e1.engine_activity()
             .unwrap()
             .encoded_cold_start_unanswered_total_at(4_000),
         Some(std::time::Duration::from_secs(3)),
         "open cold-start run on e1"
     );
 
-    ticket.first_response_at(0, 5_000);
+    ticket.first_response_at(0, true, 5_000);
     assert!(
         prefill
-            .runtime_state()
+            .engine_activity()
             .unwrap()
             .encoded_cold_start_answered(),
         "first response warmed prefill"
     );
     assert!(
-        e1.runtime_state().unwrap().encoded_cold_start_answered(),
+        e1.engine_activity().unwrap().encoded_cold_start_answered(),
         "first response warmed e1"
     );
 
     // Warm prefill + warm e1 book no cold-start tracking and allocate no encoder Vec.
     let warm = PrefillTicket::book_behind_encode_at(&prefill, [&e1], 35, 6_000).unwrap();
-    assert!(!warm.behind_encode, "warm prefill skips cold tracking");
+    assert!(
+        warm.prefill_encoded.is_none(),
+        "warm prefill skips cold tracking"
+    );
     assert_eq!(
         warm.cold_encoders.capacity(),
         0,
@@ -414,15 +417,120 @@ fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_o
 
     // Warm prefill + cold e2 tracks only e2 and banks unanswered time on drop.
     let cold_e2 = PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e2], 35, 10_000).unwrap();
-    assert!(!cold_e2.behind_encode, "prefill already warm");
+    assert!(cold_e2.prefill_encoded.is_none(), "prefill already warm");
     assert_eq!(cold_e2.cold_encoders.len(), 1, "only cold e2 tracked");
     drop(cold_e2);
+    let e2_act = e2.engine_activity().unwrap();
     assert!(
-        e2.runtime_state()
+        !e2_act.encoded_cold_start_answered(),
+        "a dropped ticket is no answer"
+    );
+    assert_eq!(
+        e2_act.encoded_cold_start_unanswered_total_at(50_000),
+        e2_act.encoded_cold_start_unanswered_total_at(90_000),
+        "the drop closed e2's run: no open time accrues after it"
+    );
+}
+
+#[tokio::test]
+async fn aborted_prefill_complete_does_not_warm_encoded_clocks() {
+    let prefill: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
+    let encoder: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e1:8001").build());
+
+    let abort_item = Ok(ProtoGenerateResponse::Vllm(Box::new(
+        vllm::GenerateResponse {
+            response: Some(vllm::generate_response::Response::Complete(
+                vllm::GenerateComplete {
+                    finish_reason: "abort".to_string(),
+                    ..Default::default()
+                },
+            )),
+        },
+    )));
+    let ticket = PrefillTicket::book_behind_encode_at(&prefill, [&encoder], 35, 1_000);
+    let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
+        .tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&abort_item));
+    }
+    let p_act = prefill.engine_activity().unwrap();
+    let e_act = encoder.engine_activity().unwrap();
+    assert!(
+        !p_act.encoded_cold_start_answered(),
+        "aborted Complete must not warm prefill encoded clock"
+    );
+    assert!(
+        !e_act.encoded_cold_start_answered(),
+        "aborted Complete must not warm encoder encoded clock"
+    );
+    assert_eq!(
+        e_act.encoded_cold_start_unanswered_total_at(50_000),
+        e_act.encoded_cold_start_unanswered_total_at(90_000),
+        "aborted Complete closed the open run without leaking it"
+    );
+
+    let ok_item = Ok(ProtoGenerateResponse::Vllm(Box::new(
+        vllm::GenerateResponse {
+            response: Some(vllm::generate_response::Response::Complete(
+                vllm::GenerateComplete {
+                    finish_reason: "stop".to_string(),
+                    ..Default::default()
+                },
+            )),
+        },
+    )));
+    let ticket = PrefillTicket::book_behind_encode_at(&prefill, [&encoder], 35, 95_000);
+    let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
+        .tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&ok_item));
+    }
+    assert!(p_act.encoded_cold_start_answered());
+    assert!(e_act.encoded_cold_start_answered());
+}
+
+#[test]
+fn in_flight_behind_encode_ticket_does_not_warm_replacement_engine() {
+    use smg_worker::worker::{ConnectionMode, RuntimeType, WorkerSpec};
+
+    let build = |url: &str, engine: &str| -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.dp_base_url = Some(engine.to_string());
+        Arc::new(BasicWorkerBuilder::from_spec(spec).build())
+    };
+    let old_p = build("grpc://p1:30000", "grpc://eng-p-old:30000");
+    let new_p = build("grpc://p1:30000", "grpc://eng-p-new:30000");
+    let old_e = build("grpc://e1:30020", "grpc://eng-e-old:30020");
+    let new_e = build("grpc://e1:30020", "grpc://eng-e-new:30020");
+
+    let mut ticket = PrefillTicket::book_behind_encode_at(&old_p, [&old_e], 35, 1_000).unwrap();
+    assert!(new_p.inherit_shared_state_from(old_p.as_ref()));
+    assert!(new_e.inherit_shared_state_from(old_e.as_ref()));
+
+    ticket.first_response_at(0, true, 5_000);
+    assert!(old_p
+        .engine_activity()
+        .unwrap()
+        .encoded_cold_start_answered());
+    assert!(old_e
+        .engine_activity()
+        .unwrap()
+        .encoded_cold_start_answered());
+    assert!(
+        !new_p
+            .engine_activity()
             .unwrap()
-            .encoded_cold_start_unanswered_total_at(10_000)
-            .is_some(),
-        "dropped ticket leaves e2 cold and balanced"
+            .encoded_cold_start_answered(),
+        "old ticket must not warm a different-engine prefill replacement"
+    );
+    assert!(
+        !new_e
+            .engine_activity()
+            .unwrap()
+            .encoded_cold_start_answered(),
+        "old ticket must not warm a different-engine encoder replacement"
     );
 }
 

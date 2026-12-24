@@ -199,6 +199,10 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
+    pub(crate) fn worker(&self) -> &Arc<dyn Worker> {
+        &self.worker
+    }
+
     pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
@@ -795,6 +799,17 @@ pub(crate) struct PreparedInputJob {
 impl PreparedInputJob {
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
         self.deadline
+    }
+
+    /// Distinct encode workers that actually received parts in this prepared job.
+    pub(crate) fn encoders(&self) -> Arc<[Arc<dyn Worker>]> {
+        let mut encoders: Vec<Arc<dyn Worker>> = Vec::new();
+        for part in &self.parts {
+            if !encoders.iter().any(|seen| Arc::ptr_eq(seen, &part.worker)) {
+                encoders.push(Arc::clone(&part.worker));
+            }
+        }
+        encoders.into()
     }
 
     pub(crate) async fn dispatch(

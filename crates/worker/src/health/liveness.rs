@@ -212,36 +212,11 @@ fn prefill_side_bound_with(
     side_bound_with(worker, prompt_tokens, wedge, 2)
 }
 
-/// [`prefill_side_bound`] for a side whose prompt's embeddings come from an
-/// encode worker (an encode-prefill-decode dispatch on the rendezvous
-/// handoff): its first response waits on the encode worker's forward and
-/// the embedding transfer before the prefill worker's own forward, work the
-/// worker's books never see (the encode call is acknowledged once the
-/// request is on the encoder's wire; the embeddings travel worker to
-/// worker). A worker that has answered nothing takes the cold-shape grace
-/// here, where [`prefill_side_bound`] judges it at the threshold: its first
-/// prompt is the encoder's first as well, and an encoder meeting its first
-/// shape builds its kernels in the same silence the grace exists for (a
-/// fresh three-role deployment answered its first image and its first video
-/// request with the silence verdict at the 3 s threshold, and both in about
-/// a second once warm). The grace is what is left of it against the time
-/// the worker's prompts have gone unanswered
-/// ([`WorkerRuntime::prefill_unanswered_total`]), as a side on a cold shape gets
-/// what is left of the grace since its dispatch
-/// ([`prefill_side_reprieve`]): the sides of a cold burst share one deadline
-/// about the grace after the run began, and a worker given up on without an
-/// answer is back at the threshold until it answers, so a real freeze met
-/// there costs the grace once. A worker that has answered is judged as a
-/// plain side is, the cold-shape grace for a longer prompt included.
-pub fn prefill_side_bound_behind_encode(
-    worker: &Arc<dyn Worker>,
-    prompt_tokens: u64,
-) -> Option<Duration> {
-    prefill_side_bound_behind_encoders(worker, std::iter::empty(), prompt_tokens)
-}
-
-/// [`prefill_side_bound_behind_encode`] with the request's assigned encode workers so text-only
-/// answers or warm peer encoders do not extinguish a cold worker's behind-encode grace.
+/// [`prefill_side_bound`] behind encode workers: waits on encoder forward and transfer before
+/// prefill, keeping cold-shape grace across plain answers until prefill and every assigned encoder
+/// answer an encoded prefill. Before prefill answers anything, grace deducts the max of plain and
+/// encoded unanswered time; after plain answers, prefill and each encoder spend once independently
+/// on their own engine-generation clock so a dead encoder cannot burn a cold peer's grace.
 pub fn prefill_side_bound_behind_encoders<'a>(
     worker: &Arc<dyn Worker>,
     encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
@@ -251,9 +226,29 @@ pub fn prefill_side_bound_behind_encoders<'a>(
     prefill_side_bound_behind_encoders_with(worker, encoders, prompt_tokens, wedge)
 }
 
-fn remaining_encoded_cold_grace(state: Option<&WorkerRuntime>) -> Duration {
-    state
-        .and_then(WorkerRuntime::encoded_cold_start_unanswered_total)
+/// Ordinary prefill reprieve window for [`prefill_side_reprieve`]: `wedge.max(2 * eta)` capped at
+/// the wedge bound cap without cold-start grace, so a side behind encode workers does not let
+/// unrelated plain answers renew its initial behind-encode grace.
+pub fn prefill_side_reprieve_bound(
+    worker: &Arc<dyn Worker>,
+    prompt_tokens: u64,
+) -> Option<Duration> {
+    let (_, wedge, _) = thresholds();
+    prefill_side_reprieve_bound_with(worker, prompt_tokens, wedge)
+}
+
+fn prefill_side_reprieve_bound_with(
+    worker: &Arc<dyn Worker>,
+    prompt_tokens: u64,
+    wedge: Duration,
+) -> Option<Duration> {
+    let state = worker.runtime_state();
+    side_bound_given(state.as_deref(), prompt_tokens, wedge, 2, Duration::ZERO)
+}
+
+fn remaining_encoded_cold_grace(activity: Option<&EngineActivity>) -> Duration {
+    activity
+        .and_then(EngineActivity::encoded_cold_start_unanswered_total)
         .map_or(Duration::ZERO, |spent| {
             COLD_SHAPE_GRACE.saturating_sub(spent)
         })
@@ -276,20 +271,22 @@ fn prefill_side_bound_behind_encoders_with<'a>(
 ) -> Option<Duration> {
     let state = worker.runtime_state();
     let state = state.as_deref();
+    let activity = worker.engine_activity();
     let grace = match worker.prefill_answered_ago() {
         None => {
             // Cap by the prefill worker's own spend-once budget until it proves alive.
             let plain_spent = state.map_or(Duration::ZERO, WorkerRuntime::prefill_unanswered_total);
-            let encoded_spent = state
-                .and_then(WorkerRuntime::encoded_cold_start_unanswered_total)
+            let encoded_spent = activity
+                .as_deref()
+                .and_then(EngineActivity::encoded_cold_start_unanswered_total)
                 .unwrap_or(Duration::ZERO);
             COLD_SHAPE_GRACE.saturating_sub(plain_spent.max(encoded_spent))
         }
         Some(_) => {
-            let prefill_grace = remaining_encoded_cold_grace(state);
+            let prefill_grace = remaining_encoded_cold_grace(activity.as_deref());
             let encoder_grace = encoders
                 .into_iter()
-                .map(|encoder| remaining_encoded_cold_grace(encoder.runtime_state().as_deref()))
+                .map(|encoder| remaining_encoded_cold_grace(encoder.engine_activity().as_deref()))
                 .max()
                 .unwrap_or(Duration::ZERO);
             prefill_grace
@@ -4422,12 +4419,11 @@ mod tests {
 
     /// The prefill side of a request whose embeddings come from an encode
     /// worker has the encoder's forward and the transfer in front of its
-    /// first response, work the worker's books never see; on a worker that
-    /// has answered nothing its prompt is the encoder's first shape as well
-    /// (the first image prompt of a fresh deployment, 95 tokens), so the
-    /// side gets the grace a plain side is refused, once: a worker that has
-    /// answered is judged as a plain side is, the cold-shape grace for a
-    /// longer prompt (the first video prompt, 1,162 tokens) included.
+    /// first response, work the worker's plain books never see; its first
+    /// encoded prompt (e.g., 95 tokens) keeps the cold-shape grace even after
+    /// plain text answers, until an encoded prefill answers, after which it is
+    /// judged as a plain side is (including the cold-shape grace for a longer
+    /// prompt such as the first video prompt, 1,162 tokens).
     #[test]
     fn a_prefill_side_behind_an_encode_worker_gets_the_grace_until_its_worker_has_answered() {
         let w = worker();
@@ -4583,6 +4579,124 @@ mod tests {
             prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
             "dead prefill worker never gets another grace from a fresh encoder"
+        );
+    }
+
+    #[test]
+    fn behind_encoders_resets_encoded_grace_only_for_different_engine_replacement() {
+        use crate::worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType};
+
+        let build = |url: &str, engine: &str, role: WorkerType| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.worker_type = role;
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+
+        // Warm prefill and warm e1 on engine generation A.
+        let old_p = build(
+            "grpc://p-rep:30000",
+            "grpc://eng-p-a:30000",
+            WorkerType::Prefill,
+        );
+        let old_e = build(
+            "grpc://e-rep:30020",
+            "grpc://eng-e-a:30020",
+            WorkerType::Encode,
+        );
+        let t0 = now_ms().max(1);
+        old_p
+            .runtime_state()
+            .unwrap()
+            .note_prefill_started_at(64, true, t0);
+        old_p
+            .runtime_state()
+            .unwrap()
+            .note_prefill_ended_at(64, true, Some(0), t0 + 100);
+        old_p
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started_at(t0 + 100);
+        old_p
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended_at(true, t0 + 500);
+        old_e
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started_at(t0 + 100);
+        old_e
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended_at(true, t0 + 500);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&old_p, [&old_e], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "warm prefill + warm encoder start at threshold"
+        );
+
+        // Same-engine metadata replacement preserves encoded warm state.
+        let same_p = build(
+            "grpc://p-rep:30000",
+            "grpc://eng-p-a:30000",
+            WorkerType::Prefill,
+        );
+        let same_e = build(
+            "grpc://e-rep:30020",
+            "grpc://eng-e-a:30020",
+            WorkerType::Encode,
+        );
+        assert!(same_p.inherit_shared_state_from(old_p.as_ref()));
+        assert!(same_e.inherit_shared_state_from(old_e.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&same_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "same-engine replacement preserves encoded warm flag"
+        );
+
+        // Different-engine replacement resets encoded grace and isolates from old activity.
+        let old_e_act = same_e.engine_activity().unwrap();
+        let new_e = build(
+            "grpc://e-rep:30020",
+            "grpc://eng-e-b:30020",
+            WorkerType::Encode,
+        );
+        assert!(new_e.inherit_shared_state_from(same_e.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&same_p, [&new_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "different-engine encoder replacement starts cold with full grace"
+        );
+        old_e_act.note_encoded_cold_start_ended_at(true, t0 + 1_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&same_p, [&new_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "settling predecessor engine activity cannot warm replacement"
+        );
+
+        let new_p = build(
+            "grpc://p-rep:30000",
+            "grpc://eng-p-b:30000",
+            WorkerType::Prefill,
+        );
+        assert!(new_p.inherit_shared_state_from(same_p.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&new_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "different-engine prefill replacement starts cold with full grace"
+        );
+
+        // Reprieve bound excludes cold-shape grace so plain answers cannot renew it.
+        assert_eq!(
+            prefill_side_reprieve_bound_with(&old_p, 128, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "reprieve bound ignores cold-shape grace even when prompt exceeds longest_answered"
         );
     }
 
