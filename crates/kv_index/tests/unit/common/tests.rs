@@ -11,8 +11,8 @@ use std::{
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    credit_size_row, ensure_root_rows, intern_tenant, InternedTenant, SizeKey, SizeMap,
-    TenantBitset, TenantHashBuilder, TenantId, TenantMap, BITSET_INLINE_SLOTS,
+    credit_size_row, ensure_root_rows, intern_tenant, InternedTenant, NodeTenants, SizeKey,
+    SizeMap, TenantBitset, TenantHashBuilder, TenantId, BITSET_INLINE_SLOTS,
     BITSET_OVERFLOW_CHUNK_WORDS, BITSET_OVERFLOW_DIR, TENANT_ROW_WRITES,
 };
 use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
@@ -158,21 +158,49 @@ fn a_key_hashes_as_its_name() {
 #[test]
 fn a_tenant_map_finds_a_key_by_handle_and_by_name() {
     let name = "http://by-handle-and-by-name:8000";
-    let map: TenantMap<u64> = TenantMap::with_hasher(TenantHashBuilder::default());
+    let other_name = "http://by-handle-and-by-name:8001";
+    let map = NodeTenants::new();
     let key = intern_tenant(name);
-    let absent = intern_tenant("http://by-handle-and-by-name:8001");
+    let other = intern_tenant(other_name);
     let own: TenantId = Arc::from(name);
+    let other_own: TenantId = Arc::from(other_name);
     assert!(!Arc::ptr_eq(&own, &key));
+    let finds = |stamp: u64| {
+        assert_eq!(map.get(&key), Some(stamp));
+        assert_eq!(map.get(name), Some(stamp));
+        assert_eq!(map.get(&own), Some(stamp));
+        assert!(map.contains_key(&key) && map.contains_key(name) && map.contains_key(&own));
+    };
+    let misses_other = || {
+        assert_eq!(map.get(&other), None);
+        assert_eq!(map.get(other_name), None);
+        assert_eq!(map.get(&other_own), None);
+        assert!(!map.contains_key(&other) && !map.contains_key(other_name));
+        assert!(!map.contains_key(&other_own));
+    };
+
     map.insert(key.clone(), 7);
+    assert_eq!(map.capacity(), 0, "one tenant is held inline");
+    finds(7);
+    misses_other();
 
-    assert_eq!(map.get(&key).map(|stamp| *stamp), Some(7));
-    assert_eq!(map.get(name).map(|stamp| *stamp), Some(7));
-    assert_eq!(map.get(&own).map(|stamp| *stamp), Some(7));
-    assert!(!map.contains_key(&absent));
-    assert!(!map.contains_key("http://by-handle-and-by-name:8001"));
+    assert_eq!(map.insert(other.clone(), 9), None);
+    assert!(
+        map.capacity() > 0,
+        "a second tenant promotes to the hash map"
+    );
+    finds(7);
+    assert_eq!(map.get(&other), Some(9));
+    assert_eq!(map.get(other_name), Some(9));
+    assert_eq!(map.get(&other_own), Some(9));
+    assert_eq!(map.insert(key.clone(), 8), Some(7));
+    finds(8);
 
-    *map.get_mut(&own).expect("by a caller's handle") = 8;
-    assert_eq!(map.get(&key).map(|stamp| *stamp), Some(8));
+    assert_eq!(map.remove(&other_own).map(|(_, stamp)| stamp), Some(9));
+    assert_eq!(map.capacity(), 0, "one tenant left demotes to inline");
+    finds(8);
+    misses_other();
+
     assert_eq!(map.remove(name).map(|(_, stamp)| stamp), Some(8));
     assert!(map.is_empty());
 }
@@ -280,13 +308,27 @@ fn colliding_keys_stay_distinct_in_tenant_and_size_maps() {
 
     let key_a = intern_tenant(name_a);
     let key_b = intern_tenant(&name_b);
-    let tenants: TenantMap<u64> =
-        TenantMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), 4);
+    let own_b: TenantId = Arc::from(name_b.as_str());
+    let tenants = NodeTenants::new();
     tenants.insert(key_a.clone(), 11);
+    assert_eq!(tenants.get(&key_b), None);
+    assert_eq!(tenants.get(name_b.as_str()), None);
+    assert_eq!(tenants.get(&own_b), None);
     tenants.insert(key_b.clone(), 22);
-    assert_eq!(tenants.len(), 2);
-    assert_eq!(tenants.get(&key_a).map(|v| *v), Some(11));
-    assert_eq!(tenants.get(&key_b).map(|v| *v), Some(22));
+    assert!(tenants.capacity() > 0);
+    assert_eq!(tenants.iter().count(), 2);
+    assert_eq!(tenants.get(&key_a), Some(11));
+    assert_eq!(tenants.get(&key_b), Some(22));
+    assert_eq!(tenants.get(name_a), Some(11));
+    assert_eq!(tenants.get(name_b.as_str()), Some(22));
+    assert_eq!(tenants.get(&own_b), Some(22));
+    assert_eq!(tenants.remove(name_a).map(|(_, v)| v), Some(11));
+    assert_eq!(tenants.capacity(), 0);
+    assert_eq!(tenants.get(&key_a), None);
+    assert_eq!(tenants.get(name_a), None);
+    assert_eq!(tenants.get(&key_b), Some(22));
+    assert_eq!(tenants.get(name_b.as_str()), Some(22));
+    assert_eq!(tenants.get(&own_b), Some(22));
 
     let sizes: SizeMap = SizeMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), 4);
     sizes.insert(SizeKey::from(key_a.clone()), 33);
@@ -451,7 +493,7 @@ fn tenant_bitset_inline_overflow_bounds_clear_and_debug() {
 fn ensure_root_rows_populates_once_and_respects_bitset() {
     let written = || TENANT_ROW_WRITES.with(|writes| writes.get());
     let bitset = TenantBitset::new();
-    let root_map: TenantMap<u64> = TenantMap::with_hasher(TenantHashBuilder::default());
+    let root_map = NodeTenants::new();
     let counts: SizeMap = SizeMap::with_hasher(TenantHashBuilder::default());
 
     let key = (0..80_usize)
@@ -463,7 +505,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     ensure_root_rows(&bitset, &root_map, &counts, &key);
     assert_eq!(written() - before, 2);
     assert!(bitset.contains(key.slot()));
-    assert_eq!(root_map.get(&key).map(|v| *v), Some(0));
+    assert_eq!(root_map.get(&key), Some(0));
     assert_eq!(counts.get(&key).map(|v| *v), Some(0));
 
     ensure_root_rows(&bitset, &root_map, &counts, &key);
@@ -475,7 +517,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     ensure_root_rows(&bitset, &root_map, &counts, &preset_counts);
     assert_eq!(written() - before_preset, 1);
     assert_eq!(counts.get(&preset_counts).map(|v| *v), Some(42));
-    assert_eq!(root_map.get(&preset_counts).map(|v| *v), Some(0));
+    assert_eq!(root_map.get(&preset_counts), Some(0));
     assert!(bitset.contains(preset_counts.slot()));
 
     let preset_root = intern_tenant("http://ensure-root-preset-root:8000");
@@ -483,7 +525,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     let before_root = written();
     ensure_root_rows(&bitset, &root_map, &counts, &preset_root);
     assert_eq!(written() - before_root, 1);
-    assert_eq!(root_map.get(&preset_root).map(|v| *v), Some(99));
+    assert_eq!(root_map.get(&preset_root), Some(99));
     assert_eq!(counts.get(&preset_root).map(|v| *v), Some(0));
     assert!(bitset.contains(preset_root.slot()));
 
