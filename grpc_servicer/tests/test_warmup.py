@@ -2014,18 +2014,19 @@ def test_repetition_penalty_warmup_parses_defaults_and_plans_steps(monkeypatch):
         '{"repetition_penalty": 0.0}',
         '{"repetition_penalty": -1.0}',
         '{"repetition_penalty": 2.5}',
+        f'{{"repetition_penalty": {10**400}}}',
     ):
         facts = {**base_facts, "default_sampling_params_json": raw}
         inputs = sglang_warmup.warmup_inputs(plain_args, facts)
         assert inputs.repetition_penalty is None, raw
         assert len(plan_warmup(inputs).steps) == 112
 
-    for bad in (True, False, float("nan"), float("inf"), 0.0, -0.5, 1.0, 2.01, "1.05"):
+    for bad in (True, False, float("nan"), float("inf"), 0.0, -0.5, 1.0, 2.01, 10**400, "1.05"):
         assert warmup.normalize_repetition_penalty(bad) is None, bad
     assert warmup.normalize_repetition_penalty(0.95) == 0.95
     assert warmup.normalize_repetition_penalty(2) == 2.0
 
-    # Regular/decode engine: adds B=1 and B=2 steps with max_tokens=2.
+    # Regular/decode engine: adds B=1 and B=2 steps right after the decode staircase.
     penalized_facts = {
         **base_facts,
         "default_sampling_params_json": '{"repetition_penalty":1.05,"temperature":1e-6}',
@@ -2034,6 +2035,10 @@ def test_repetition_penalty_warmup_parses_defaults_and_plans_steps(monkeypatch):
     assert regular_inputs.repetition_penalty == 1.05
     regular_plan = plan_warmup(regular_inputs)
     assert len(regular_plan.steps) == 114
+    assert [s.name for s in regular_plan.steps[1:3]] == [
+        "prefill 8 tokens (repetition penalty)",
+        "prefill batch 2x8 tokens (repetition penalty)",
+    ]
     pen_steps = [
         s for s in regular_plan.steps if any(r.repetition_penalty != 1.0 for r in s.requests)
     ]

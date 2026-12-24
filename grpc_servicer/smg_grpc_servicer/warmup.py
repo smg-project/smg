@@ -24,6 +24,11 @@ flips, so the first-time costs are paid while nothing is routed here:
   When :attr:`WarmupInputs.prefill_only_step` is off, such an engine keeps to
   one small stand-in request per rank so releases that retain stand-in KV stay
   bounded. When on, it runs the prefill ladder without the staircase.
+- optional repetition-penalty steps (when :attr:`WarmupInputs.repetition_penalty`
+  is set) right after the decode staircase, and on a minimal
+  :attr:`WarmupInputs.prefill_only` plan carried on its single stand-in request,
+  so the engine compiles its scaling-penalty path before the ladder can hit the
+  budget;
 - the **prefill ladder**: one request per prefill length class the admission
   step admits (every :data:`PREFILL_CLASS_TOKENS`-token class up to the
   step's token budget at the ``full`` level; the engine tuners' coarser
@@ -440,10 +445,11 @@ def normalize_repetition_penalty(value: Any) -> float | None:
     """Return a finite non-neutral repetition penalty in ``(0, 2]``, else ``None``."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    penalty = float(value)
-    if not math.isfinite(penalty) or not (0.0 < penalty <= 2.0) or penalty == 1.0:
+    if isinstance(value, int):
+        return float(value) if 0 < value <= 2 and value != 1 else None
+    if not math.isfinite(value) or not (0.0 < value <= 2.0) or value == 1.0:
         return None
-    return penalty
+    return float(value)
 
 
 class _Requests:
@@ -565,9 +571,10 @@ def plan_warmup(
     inputs: WarmupInputs, level: str = DEFAULT_LEVEL, nonce: str | None = None
 ) -> WarmupPlan:
     """The steps for ``inputs`` at ``level``, in the order they run: the
-    decode staircase first (cheap, and every ramp's first shapes), then the
-    prefill shapes by length, the odd variants, optional batches and logprobs,
-    the second pass, the media
+    decode staircase first (cheap, and every ramp's first shapes), optional
+    repetition-penalty steps (so compiled scaling-penalty kernels warm before
+    the ladder can exhaust the budget), then the prefill shapes by length, the
+    odd variants, optional batches and logprobs, the second pass, the media
     request when the inputs ask for one, and, when
     the inputs ask for every prefill length, the chunk remainders in
     :func:`spread_order` at the ``full`` level (the ``fast`` level keeps the
@@ -581,7 +588,8 @@ def plan_warmup(
     pinned to its rank. An engine that runs prefill alone
     (``inputs.prefill_only``) always skips the decode staircase: when
     ``inputs.prefill_only_step`` is off, its plan keeps to one request of the
-    smallest shape per rank (clamped to the admission step) plus the media step
+    smallest shape per rank (carrying ``inputs.repetition_penalty`` when set,
+    clamped to the admission step) plus the media step
     when asked for; when ``inputs.prefill_only_step`` is on, it runs the
     same ladder as a single engine. ``nonce``
     (:func:`draw_nonce`) marks every
@@ -636,20 +644,6 @@ def plan_warmup(
                 )
             )
 
-    grid = hybrid_buckets(limit)
-    if level == LEVEL_FULL:
-        lengths = set(grid) | set(prefill_classes(limit))
-    else:
-        lengths = set(grid)
-    lengths |= {size for size in inputs.capture_sizes if 1 <= size <= limit}
-    lengths |= set(odd_variants(sorted(grid), limit))
-    for length in sorted(lengths):
-        steps.append(_prefill_step(requests, ranks, length))
-    if inputs.prefill_batch_warmup:
-        for batch_count, batch_length in _prefill_batch_shapes(window, limit):
-            steps.append(_prefill_step(requests, ranks, batch_length, count=batch_count))
-    if inputs.logprob_warmup:
-        steps.append(_prefill_step(requests, ranks, small, logprob=True))
     if penalty is not None:
         # Regular and decode workers ask for 2 output tokens when context
         # allows so the decode-step penalty accumulation path warms too.
@@ -679,6 +673,21 @@ def plan_warmup(
                     repetition_penalty=penalty,
                 )
             )
+
+    grid = hybrid_buckets(limit)
+    if level == LEVEL_FULL:
+        lengths = set(grid) | set(prefill_classes(limit))
+    else:
+        lengths = set(grid)
+    lengths |= {size for size in inputs.capture_sizes if 1 <= size <= limit}
+    lengths |= set(odd_variants(sorted(grid), limit))
+    for length in sorted(lengths):
+        steps.append(_prefill_step(requests, ranks, length))
+    if inputs.prefill_batch_warmup:
+        for batch_count, batch_length in _prefill_batch_shapes(window, limit):
+            steps.append(_prefill_step(requests, ranks, batch_length, count=batch_count))
+    if inputs.logprob_warmup:
+        steps.append(_prefill_step(requests, ranks, small, logprob=True))
     for length in grid:
         steps.append(
             WarmupStep(

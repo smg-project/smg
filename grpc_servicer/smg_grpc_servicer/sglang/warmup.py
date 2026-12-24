@@ -22,9 +22,12 @@ Router's prefill-liveness bound. The prefill side skips the decode staircase (:a
 its decode steps run on its peer. Under ``SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP``
 (default ``auto``), senders that accept an empty final KV chunk enable the
 full prefill ladder (bucket grid, length classes on ``full``, odd variants,
-multi-sequence prefill batches, logprob step, and second pass) while skipping
+multi-sequence prefill batches, logprob step, optional repetition-penalty steps
+when ``default_sampling_params_json`` sets a non-neutral ``repetition_penalty``,
+and second pass) while skipping
 the decode staircase; older or unconfirmed releases keep to one small stand-in
-request per rank (plus the media step when asked for) so held stand-in KV stays
+request per rank (carrying the default ``repetition_penalty`` when set, plus the
+media step when asked for) so held stand-in KV stays
 bounded, with ``on`` and ``off`` available as explicit overrides.
 The language side of an encode-disaggregated deployment (``--language-only``)
 plans as a single engine: a text warm-up request carries no media, so it
@@ -171,7 +174,8 @@ def warmup_inputs(
     prefill_step: str | bool = DEFAULT_PREFILL_STEP,
 ) -> WarmupInputs | None:
     """What the planner needs, off the server arguments and the advertised
-    model facts (``is_generation``, ``max_context_length``, ``vocab_size``):
+    model facts (``is_generation``, ``max_context_length``, ``vocab_size``,
+    ``default_sampling_params_json``):
     the running window (``--max-running-requests``, divided by
     ``attention_dp_width`` on pinned plans where each rank receives its own
     decode staircase, and kept whole when ``pins_ranks=False`` because the
