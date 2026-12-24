@@ -1,12 +1,15 @@
 use std::{collections::HashMap, time::Duration};
 
 use smg_worker::{
-    load::state::one_rank_load_reqs_only,
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
     worker::{NamedValue, WorkerLoadResponse},
 };
 
 use super::*;
-use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, settle, spawned};
+use crate::engine::{
+    framework::admission::ListRefused,
+    in_process::task::tests::{asks, monitor, publish_reports, settle, spawned},
+};
 
 /// One report a worker, under the worker's address.
 type Reports = HashMap<String, WorkerLoadResponse>;
@@ -560,4 +563,340 @@ async fn a_decision_expires_only_the_older_signal_between_sweeps() {
     let past = end + Duration::from_micros(1);
     assert_eq!([decide(past), decide(past)], [1, 1]);
     assert_eq!(held(engine).0, [2.0]);
+}
+
+fn staff_refused(engine: &InProcess, members: &PublishedList) -> Arc<ListRefused> {
+    use crate::engine::records::DecisionClock;
+
+    let in_force = engine.in_force();
+    let pool_members = members
+        .lent()
+        .cell
+        .first_under(in_force.applied)
+        .expect("list staffed");
+    let admitted = in_force.spec.engine().admitted().expect("admitted");
+    let limits = admitted.load_limits(0, MODEL).expect("load limits");
+    let clock = DecisionClock::new();
+    let records = pool_members.records(&in_force.spec, &clock);
+    admitted
+        .staffed_with_refused(
+            &limits,
+            0,
+            (members.workers(), records.ids(), None),
+            None,
+            &clock,
+            Instant::now(),
+        )
+        .1
+        .expect("list refused")
+}
+
+fn open_positions_of(set: &dyn crate::engine::RefusedPlaces) -> Vec<usize> {
+    let open = set.list_size().saturating_sub(set.refused_count());
+    (0..open)
+        .map(|rank| set.open_at(None, rank).expect("open rank"))
+        .collect()
+}
+
+fn assert_refused_matches_verdicts(
+    engine: &InProcess,
+    members: &PublishedList,
+    refused: &ListRefused,
+    band: i32,
+    level: usize,
+) {
+    use crate::engine::{
+        records::{DecisionClock, WorkerVerdict},
+        view::Role,
+        RefusedPlaces,
+    };
+
+    let in_force = engine.in_force();
+    let pool_members = members
+        .lent()
+        .cell
+        .first_under(in_force.applied)
+        .expect("list staffed");
+    let admitted = in_force.spec.engine().admitted().expect("admitted");
+    let limits = admitted.load_limits(0, MODEL).expect("load limits");
+    let set = refused.level_set(level).expect("level set");
+    let verdicts = admitted.verdicts(&limits, Some(band));
+    let clock = DecisionClock::new();
+    let records = pool_members.records(&in_force.spec, &clock);
+    let expected_open: Vec<usize> = records
+        .ids()
+        .iter()
+        .enumerate()
+        .filter(|(_, &id)| !verdicts.overloaded(Role::Single, (id, 0)).unwrap_or(false))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        open_positions_of(set),
+        expected_open,
+        "band={band} level={level}"
+    );
+    assert_eq!(
+        set.refused_count(),
+        members.workers().len() - expected_open.len(),
+        "band={band} level={level}"
+    );
+}
+
+#[test]
+fn refused_sets_track_bookings_releases_and_new_list_joins() {
+    use crate::engine::RefusedPlaces;
+
+    let workers = 8usize;
+    let load_limits = single(&[limit(1, &["sent.requests"])]);
+    let engine = hosted(&holding(stock("power_of_two"), 1, load_limits, 8));
+    let list = pool(workers);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut bookings = Vec::with_capacity(workers - 1);
+
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    bookings.push(engine.place(&req).expect("a worker has room"));
+    let refused = staff_refused(engine, &members);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 1);
+
+    for booked in 2..workers {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let placed = engine.place(&req).expect("a worker has room");
+        bookings.push(placed);
+        assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+        assert_eq!(
+            refused.level_set(0).expect("level 0").refused_count(),
+            booked
+        );
+    }
+
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let last = engine.place(&req).expect("last open worker has room");
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(
+        refused.level_set(0).expect("level 0").refused_count(),
+        workers
+    );
+
+    let released = bookings.remove(0);
+    bookings.push(last);
+    drop(released);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(
+        refused.level_set(0).expect("level 0").refused_count(),
+        workers - 1
+    );
+
+    let fresh_members = PublishedList::new(Arc::clone(&list));
+    let req = request(-100, 0, None, WorkerLists::Single(fresh_members.lent()));
+    let on_fresh = engine.place(&req).expect("fresh list sees open worker");
+    let fresh_refused = staff_refused(engine, &fresh_members);
+    assert_refused_matches_verdicts(engine, &fresh_members, &fresh_refused, -100, 0);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    drop(on_fresh);
+    drop(bookings);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 0);
+}
+
+#[test]
+fn refused_sets_track_load_reports_and_limit_percent_levels() {
+    use crate::engine::RefusedPlaces;
+
+    let queues = json!([
+        { "priority": -100, "size": 8, "timeout_ms": 1000, "limit_percent": 50 },
+        { "priority": 0, "size": 8, "timeout_ms": 1000 },
+    ]);
+    let load_limits = single(&[limit(2, &["load.queued", "sent.requests"])]);
+    let document = queued(holding(stock("power_of_two"), 1, load_limits, 8), queues);
+    let engine = hosted(&document);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+
+    publish_reports(engine, &stating_queued(&[0, 0, 0, 0]));
+    let req = request(0, 0, None, WorkerLists::Single(members.lent()));
+    drop(engine.place(&req).expect("initial place"));
+    let refused = staff_refused(engine, &members);
+
+    publish_reports(engine, &stating_queued(&[0, 1, 2, 0]));
+    assert_refused_matches_verdicts(engine, &members, &refused, 0, 0);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 1);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 1);
+    assert_eq!(refused.level_set(1).expect("level 1").refused_count(), 2);
+
+    let joined_members = PublishedList::new(Arc::clone(&list));
+    let req = request(0, 0, None, WorkerLists::Single(joined_members.lent()));
+    drop(engine.place(&req).expect("room on joined list"));
+    let joined_refused = staff_refused(engine, &joined_members);
+    assert_refused_matches_verdicts(engine, &joined_members, &joined_refused, 0, 0);
+    assert_refused_matches_verdicts(engine, &joined_members, &joined_refused, -100, 1);
+
+    publish_reports(engine, &stating_queued(&[0, 2, 1, 0]));
+    assert_refused_matches_verdicts(engine, &members, &refused, 0, 0);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 1);
+    assert_refused_matches_verdicts(engine, &joined_members, &joined_refused, 0, 0);
+    assert_refused_matches_verdicts(engine, &joined_members, &joined_refused, -100, 1);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 1);
+    assert_eq!(refused.level_set(1).expect("level 1").refused_count(), 2);
+
+    publish_reports(engine, &stating_queued(&[2, 0, 0, 1]));
+    assert_refused_matches_verdicts(engine, &members, &refused, 0, 0);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 1);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 1);
+    assert_eq!(refused.level_set(1).expect("level 1").refused_count(), 2);
+
+    publish_reports(engine, &stating_queued(&[0, 0, 0, 0]));
+    assert_refused_matches_verdicts(engine, &members, &refused, 0, 0);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 1);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 0);
+    assert_eq!(refused.level_set(1).expect("level 1").refused_count(), 0);
+}
+
+fn publish_sourced_reports(engine: &InProcess, workers: &[Arc<dyn Worker>], reports: Reports) {
+    let sourced: Vec<_> = reports
+        .into_iter()
+        .filter(|(url, _)| workers.iter().any(|w| w.url() == url))
+        .collect();
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(sourced, |url| {
+        workers.iter().find(|w| w.url() == url).cloned()
+    });
+    engine.admitted_loads(&loads, Instant::now());
+}
+
+#[test]
+fn refused_sets_track_worker_leaves_and_replacements() {
+    use crate::engine::RefusedPlaces;
+
+    let mut document = logging(
+        stock("power_of_two"),
+        1,
+        single(&[limit(1, &["load.queued"])]),
+        1.0,
+    );
+    document
+        .admissions
+        .get_mut("batch")
+        .expect("batch")
+        .scheduler = None;
+    let engine = hosted(&document);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    drop(engine.place(&req).expect("prime"));
+    let refused = staff_refused(engine, &members);
+
+    publish_sourced_reports(engine, &list, stating_queued(&[1, 1, 1, 0]));
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 3);
+
+    let dropped_url = list[0].url().to_string();
+    let shrunk: Arc<[Arc<dyn Worker>]> = list
+        .iter()
+        .filter(|w| w.url() != dropped_url)
+        .cloned()
+        .collect();
+    drop(refused);
+    drop(members);
+    drop(list);
+    let next_members = PublishedList::new(Arc::clone(&shrunk));
+    let req = request(-100, 0, None, WorkerLists::Single(next_members.lent()));
+    drop(engine.place(&req).expect("open survivor"));
+    let next_refused = staff_refused(engine, &next_members);
+    engine.admitted_swept(Instant::now());
+    assert_refused_matches_verdicts(engine, &next_members, &next_refused, -100, 0);
+    assert_eq!(
+        next_refused.level_set(0).expect("level 0").refused_count(),
+        2
+    );
+
+    let replaced_url = shrunk[0].url().to_string();
+    let fresh_worker = ready_worker(&replaced_url, MODEL);
+    let replaced: Arc<[Arc<dyn Worker>]> = shrunk
+        .iter()
+        .map(|w| {
+            if w.url() == replaced_url {
+                Arc::clone(&fresh_worker)
+            } else {
+                Arc::clone(w)
+            }
+        })
+        .collect();
+    drop(next_refused);
+    drop(next_members);
+    drop(shrunk);
+    let replaced_members = PublishedList::new(Arc::clone(&replaced));
+    let req = request(-100, 0, None, WorkerLists::Single(replaced_members.lent()));
+    drop(engine.place(&req).expect("room after replacement"));
+    let replaced_refused = staff_refused(engine, &replaced_members);
+    engine.admitted_swept(Instant::now());
+    assert_refused_matches_verdicts(engine, &replaced_members, &replaced_refused, -100, 0);
+    assert_eq!(
+        replaced_refused
+            .level_set(0)
+            .expect("level 0")
+            .refused_count(),
+        1
+    );
+
+    publish_sourced_reports(engine, &replaced, stating_queued(&[0, 1, 1, 0]));
+    assert_refused_matches_verdicts(engine, &replaced_members, &replaced_refused, -100, 0);
+    assert_eq!(
+        replaced_refused
+            .level_set(0)
+            .expect("level 0")
+            .refused_count(),
+        2
+    );
+
+    publish_sourced_reports(engine, &replaced, stating_queued(&[0, 0, 1, 0]));
+    assert_refused_matches_verdicts(engine, &replaced_members, &replaced_refused, -100, 0);
+    assert_eq!(
+        replaced_refused
+            .level_set(0)
+            .expect("level 0")
+            .refused_count(),
+        1
+    );
+}
+
+#[test]
+fn refused_sets_track_share_limit_changes() {
+    use std::num::NonZeroU32;
+
+    use crate::engine::RefusedPlaces;
+
+    let mut document = holding(
+        stock("power_of_two"),
+        1,
+        single(&[limit(4, &["sent.requests"])]),
+        8,
+    );
+    document.admissions.get_mut("batch").expect("batch").share = 0.0;
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("auto-share spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+
+    engine.set_hosts(NonZeroU32::new(1).expect("one gateway"));
+    engine.admitted_swept(Instant::now());
+    let mut bookings = Vec::new();
+    for _ in 0..3 {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        bookings.push(engine.place(&req).expect("room at share 1"));
+    }
+    let refused = staff_refused(engine, &members);
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 0);
+
+    engine.set_hosts(NonZeroU32::new(4).expect("four gateways"));
+    engine.admitted_swept(Instant::now());
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert!(refused.level_set(0).expect("level 0").refused_count() >= 1);
+
+    engine.set_hosts(NonZeroU32::new(1).expect("one gateway"));
+    engine.admitted_swept(Instant::now());
+    assert_refused_matches_verdicts(engine, &members, &refused, -100, 0);
+    assert_eq!(refused.level_set(0).expect("level 0").refused_count(), 0);
+    drop(bookings);
 }

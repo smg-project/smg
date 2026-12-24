@@ -556,6 +556,7 @@ A decision that finds a list no lookup table for cache affinity (5.2) reads one,
 Such a read takes the lock of the engine's map of the records of sent prefixes, once at most.
 A stage that keeps state takes its own short lock (one shard of the session table or the record of sent prefixes, among them).
 A decision that meets the one build of a list's value, or of a part of it, waits for it (5.2).
+Under an admission load limit on the single pool, a pick that crosses an overload mark takes that worker member's short refusal-bitmap lock to update its live lists.
 
 **The short path.**
 A request is *plain* when it is a first attempt, names no tried or excluded worker and states no hint, no demand, no lifted overload veto, no later decode, no held-back worker and no places of its list.

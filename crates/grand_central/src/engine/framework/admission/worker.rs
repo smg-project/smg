@@ -8,28 +8,60 @@ use std::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
 
 use arc_swap::Guard;
+use rustc_hash::FxHashSet;
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, RefusedLinks, Senders, Since, Stated, Tally, Update,
+    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
         records::{DecisionClock, WorkerVerdict},
+        refused_places::RefusedSet,
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
 };
+
+/// Per-level refusal bitmaps for one ordered worker list under a load limit.
+#[derive(Debug)]
+pub(crate) struct ListRefused {
+    levels: Box<[RefusedSet]>,
+}
+
+impl ListRefused {
+    pub(super) fn new(places: usize, levels: usize) -> Self {
+        Self {
+            levels: (0..levels).map(|_| RefusedSet::new(places)).collect(),
+        }
+    }
+
+    pub(super) fn set(&self, level: usize, place: usize, refused: bool) {
+        if let Some(set) = self.levels.get(level) {
+            let _ = if refused {
+                set.refuse(place)
+            } else {
+                set.open(place)
+            };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn level_set(&self, level: usize) -> Option<&RefusedSet> {
+        self.levels.get(level)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Verdicts<'a> {
@@ -168,12 +200,8 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & UNREPORTED != 0 {
-            word &= !self.limits.report_rules;
-        }
         Some(
-            has_room(word, self.level)
+            (!member.is_overloaded_word(member.load.over.load(SeqCst), self.level))
                 .then_some((&**member, pool))
                 .ok_or(()),
         )
@@ -421,8 +449,8 @@ impl LoadLimits {
         }
     }
 
-    fn add_free(&self, pool: usize, level: usize, by: i32) {
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
+    fn add_free(&self, pool: usize, level: usize, by: i32) -> i32 {
+        self.pools[pool].free[level].fetch_add(by, SeqCst)
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -470,19 +498,21 @@ impl<'a> PendingFree<'a> {
 
     fn defer(&mut self, mid: u64, next: u64) {
         let queue_rules = self.load_limits.queue_rules;
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
-            || (mid ^ next) & queue_rules == 0
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
+            && (mid ^ next) & queue_rules != 0
         {
-            return;
-        }
-        for level in 0..self.load_limits.hold.entries.levels() {
-            let had = has_room(mid & queue_rules, level);
-            let has = has_room(next & queue_rules, level);
-            let delta = i32::from(has) - i32::from(had);
-            if delta != 0 {
-                self.deltas[level] += delta;
-                self.any = true;
+            for level in 0..self.load_limits.hold.entries.levels() {
+                let had = has_room(mid & queue_rules, level);
+                let has = has_room(next & queue_rules, level);
+                let delta = i32::from(has) - i32::from(had);
+                if delta != 0 {
+                    self.deltas[level] += delta;
+                    self.any = true;
+                }
             }
+        }
+        if (mid ^ next) & (UNCOUNTED | UNREPORTED) != 0 {
+            self.load_limits.moved_counted(self.pool, mid, next);
         }
     }
 
@@ -520,15 +550,21 @@ impl<'a> PendingFree<'a> {
     }
 
     fn flush(mut self) -> bool {
-        self.apply()
+        self.apply().0
     }
 
-    fn apply(&mut self) -> bool {
+    fn flush_gained(mut self) -> bool {
+        self.apply().1
+    }
+
+    fn apply(&mut self) -> (bool, bool) {
         if !self.any {
-            return false;
+            return (false, false);
         }
         self.any = false;
+        let room = &self.load_limits.pools[self.pool];
         let mut restored = false;
+        let mut gained = false;
         for (level, delta) in self
             .deltas
             .iter_mut()
@@ -537,19 +573,22 @@ impl<'a> PendingFree<'a> {
         {
             let amount = std::mem::replace(delta, 0);
             if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
+                let prev = self.load_limits.add_free(self.pool, level, amount);
                 if amount > 0 {
                     restored = true;
+                    if i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                        gained = true;
+                    }
                 }
             }
         }
-        restored
+        (restored, gained)
     }
 }
 
 impl Drop for PendingFree<'_> {
     fn drop(&mut self) {
-        if self.apply() {
+        if self.apply().0 {
             self.load_limits.latched();
             self.load_limits.owe();
         }
@@ -578,6 +617,144 @@ impl Since {
 
     pub(super) fn stands_in(&self, load_limits: &Arc<LoadLimits>, pool: usize) -> bool {
         self.pool == pool && Arc::ptr_eq(&self.load_limits, load_limits)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_overloaded_word(&self, raw: u64, level: usize) -> bool {
+        let mut word = raw & !NOT_READY;
+        if word & UNREPORTED != 0 {
+            word &= !self.load_limits.report_rules;
+        }
+        !has_room(word, level)
+    }
+
+    #[inline(always)]
+    fn refused_level_mask(&self, raw: u64) -> u16 {
+        if raw & !(NOT_READY | UNREPORTED | RETIRED) == 0 {
+            return 0;
+        }
+        let levels = self.load_limits.hold.entries.levels();
+        let mut mask = 0u16;
+        for level in 0..levels {
+            if self.is_overloaded_word(raw, level) {
+                mask |= 1 << level;
+            }
+        }
+        mask
+    }
+
+    pub(super) fn live_refused(&self) -> RefusedLinks {
+        self.refused
+            .load()
+            .iter()
+            .filter(|(w, _)| w.strong_count() != 0)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn set_refused(&self, entries: RefusedLinks) {
+        if entries.is_empty() && self.refused.load().is_empty() {
+            return;
+        }
+        self.refused.store(Arc::new(entries));
+        fence(SeqCst);
+    }
+
+    pub(super) fn add_refused(
+        &self,
+        weak: Weak<ListRefused>,
+        places: impl IntoIterator<Item = u32>,
+    ) {
+        let mut next: Vec<_> = self
+            .refused
+            .load()
+            .iter()
+            .filter(|(w, _)| w.strong_count() != 0 && !w.ptr_eq(&weak))
+            .cloned()
+            .collect();
+        next.extend(places.into_iter().map(|place| (Weak::clone(&weak), place)));
+        self.set_refused(next.into_boxed_slice());
+    }
+
+    pub(super) fn prune_refused(&self, dropped: &FxHashSet<*const ListRefused>) {
+        #[cfg(test)]
+        super::tests::refused_step(3, self);
+        let current = self.refused.load();
+        let keep = |(w, _): &&(Weak<ListRefused>, u32)| {
+            w.strong_count() != 0 && !dropped.contains(&w.as_ptr())
+        };
+        if current.iter().all(|e| keep(&e)) {
+            return;
+        }
+        self.set_refused(current.iter().filter(keep).cloned().collect());
+    }
+
+    #[inline(always)]
+    pub(super) fn sync_refused(&self, force: bool) {
+        if self.pool != 0 {
+            return;
+        }
+        if !force {
+            let mask = if self.memberships.load(SeqCst) != 0 {
+                self.refused_level_mask(self.load.over.load(SeqCst))
+            } else {
+                0
+            };
+            if mask == 0 && self.refused_levels.load(SeqCst) == 0 {
+                return;
+            }
+        }
+        self.sync_refused_slow(force, false);
+    }
+
+    /// Serializes per-worker bitmap updates, looping until observed `over` and
+    /// `memberships` stabilize.
+    #[cold]
+    #[inline(never)]
+    fn sync_refused_slow(&self, mut force: bool, drain: bool) {
+        if !force && !drain && self.refused_levels.load(SeqCst) == 0 {
+            fence(SeqCst);
+            if self.refused.load().is_empty() {
+                return;
+            }
+        }
+        #[cfg(test)]
+        super::tests::refused_step(0, self);
+        let mut synced = self.refused_state.lock();
+        loop {
+            let entries = self.refused.load();
+            let active = self.memberships.load(SeqCst) != 0;
+            let word = self.load.over.load(SeqCst);
+            let next_mask = if active {
+                self.refused_level_mask(word)
+            } else {
+                0
+            };
+            let touch = (next_mask ^ *synced) | if force { next_mask } else { 0 };
+            if touch != 0 {
+                for (weak, place) in entries.iter() {
+                    if let Some(list) = weak.upgrade() {
+                        let mut bits = touch;
+                        while bits != 0 {
+                            let level = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            list.set(level, *place as usize, (next_mask & (1 << level)) != 0);
+                        }
+                    }
+                }
+                *synced = next_mask;
+            }
+            force = false;
+            #[cfg(test)]
+            super::tests::refused_step(1, self);
+            self.refused_levels.store(next_mask, SeqCst);
+            #[cfg(test)]
+            super::tests::refused_step(2, self);
+            if self.load.over.load(SeqCst) == word && (self.memberships.load(SeqCst) != 0) == active
+            {
+                return;
+            }
+        }
     }
 
     #[inline(always)]
@@ -822,8 +999,11 @@ impl Since {
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
         );
         let mut deferred = DeferredPanics::default();
+        let mut sync = SyncRefused(self, false);
         let _judging = self.load.judging.lock();
-        self.crossed_in(None, &mut deferred)
+        let newly_set = self.crossed_in(None, &mut deferred);
+        sync.1 = newly_set != 0;
+        newly_set
     }
 
     #[cold]
@@ -938,25 +1118,49 @@ impl Since {
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
         );
         let mut deferred = DeferredPanics::default();
+        let mut sync = SyncRefused(self, false);
         let _judging = self.load.judging.lock();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        let (net_cleared, reads_full) =
+            self.stabilize_with_pending(notify_resized, &mut pending, &mut deferred, &mut sync);
+        let flushed = pending.flush();
+        let enforced = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
+        if flushed || (net_cleared && !enforced) {
+            self.load_limits.latched();
+            self.load_limits.owe();
+            return true;
+        }
+        // A net clear that reopened no level can still let a smaller sized ticket fit.
+        net_cleared && !reads_full && self.load_limits.resized(self.pool)
+    }
+
+    /// Answers whether any mark stayed cleared, and the last step's [`RecheckStep::reads_full`].
+    /// The caller holds `judging`; `sync` notes a moved mark for the bitmaps.
+    fn stabilize_with_pending(
+        &self,
+        notify_resized: bool,
+        pending: &mut PendingFree<'_>,
+        deferred: &mut DeferredPanics,
+        sync: &mut SyncRefused<'_>,
+    ) -> (bool, bool) {
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         let reads_full = loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
+            let step = self.rejudged_step(notify, pending, deferred);
             notify = false;
             if step.deferred {
                 break step.reads_full;
             }
+            sync.1 |= step.cleared | step.added != 0;
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
             let mut recheck_panicked = false;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near)
-                    || self.load.in_flight_past_near_deferred(&mut deferred))
+                    || self.load.in_flight_past_near_deferred(deferred))
             {
-                recrossed = self.crossed_in(Some(&mut pending), &mut deferred);
+                recrossed = self.crossed_in(Some(pending), deferred);
                 net_cleared &= !recrossed;
                 recheck_panicked = !step.reads_full && self.load.load_panicked.load(SeqCst);
             }
@@ -964,15 +1168,7 @@ impl Since {
                 break step.reads_full;
             }
         };
-        let flushed = pending.flush();
-        let enforced = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
-        if flushed || (net_cleared != 0 && !enforced) {
-            self.load_limits.latched();
-            self.load_limits.owe();
-            return true;
-        }
-        // A net clear that reopened no level can still let a smaller sized ticket fit.
-        net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool)
+        (net_cleared != 0, reads_full)
     }
 
     fn rejudged_step(
@@ -1109,10 +1305,14 @@ impl Since {
         }
     }
 
-    /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
-    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
-    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
+    /// Keep marks set or cleared since this restate began, then check any cleared mark.
+    /// The caller holds `judging` and declares `sync` before its `turn` and `judging` guards.
+    pub(super) fn restated_in(
+        &self,
+        read: u64,
+        is: u64,
+        sync: &mut SyncRefused<'_>,
+    ) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1121,23 +1321,54 @@ impl Since {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
-                    let mut gained = false;
+                    sync.1 |= was != next;
+                    let mut deferred = DeferredPanics::default();
+                    let mut pending = PendingFree::new(&self.load_limits, self.pool);
                     if was != next {
-                        gained = self.load_limits.moved(self.pool, was, next);
+                        let mid = was | next;
+                        if pending.apply_closing(was, mid) {
+                            self.load_limits.close(self.pool);
+                        }
+                        pending.defer(mid, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged_with(false);
+                            if self.load.on.past(&self.load.near) || self.load.in_flight_past_near()
+                            {
+                                let newly_set = self.crossed_in(Some(&mut pending), &mut deferred);
+                                if newly_set != 0
+                                    && (self.load.live_worker.is_some() || self.has_sends())
+                                {
+                                    self.stabilize_with_pending(
+                                        false,
+                                        &mut pending,
+                                        &mut deferred,
+                                        sync,
+                                    );
+                                }
+                            } else {
+                                self.mark_sizing_dirty();
+                            }
                         }
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                        cleared |= self
+                            .stabilize_with_pending(true, &mut pending, &mut deferred, sync)
+                            .0;
                     }
+                    let gained = pending.flush_gained();
                     return (cleared, gained);
                 }
                 Err(now) => was = now,
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
+        let mut sync = SyncRefused::new(self);
+        let _judging = self.load.judging.lock();
+        self.restated_in(read, is, &mut sync)
     }
 
     pub(super) fn reactivate(&self) {
@@ -1173,6 +1404,31 @@ impl Since {
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+            self.load_limits.close(self.pool);
+        }
+        if self.pool == 0 {
+            self.sync_refused_slow(false, true);
+        }
+        self.set_refused(Box::default());
+    }
+}
+
+/// Syncs the member's refusal bitmaps on drop where a mark moved. A judgment declares it before
+/// its `judging` guard, so the bitmap lock is taken only once that leaf lock is released.
+pub(super) struct SyncRefused<'a>(&'a Since, bool);
+
+impl<'a> SyncRefused<'a> {
+    pub(super) fn new(since: &'a Since) -> Self {
+        Self(since, false)
+    }
+}
+
+impl Drop for SyncRefused<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.sync_refused(false);
+        }
     }
 }
 
