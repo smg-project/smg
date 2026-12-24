@@ -311,13 +311,36 @@ fn push_grounding_text<S: PromptSink>(prompt: &mut S, text: &str) {
 static IMAGE_PLACEHOLDER_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 static IMAGE_TOKEN_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 
+const _: () = assert!(!IMAGE_PLACEHOLDER.is_empty() && !IMAGE.is_empty());
+
+#[cfg(test)]
+thread_local! {
+    static IMAGE_PLACEHOLDER_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IMAGE_TOKEN_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn contains_lit(lock: &OnceLock<memmem::Finder<'static>>, needle: &'static str, s: &str) -> bool {
-    s.len() >= needle.len()
-        && lock
-            .get_or_init(|| memmem::Finder::new(needle.as_bytes()))
-            .find(s.as_bytes())
-            .is_some()
+    let nb = needle.as_bytes();
+    let Some(&lead) = nb.first() else {
+        return true;
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() < nb.len() {
+        return false;
+    }
+    let Some(pos) = memchr::memchr(lead, &bytes[..bytes.len() - nb.len() + 1]) else {
+        return false;
+    };
+    #[cfg(test)]
+    if std::ptr::eq(lock, &IMAGE_PLACEHOLDER_FINDER) {
+        IMAGE_PLACEHOLDER_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    } else if std::ptr::eq(lock, &IMAGE_TOKEN_FINDER) {
+        IMAGE_TOKEN_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    }
+    lock.get_or_init(|| memmem::Finder::new(nb))
+        .find(&bytes[pos..])
+        .is_some()
 }
 
 #[inline]
@@ -2924,32 +2947,213 @@ pub(crate) mod tests {
 
     #[test]
     fn image_placeholder_and_token_memmem_match_str_contains() {
-        for (needle, check) in [
+        for (needle, check, lead_decoy) in [
             (
                 IMAGE_PLACEHOLDER,
                 contains_image_placeholder as fn(&str) -> bool,
+                "<",
             ),
-            (IMAGE, contains_image_token as fn(&str) -> bool),
+            (IMAGE, contains_image_token as fn(&str) -> bool, "\u{FFFD}"),
         ] {
+            let finder = memmem::Finder::new(needle.as_bytes());
             let cut_end = &needle[..needle.len() - needle.chars().next_back().unwrap().len_utf8()];
             let cut_start = &needle[needle.chars().next().unwrap().len_utf8()..];
             let cases = [
                 String::new(),
                 "hi".to_string(),
                 "Hello, how are you today?".to_string(),
+                lead_decoy.to_string(),
+                format!("{}{lead_decoy}", "a".repeat(needle.len() + 4)),
                 needle.to_string(),
                 format!("{needle}tail"),
                 format!("head{needle}"),
+                format!("{lead_decoy}{needle}"),
+                format!("{lead_decoy}mid{needle}"),
                 format!("日本語{needle}😀"),
                 format!("{needle}mid{needle}"),
                 cut_end.to_string(),
                 format!("pre{cut_end}post"),
                 cut_start.to_string(),
                 format!("pre{cut_start}post"),
+                format!("\u{FDCF}{IMAGE_PLACEHOLDER}\u{FDD2}"),
+                format!("\u{FDD1}{IMAGE_PLACEHOLDER}\u{FDD0}"),
+                format!("\u{F000}｜\u{FFFD}{needle}"),
             ];
             for s in &cases {
-                assert_eq!(check(s), s.contains(needle), "needle={needle:?} s={s:?}");
+                let want = finder.find(s.as_bytes()).is_some();
+                assert_eq!(want, s.contains(needle), "needle={needle:?} s={s:?}");
+                assert_eq!(check(s), want, "needle={needle:?} s={s:?}");
             }
+        }
+    }
+
+    #[test]
+    fn image_placeholder_and_token_prefilter_100k_generated_and_tail_bounds() {
+        for (name, needle, check, counter, other_counter, lead_decoy) in [
+            (
+                "image_placeholder",
+                IMAGE_PLACEHOLDER,
+                contains_image_placeholder as fn(&str) -> bool,
+                &IMAGE_PLACEHOLDER_FINDER_CALLS,
+                &IMAGE_TOKEN_FINDER_CALLS,
+                "<",
+            ),
+            (
+                "image_token",
+                IMAGE,
+                contains_image_token as fn(&str) -> bool,
+                &IMAGE_TOKEN_FINDER_CALLS,
+                &IMAGE_PLACEHOLDER_FINDER_CALLS,
+                "\u{FFFD}",
+            ),
+        ] {
+            let finder = memmem::Finder::new(needle.as_bytes());
+
+            let plain = "a".repeat(256);
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            assert!(
+                !check(&plain),
+                "plain text matched {name} len={}",
+                plain.len()
+            );
+            assert_eq!(
+                counter.with(std::cell::Cell::get),
+                0,
+                "plain text without lead byte must skip {name} memmem finder"
+            );
+            assert_eq!(
+                other_counter.with(std::cell::Cell::get),
+                0,
+                "{name} scan must not increment the other finder counter"
+            );
+
+            // Lead byte only in trailing `needle.len() - 1` bytes (including last byte): skip finder.
+            let tail_pad = "a".repeat(needle.len() - lead_decoy.len());
+            let tail_start = format!(
+                "{}{lead_decoy}{}",
+                "b".repeat(32),
+                "c".repeat(needle.len() - lead_decoy.len() - 1)
+            );
+            let tail_last = format!("{tail_pad}{lead_decoy}");
+            for s in [&tail_start, &tail_last] {
+                counter.with(|c| c.set(0));
+                other_counter.with(|c| c.set(0));
+                assert!(!check(s), "tail-only lead must not match {name} s={s:?}");
+                assert_eq!(
+                    counter.with(std::cell::Cell::get),
+                    0,
+                    "tail-only lead must skip {name} memmem finder s={s:?}"
+                );
+                assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+            }
+
+            let at_end = format!("{}{needle}", "z".repeat(37));
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            assert!(check(&at_end), "{name} at very end must match s={at_end:?}");
+            assert_eq!(
+                counter.with(std::cell::Cell::get),
+                1,
+                "{name} at very end must invoke its memmem finder once s={at_end:?}"
+            );
+            assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+
+            let mut rng = 0x517c_c1b7_2722_0a95u64 ^ (needle.len() as u64);
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let atoms = [
+                "a",
+                "bcde",
+                lead_decoy,
+                "<",
+                "\u{FDD0}",
+                "\u{FDD1}",
+                "｜",
+                "\u{FFFD}",
+                &needle[..needle.len() / 2],
+                &needle[needle.len() / 2..],
+                needle,
+            ];
+            let (
+                mut short_cases,
+                mut memchr_miss_cases,
+                mut finder_no_match_cases,
+                mut match_cases,
+            ) = (0usize, 0usize, 0usize, 0usize);
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            for case in 0..50_000usize {
+                let mut s = String::new();
+                let parts = match case % 4 {
+                    0 => 8 + (next() % 8) as usize,
+                    1 => 12 + (next() % 12) as usize,
+                    2 => 16 + (next() % 16) as usize,
+                    _ => 24 + (next() % 24) as usize,
+                };
+                for _ in 0..parts {
+                    let idx = match case % 5 {
+                        0 => (next() % 2) as usize,           // lead absent
+                        1 => (next() % 8) as usize,           // dense lead decoys
+                        _ => (next() as usize) % atoms.len(), // mixed + split/full needles
+                    };
+                    s.push_str(atoms[idx]);
+                }
+                let want = finder.find(s.as_bytes()).is_some();
+                let before = counter.with(std::cell::Cell::get);
+                let got = check(&s);
+                let called = counter.with(std::cell::Cell::get) - before;
+                assert_eq!(got, want, "case={case} {name} s={s:?}");
+                let lead = needle.as_bytes()[0];
+                if s.len() < needle.len() {
+                    assert_eq!(called, 0, "short input must not invoke {name} finder");
+                    short_cases += 1;
+                } else if !s.as_bytes()[..=s.len() - needle.len()].contains(&lead) {
+                    assert_eq!(
+                        called, 0,
+                        "case={case} {name}: absent lead byte in valid starts must skip finder"
+                    );
+                    assert!(!got, "skipped {name} finder cannot return true");
+                    memchr_miss_cases += 1;
+                } else if !got {
+                    assert_eq!(
+                        called, 1,
+                        "case={case} {name}: lead byte in valid starts must invoke finder once"
+                    );
+                    finder_no_match_cases += 1;
+                } else {
+                    assert_eq!(
+                        called, 1,
+                        "case={case} {name}: matching input must invoke finder once"
+                    );
+                    match_cases += 1;
+                }
+            }
+            assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+            assert_eq!(
+                short_cases + memchr_miss_cases + finder_no_match_cases + match_cases,
+                50_000
+            );
+            assert!(
+                short_cases >= 1_000,
+                "{name}: expected >=1000 short cases, got {short_cases}"
+            );
+            assert!(
+                memchr_miss_cases >= 8_000,
+                "{name}: expected >=8000 memchr-miss cases, got {memchr_miss_cases}"
+            );
+            assert!(
+                finder_no_match_cases >= 11_000,
+                "{name}: expected >=11000 finder-no-match cases, got {finder_no_match_cases}"
+            );
+            assert!(
+                match_cases >= 25_000,
+                "{name}: expected >=25000 match cases, got {match_cases}"
+            );
         }
     }
 

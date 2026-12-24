@@ -400,3 +400,32 @@ fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
         "pre-resize dispatch must not charge the post-resize replacement row"
     );
 }
+
+#[test]
+fn completed_credits_newer_publication_told_ahead_of_end_and_rejects_later() {
+    let rank = (WorkerId(19), 0);
+    let sent = DispatchCredit::new(SentSettings::default());
+    sent.dispatched(
+        &lease_at(8_000),
+        &target_of(rank.0, rank.1),
+        Side::Single,
+        0,
+        || true,
+    );
+    sent.reported(rank, 2, || 10_000, (1, 0), 10_200);
+    sent.completed(rank, (8_000, 10_500), (1, 0), Some((1, 10_100)), || 10_000);
+    let tally = sent.credits().tally.load();
+    let row = tally.get(&rank).expect("dispatched row");
+    assert_eq!(
+        row.release_counting(10_000, 2, 0),
+        1,
+        "completion ending after newer publication was told must credit that publication"
+    );
+    sent.reported(rank, 3, || 10_600, (1, 0), 10_600);
+    sent.completed(rank, (8_000, 10_500), (1, 0), Some((2, 10_200)), || 10_000);
+    assert_eq!(
+        row.release_counting(10_600, 3, 0),
+        0,
+        "newer publication told at or after the end is already rejected by at < ended"
+    );
+}
