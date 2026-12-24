@@ -5175,9 +5175,10 @@ fn apply_deepseek_v41_rendered(
     prefix_reserve: usize,
 ) -> Result<deepseek_v41::V41Render> {
     let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
-    deepseek_v41::render_v41(
+    deepseek_v41::render_v41_with_prepared(
         messages,
         params.tools,
+        params.prepared_tools,
         deepseek_response_format(params, true),
         thinking_mode,
         encode_params,

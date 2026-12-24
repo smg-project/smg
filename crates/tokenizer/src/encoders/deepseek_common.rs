@@ -25,7 +25,10 @@ use super::{
     marks::{self, control, PromptSink},
     truthy,
 };
-use crate::json_dumps;
+use crate::{
+    chat_template::{NativeToolsFormat, PreparedTools},
+    json_dumps,
+};
 
 // ---------------------------------------------------------------------------
 // The family's special tokens, shared by the V3.2, V4 and V4.1 renderers (each
@@ -834,6 +837,22 @@ pub(crate) fn render_request_tools_schemas(tools: &[Value]) -> String {
         String::new()
     } else {
         tool_schemas(&converted)
+    }
+}
+
+/// Resolves mark-free request tool schema lines from `prepared_tools`'s shared
+/// [`NativeToolsFormat::DeepseekSchemas`] slot (shared by DeepSeek V3.2 and
+/// V4.1: any schema divergence between them requires a separate format variant).
+#[inline]
+pub(super) fn resolve_request_tools_schemas<'a>(
+    request_tools: &[Value],
+    prepared_tools: Option<&'a PreparedTools>,
+) -> Cow<'a, str> {
+    match prepared_tools {
+        Some(prepared) => prepared
+            .native_tools_text(request_tools, NativeToolsFormat::DeepseekSchemas)
+            .unwrap_or_else(|_| Cow::Owned(render_request_tools_schemas(request_tools))),
+        None => Cow::Owned(render_request_tools_schemas(request_tools)),
     }
 }
 
