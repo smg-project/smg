@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use smg_worker::identity::basic::Worker;
 
-use super::made::Made;
+use super::{loaded::Loaded, made::Made};
 use crate::engine::{
     decision::Decision,
-    framework::{Engine, PoolRows},
+    framework::{Engine, PoolRows, Scorer},
     records::{Live, PoolRecords},
     view::{Candidate, Constraints, RequestFacts, WorkerId},
 };
@@ -38,7 +38,7 @@ impl PoolRows for ListRows<'_> {
 /// whole decision with the same `facts`.
 #[inline]
 pub(super) fn decide(
-    engine: &Engine,
+    own: Loaded<'_, '_>,
     records: &PoolRecords,
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
@@ -46,6 +46,7 @@ pub(super) fn decide(
     cx: &Constraints<'_>,
     late: Option<&Made<'_, '_>>,
 ) -> Option<Decision> {
+    let engine = own.document.spec.engine();
     facts.now_micros = live.now_micros();
     let rows = ListRows {
         records,
@@ -53,7 +54,8 @@ pub(super) fn decide(
         live,
     };
     let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
-    engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
+    let own_ring = |p, s: &dyn Scorer| records.ring_for(p, s, own.lists.get().is_none());
+    engine.decide_keyed_among(facts, &rows, cx, own_ring, records.regular(), first_alone)
 }
 
 #[inline]

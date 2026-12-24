@@ -28,9 +28,9 @@ use crate::{
         },
         Scratch, DRAW_BOUND,
     },
-    policies::consistent_hashing::{tests::InOrder, ConsistentHash},
+    policies::consistent_hashing::{tests::InOrder, ConsistentHash, Ring},
     stages::{filters::Healthy, lifecycle::Lifecycle, pickers::Best},
-    tracking::lease::{Lease, Side},
+    tracking::lease::{Lease, Membership, Side},
     Draw,
 };
 
@@ -336,7 +336,8 @@ fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
                 listed.read();
                 let four = engine.decide_keyed(&facts, &listed, &cx);
                 let read_by_four = listed.read();
-                let first = engine.decide_keyed_among(&facts, &listed, &cx, true, || true);
+                let first =
+                    engine.decide_keyed_among(&facts, &listed, &cx, |_, _| None, true, || true);
                 let read = listed.read();
                 let whole = engine.decide(&facts, &pool_facts, &rows, &cx, &mut scratch);
                 if let Some(four) = &four {
@@ -443,7 +444,7 @@ fn a_walk_for_one_target_finds_one_place_where_the_rings_first_worker_is_kept() 
         assert_eq!(places_of(&four), [0, 1, 2, 3], "{name}");
         assert_eq!(found.asked(), (4, 4), "{name}: the walk of four");
         let first = engine
-            .decide_keyed_among(&facts, &found, &cx, true, || true)
+            .decide_keyed_among(&facts, &found, &cx, |_, _| None, true, || true)
             .expect("the first alone");
         assert_eq!(places_of(&first), [0], "{name}");
         assert_eq!(found.asked(), (1, 1), "{name}: the walk for one target");
@@ -464,7 +465,7 @@ fn rows_refused_behind_the_first_row_kept_end_no_walk_for_one_target() {
         (&hand_built_ring(1.0), "by hand"),
     ] {
         let first = engine
-            .decide_keyed_among(&facts, &listed, &cx, true, || true)
+            .decide_keyed_among(&facts, &listed, &cx, |_, _| None, true, || true)
             .expect("the first alone");
         assert_eq!(places_of(&first), [0], "{name}");
         assert_eq!(listed.read(), 1, "{name}: rows read for one target");
@@ -498,7 +499,7 @@ fn a_walk_for_one_target_decides_on_a_ring_that_runs_out_behind_its_first_row() 
         );
         assert_eq!(listed.read(), 2, "{name}: rows read for four");
         let first = engine
-            .decide_keyed_among(&facts, &listed, &cx, true, || true)
+            .decide_keyed_among(&facts, &listed, &cx, |_, _| None, true, || true)
             .expect("the walk for one target decides");
         assert_eq!(places_of(&first), [3], "{name}");
         assert_eq!(listed.read(), 1, "{name}: rows read for one target");
@@ -519,7 +520,7 @@ fn a_kept_keys_walk_for_one_target_reads_the_places_beside_its_worker_for_the_ve
     {
         let found = Found::of(&rows);
         let first = engine
-            .decide_keyed_among(&facts, &found, &cx, true, || true)
+            .decide_keyed_among(&facts, &found, &cx, |_, _| None, true, || true)
             .expect("the first alone");
         assert_eq!(places_of(&first), [1], "the key keeps its worker");
         assert_eq!(found.asked(), (2, 3), "places found, rows read");
@@ -532,7 +533,7 @@ fn a_kept_keys_walk_for_one_target_reads_the_places_beside_its_worker_for_the_ve
         row.health.overloaded = true;
     }
     let found = Found::of(&rows);
-    let first = engine.decide_keyed_among(&facts, &found, &cx, true, || true);
+    let first = engine.decide_keyed_among(&facts, &found, &cx, |_, _| None, true, || true);
     assert!(first.is_none(), "the whole decision's, for its mark");
     assert_eq!(found.asked(), (2, 2 + 3), "places found, rows read");
 }
@@ -594,7 +595,7 @@ fn the_read_beside_a_kept_keys_worker_reads_each_place_once_round_the_lists_end(
         let reads: Vec<u32> = [owner].iter().chain(beside).copied().collect();
         {
             let traced = Traced::of(&rows);
-            let first = engine.decide_keyed_among(&facts, &traced, &cx, true, || true);
+            let first = engine.decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true);
             assert!(first.is_none(), "{count} rows: the whole decision's");
             assert_eq!(traced.read(), reads, "{count} rows: places read");
         }
@@ -602,7 +603,7 @@ fn the_read_beside_a_kept_keys_worker_reads_each_place_once_round_the_lists_end(
         rows[last as usize].health.overloaded = false;
         let traced = Traced::of(&rows);
         let first = engine
-            .decide_keyed_among(&facts, &traced, &cx, true, || true)
+            .decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true)
             .expect("a place beside the worker stands");
         assert_eq!(places_of(&first), [owner], "{count} rows");
         assert_eq!(answer(&first).map(|said| said.2), Some(0), "{count} rows");
@@ -624,13 +625,13 @@ fn a_place_the_walk_refused_counts_among_the_places_beside_a_kept_keys_worker() 
     let facts = at_first(&ring);
     let cx = Constraints::default();
     let traced = Traced::of(&rows);
-    let first = engine.decide_keyed_among(&facts, &traced, &cx, true, || true);
+    let first = engine.decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true);
     assert!(first.is_none(), "no place beside the worker stands");
     assert_eq!(traced.read(), [3, 2, 3, 4, 5], "the walk, then the three");
     rows[5].health.overloaded = false;
     let traced = Traced::of(&rows);
     let first = engine
-        .decide_keyed_among(&facts, &traced, &cx, true, || true)
+        .decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true)
         .expect("the place read last stands");
     assert_eq!(places_of(&first), [2]);
     assert_eq!(answer(&first).map(|said| said.2), Some(0), "no mark");
@@ -642,7 +643,7 @@ fn a_place_the_walk_refused_counts_among_the_places_beside_a_kept_keys_worker() 
     let facts = at_first(&ring);
     let traced = Traced::of(&rows);
     let first = engine
-        .decide_keyed_among(&facts, &traced, &cx, true, || true)
+        .decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true)
         .expect("the worker at place 3 stands");
     assert_eq!(places_of(&first), [0]);
     assert_eq!(answer(&first).map(|said| said.2), Some(0), "no mark");
@@ -687,7 +688,7 @@ fn three_neighbours_in_trouble_leave_a_kept_key_to_the_whole_decision() {
     );
     assert_eq!(whole.trace().survivors.get(), Some(7), "survivors counted");
     let traced = Traced::of(&rows);
-    let first = engine.decide_keyed_among(&facts, &traced, &cx, true, || true);
+    let first = engine.decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true);
     let walked = first
         .as_ref()
         .map(|walk| (places_of(walk), answer(walk).map(|said| said.2)));
@@ -712,7 +713,7 @@ fn a_neighbour_under_its_thresholds_decides_a_kept_key_by_the_walk() {
     assert_eq!(whole.trace().survivors.get(), Some(8), "survivors counted");
     let traced = Traced::of(&rows);
     let first = engine
-        .decide_keyed_among(&facts, &traced, &cx, true, || true)
+        .decide_keyed_among(&facts, &traced, &cx, |_, _| None, true, || true)
         .expect("the neighbour says the veto's word");
     assert_eq!(places_of(&first), [2], "the same first target");
     assert_eq!(answer(&first).map(|said| said.2), Some(0), "the same mark");
@@ -804,7 +805,7 @@ fn a_scorer_that_writes_the_walk_with_no_bound_alone_is_walked_as_it_was() {
     let profile = profile_of("first-four", Box::new(stage));
     let engine = Engine::new(vec![profile], vec![single(None)], 1, Needs::default());
     let first = engine
-        .decide_keyed_among(&facts, &listed, &cx, true, || true)
+        .decide_keyed_among(&facts, &listed, &cx, |_, _| None, true, || true)
         .expect("the first alone");
     assert_eq!(places_of(&first), [0]);
     let counts = (asked.swap(0, Ordering::Relaxed), listed.read());
@@ -1220,7 +1221,8 @@ fn a_walk_that_counts_a_row_it_did_not_keep_is_left_to_the_whole_decision() {
         ..RequestFacts::default()
     };
     for first_alone in [false, true] {
-        let walked = engine.decide_keyed_among(&request, &listed, &cx, true, || first_alone);
+        let walked =
+            engine.decide_keyed_among(&request, &listed, &cx, |_, _| None, true, || first_alone);
         assert!(walked.is_none(), "first alone: {first_alone}");
         assert_eq!(listed.read(), 1, "first alone: {first_alone}");
     }
@@ -1482,4 +1484,62 @@ fn a_pinned_keys_idle_time_starts_over_where_every_filter_refuses_its_pool() {
     let renewed = engine.sessions().held(keyed.session()).expect("a pin");
     assert_eq!(renewed.0, made.0, "the pins stand");
     assert_ne!(renewed.1, made.1, "the key's idle time starts over");
+}
+
+#[test]
+fn an_overloaded_list_ring_owner_probes_beside_and_skips_retired_neighbors() {
+    let mut rows = pool(8, 71, 0, 0);
+    let mut list_ring = Ring::new();
+    list_ring.add_many(rows.iter().map(|row| (row.id, row.key)));
+    let document = stock("consistent_hashing");
+    let engine = document.engine();
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(7),
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let owner = places_of(
+        &engine
+            .decide_keyed_among(
+                &facts,
+                &Found::of(&rows),
+                &cx,
+                |_, _| Some(&list_ring),
+                true,
+                || true,
+            )
+            .expect("healthy owner"),
+    )[0] as usize;
+    let next1 = (owner + 1) % rows.len();
+    let next2 = (owner + 2) % rows.len();
+
+    for row in &mut rows {
+        row.health.overloaded = true;
+    }
+    rows[next1].health.overloaded = false;
+    let found = Found::of(&rows);
+    let first = engine
+        .decide_keyed_among(&facts, &found, &cx, |_, _| Some(&list_ring), true, || true)
+        .expect("healthy unfenced neighbor satisfies BESIDE");
+    assert_eq!(places_of(&first), [owner as u32]);
+    assert_eq!(answer(&first).map(|said| said.2), Some(0));
+    assert_eq!(found.asked(), (1, 2));
+
+    engine.on_membership(&Membership::Removed(rows[next1].id));
+    rows[next2].health.overloaded = false;
+    let found = Found::of(&rows);
+    let second = engine
+        .decide_keyed_among(&facts, &found, &cx, |_, _| Some(&list_ring), true, || true)
+        .expect("second unfenced neighbor satisfies BESIDE after retired first");
+    assert_eq!(places_of(&second), [owner as u32]);
+    assert_eq!(answer(&second).map(|said| said.2), Some(0));
+    assert_eq!(found.asked(), (1, 3));
+
+    rows[next2].health.overloaded = true;
+    let found = Found::of(&rows);
+    let fallback =
+        engine.decide_keyed_among(&facts, &found, &cx, |_, _| Some(&list_ring), true, || true);
+    assert!(fallback.is_none(), "retired neighbor alone forces fallback");
+    assert_eq!(found.asked(), (1, 4));
 }

@@ -6,6 +6,8 @@ mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
+#[cfg(feature = "in-process")]
+use std::sync::{atomic::AtomicBool, OnceLock};
 use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
@@ -41,7 +43,7 @@ pub(crate) use self::{
 };
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
-use super::decision::PairSide;
+use super::{decision::PairSide, framework::Scorer};
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -50,6 +52,8 @@ use super::{
         PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
+#[cfg(feature = "in-process")]
+use crate::policies::consistent_hashing::Ring;
 use crate::{
     document::spec::AppliedSpec,
     load::{
@@ -735,6 +739,71 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+struct OwnRing {
+    ring: OnceLock<Box<Ring>>,
+    claiming: AtomicBool,
+    /// Bit `profile` is set `Release` after `Scorer::note_ring_members(&ids)` returns, so an
+    /// `Acquire` hit happens-after the scorer recorded this list's ids.
+    noted: AtomicU64,
+    noted_many: OnceLock<Box<[AtomicU64]>>,
+}
+
+#[cfg(feature = "in-process")]
+impl PoolRecords {
+    #[inline]
+    pub(crate) fn ring(&self) -> Option<&Ring> {
+        self.own_ring.ring.get().map(Box::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn ring_for(&self, p: (u16, usize), s: &dyn Scorer, init: bool) -> Option<&Ring> {
+        let ring = self.ring().or_else(|| init.then(|| self.init_ring())?)?;
+        let slot = usize::from(p.0);
+        if slot >= 64 || self.own_ring.noted.load(Ordering::Acquire) & (1u64 << slot) == 0 {
+            self.note_ring_cold(slot, p.1, s);
+        }
+        Some(ring)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_ring(&self) -> Option<&Ring> {
+        if self.fixed.is_empty()
+            || self.places.by_id().is_none()
+            || self.own_ring.claiming.swap(true, Ordering::AcqRel)
+        {
+            return self.ring();
+        }
+        let mut ring = Ring::new();
+        ring.add_many(self.fixed.iter().map(|row| (row.id, row.key)));
+        let _ = self.own_ring.ring.set(Box::new(ring));
+        self.ring()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_ring_cold(&self, slot: usize, profiles: usize, scorer: &dyn Scorer) {
+        let bit = 1u64 << (slot % 64);
+        let word = if slot < 64 {
+            &self.own_ring.noted
+        } else {
+            let make = || {
+                (0..profiles.div_ceil(64))
+                    .map(|_| AtomicU64::new(0))
+                    .collect()
+            };
+            match self.own_ring.noted_many.get_or_init(make).get(slot / 64) {
+                Some(w) if w.load(Ordering::Acquire) & bit == 0 => w,
+                _ => return,
+            }
+        };
+        scorer.note_ring_members(&self.ids);
+        word.fetch_or(bit, Ordering::Release);
+    }
+}
+
 /// One list of worker objects as the engine reads it: records built once per membership, and the
 /// list's reports as one load snapshot holds them.
 #[derive(Debug)]
@@ -764,6 +833,8 @@ pub struct PoolRecords {
     /// the build, because the word starts at one.
     #[cfg(feature = "in-process")]
     lost: AtomicU64,
+    #[cfg(feature = "in-process")]
+    own_ring: OwnRing,
     no_draw_before: AtomicU64,
     whole_key: u64,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
@@ -900,6 +971,8 @@ impl PoolRecords {
             decode_members: DecodeMembers::default(),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            own_ring: OwnRing::default(),
             no_draw_before: AtomicU64::new(0),
         }
     }

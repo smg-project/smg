@@ -867,3 +867,710 @@ fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
         }
     }
 }
+
+#[test]
+fn an_unlent_ring_walks_on_demand_after_learning_the_pool() {
+    let engine = preset("consistent_hashing");
+    let list = pool(16);
+    list[3].set_status(WorkerStatus::NotReady);
+    list[7].set_status(WorkerStatus::NotReady);
+    let members = PublishedList::new(Arc::clone(&list));
+    let all_places: Vec<u32> = (0..16).collect();
+    let _ = decided(&engine, &keyed(1, &members));
+    for key in 1..=32u64 {
+        let decision = decided(&engine, &keyed(key, &members)).decision;
+        let pick = decision.pick().expect("a pick");
+        assert!(
+            pick.trace.drew_first(),
+            "key {key}: steady-state unlent ring must walk on demand"
+        );
+        let mut forced = keyed(key, &members);
+        forced.request.constraints.places = Some(&all_places);
+        let reference = decided(&engine, &forced).decision;
+        assert!(
+            !reference.pick().expect("a pick").trace.drew_first(),
+            "key {key}: reference must run the whole pass"
+        );
+        assert_eq!(targets(&decision), targets(&reference), "key {key}");
+    }
+    for worker in list.iter().take(12) {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let many_down = decided(&engine, &keyed(5, &members)).decision;
+    let mut forced = keyed(5, &members);
+    forced.request.constraints.places = Some(&all_places);
+    assert_eq!(
+        targets(&many_down),
+        targets(&decided(&engine, &forced).decision)
+    );
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::Ready);
+    }
+    let gone = targets(&decided(&engine, &keyed(7, &members)).decision)[0];
+    engine.forget(list[gone.0 as usize].url());
+    let after = decided(&engine, &keyed(7, &members)).decision;
+    assert_ne!(targets(&after)[0].1, gone.1, "departed owner is skipped");
+    let twice: Arc<[Arc<dyn Worker>]> = list.iter().chain([&list[0]]).cloned().collect();
+    let twice = PublishedList::new(twice);
+    let _ = decided(&engine, &keyed(1, &twice));
+    let dup = decided(&engine, &keyed(2, &twice)).decision;
+    assert!(
+        !dup.pick().expect("a pick").trace.drew_first(),
+        "duplicate ids must fall back to the whole pass"
+    );
+    let mut next = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    next.generation = 2;
+    let applied = AppliedSpec::validate(&next).expect("validates");
+    engine.apply(applied).expect("applies");
+    let after_stale = decided(&engine, &keyed(7, &members)).decision;
+    assert_ne!(targets(&after_stale)[0].1, gone.1, "fence survives reload");
+    let remaining: Arc<[Arc<dyn Worker>]> = list
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != gone.0 as usize)
+        .map(|(_, w)| Arc::clone(w))
+        .collect();
+    let live_members = PublishedList::new(remaining);
+    let _ = decided(&engine, &keyed(1, &live_members));
+    let reloaded = decided(&engine, &keyed(5, &live_members)).decision;
+    assert!(
+        reloaded.pick().expect("a pick").trace.drew_first(),
+        "reloaded generation keeps on-demand own-ring walk"
+    );
+}
+
+#[test]
+fn creating_an_unrelated_pool_does_not_invalidate_an_unchanged_own_ring_pool() {
+    let engine = preset("consistent_hashing");
+    let pool_a = PublishedList::new(pool(8));
+    let _ = decided(&engine, &keyed(1, &pool_a));
+    let warm = decided(&engine, &keyed(2, &pool_a)).decision;
+    assert!(warm.pick().expect("a pick").trace.drew_first());
+    let other_workers: Arc<[Arc<dyn Worker>]> = (100..108)
+        .map(|at| ready_worker(&format!("http://other-{at}:8000"), MODEL))
+        .collect();
+    let pool_b = PublishedList::new(other_workers);
+    let _ = decided(&engine, &keyed(1, &pool_b));
+    let all: Vec<u32> = (0..8).collect();
+    for key in 1..=16u64 {
+        let after = decided(&engine, &keyed(key, &pool_a)).decision;
+        assert!(
+            after.pick().expect("a pick").trace.drew_first(),
+            "key {key}: creating unrelated pool_b must not force pool_a off its on-demand walk"
+        );
+        let mut forced = keyed(key, &pool_a);
+        forced.request.constraints.places = Some(&all);
+        let reference = decided(&engine, &forced).decision;
+        assert!(!reference.pick().expect("a pick").trace.drew_first());
+        assert_eq!(targets(&after), targets(&reference), "key {key}");
+    }
+}
+
+#[test]
+fn an_unlent_client_key_walks_on_demand_and_respects_overload_veto() {
+    let engine = preset("consistent_hashing");
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = decided(&engine, &keyed(1, &members));
+    let mut asks = keyed(0, &members);
+    asks.request.facts.client_key = 42;
+    let decision = decided(&engine, &asks).decision;
+    assert!(
+        decision.pick().expect("a pick").trace.drew_first(),
+        "unlent client-keyed request must take the on-demand walk"
+    );
+    let all: Vec<u32> = (0..8).collect();
+    let mut forced = keyed(0, &members);
+    forced.request.facts.client_key = 42;
+    forced.request.constraints.places = Some(&all);
+    let reference = decided(&engine, &forced).decision;
+    assert!(!reference.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&decision), targets(&reference));
+    let owner_place = targets(&decision)[0].0 as usize;
+    list[owner_place].set_overloaded(true);
+    let steered = decided(&engine, &asks).decision;
+    assert!(steered.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&steered)[0], targets(&decision)[1]);
+}
+
+#[test]
+fn sixty_five_warmed_unlent_pools_keep_their_on_demand_walk_in_round_robin() {
+    let engine = preset("consistent_hashing");
+    let pools: Vec<PublishedList> = (0..65)
+        .map(|p| {
+            let workers: Arc<[Arc<dyn Worker>]> = (0..4)
+                .map(|w| ready_worker(&format!("http://pool-{p}-w-{w}:8000"), MODEL))
+                .collect();
+            PublishedList::new(workers)
+        })
+        .collect();
+    for list in &pools {
+        let _ = decided(&engine, &keyed(1, list));
+    }
+    let all: Vec<u32> = (0..4).collect();
+    for (p, list) in pools.iter().enumerate() {
+        let decision = decided(&engine, &keyed(7 + p as u64, list)).decision;
+        assert!(
+            decision.pick().expect("a pick").trace.drew_first(),
+            "pool {p} of 65 must stay on its on-demand walk without eviction"
+        );
+        let mut forced = keyed(7 + p as u64, list);
+        forced.request.constraints.places = Some(&all);
+        let reference = decided(&engine, &forced).decision;
+        assert!(!reference.pick().expect("a pick").trace.drew_first());
+        assert_eq!(targets(&decision), targets(&reference), "pool {p}");
+    }
+}
+
+#[test]
+fn overlapping_in_process_pools_keep_each_lists_own_ring_and_skip_retired_workers() {
+    let engine = preset("consistent_hashing");
+    let shared: Arc<[Arc<dyn Worker>]> = (1_000..=1_063)
+        .map(|at| ready_worker(&format!("http://shared-{at}:8000"), MODEL))
+        .collect();
+    let sole_worker = ready_worker("http://sole-2024:8000", MODEL);
+    let pool1 = PublishedList::new(Arc::clone(&shared));
+    let pool2 = PublishedList::new(Arc::clone(&shared));
+    let pool3 = PublishedList::new(Arc::from([Arc::clone(&sole_worker)]));
+    let pool4 = PublishedList::new(Arc::from([
+        Arc::clone(&shared[0]),
+        Arc::clone(&sole_worker),
+    ]));
+    for list in [&pool1, &pool2, &pool3, &pool4] {
+        let _ = decided(&engine, &keyed(1, list));
+    }
+    let pick3 = decided(&engine, &keyed(2, &pool3)).decision;
+    assert!(pick3.pick().expect("a pick").trace.drew_first());
+    assert_eq!(
+        targets(&pick3),
+        [(0, WorkerId::from_address(sole_worker.url()))]
+    );
+
+    let pick4 = decided(&engine, &keyed(2, &pool4)).decision;
+    assert!(pick4.pick().expect("a pick").trace.drew_first());
+    let all4 = [0u32, 1];
+    let mut forced4 = keyed(2, &pool4);
+    forced4.request.constraints.places = Some(&all4);
+    let ref4 = decided(&engine, &forced4).decision;
+    assert!(!ref4.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&pick4), targets(&ref4));
+
+    engine.forget(shared[0].url());
+    let after_forget = decided(&engine, &keyed(2, &pool4)).decision;
+    assert!(
+        !after_forget.pick().expect("a pick").trace.drew_first(),
+        "stale list holding a retired worker must fall back to the whole pass"
+    );
+    assert_eq!(
+        targets(&after_forget)[0],
+        (1, WorkerId::from_address(sole_worker.url()))
+    );
+    assert_eq!(
+        targets(&after_forget),
+        targets(&decided(&engine, &forced4).decision)
+    );
+    let clean_pool3 = decided(&engine, &keyed(2, &pool3)).decision;
+    assert!(
+        clean_pool3.pick().expect("a pick").trace.drew_first(),
+        "live list without the retired worker keeps its on-demand walk"
+    );
+}
+
+#[test]
+fn first_unlent_keyed_decision_uses_the_lists_ring_directly_without_building_two_rings() {
+    let engine = preset("consistent_hashing");
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let first = decided(&engine, &keyed(1, &members)).decision;
+    assert!(
+        first.pick().expect("a pick").trace.drew_first(),
+        "first unlent keyed decision must walk the list's ring directly instead of building two rings"
+    );
+    let all: Vec<u32> = (0..8).collect();
+    let mut forced = keyed(1, &members);
+    forced.request.constraints.places = Some(&all);
+    let reference = decided(&engine, &forced).decision;
+    assert!(!reference.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&first), targets(&reference));
+}
+
+#[test]
+fn a_snapshot_omitting_an_excluded_worker_skips_it_on_a_stale_list() {
+    use crate::{engine::in_process::single::tests::engines, tracking::Membership};
+
+    let dp_list = engines(&[4, 4]).0;
+    for (label, list, exclude_during_warm) in [
+        ("single-rank excluded", pool(8), true),
+        ("single-rank unexcluded", pool(8), false),
+        ("dp-ranks unexcluded", Arc::clone(&dp_list), false),
+        ("dp-ranks excluded", dp_list, true),
+    ] {
+        let engine = preset("consistent_hashing");
+        let members = PublishedList::new(Arc::clone(&list));
+        let owner_id =
+            targets(&decided(&preset("consistent_hashing"), &keyed(1, &members)).decision)[0].1;
+        let excluded = [owner_id];
+        let mut warm = keyed(1, &members);
+        if exclude_during_warm {
+            warm.request.constraints.excluded = &excluded;
+        }
+        let _ = decided(&engine, &warm);
+        let stay: Vec<WorkerId> = list
+            .iter()
+            .map(|w| WorkerId::from_address(w.url()))
+            .filter(|&id| id != owner_id)
+            .collect();
+        engine.on_membership(&Membership::Snapshot(&stay));
+        let after = decided(&engine, &keyed(1, &members)).decision;
+        assert_ne!(
+            targets(&after)[0].1,
+            owner_id,
+            "{label}: snapshot-omitted worker must not be picked"
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_after_dropping_a_warmed_list_still_skips_the_departed_owner() {
+    use crate::tracking::Membership;
+
+    let engine = preset("consistent_hashing");
+    let list = pool(8);
+    let list_a = PublishedList::new(Arc::clone(&list));
+    let list_b = PublishedList::new(Arc::clone(&list));
+    let warm = decided(&engine, &keyed(1, &list_a)).decision;
+    assert!(warm.pick().expect("a pick").trace.drew_first());
+    let owner_id = targets(&warm)[0].1;
+    drop(list_a);
+
+    let stay: Vec<WorkerId> = list
+        .iter()
+        .map(|w| WorkerId::from_address(w.url()))
+        .filter(|&id| id != owner_id)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    let after = decided(&engine, &keyed(1, &list_b)).decision;
+    assert_ne!(
+        targets(&after)[0].1,
+        owner_id,
+        "dropped warmed list must still fence snapshot-omitted owner for unvisited stale list"
+    );
+}
+
+#[test]
+fn three_consistent_hash_profiles_walk_many_pools_and_fence_dropped_list_snapshots() {
+    use crate::{
+        document::spec::{BindingSpec, Match, ProfileNames},
+        tracking::Membership,
+    };
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let base = document.profiles["consistent_hashing"].clone();
+    document.bindings.clear();
+    let models = ["m-0", "m-1", "m-2"];
+    for (idx, model) in models.iter().enumerate() {
+        let name = format!("ch-{idx}");
+        document.profiles.insert(name.clone(), base.clone());
+        document.bindings.push(BindingSpec {
+            matcher: Match {
+                model: (*model).to_string(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One(name)),
+            ..BindingSpec::default()
+        });
+    }
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let reference_engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let worker_lists: Vec<Arc<[Arc<dyn Worker>]>> = (0..65)
+        .map(|p| {
+            (0..4)
+                .map(|at| ready_worker(&format!("http://multi-{p}-{at}:8000"), MODEL))
+                .collect()
+        })
+        .collect();
+    let mut pools: Vec<PublishedList> = worker_lists
+        .iter()
+        .map(|list| PublishedList::new(Arc::clone(list)))
+        .collect();
+    let reference_pools: Vec<PublishedList> = worker_lists
+        .iter()
+        .map(|list| PublishedList::new(Arc::clone(list)))
+        .collect();
+    let stale_pool0 = PublishedList::new(Arc::clone(&worker_lists[0]));
+    let all = [0u32, 1, 2, 3];
+
+    fn ask_model<'a>(model: &'static str, key: u64, members: &'a PublishedList) -> Asks<'a> {
+        let mut ask = keyed(key, members);
+        ask.request.facts.model = model;
+        ask
+    }
+    for (p, (list, ref_list)) in pools.iter().zip(&reference_pools).enumerate() {
+        for &model in &models {
+            let decision = decided(&engine, &ask_model(model, 7 + p as u64, list)).decision;
+            assert!(
+                decision.pick().expect("a pick").trace.drew_first(),
+                "{model} pool {p}: must walk on demand"
+            );
+            let mut forced = ask_model(model, 7 + p as u64, ref_list);
+            forced.request.constraints.places = Some(&all);
+            let reference = decided(&reference_engine, &forced).decision;
+            assert!(!reference.pick().expect("a pick").trace.drew_first());
+            assert_eq!(targets(&decision), targets(&reference), "{model} pool {p}");
+        }
+    }
+
+    let owner0 = targets(&decided(&engine, &ask_model("m-0", 7, &pools[0])).decision)[0].1;
+    drop(pools.remove(0));
+    let stay: Vec<WorkerId> = worker_lists
+        .iter()
+        .flat_map(|list| list.iter().map(|w| WorkerId::from_address(w.url())))
+        .filter(|&id| id != owner0)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    for &model in &models {
+        let after = decided(&engine, &ask_model(model, 7, &stale_pool0)).decision;
+        assert_ne!(
+            targets(&after)[0].1,
+            owner0,
+            "{model}: all three profiles must skip snapshot-omitted owner after list drop"
+        );
+    }
+}
+
+#[test]
+fn a_fresh_pool_after_empty_snapshot_keeps_key_affinity() {
+    use crate::tracking::Membership;
+
+    let engine = preset("consistent_hashing");
+    engine.on_membership(&Membership::Snapshot(&[]));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let all = [0u32, 1];
+    let mut ask1 = keyed(1, &members);
+    ask1.request.facts.seed = 1;
+    let mut ask2 = keyed(1, &members);
+    ask2.request.facts.seed = 2;
+    let pick1 = decided(&engine, &ask1).decision;
+    let pick2 = decided(&engine, &ask2).decision;
+    assert!(pick1.pick().expect("a pick").trace.drew_first());
+    assert!(pick2.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&pick1)[0], targets(&pick2)[0]);
+
+    ask1.request.constraints.places = Some(&all);
+    ask2.request.constraints.places = Some(&all);
+    let full1 = decided(&engine, &ask1).decision;
+    let full2 = decided(&engine, &ask2).decision;
+    assert!(!full1.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&full1)[0], targets(&full2)[0]);
+    assert_eq!(targets(&pick1)[0], targets(&full1)[0]);
+}
+
+#[test]
+fn overloaded_owner_place_probes_beside_without_writing_the_pool() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::spec::MANUAL_SESSION_HEADER,
+        engine::{records::RECORDS_WRITTEN, PlaceRequest},
+    };
+
+    let engine: &'static InProcess = Box::leak(Box::new(preset("consistent_hashing")));
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let make_req = || PlaceRequest {
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place(&make_req()).expect("initial placement");
+    let owner = list
+        .iter()
+        .position(|w| Arc::ptr_eq(w, &placed.worker))
+        .expect("owner in list");
+    let next1 = (owner + 1) % 8;
+    let next2 = (owner + 2) % 8;
+
+    for worker in list.iter() {
+        worker.set_overloaded(true);
+    }
+    list[next1].set_overloaded(false);
+    RECORDS_WRITTEN.with(|c| c.set(0));
+    let placed = engine.place(&make_req()).expect("healthy neighbor stands");
+    assert!(Arc::ptr_eq(&placed.worker, &list[owner]));
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 2);
+
+    engine.forget(list[next1].url());
+    list[next2].set_overloaded(false);
+    RECORDS_WRITTEN.with(|c| c.set(0));
+    let placed = engine
+        .place(&make_req())
+        .expect("second neighbor stands past retired first");
+    assert!(Arc::ptr_eq(&placed.worker, &list[owner]));
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 3);
+
+    list[next2].set_overloaded(true);
+    RECORDS_WRITTEN.with(|c| c.set(0));
+    let placed = engine.place(&make_req()).expect("falls back to full pass");
+    assert!(Arc::ptr_eq(&placed.worker, &list[owner]));
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4 + 8);
+}
+
+#[test]
+fn a_readmitted_worker_dropped_by_a_second_snapshot_is_still_fenced() {
+    use crate::tracking::Membership;
+
+    let engine = preset("consistent_hashing");
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let warm = decided(&engine, &keyed(1, &members)).decision;
+    assert!(warm.pick().expect("a pick").trace.drew_first());
+    let owner = targets(&warm)[0].1;
+    let other = list
+        .iter()
+        .map(|w| WorkerId::from_address(w.url()))
+        .find(|&id| id != owner)
+        .expect("other worker");
+
+    engine.on_membership(&Membership::Snapshot(&[other]));
+    engine.on_membership(&Membership::Snapshot(&[owner, other]));
+    engine.on_membership(&Membership::Snapshot(&[other]));
+
+    let after = decided(&engine, &keyed(1, &members)).decision;
+    assert_ne!(
+        targets(&after)[0].1,
+        owner,
+        "readmitted worker dropped by a second snapshot must stay fenced"
+    );
+
+    engine.on_membership(&Membership::Added(owner));
+    engine.on_membership(&Membership::Snapshot(&[other]));
+    let after_added = decided(&engine, &keyed(1, &members)).decision;
+    assert_ne!(
+        targets(&after_added)[0].1,
+        owner,
+        "worker readmitted via Added then dropped by Snapshot must stay fenced"
+    );
+}
+
+#[test]
+fn lent_ring_and_unrelated_model_lists_do_not_build_list_rings() {
+    use crate::document::spec::{BindingSpec, Match, ProfileNames};
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let rr = PolicySpec::preset("round_robin")
+        .expect("round_robin preset")
+        .profiles
+        .remove("round_robin")
+        .expect("round_robin profile");
+    document.profiles.insert("round_robin".into(), rr);
+    document.bindings = vec![
+        BindingSpec {
+            matcher: Match {
+                model: "m-ch".into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One("consistent_hashing".into())),
+            ..BindingSpec::default()
+        },
+        BindingSpec {
+            matcher: Match {
+                model: "m-rr".into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One("round_robin".into())),
+            ..BindingSpec::default()
+        },
+    ];
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+
+    let rr_list = PublishedList::new(pool(4));
+    let mut rr_ask = keyed(1, &rr_list);
+    rr_ask.request.facts.model = "m-rr";
+    let _ = decided(&engine, &rr_ask);
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(rr_list.lent())
+            .expect("rr list filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_none(),
+            "unrelated round-robin model list must not build a list ring"
+        );
+    }
+
+    let lent_workers = pool(4);
+    let lent_list = PublishedList::new(Arc::clone(&lent_workers));
+    let host_ring = InOrder(lent_workers.iter().map(|w| w.url().to_owned()).collect());
+    let pos = [host_ring.position("talk-1")];
+    let mut lent_ask = keyed(1, &lent_list);
+    lent_ask.request.facts.model = "m-ch";
+    lent_ask.request.facts.ring = Some(&host_ring);
+    lent_ask.request.facts.ring_positions = &pos;
+    let lent_pick = decided(&engine, &lent_ask).decision;
+    assert!(lent_pick.pick().expect("a pick").trace.drew_first());
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(lent_list.lent())
+            .expect("lent list filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_none(),
+            "host that lends its own ring must not build a list ring"
+        );
+    }
+
+    let unlent_list = PublishedList::new(pool(4));
+    let mut unlent_ask = keyed(1, &unlent_list);
+    unlent_ask.request.facts.model = "m-ch";
+    let unlent_pick = decided(&engine, &unlent_ask).decision;
+    assert!(unlent_pick.pick().expect("a pick").trace.drew_first());
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(unlent_list.lent())
+            .expect("unlent list filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_some(),
+            "unlent consistent-hashing list builds and caches its ring"
+        );
+    }
+}
+
+#[test]
+fn disjoint_consistent_hash_profiles_keep_listed_ids_isolated() {
+    use crate::{
+        document::spec::{BindingSpec, Match, ProfileNames},
+        tracking::Membership,
+    };
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let base = document.profiles["consistent_hashing"].clone();
+    document.bindings.clear();
+    for (idx, model) in ["m-0", "m-1"].iter().enumerate() {
+        let name = format!("ch-{idx}");
+        document.profiles.insert(name.clone(), base.clone());
+        document.bindings.push(BindingSpec {
+            matcher: Match {
+                model: (*model).into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One(name)),
+            ..BindingSpec::default()
+        });
+    }
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let workers0: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://iso0-{at}:8000"), "m-0"))
+        .collect();
+    let workers1: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://iso1-{at}:8000"), "m-1"))
+        .collect();
+    let list0 = PublishedList::new(Arc::clone(&workers0));
+    let stale0 = PublishedList::new(Arc::clone(&workers0));
+    let list1 = PublishedList::new(Arc::clone(&workers1));
+
+    let mut ask0 = keyed(7, &list0);
+    ask0.request.facts.model = "m-0";
+    let pick0 = decided(&engine, &ask0).decision;
+    assert!(pick0.pick().expect("a pick").trace.drew_first());
+    let owner0 = targets(&pick0)[0].1;
+
+    let mut ask1 = keyed(7, &list1);
+    ask1.request.facts.model = "m-1";
+    let pick1 = decided(&engine, &ask1).decision;
+    assert!(pick1.pick().expect("a pick").trace.drew_first());
+
+    drop(list0);
+    let stay: Vec<WorkerId> = workers0
+        .iter()
+        .chain(workers1.iter())
+        .map(|w| WorkerId::from_address(w.url()))
+        .filter(|&id| id != owner0)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    let mut after0 = keyed(7, &stale0);
+    after0.request.facts.model = "m-0";
+    let decided0 = decided(&engine, &after0).decision;
+    assert_ne!(
+        targets(&decided0)[0].1,
+        owner0,
+        "m-0 scorer must fence its own departed owner"
+    );
+
+    let mut after1 = keyed(7, &stale0);
+    after1.request.facts.model = "m-1";
+    let decided1 = decided(&engine, &after1).decision;
+    assert!(
+        decided1.pick().expect("a pick").trace.drew_first(),
+        "m-1 scorer must not have tracked m-0's pool ids or set its fenced flag"
+    );
+    assert_eq!(
+        targets(&decided1)[0].1,
+        owner0,
+        "m-1 scorer must not fence an unrelated model's snapshot-omitted worker"
+    );
+}
+
+#[test]
+fn profile_above_sixty_four_notes_list_members_for_snapshot_fencing() {
+    use crate::{
+        document::spec::{BindingSpec, Match, ProfileNames},
+        tracking::Membership,
+    };
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let base = document.profiles["consistent_hashing"].clone();
+    document.bindings.clear();
+    for idx in 0..66 {
+        let name = format!("ch-{idx:02}");
+        document.profiles.insert(name.clone(), base.clone());
+        document.bindings.push(BindingSpec {
+            matcher: Match {
+                model: format!("m-{idx:02}"),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One(name)),
+            ..BindingSpec::default()
+        });
+    }
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let workers = pool(4);
+    let list_a = PublishedList::new(Arc::clone(&workers));
+    let list_b = PublishedList::new(Arc::clone(&workers));
+
+    let mut warm = keyed(1, &list_a);
+    warm.request.facts.model = "m-65";
+    let pick = decided(&engine, &warm).decision;
+    assert!(pick.pick().expect("a pick").trace.drew_first());
+    let owner = targets(&pick)[0].1;
+    let second = decided(&engine, &warm).decision;
+    assert!(second.pick().expect("a pick").trace.drew_first());
+    drop(list_a);
+
+    let stay: Vec<WorkerId> = workers
+        .iter()
+        .map(|w| WorkerId::from_address(w.url()))
+        .filter(|&id| id != owner)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    let mut after = keyed(1, &list_b);
+    after.request.facts.model = "m-65";
+    let decided_after = decided(&engine, &after).decision;
+    assert_ne!(
+        targets(&decided_after)[0].1,
+        owner,
+        "profile index >= 64 must record listed members and fence dropped-list snapshots"
+    );
+}

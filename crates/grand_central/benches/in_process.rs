@@ -412,6 +412,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "consistent_hashing_ring",
+        document: || preset("consistent_hashing"),
+        request: keyed_own_ring,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "consistent_hashing_by_header",
         document: consistent_hashing_by_header,
         request: keyed_with_header,
@@ -1766,13 +1772,19 @@ static PLACES: [u64; KEYS as usize] = {
 };
 
 fn keyed(seed: u64) -> Request<'static> {
-    let mut request = plain(seed);
+    let mut request = keyed_own_ring(seed);
     let key = seed % KEYS;
-    request.facts.session_key = Identity::hashed(mix(key) | 1);
     if let Some(ring) = RING.get() {
         request.facts.ring = Some(ring);
     }
     request.facts.ring_positions = std::slice::from_ref(&PLACES[key as usize]);
+    request
+}
+
+fn keyed_own_ring(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    let key = seed % KEYS;
+    request.facts.session_key = Identity::hashed(mix(key) | 1);
     request
 }
 

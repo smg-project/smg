@@ -606,11 +606,23 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
         engine.place(&request).expect("a placement").kept()
     };
 
+    for worker in list.iter() {
+        worker.set_overloaded(true);
+    }
     let mut passed = place("passed", false);
     assert_eq!(passed.profile, "consistent_hashing", "the first binding");
     assert!(kept_pick(engine, "passed").1, "a pass over the list");
     passed.sent(Side::Single);
     assert_eq!(stored(), 0, "its pass keeps nothing");
+    for worker in list.iter() {
+        worker.set_overloaded(false);
+    }
+
+    let mut unlent = place("unlent", false);
+    assert!(!kept_pick(engine, "unlent").1, "unlent walk answers ahead");
+    assert_eq!(unlent.overlap.of, 0, "unlent placement states no share");
+    unlent.sent(Side::Single);
+    assert_eq!(stored(), 0, "no entry from unlent walk");
 
     let mut walked = place("walked", true);
     assert!(!kept_pick(engine, "walked").1, "ahead, the walk answers");

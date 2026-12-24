@@ -568,7 +568,19 @@ impl InProcess {
         for model in &models {
             let _asked = self.held(|| {
                 lists.lists_of(model, &mut |lent| {
-                    let _filled = self.held(|| self.members_of(lent));
+                    let _filled = self.held(|| {
+                        let doc = self.in_force();
+                        let records = self
+                            .under(&doc)
+                            .members_of(lent)
+                            .records(&doc.spec, &self.clock);
+                        if !records.regular() {
+                            return;
+                        }
+                        doc.spec.engine().for_each_key_ring_profile(model, |p, s| {
+                            let _ = records.ring_for(p, s, true);
+                        });
+                    });
                 });
             });
         }

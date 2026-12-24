@@ -1,7 +1,13 @@
 //! The `consistent_hashing` policy: the ring owner of a decision's key scores first and the ring's
 //! next members after it, so a commit that misses the owner falls to the member the key walks to.
 
-use std::{cell::RefCell, cmp::Ordering, iter, mem, time::Instant};
+use std::{
+    cell::RefCell,
+    cmp::Ordering,
+    iter, mem,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+    time::Instant,
+};
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -22,6 +28,12 @@ use crate::{
     tracking::lease::Membership,
     Draw,
 };
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VNODE_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_FENCE_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 mod lent_ring;
 
@@ -95,6 +107,9 @@ pub struct Ring {
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
+    /// Ids walked on per-list rings, noted before each scorer's first walk (or upkeep fill) and
+    /// pruned into `fence` on snapshots under `ConsistentHash::ring`.
+    listed: FxHashSet<WorkerId>,
     shown: Vec<(u32, bool)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
@@ -339,14 +354,24 @@ impl Ring {
 
     /// Lift the fence on `id`: the feed named it as a member again.
     pub fn admit(&mut self, id: WorkerId) {
-        self.fence.admit(id);
+        if self.fence.holds(id) {
+            self.fence.admit(id);
+            self.listed.insert(id);
+        }
         self.forget_shown();
+    }
+
+    pub(crate) fn note_members(&mut self, ids: &[WorkerId], now: Instant) {
+        self.fence.expire(now);
+        self.listed
+            .extend(ids.iter().copied().filter(|&id| !self.fence.holds(id)));
     }
 
     /// Fence `id` for [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) from `now` and
     /// remove it from the ring; `false` when it was not a member.
     pub fn remove(&mut self, id: WorkerId, now: Instant) -> bool {
         self.fence.retire(id, now);
+        self.listed.remove(&id);
         self.forget_shown();
         let Some(gone) = self.index.remove(&id) else {
             return false;
@@ -374,9 +399,17 @@ impl Ring {
         self.forget_shown();
         // A fence a named id holds stood before the pruning, which fences the unnamed ids.
         let fenced = !self.fence.is_empty();
-        if !self.members.is_empty() {
+        if !self.members.is_empty() || !self.listed.is_empty() {
             let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
-            self.prune(&keep, now);
+            if !self.members.is_empty() {
+                self.prune(&keep, now);
+            }
+            self.listed.retain(|&id| {
+                keep.contains(&id) || {
+                    self.fence.retire(id, now);
+                    false
+                }
+            });
         }
         if fenced {
             for &id in ids {
@@ -462,6 +495,48 @@ impl Ring {
         from.iter().chain(before).map(|&(_, member)| member)
     }
 
+    #[inline(never)]
+    fn walk_places(
+        &self,
+        key: u64,
+        (rows, most): (usize, usize),
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+        seen: &mut ([WorkerId; MAX_TARGETS + DRAW_BOUND as usize], usize),
+    ) -> usize {
+        if rows == 0 || self.len() != rows {
+            return 0;
+        }
+        let most = most.clamp(1, MAX_TARGETS);
+        let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
+        let (mut asked, mut kept, mut refused) = (0, 0, 0u32);
+        for m in self.around(key) {
+            #[cfg(test)]
+            TEST_VNODE_PROBES.with(|c| c.set(c.get() + 1));
+            if met[..asked].contains(&m) {
+                continue;
+            }
+            let Some((id, place)) = self.member_id(m).and_then(|id| Some((id, place_of(id)?)))
+            else {
+                return 0;
+            };
+            met[asked] = m;
+            seen.0[asked] = id;
+            asked += 1;
+            seen.1 = asked;
+            let ok = keep(place);
+            kept += usize::from(ok);
+            refused += u32::from(!ok);
+            if kept == most || asked == rows {
+                return kept;
+            }
+            if refused == DRAW_BOUND {
+                return 0;
+            }
+        }
+        0
+    }
+
     /// Walk clockwise from the key's position once around, showing `visit` each entry's member
     /// until it takes one or stops.
     pub fn walk<T>(&self, key: u64, visit: impl FnMut(u32) -> WalkStep<T>) -> Option<T> {
@@ -531,6 +606,9 @@ pub struct ConsistentHash {
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
     ring: RwLock<Ring>,
+    /// Written under `ring`'s write lock on membership changes and cleared lazily under its read
+    /// lock once expired, so it never reads false while a live fence stands.
+    fenced: AtomicBool,
 }
 
 impl ConsistentHash {
@@ -540,6 +618,7 @@ impl ConsistentHash {
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
             ring: RwLock::new(Ring::new()),
+            fenced: AtomicBool::new(false),
         }
     }
 
@@ -636,6 +715,22 @@ impl ConsistentHash {
 }
 
 impl ConsistentHash {
+    #[cold]
+    #[inline(never)]
+    fn check_fenced(&self, seen: &[WorkerId]) -> bool {
+        let guard = self.ring.read();
+        let now = Instant::now();
+        if !guard.fence.has_live(now) {
+            self.fenced.store(false, AtomicOrdering::Release);
+            return false;
+        }
+        seen.iter().any(|&id| {
+            #[cfg(test)]
+            TEST_FENCE_PROBES.with(|c| c.set(c.get() + 1));
+            guard.fence.is_retired(id, now)
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the scorer's inputs, with the ring, the slots and the keys still to try"
@@ -853,6 +948,8 @@ impl Lifecycle for ConsistentHash {
             Membership::Snapshot(ids) => ring.retain_only(ids, now),
             Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => {}
         }
+        self.fenced
+            .store(ring.fence.has_live(now), AtomicOrdering::Release);
     }
 }
 
@@ -931,6 +1028,46 @@ impl Scorer for ConsistentHash {
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
         self.own_by_place_most(facts, rows, MAX_TARGETS, place_of, keep)
+    }
+
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        ring: Option<&Ring>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        if self.bounded.is_some() || self.prefix.is_some() {
+            return 0;
+        }
+        if Self::lent(facts).is_some() {
+            return self.own_by_place_most(facts, rows, most, place_of, keep);
+        }
+        let key = self.own_key(facts);
+        let Some(list_ring) = ring.filter(|_| key != 0) else {
+            return 0;
+        };
+        let mut seen = ([WorkerId(0); MAX_TARGETS + DRAW_BOUND as usize], 0);
+        let handed = list_ring.walk_places(key, (rows, most), place_of, keep, &mut seen);
+        if handed != 0
+            && self.fenced.load(AtomicOrdering::Acquire)
+            && self.check_fenced(&seen.0[..seen.1])
+        {
+            return 0;
+        }
+        handed
+    }
+
+    fn note_ring_members(&self, ids: &[WorkerId]) {
+        if !ids.is_empty() && self.bounded.is_none() && self.prefix.is_none() {
+            self.ring.write().note_members(ids, Instant::now());
+        }
+    }
+
+    fn fences_worker(&self, id: WorkerId) -> bool {
+        self.fenced.load(AtomicOrdering::Acquire) && self.check_fenced(&[id])
     }
 
     fn own_by_place_most(

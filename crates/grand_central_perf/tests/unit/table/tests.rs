@@ -68,6 +68,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("sessions-held", None),
             ("sessions-ruled", None),
             ("consistent-hashing", None),
+            ("consistent-hashing-ring", None),
             ("consistent-hashing-no-key", None),
             ("consistent-hashing-by-header", Some("consistent-hashing")),
             (
@@ -283,6 +284,12 @@ fn consistent_hashing_cells_cover_keyed_and_unkeyed_ring_decisions() {
         (
             "consistent-hashing",
             "consistent_hashing",
+            "decide_at",
+            None,
+        ),
+        (
+            "consistent-hashing-ring",
+            "consistent_hashing_ring",
             "decide_at",
             None,
         ),

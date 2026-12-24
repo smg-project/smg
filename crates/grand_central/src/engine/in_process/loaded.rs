@@ -266,6 +266,7 @@ fn ids_stand(facts: &[FixedFacts]) -> bool {
     ids.len() == count && (count == 0 || count == facts.len())
 }
 
+#[cfg(test)]
 impl InProcess {
     /// An apply between this call and a decision can change the document; inside a decision use
     /// [`Loaded::members_of`] under the decision's document.

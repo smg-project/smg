@@ -869,7 +869,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     // seen where the pin is handed on.
     let epochs = own.affinity.epochs();
     let keyed = if keyed_first(&whole) {
-        keys::decide(engine, records, workers, live, facts, cx, late)
+        keys::decide(own, records, workers, live, facts, cx, late)
     } else {
         // The keyed entry dates the decision; a form that skips it is
         // dated here, since the lookup below reads its list by that instant.
@@ -908,7 +908,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                     if !engine.may_key(facts) {
                         return None;
                     }
-                    keys::decide(engine, records, workers, live, facts, cx, late)
+                    keys::decide(own, records, workers, live, facts, cx, late)
                 };
                 whole.decide_keyed(engine, records, workers, live, facts, cx, entry)
             } else {
@@ -934,7 +934,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                         records::decide_retried(engine, records, workers, live, facts, cx)
                     } else {
                         let entry = |_: &mut RequestFacts<'_>| {
-                            keys::decide(engine, records, workers, live, &mut ahead, cx, late)
+                            keys::decide(own, records, workers, live, &mut ahead, cx, late)
                         };
                         whole.decide_keyed(engine, records, workers, live, facts, cx, entry)
                     }

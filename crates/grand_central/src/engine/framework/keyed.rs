@@ -5,7 +5,10 @@ use std::cell::Cell;
 
 use super::{
     places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
+    Scorer,
 };
+#[cfg(feature = "in-process")]
+use super::{profile_index, PHASES};
 #[cfg(feature = "in-process")]
 use crate::engine::view::Phase;
 use crate::{
@@ -14,6 +17,7 @@ use crate::{
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
+    policies::consistent_hashing::Ring,
     stages::{filters::NotOverloaded, pickers::target_of},
 };
 
@@ -43,7 +47,9 @@ impl Engine {
     #[inline]
     pub(crate) fn may_key(&self, facts: &RequestFacts<'_>) -> bool {
         self.keyed[slot(facts.phase)]
-            && (!facts.session_key.is_none() || !facts.ring_positions.is_empty())
+            && (!facts.session_key.is_none()
+                || !facts.ring_positions.is_empty()
+                || facts.client_key != 0)
     }
 
     /// Call the full decision on `None`, or directly if any worker is non-regular: a partial read
@@ -54,14 +60,15 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
-        self.decide_keyed_among(facts, rows, cx, true, || false)
+        self.decide_keyed_among(facts, rows, cx, |_, _| None, true, || false)
     }
 
-    pub(crate) fn decide_keyed_among<R: PoolRows>(
+    pub(crate) fn decide_keyed_among<'a, R: PoolRows>(
         &self,
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
+        own_ring: impl FnOnce((u16, usize), &dyn Scorer) -> Option<&'a Ring>,
         regular: bool,
         first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
@@ -111,15 +118,26 @@ impl Engine {
         let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
         let draws = marks.first() & drawn != 0;
         let unplaced = facts.ring.is_none() || facts.ring_positions.is_empty();
-        if marks.by_assignment() || !marks.owns() || draws || unplaced {
+        if marks.by_assignment() || !marks.owns() || draws {
             return None;
         }
+        let ring = if unplaced {
+            let stage = (facts.ring_key() != 0)
+                .then(|| profile.scorers.first())
+                .flatten()
+                .filter(|w| w.scorer.places_by_key_text())?;
+            Some(own_ring((index, self.profiles.len()), &*stage.scorer)?)
+        } else {
+            None
+        };
         let kept =
             marks.keyed() && regular && vetoed::keeps_its_key(binding, *placing, *vetoed, facts);
-        if first_alone() {
-            self.walk_ring::<R, true>((index, profile), facts, rows, cx, kept)
-        } else {
-            self.walk_ring::<R, false>((index, profile), facts, rows, cx, kept)
+        let p = (index, profile);
+        match (ring, first_alone()) {
+            (None, true) => self.walk_ring::<R, true, false>(p, facts, rows, cx, None, kept),
+            (None, false) => self.walk_ring::<R, false, false>(p, facts, rows, cx, None, kept),
+            (Some(r), true) => self.walk_ring::<R, true, true>(p, facts, rows, cx, Some(r), kept),
+            (Some(r), false) => self.walk_ring::<R, false, true>(p, facts, rows, cx, Some(r), kept),
         }
     }
 
@@ -127,6 +145,46 @@ impl Engine {
     #[inline]
     pub(crate) fn pins_at(&self, phase: Phase) -> bool {
         self.keyed[slot(phase)] && !self.sessions.is_empty()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn for_each_key_ring_profile(
+        &self,
+        model: &str,
+        mut visit: impl FnMut((u16, usize), &dyn Scorer),
+    ) {
+        let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
+        let profiles = self.profiles.len();
+        let mut offer = |entry: &Entry, phase: Phase| {
+            if entry.binding.plan != Plan::Single || shadow_index(&entry.binding, phase).is_some() {
+                return;
+            }
+            let canary = entry.canary.as_ref().and_then(|c| match phase {
+                Phase::Single | Phase::Prefill => Some(c.profile),
+                Phase::Decode => Some(c.sides()[1]),
+                Phase::Encode => c.encode,
+            });
+            for i in [profile_index(&entry.binding, phase), canary]
+                .into_iter()
+                .flatten()
+            {
+                let ok = self.marks.get(usize::from(i)).is_some_and(|m| {
+                    !m.scoped() && m.owns() && m.key_place() && m.first() & drawn == 0
+                });
+                if ok {
+                    if let Some(w) = self.profiles[usize::from(i)].scorers.first() {
+                        visit((i, profiles), &*w.scorer);
+                    }
+                }
+            }
+        };
+        for phase in PHASES.into_iter().filter(|&p| self.keyed[slot(p)]) {
+            if self.matches_requests() {
+                self.takers(model, phase).for_each(|(e, _)| offer(e, phase));
+            } else if let Some(e) = self.first_taker(model, phase) {
+                offer(e, phase);
+            }
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -187,12 +245,13 @@ impl Engine {
         }))
     }
 
-    fn walk_ring<R: PoolRows, const FIRST: bool>(
+    fn walk_ring<R: PoolRows, const FIRST: bool, const OWN: bool>(
         &self,
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
+        ring: Option<&Ring>,
         kept: bool,
     ) -> Option<Decision> {
         debug_assert!(self.may_key(facts), "a ring is walked from a stated place");
@@ -220,7 +279,9 @@ impl Engine {
             if !test.keeps(&row) {
                 return false;
             }
-            stands.set(stands.get() | NotOverloaded.keep(facts, &row, cx));
+            let ok = NotOverloaded.keep(facts, &row, cx)
+                && (!OWN || !behind || !stage.fences_worker(row.id));
+            stands.set(stands.get() | ok);
             if behind {
                 return true;
             }
@@ -236,7 +297,11 @@ impl Engine {
         };
         let place_of = |id| rows.place_of(id);
         let most = if FIRST { 1 } else { MAX_TARGETS };
-        let handed = stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep);
+        let handed = if OWN {
+            stage.own_by_place_in(facts, ring, rows.len(), most, &place_of, &mut keep)
+        } else {
+            stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep)
+        };
         if FIRST && kept && handed == 1 && !stands.get() {
             let (len, first) = (rows.len() as u32, first_place.get());
             for step in 1..len.min(BESIDE + 1) {

@@ -409,3 +409,267 @@ fn a_panic_of_the_programs_own_code_costs_its_models_fills_alone() {
     assert_eq!(in_id_order(told(&heard)), in_id_order(joined.to_vec()));
     assert!(!follow.as_ref().expect("a follow").unread);
 }
+
+#[test]
+fn upkeep_populates_the_list_ring_before_the_first_unlent_keyed_request() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            records::RECORDS_WRITTEN,
+            view::{Identity, RequestFacts},
+        },
+    };
+
+    let program = Program::of(8);
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    let engine = InProcess::new(spec);
+    engine.set_registry(handed(&program.registry));
+    engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
+    let mut follow = started(&engine);
+    assert!(follow.is_some());
+    assert_eq!(engine.values_made(), 1);
+
+    let keyed_req = || {
+        Request::of(
+            b"req",
+            RequestFacts {
+                model: MODEL,
+                session_key: Identity::hashed(7),
+                ..RequestFacts::default()
+            },
+        )
+    };
+
+    let standing = program.published();
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(program.lent(&standing))
+            .expect("upkeep filled the list cell");
+        let records = members.records(&doc.spec, engine.clock());
+        assert!(
+            records.ring().is_some(),
+            "upkeep must prepare the list ring before any keyed request arrives"
+        );
+    }
+
+    RECORDS_WRITTEN.with(|c| c.set(0));
+    let maker = Lends(keyed_req(), program.lent(&standing));
+    let (decision, _) = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("a pick");
+    assert!(decision.pick().expect("a pick").trace.drew_first());
+    assert_eq!(
+        engine.values_made(),
+        1,
+        "request read the upkeep-filled cell"
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        4,
+        "decision path reads only the walked target rows"
+    );
+
+    program.register(8);
+    let newer = program.published();
+    engine.follow_so_far(&mut follow);
+    assert_eq!(engine.values_made(), 2);
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(program.lent(&newer))
+            .expect("upkeep filled the republished list cell");
+        let records = members.records(&doc.spec, engine.clock());
+        assert!(
+            records.ring().is_some(),
+            "upkeep must prepare the republished list ring off the request path"
+        );
+    }
+    let maker = Lends(keyed_req(), program.lent(&newer));
+    let (decision, _) = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("a pick");
+    assert!(decision.pick().expect("a pick").trace.drew_first());
+    assert_eq!(engine.values_made(), 2);
+}
+
+#[test]
+fn upkeep_skips_list_rings_for_unrelated_models() {
+    use crate::{
+        document::spec::{BindingSpec, Match, PolicySpec, ProfileNames},
+        engine::view::{Identity, RequestFacts},
+    };
+
+    let program = Program::of(4);
+    program.register_under(10, OTHER);
+    program.register_under(11, OTHER);
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let rr = PolicySpec::preset("round_robin")
+        .expect("round_robin preset")
+        .profiles
+        .remove("round_robin")
+        .expect("round_robin profile");
+    document.profiles.insert("round_robin".into(), rr);
+    document.bindings = vec![
+        BindingSpec {
+            matcher: Match {
+                model: MODEL.into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One("consistent_hashing".into())),
+            ..BindingSpec::default()
+        },
+        BindingSpec {
+            matcher: Match {
+                model: OTHER.into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One("round_robin".into())),
+            ..BindingSpec::default()
+        },
+    ];
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(spec);
+    engine.set_registry(handed(&program.registry));
+    engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
+    let follow = started(&engine);
+    assert!(follow.is_some());
+
+    let standing = program.published();
+    let other_standing = program
+        .registry
+        .model_generation(OTHER)
+        .expect("other model has workers");
+    {
+        let doc = engine.in_force();
+        let ch_members = engine
+            .under(&doc)
+            .members_kept(program.lent(&standing))
+            .expect("upkeep filled consistent-hashing model");
+        assert!(
+            ch_members
+                .records(&doc.spec, engine.clock())
+                .ring()
+                .is_some(),
+            "upkeep must prebuild ring for consistent-hashing model"
+        );
+        let rr_members = engine
+            .under(&doc)
+            .members_kept(program.lent(&other_standing))
+            .expect("upkeep filled round-robin model");
+        assert!(
+            rr_members
+                .records(&doc.spec, engine.clock())
+                .ring()
+                .is_none(),
+            "upkeep must not build a list ring for an unrelated round-robin model"
+        );
+    }
+
+    let maker = Lends(
+        Request::of(
+            b"req",
+            RequestFacts {
+                model: OTHER,
+                session_key: Identity::hashed(7),
+                ..RequestFacts::default()
+            },
+        ),
+        program.lent(&other_standing),
+    );
+    let _ = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("round-robin request decides");
+    {
+        let doc = engine.in_force();
+        let rr_members = engine
+            .under(&doc)
+            .members_kept(program.lent(&other_standing))
+            .expect("round-robin cell stays filled");
+        assert!(
+            rr_members
+                .records(&doc.spec, engine.clock())
+                .ring()
+                .is_none(),
+            "unrelated round-robin request must not build a list ring"
+        );
+    }
+}
+
+#[test]
+fn request_racing_upkeep_does_not_build_list_ring() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            records::RECORDS_WRITTEN,
+            view::{Identity, RequestFacts},
+        },
+    };
+
+    let program = Program::of(4);
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("the preset validates"));
+    engine.set_registry(handed(&program.registry));
+    engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
+    let mut follow = started(&engine);
+    assert!(follow.is_some());
+
+    program.register(4);
+    let newer = program.published();
+    let keyed_req = || {
+        Request::of(
+            b"req",
+            RequestFacts {
+                model: MODEL,
+                session_key: Identity::hashed(7),
+                ..RequestFacts::default()
+            },
+        )
+    };
+    let maker = Lends(keyed_req(), program.lent(&newer));
+    let _ = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("racing request still decides");
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(program.lent(&newer))
+            .expect("racing request filled cell");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_none(),
+            "request racing ahead of upkeep must not build the list ring on the request thread"
+        );
+    }
+
+    engine.follow_so_far(&mut follow);
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(program.lent(&newer))
+            .expect("cell stays filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_some(),
+            "upkeep must populate the list ring off the request path even on an already-filled cell"
+        );
+    }
+
+    RECORDS_WRITTEN.with(|c| c.set(0));
+    let (decision, _) = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("post-upkeep request walks ring");
+    assert!(decision.pick().expect("a pick").trace.drew_first());
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4);
+}

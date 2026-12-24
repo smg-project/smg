@@ -40,7 +40,9 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{LentRing, Ring},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
@@ -330,6 +332,32 @@ pub trait Scorer: Lifecycle + Debug {
     ) -> usize {
         let _ = most;
         self.own_by_place(facts, rows, place_of, keep)
+    }
+
+    /// Walk by place on the list's own `ring` when the request lends none; the provided one walks
+    /// a lent ring only ([`Self::own_by_place_most`]).
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        ring: Option<&Ring>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let _ = ring;
+        if facts.ring.is_none() || facts.ring_positions.is_empty() {
+            return 0;
+        }
+        self.own_by_place_most(facts, rows, most, place_of, keep)
+    }
+
+    /// Record the member ids of a list's own ring so later snapshots can fence leavers.
+    fn note_ring_members(&self, _ids: &[WorkerId]) {}
+
+    /// Whether `id` is fenced against a walk of the list's own ring.
+    fn fences_worker(&self, _id: WorkerId) -> bool {
+        false
     }
 
     /// How this scorer's values lie ([`ScoreSpread`]), asked once when the engine is built.
