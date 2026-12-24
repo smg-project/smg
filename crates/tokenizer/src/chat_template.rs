@@ -6207,6 +6207,11 @@ pub struct ChatTemplateState {
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
     /// its renders show.
     thinking_mode_words: bool,
+    /// The word that switches the template's tri-state `thinking_mode` off,
+    /// where `disabled` leaves a thought open and another word it compares
+    /// `thinking_mode` with writes an empty thought (Kanana 2's `no_think`;
+    /// see `rendered_thinking_mode_off`). `None` keeps `disabled`.
+    thinking_mode_off: Option<String>,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
     /// Whether the generation prompt opens a `<think>` block it does not
@@ -6303,6 +6308,7 @@ impl ChatTemplateState {
             thinking_key_name,
             enable_thinking_alias: false,
             thinking_mode_words: false,
+            thinking_mode_off: None,
             think_in_prefill,
             prefill_opens_think_block,
             developer_role_supported,
@@ -6521,6 +6527,7 @@ impl ChatTemplateState {
             thinking_key_name: None,
             enable_thinking_alias: false,
             thinking_mode_words: false,
+            thinking_mode_off: None,
             think_in_prefill: false,
             prefill_opens_think_block: false,
             developer_role_supported: true,
@@ -6755,7 +6762,13 @@ impl ChatTemplateState {
                 .is_none_or(|kwargs| !kwargs.contains_key(kwarg_key))
             {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
-                kwargs.insert(kwarg_key.to_string(), key.value(thinking));
+                let value = match &self.thinking_mode_off {
+                    Some(off) if key == ThinkingKeyName::ThinkingMode && !thinking => {
+                        serde_json::Value::String(off.clone())
+                    }
+                    _ => key.value(thinking),
+                };
+                kwargs.insert(kwarg_key.to_string(), value);
                 let params = ChatTemplateParams {
                     template_kwargs: Some(&kwargs),
                     thinking: None,
@@ -6964,6 +6977,7 @@ impl ChatTemplateState {
             thinking_key_name: self.thinking_key_name,
             enable_thinking_alias: self.enable_thinking_alias,
             thinking_mode_words: self.thinking_mode_words,
+            thinking_mode_off: self.thinking_mode_off.clone(),
             think_in_prefill: self.think_in_prefill,
             prefill_opens_think_block: self.prefill_opens_think_block,
             developer_role_supported: self.developer_role_supported,
@@ -7370,6 +7384,12 @@ impl ChatTemplateState {
         self.thinking_key_name
     }
 
+    /// The word that switches the template's `thinking_mode` off where it is
+    /// not `disabled` (Kanana 2's `no_think`).
+    pub fn thinking_mode_off(&self) -> Option<&str> {
+        self.thinking_mode_off.as_deref()
+    }
+
     /// Whether the template takes `enable_thinking` as the alias of the
     /// `thinking` switch it is keyed on: its render follows `enable_thinking`
     /// where `thinking` is not given, and `thinking` where both are
@@ -7657,6 +7677,7 @@ impl ChatTemplateState {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
         self.enable_thinking_alias = false;
         self.thinking_mode_words = false;
+        self.thinking_mode_off = None;
         if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
             self.thinking_key_name = Some(rendered.key);
             if let Some(toggle) = rendered.toggle {
@@ -7667,6 +7688,9 @@ impl ChatTemplateState {
         }
         if let Some(default) = self.rendered_thinking_default() {
             self.thinking_toggle = default;
+        }
+        if self.thinking_key_name == Some(ThinkingKeyName::ThinkingMode) {
+            self.thinking_mode_off = self.rendered_thinking_mode_off();
         }
         if !self.prefill_opens_think_block {
             self.prefill_opens_think_block = self.rendered_prefill_opens_think_block();
@@ -7692,6 +7716,69 @@ impl ChatTemplateState {
             .ok()
             .is_some_and(|prompt| prompt.trim_end().ends_with("<think>"))
     }
+
+    /// The word that switches a tri-state `thinking_mode` off, where the
+    /// template's renders show it: `None` where `disabled` leaves no thought
+    /// open (one bare turn's prompt does not end in `<think>`), else the
+    /// first word the template compares `thinking_mode` with (`thinking_mode
+    /// == '…'`) whose prompt ends in an empty thought (`</think>`), else
+    /// `None`. Kanana 2's template opens a thought for `disabled` and writes
+    /// an empty one for its own `no_think`; MiniMax M3's closes its own think
+    /// tokens for `disabled`, and keeps it.
+    fn rendered_thinking_mode_off(&self) -> Option<String> {
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        // One instant for every render, as in `rendered_thinking_default`.
+        let now = render_instant();
+        let render = |word: &str| {
+            let kwargs = HashMap::from([(
+                "thinking_mode".to_string(),
+                serde_json::Value::String(word.to_string()),
+            )]);
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                now: Some(now),
+                ..Default::default()
+            };
+            self.apply(&messages, params).ok()
+        };
+        let ends_in = |prompt: &Option<String>, tag: &str| {
+            prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.trim_end().ends_with(tag))
+        };
+        if !ends_in(&render("disabled"), "<think>") {
+            return None;
+        }
+        let source = self
+            .env
+            .as_ref()?
+            .get_template("chat")
+            .ok()?
+            .source()
+            .to_owned();
+        compared_thinking_mode_words(&source)
+            .into_iter()
+            .find(|word| ends_in(&render(word), "</think>"))
+    }
+}
+
+/// The words a template compares `thinking_mode` with: the quoted text of
+/// each `thinking_mode == '…'` (or `"…"`), in the order they stand. Only
+/// candidates: each is taken as the off word only where its render shows it.
+fn compared_thinking_mode_words(template: &str) -> Vec<String> {
+    template
+        .match_indices("thinking_mode")
+        .filter_map(|(at, name)| {
+            let rest = template[at + name.len()..]
+                .trim_start()
+                .strip_prefix("==")?;
+            let rest = rest.trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+            let word = &rest[1..];
+            Some(word[..word.find(quote)?].to_string())
+        })
+        .collect()
 }
 
 #[cfg(test)]
