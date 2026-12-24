@@ -6902,61 +6902,61 @@ async fn attached_replacement_keeps_stall_when_reader_connects_ahead_of_roster_p
     attached_replacement_racing_reader_connect(false).await;
 }
 
+#[derive(Default)]
+struct LoadAndConnectSink {
+    connected: parking_lot::Mutex<Vec<usize>>,
+    records: parking_lot::Mutex<Vec<(usize, i32, u32)>>,
+    changed: tokio::sync::Notify,
+}
+
+impl LoadAndConnectSink {
+    fn clear(&self) {
+        self.connected.lock().clear();
+        self.records.lock().clear();
+    }
+
+    async fn wait_for(&self, what: &str, mut pred: impl FnMut() -> bool) {
+        let fut = async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if pred() {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+}
+
+impl PushedLoadSink for LoadAndConnectSink {
+    fn push_load(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        _received_at: Instant,
+    ) {
+        self.records
+            .lock()
+            .push((object(worker), dp_rank, record.running_requests));
+        self.changed.notify_waiters();
+    }
+
+    fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+        self.connected.lock().push(object(worker));
+        self.changed.notify_waiters();
+    }
+}
+
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() {
     use std::{future::Future, pin::pin, task::Context};
-
-    #[derive(Default)]
-    struct LoadAndConnectSink {
-        connected: parking_lot::Mutex<Vec<usize>>,
-        records: parking_lot::Mutex<Vec<(usize, i32, u32)>>,
-        changed: tokio::sync::Notify,
-    }
-
-    impl LoadAndConnectSink {
-        fn clear(&self) {
-            self.connected.lock().clear();
-            self.records.lock().clear();
-        }
-
-        async fn wait_for(&self, what: &str, mut pred: impl FnMut() -> bool) {
-            let fut = async {
-                loop {
-                    let notified = self.changed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if pred() {
-                        return;
-                    }
-                    notified.await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(5), fut)
-                .await
-                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-        }
-    }
-
-    impl PushedLoadSink for LoadAndConnectSink {
-        fn push_load(
-            self: Arc<Self>,
-            worker: &Arc<dyn Worker>,
-            dp_rank: i32,
-            record: &EngineLoad,
-            _received_at: Instant,
-        ) {
-            self.records
-                .lock()
-                .push((object(worker), dp_rank, record.running_requests));
-            self.changed.notify_waiters();
-        }
-
-        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
-            self.connected.lock().push(object(worker));
-            self.changed.notify_waiters();
-        }
-    }
 
     let base = "grpc://shared-loads-restart.invalid:9019";
     let engine = FedEngine::default();
@@ -6982,6 +6982,9 @@ async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() 
 
     sink.clear();
     engine.set_cached(&[(0, 77), (1, 88)]);
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *collector.before_lift_turn.lock() = Some((entered_tx, release_rx));
     let mut restart = pin!(collector.restart_worker_stream(&ranks[0], SubscriptionKind::Loads));
     {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -6990,6 +6993,11 @@ async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() 
             "restart waits for the old shared loads task to exit"
         );
     }
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("old shared loads task reaches before_lift_turn")
+        .expect("before_lift_turn entered channel");
+    let _ = release_tx.send(());
 
     sink.wait_for(
         "replacement stream connects and delivers cached sibling record",
@@ -7024,6 +7032,393 @@ async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() 
     assert!(logs_contain("Restarting KV event subscription"));
     assert!(logs_contain("Loads"));
     collector.stop().await;
+}
+
+#[traced_test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarting_a_shared_loads_rank_on_events_carrier_restarts_shared_events_stream() {
+    struct CountingRemoveSink(AtomicUsize);
+
+    impl KvEventSink for CountingRemoveSink {
+        type Batch = KvEventBatch;
+        type Id = ();
+
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+
+        fn reconnected(&self, (): ()) {}
+
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+
+        fn removed(&self, (): ()) {}
+
+        fn removed_count(&self, (): ()) -> usize {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct EventsCarrierHost {
+        sink: Arc<CountingRemoveSink>,
+        calls: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl KvEventHost for EventsCarrierHost {
+        type Sink = CountingRemoveSink;
+        type Ticket = ();
+
+        fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) {
+            self.calls
+                .lock()
+                .push(format!("enroll {model} {}", worker.url()));
+        }
+
+        fn open(
+            &self,
+            (): (),
+            worker: &Arc<dyn Worker>,
+            model: &str,
+        ) -> Option<KvEventFeed<CountingRemoveSink>> {
+            self.calls
+                .lock()
+                .push(format!("open {model} {}", worker.url()));
+            Some((Arc::clone(&self.sink), ()))
+        }
+
+        fn model_left(&self, model: &str) {
+            self.calls.lock().push(format!("model_left {model}"));
+        }
+    }
+
+    let base = "grpc://shared-events-carrier-loads-restart.invalid:9021";
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(0, 10)), Ok(load_of(1, 11))]),
+        Script::StreamOpen(vec![Ok(load_of(0, 77)), Ok(load_of(1, 88))]),
+    ]));
+    let remove_sink = Arc::new(CountingRemoveSink(AtomicUsize::new(0)));
+    let host = Arc::new(EventsCarrierHost {
+        sink: Arc::clone(&remove_sink),
+        calls: parking_lot::Mutex::new(Vec::new()),
+    });
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let sink = Arc::new(LoadAndConnectSink::default());
+    collector.set_load_sink(&sink);
+    let rank0 = engine.rank_worker(base, 0, 2);
+    let rank1 = engine.rank_worker(base, 1, 2);
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    collector
+        .on_worker_added(&rank1, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("initial shared events stream connects");
+    sink.wait_for("initial events stream delivers both ranks' loads", || {
+        let recs = sink.records.lock();
+        recs.contains(&(object(&rank0), 0, 10)) && recs.contains(&(object(&rank1), 1, 11))
+    })
+    .await;
+
+    sink.clear();
+    collector
+        .restart_worker_stream(&rank1, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("respawned shared events stream connects");
+    sink.wait_for(
+        "replacement events stream connects and delivers cached loads to both ranks",
+        || {
+            let conn = sink.connected.lock();
+            let recs = sink.records.lock();
+            conn.contains(&object(&rank0))
+                && conn.contains(&object(&rank1))
+                && recs.contains(&(object(&rank0), 0, 77))
+                && recs.contains(&(object(&rank1), 1, 88))
+        },
+    )
+    .await;
+
+    assert_eq!(
+        remove_sink.0.load(Ordering::Relaxed),
+        1,
+        "restarting Loads member on Events carrier must drop old Events sink state before respawn"
+    );
+    assert_eq!(
+        host.calls.lock().as_slice(),
+        [
+            format!("enroll unknown {}", rank0.url()),
+            format!("open unknown {}", rank0.url()),
+            format!("enroll unknown {}", rank0.url()),
+            format!("open unknown {}", rank0.url()),
+        ],
+        "respawned Events carrier must re-enroll without firing model_left"
+    );
+    assert!(
+        !logs_contain("for a fresh snapshot"),
+        "Loads member restart on Events carrier must log requested Loads kind, not fresh snapshot"
+    );
+    assert!(logs_contain("Restarting KV event subscription"));
+    assert!(logs_contain("Loads"));
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_loads_only() {
+    use std::sync::atomic::AtomicU8;
+
+    use crate::{health::liveness, test_support::LoadReaders};
+
+    struct ModeOpenHost(AtomicU8);
+
+    impl KvEventHost for ModeOpenHost {
+        type Sink = NullSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<NullSink>> {
+            (self.0.load(Ordering::Acquire) == 0).then(|| (Arc::new(NullSink), ()))
+        }
+
+        fn open_stream(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> KvEventOpen<NullSink> {
+            match self.0.load(Ordering::Acquire) {
+                0 => KvEventOpen::Feed((Arc::new(NullSink), ())),
+                1 => KvEventOpen::Skip,
+                _ => KvEventOpen::LoadsOnly,
+            }
+        }
+    }
+
+    let stalled_batch = |rank: i32, running: u32| KvEventBatch {
+        dp_rank: Some(rank),
+        load: Some(EngineLoad {
+            running_requests: running,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // Case 1: solo Events worker restarted -> Skip clears pushed_loads, stall, and monitor report.
+    let solo_base = "grpc://restart-skip-solo.invalid:9022";
+    let solo_engine = ScriptedEngine::new(Script::StreamOpen(vec![Ok(stalled_batch(0, 3))]));
+    let solo_host = Arc::new(ModeOpenHost(AtomicU8::new(0)));
+    let solo_registry = Arc::new(WorkerRegistry::new());
+    let solo_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&solo_registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        true,
+    ));
+    let solo_collector = KvEventCollector::new(Arc::clone(&solo_host));
+    solo_collector.set_worker_registry(&solo_registry);
+    solo_collector.set_load_sink(&solo_monitor);
+    let solo = solo_engine.rank_worker(solo_base, 0, 2);
+    solo.set_status(WorkerStatus::Ready);
+    solo_registry.register(Arc::clone(&solo)).expect("register");
+    let solo_rt = solo.runtime_state().expect("runtime");
+
+    solo_collector
+        .on_worker_added(&solo, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(solo_rt.pushes_load_records() && solo_rt.engine_stalled()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("solo initial pushed load recorded");
+    solo_monitor.flush_pushed_for_test();
+    assert_eq!(solo.stall_reason(), Some(StallReason::Wedged));
+    assert!(solo_monitor.load_snapshot().get(solo.url()).is_some());
+    assert!(solo_monitor.has_receipt(solo.url(), 0));
+
+    solo_host.0.store(1, Ordering::Release);
+    solo_collector
+        .restart_worker_stream(&solo, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !solo_collector.task_ended(solo.url()).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("solo skipped replacement task ended");
+
+    assert!(
+        !solo_rt.pushes_load_records(),
+        "terminal Skip on restart must clear pushed_loads on the refused worker"
+    );
+    assert!(!solo_rt.engine_stalled());
+    assert_eq!(solo.stall_reason(), None);
+    assert!(solo_monitor.load_snapshot().get(solo.url()).is_none());
+    assert!(!solo_monitor.has_receipt(solo.url(), 0));
+    liveness::sweep_with(
+        &solo,
+        Duration::from_secs(60),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        solo.stall_reason(),
+        None,
+        "stale sweep must not mark Skip-refused worker Unreachable"
+    );
+    solo_collector.stop().await;
+
+    // Case 2: shared Events + Loads slot restarted -> Skip retires only the refused carrier.
+    let shared_base = "grpc://restart-skip-shared.invalid:9023";
+    let shared_engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(stalled_batch(0, 4)), Ok(stalled_batch(1, 5))]),
+        Script::StreamOpen(vec![Ok(load_of(1, 9))]),
+    ]));
+    let shared_host = Arc::new(ModeOpenHost(AtomicU8::new(0)));
+    let shared_registry = Arc::new(WorkerRegistry::new());
+    let shared_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&shared_registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        true,
+    ));
+    let shared_collector = KvEventCollector::new(Arc::clone(&shared_host));
+    shared_collector.set_worker_registry(&shared_registry);
+    shared_collector.set_load_sink(&shared_monitor);
+    let rank0 = shared_engine.rank_worker(shared_base, 0, 2);
+    let rank1 = shared_engine.rank_worker(shared_base, 1, 2);
+    for w in [&rank0, &rank1] {
+        w.set_status(WorkerStatus::Ready);
+        shared_registry.register(Arc::clone(w)).expect("register");
+    }
+    let rt0 = rank0.runtime_state().expect("rt0");
+    let rt1 = rank1.runtime_state().expect("rt1");
+
+    shared_collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    shared_collector
+        .on_worker_added(&rank1, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(rt0.pushes_load_records()
+            && rt0.engine_stalled()
+            && rt1.pushes_load_records()
+            && rt1.engine_stalled())
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both ranks received initial pushed loads");
+    shared_monitor.flush_pushed_for_test();
+    assert!(shared_monitor.load_snapshot().get(rank0.url()).is_some());
+    assert!(shared_monitor.load_snapshot().get(rank1.url()).is_some());
+
+    shared_host.0.store(1, Ordering::Release);
+    shared_collector
+        .restart_worker_stream(&rank0, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), shared_engine.wait_calls(2))
+        .await
+        .expect("sibling Loads stream spawns after carrier Skip");
+    let active_members: Vec<_> = {
+        let handles = shared_collector.worker_handles.lock().await;
+        let Some(Slot::Active(sub)) = handles.get(shared_base) else {
+            panic!("expected active Loads slot for sibling after carrier Skip");
+        };
+        sub.roster
+            .upgrade()
+            .expect("sibling Loads stream runs")
+            .load()
+            .all()
+            .iter()
+            .map(object)
+            .collect()
+    };
+    assert_eq!(active_members, vec![object(&rank1)]);
+    assert!(
+        !rt0.pushes_load_records(),
+        "refused carrier must clear pushed_loads when sibling takes over"
+    );
+    assert!(!rt0.engine_stalled());
+    assert_eq!(rank0.stall_reason(), None);
+    assert!(shared_monitor.load_snapshot().get(rank0.url()).is_none());
+    assert!(!shared_monitor.has_receipt(rank0.url(), 0));
+    assert!(
+        rt1.pushes_load_records(),
+        "Loads sibling must retain pushed_loads across carrier Skip"
+    );
+    assert!(shared_monitor.load_snapshot().get(rank1.url()).is_some());
+    assert!(shared_monitor.has_receipt(rank1.url(), 1));
+    shared_collector.stop().await;
+
+    // Case 3: LoadsOnly fallback on restart must keep pushed_loads active.
+    let lo_base = "grpc://restart-loadsonly.invalid:9024";
+    let lo_engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(stalled_batch(0, 6))]),
+        Script::StreamOpen(vec![Ok(load_of(0, 7))]),
+    ]));
+    let lo_host = Arc::new(ModeOpenHost(AtomicU8::new(0)));
+    let lo_registry = Arc::new(WorkerRegistry::new());
+    let lo_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&lo_registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        true,
+    ));
+    let lo_collector = KvEventCollector::new(Arc::clone(&lo_host));
+    lo_collector.set_worker_registry(&lo_registry);
+    lo_collector.set_load_sink(&lo_monitor);
+    let lo = lo_engine.rank_worker(lo_base, 0, 2);
+    lo.set_status(WorkerStatus::Ready);
+    lo_registry.register(Arc::clone(&lo)).expect("register");
+    let lo_rt = lo.runtime_state().expect("lo rt");
+
+    lo_collector
+        .on_worker_added(&lo, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lo_rt.pushes_load_records() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial load recorded");
+    lo_monitor.flush_pushed_for_test();
+    assert!(lo_monitor.load_snapshot().get(lo.url()).is_some());
+
+    lo_host.0.store(2, Ordering::Release);
+    lo_collector
+        .restart_worker_stream(&lo, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), lo_engine.wait_calls(2))
+        .await
+        .expect("LoadsOnly fallback stream connects");
+    assert!(
+        lo_rt.pushes_load_records(),
+        "LoadsOnly fallback must preserve pushed_loads"
+    );
+    assert!(lo_monitor.load_snapshot().get(lo.url()).is_some());
+    assert!(lo_monitor.has_receipt(lo.url(), 0));
+    lo_collector.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7134,12 +7529,13 @@ async fn restart_worker_stream_restarts_an_ended_skipped_slot_with_live_delivery
     collector
         .on_worker_added(&worker, SubscriptionKind::Events)
         .await;
-    let mut done = match collector.worker_handles.lock().await.get(base) {
-        Some(Slot::Active(sub)) => sub.done.clone(),
-        _ => panic!("expected active slot for skipped worker"),
-    };
-    let _ = done.changed().await;
-    assert!(collector.task_ended(&url).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collector.task_ended(&url).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("skipped task ended");
     let before = collector.slot_ids(&url).await.0.expect("ended slot");
 
     host.refuses.store(false, Ordering::Release);
