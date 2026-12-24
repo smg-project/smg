@@ -1488,4 +1488,442 @@ mod prepared_input_plan {
             "a messages request stays planned"
         );
     }
+
+    #[tokio::test]
+    async fn prepared_input_dispatch_counts_every_encode_rpc_per_worker_and_skips_refusals() {
+        use openai_protocol::model_card::ModelCard;
+        use smg_grpc_client::{
+            sglang_encoder_proto::{
+                self as enc,
+                sglang_encoder_server::{SglangEncoder, SglangEncoderServer},
+            },
+            SglangSchedulerClient,
+        };
+        use tonic::transport::Server;
+
+        use crate::routers::grpc::{
+            regular::stages::testing::mock_backend_client, test_engine::serve_on_loopback,
+        };
+
+        struct AcceptingEncoder;
+
+        #[tonic::async_trait]
+        impl SglangEncoder for AcceptingEncoder {
+            async fn encode(
+                &self,
+                _: tonic::Request<EncodeRequest>,
+            ) -> std::result::Result<tonic::Response<enc::EncodeResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(enc::EncodeResponse::default()))
+            }
+
+            async fn send(
+                &self,
+                _: tonic::Request<enc::SendRequest>,
+            ) -> std::result::Result<tonic::Response<enc::SendResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn scheduler_receive_url(
+                &self,
+                _: tonic::Request<enc::SchedulerReceiveUrlRequest>,
+            ) -> std::result::Result<tonic::Response<enc::SchedulerReceiveUrlResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        const MODEL: &str = "prepared-encode-counter-model";
+        let start_encoder = |endpoint: &'static str| async move {
+            let (addr, server) = serve_on_loopback(
+                Server::builder().add_service(SglangEncoderServer::new(AcceptingEncoder)),
+            )
+            .await;
+            let client = SglangSchedulerClient::connect(&format!("http://{addr}"))
+                .await
+                .expect("connect mock SGLang encoder");
+            let mut cap = test_capability(WorkerType::Encode, 1);
+            cap.bootstrap_host = "10.0.0.8".into();
+            cap.bootstrap_port = 8998;
+            cap.receive_endpoint = endpoint.into();
+            cap.ready = true;
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://{addr}"))
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(no_health_check())
+                    .engine_connection(BackendClient::Grpc(GrpcClient::Sglang(client)))
+                    .label(
+                        prepared_input::CAPABILITY_LABEL,
+                        serde_json::to_string(&cap).unwrap(),
+                    )
+                    .build(),
+            );
+            (worker, server)
+        };
+
+        let (enc_a, server_a) = start_encoder("10.0.0.9:5000").await;
+        let (enc_b, server_b) = start_encoder("10.0.0.10:5000").await;
+        let prefill = worker_with_contract("prefill", RuntimeType::Sglang, |_| {});
+        let decode = worker_with_contract("decode", RuntimeType::Sglang, |_| {});
+        let unconnected: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://prepared-unconnected:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let (vllm_client, vllm_engine) = mock_backend_client(MODEL).await;
+        let wrong_backend: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prepared-wrong-backend:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .engine_connection(vllm_client)
+                .build(),
+        );
+
+        let selection_for = |assigned: &[&Arc<dyn Worker>]| WorkerSelection::Disaggregated {
+            encode_assignments: Some(
+                assigned
+                    .iter()
+                    .enumerate()
+                    .map(|(item_index, worker)| EncodeWorkerAssignment {
+                        item_index,
+                        worker: Arc::clone(worker),
+                    })
+                    .collect(),
+            ),
+            prefill: Arc::clone(&prefill),
+            decode: Arc::clone(&decode).into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let guard = metrics::set_default_local_recorder(&recorder);
+
+        prepared_over(&[(IMAGE, "https://example.test/single.png", None)])
+            .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
+            .expect("single-encoder job")
+            .dispatch(CountAtSend::default())
+            .await
+            .expect("single-encoder dispatch succeeds");
+
+        let after_single = handle.render();
+        assert_eq!(
+            super::worker_requests_total(&after_single, enc_a.url(), MODEL),
+            1,
+            "single-E dispatch must increment enc_a once:\n{after_single}"
+        );
+        assert_eq!(
+            super::worker_requests_total(&after_single, enc_b.url(), MODEL),
+            0,
+            "unselected enc_b must stay zero:\n{after_single}"
+        );
+
+        // enc_a receives 1 image part + 1 video part (2 RPCs); enc_b receives 1 image part.
+        prepared_over(&[
+            (IMAGE, "https://example.test/1.png", None),
+            (IMAGE, "https://example.test/2.png", None),
+            (VIDEO, "https://example.test/v.mp4", None),
+            (IMAGE, "https://example.test/3.png", None),
+            (IMAGE, "https://example.test/4.png", None),
+        ])
+        .job(
+            &mut base_gen_request(),
+            &selection_for(&[&enc_a, &enc_b, &enc_a, &enc_b, &enc_a]),
+        )
+        .expect("sharded multi-encoder job")
+        .dispatch(CountAtSend::default())
+        .await
+        .expect("sharded multi-encoder dispatch succeeds");
+
+        for (worker, expected_err) in [
+            (&unconnected, "encoder connection unavailable"),
+            (&wrong_backend, "encoder requires SGLang gRPC"),
+        ] {
+            let err = send_sglang_encode_rpc(
+                worker.as_ref(),
+                EncodeRequest::default(),
+                Duration::from_secs(1),
+                CountAtSend::default(),
+            )
+            .await
+            .expect_err("refused encoder send");
+            assert_eq!(err.to_string(), expected_err);
+        }
+
+        let rendered = handle.render();
+        drop(guard);
+
+        assert_eq!(
+            super::worker_requests_total(&rendered, enc_a.url(), MODEL),
+            3,
+            "enc_a must count 1 single-E + 2 sharded RPCs:\n{rendered}"
+        );
+        assert_eq!(
+            super::worker_requests_total(&rendered, enc_b.url(), MODEL),
+            1,
+            "enc_b must count 1 sharded RPC:\n{rendered}"
+        );
+        assert_eq!(
+            super::worker_requests_total(&rendered, unconnected.url(), MODEL),
+            0,
+            "unconnected refusal must stay zero:\n{rendered}"
+        );
+        assert_eq!(
+            super::worker_requests_total(&rendered, wrong_backend.url(), MODEL),
+            0,
+            "wrong-backend refusal must stay zero:\n{rendered}"
+        );
+
+        server_a.abort();
+        server_b.abort();
+        vllm_engine.abort();
+    }
+}
+
+fn worker_requests_total(rendered: &str, worker_url: &str, model: &str) -> u64 {
+    let worker = format!("worker=\"{worker_url}\"");
+    let model = format!("model=\"{model}\"");
+    rendered
+        .lines()
+        .find(|line| {
+            line.starts_with("smg_worker_requests_total{")
+                && line.contains(&worker)
+                && line.contains(&model)
+        })
+        .map_or(0, |line| {
+            line.rsplit(' ')
+                .next()
+                .expect("counter value")
+                .parse()
+                .expect("integer counter")
+        })
+}
+
+#[tokio::test]
+async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_refusals() {
+    use std::collections::HashMap;
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+    use tokenspeed_encoder::token_speed_encoder_server::{
+        TokenSpeedEncoder, TokenSpeedEncoderServer,
+    };
+    use tonic::transport::Server;
+
+    use crate::routers::grpc::test_engine::serve_on_loopback;
+
+    struct AcceptingEncoder;
+
+    #[tonic::async_trait]
+    impl TokenSpeedEncoder for AcceptingEncoder {
+        async fn encode(
+            &self,
+            _: tonic::Request<tokenspeed_encoder::EncodeRequest>,
+        ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
+                accepted: true,
+            }))
+        }
+    }
+
+    const MODEL: &str = "tokenspeed-grpc-encode-counter-model";
+    let (addr, server) = serve_on_loopback(
+        Server::builder().add_service(TokenSpeedEncoderServer::new(AcceptingEncoder)),
+    )
+    .await;
+    let base_url = format!("grpc://{addr}");
+    let builder = |url: String| {
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+    };
+    let ranked = builder(base_url.clone()).dp_config(1, 2).build();
+    let empty_registry = Arc::new(PoolBackendTlsRegistry::new());
+    empty_registry.replace(HashMap::new());
+    let pool = InferencePoolKey::new("ml", "encoders").expect("pool key");
+    let stale_tls = builder(base_url.clone())
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(empty_registry, pool))
+        .build();
+    let bad_dial = builder(format!("http://{addr}"))
+        .api_key("secret-key")
+        .build();
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+
+    for room in [41, 42] {
+        grpc_encode_item()
+            .dispatch(&ranked, EncodeTarget::Grpc, room, CountAtSend::default())
+            .await
+            .expect("TokenSpeed gRPC encode dispatch succeeds");
+    }
+    assert_eq!(
+        grpc_encode_item()
+            .dispatch(&stale_tls, EncodeTarget::Grpc, 43, CountAtSend::default())
+            .await
+            .expect_err("stale TLS refused"),
+        STALE_POOL_TLS_POLICY
+    );
+    assert!(grpc_encode_item()
+        .dispatch(&bad_dial, EncodeTarget::Grpc, 44, CountAtSend::default())
+        .await
+        .expect_err("ambiguous http:// key refused")
+        .contains("explicit grpc:// URL"));
+
+    let rendered = handle.render();
+    drop(guard);
+
+    assert_eq!(
+        worker_requests_total(&rendered, ranked.url(), MODEL),
+        2,
+        "DP-ranked gRPC encoder must count under worker.url():\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, ranked.base_url(), MODEL),
+        0,
+        "stale-TLS worker and base_url must stay zero:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, bad_dial.url(), MODEL),
+        0,
+        "EngineDial refusal must stay zero:\n{rendered}"
+    );
+
+    TokenSpeedEncoderClient::forget_cached(&base_url);
+    server.abort();
+}
+
+#[tokio::test]
+async fn tokenspeed_zmq_encode_dispatch_counts_sent_frames_and_skips_refused_sends() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response, sglang_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use openai_protocol::model_card::ModelCard;
+
+    use crate::routers::grpc::zmq_client::{EosTokenIds, ZmqEngineClient};
+
+    const MODEL: &str = "tokenspeed-zmq-encode-counter-model";
+    let dir = tempfile::tempdir().unwrap();
+    let connect = |name: &'static str, runtime: RuntimeType, ready: EngineCoreReadyResponse| {
+        let sub = dir.path().join(name);
+        async move {
+            std::fs::create_dir_all(&sub).unwrap();
+            let ep = |sock: &str| format!("ipc://{}", sub.join(sock).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let (client, rank) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    1,
+                    MODEL.to_owned(),
+                    EosTokenIds::default(),
+                    runtime,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, EngineId::from_engine_index(0), ready),
+            );
+            let worker = BasicWorkerBuilder::new(ep("worker.ipc"))
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(runtime)
+                .model(ModelCard::new(MODEL))
+                .engine_connection(BackendClient::Zmq(client.expect("connect ZMQ")))
+                .build();
+            (worker, rank.expect("mock ZMQ engine"))
+        }
+    };
+
+    let encoder_ready = EngineCoreReadyResponse {
+        request_types: vec!["encode".to_string()],
+        disaggregation_mode: Some("encode".to_string()),
+        bootstrap_host: Some("10.0.0.9".to_string()),
+        bootstrap_port: Some(8998),
+        ..default_ready_response()
+    };
+    let (ts_encoder, mut ts_rank) = connect("ts", RuntimeType::TokenSpeed, encoder_ready).await;
+    let (sglang_zmq, _sglang_rank) =
+        connect("sglang", RuntimeType::Sglang, sglang_ready_response()).await;
+    let unconnected = BasicWorkerBuilder::new("http://zmq-unconnected:30000")
+        .worker_type(WorkerType::Encode)
+        .connection_mode(ConnectionMode::Http)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .build();
+    let rendezvous = EncodeRendezvous {
+        bootstrap_host: "10.0.0.9".to_string(),
+        bootstrap_port: 8998,
+    };
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+
+    let (sent, frames) = tokio::join!(
+        grpc_encode_item().dispatch(
+            &ts_encoder,
+            EncodeTarget::Zmq {
+                rendezvous: EncodeRendezvous {
+                    bootstrap_host: rendezvous.bootstrap_host.clone(),
+                    bootstrap_port: rendezvous.bootstrap_port,
+                },
+            },
+            41,
+            CountAtSend::default(),
+        ),
+        ts_rank.recv_request()
+    );
+    sent.expect("ZMQ TokenSpeed encode frame succeeds");
+    frames.expect("mock engine received frame");
+
+    for refused in [&ts_encoder, &sglang_zmq, &unconnected] {
+        send_tokenspeed_encode_frame(
+            refused,
+            &rendezvous,
+            tokenspeed_encoder::EncodeRequest::default(),
+            CountAtSend::default(),
+        )
+        .await
+        .expect_err("refused ZMQ encode send");
+    }
+
+    let rendered = handle.render();
+    drop(guard);
+
+    assert_eq!(
+        worker_requests_total(&rendered, ts_encoder.url(), MODEL),
+        1,
+        "sent ZMQ encode frame must increment ts_encoder once (ignoring translation refusal):\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, sglang_zmq.url(), MODEL),
+        0,
+        "adapter-refused ZMQ encode must stay zero:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, unconnected.url(), MODEL),
+        0,
+        "unconnected ZMQ encode must stay zero:\n{rendered}"
+    );
 }

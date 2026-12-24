@@ -27,6 +27,7 @@ use smg_worker::{
     identity::basic::{
         is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
     },
+    metrics::writers::Metrics as WorkerMetrics,
     pd::prepared_input,
     worker::EngineDial,
 };
@@ -279,13 +280,9 @@ impl PreparedEncodeItem {
                         Err(STALE_POOL_TLS_POLICY.to_string())
                     }
                     EncodeTarget::Grpc => {
-                        send_tokenspeed_encode_rpc(
-                            worker.base_url(),
-                            EngineDial::for_worker(worker)?,
-                            request,
-                            count,
-                        )
-                        .await
+                        let dial = EngineDial::for_worker(worker)?;
+                        WorkerMetrics::record_worker_request(worker);
+                        send_tokenspeed_encode_rpc(worker.base_url(), dial, request, count).await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await
