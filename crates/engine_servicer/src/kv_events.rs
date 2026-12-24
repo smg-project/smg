@@ -494,7 +494,7 @@ pub(crate) fn install_handshake_relay(
             .unwrap_or_default();
         warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
     }
-    let install_offset = || {
+    let install_offset = |if_pending: bool| {
         let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
         let mut sources = Vec::with_capacity(managed.len());
         let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
@@ -529,9 +529,14 @@ pub(crate) fn install_handshake_relay(
                      single host"
                 );
             }
-            shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
-                sources, boot_topic,
-            )));
+            let relay = KvEventRelay::new(RelayConfig::from_sources(sources, boot_topic));
+            if if_pending {
+                if shared.install_kv_relay_if_pending(Arc::clone(&relay)) {
+                    relay.start_at_boot();
+                }
+            } else {
+                shared.install_kv_relay(relay);
+            }
         } else {
             warn!(
                 endpoint = %boot_endpoint,
@@ -542,7 +547,11 @@ pub(crate) fn install_handshake_relay(
                 "fallback KV-event sources are not one distinct publisher per connected engine; \
                  disabling relay"
             );
-            shared.disable_kv_relay();
+            if if_pending {
+                shared.disable_kv_relay_if_pending();
+            } else {
+                shared.disable_kv_relay();
+            }
         }
     };
     match sources_from_engines(client.engines(), locality) {
@@ -553,9 +562,9 @@ pub(crate) fn install_handshake_relay(
         HandshakeKvSources::Unroutable => {
             shared.disable_kv_relay();
         }
-        HandshakeKvSources::NoneReported if same_host => install_offset(),
+        HandshakeKvSources::NoneReported if same_host => install_offset(false),
         HandshakeKvSources::NoneReported => {
-            if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
+            if shared.is_kv_relay_pending() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
                     boot_endpoint,
                     boot_replay_endpoint,
@@ -570,12 +579,12 @@ pub(crate) fn install_handshake_relay(
                         "connected engines reported no kv_events_config at handshake; \
                          leaving KV-event relay disabled"
                     );
-                    shared.disable_kv_relay();
+                    shared.disable_kv_relay_if_pending();
                 } else {
-                    install_offset();
+                    install_offset(true);
                 }
-            } else if shared.kv_relay().is_none() {
-                shared.disable_kv_relay();
+            } else {
+                shared.disable_kv_relay_if_pending();
             }
         }
     }
@@ -1584,6 +1593,7 @@ pub struct KvEventRelay {
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
     load_revoked: Arc<AtomicBool>,
+    claimed: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
@@ -1681,6 +1691,7 @@ impl KvEventRelay {
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
             load_revoked: Arc::new(AtomicBool::new(false)),
+            claimed: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             transport,
         })
@@ -1706,9 +1717,26 @@ impl KvEventRelay {
         self.load_revoked.store(true, Ordering::Release);
     }
 
+    pub(crate) fn is_bound_or_revoked(&self) -> bool {
+        self.load_revoked.load(Ordering::Acquire) || self.load_source.get().is_some()
+    }
+
+    pub(crate) fn claim(&self) -> bool {
+        !self.is_bound_or_revoked() && !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
     #[cfg(test)]
     pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         self.load_source.get()?.load(dp_rank)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tasks_started_for_test(&self) -> bool {
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|task| !task.is_finished())
     }
 
     pub(crate) fn for_publisher(

@@ -68,6 +68,8 @@ pub use vllm::{
     ProcessedMedia, VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
     PIXEL_MODALITIES,
 };
+#[cfg(feature = "test-util")]
+pub use vllm::{VllmInProcessHandle, VllmInProcessServicer};
 
 pub(crate) type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 

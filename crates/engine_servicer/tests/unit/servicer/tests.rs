@@ -773,3 +773,485 @@ async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
     assert!(started.elapsed() >= Duration::from_millis(15));
     assert!(std::fs::metadata(&path).is_ok());
 }
+
+#[test]
+fn store_kv_relay_without_load_source_rejects_bound_and_revoked_relays() {
+    let relay = || {
+        KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+            "ipc:///tmp/unused",
+            None,
+            "kv",
+            1,
+        ))
+    };
+    let state = shared();
+    let fresh = relay();
+    assert!(state
+        .store_kv_relay(Arc::clone(&fresh))
+        .expect("fresh unbound relay installs")
+        .is_none());
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("installed"), &fresh));
+    assert!(matches!(
+        state.store_kv_relay(Arc::clone(&fresh)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &state.kv_relay().expect("reinstall keeps active relay"),
+        &fresh
+    ));
+    assert!(!fresh.is_bound_or_revoked());
+
+    let other_idle = shared();
+    assert!(matches!(
+        other_idle.store_kv_relay(Arc::clone(&fresh)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(other_idle.kv_relay().is_none());
+
+    let boot = relay();
+    let _boot_holder = shared_with_relay(Some(Arc::clone(&boot)));
+    assert!(matches!(
+        other_idle.store_kv_relay(boot),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(other_idle.kv_relay().is_none());
+
+    let direct_revoked = relay();
+    direct_revoked.revoke_load_source();
+    assert!(direct_revoked.is_bound_or_revoked());
+    assert!(matches!(
+        state.store_kv_relay(direct_revoked),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("preserved"), &fresh));
+
+    let bound = relay();
+    assert!(bound.bind_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    })));
+    assert!(matches!(
+        state.store_kv_relay(bound),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("preserved"), &fresh));
+
+    let revoked = relay();
+    let other = shared_with_relay(Some(Arc::clone(&revoked)));
+    other.disable_kv_relay();
+    assert!(matches!(
+        state.store_kv_relay(revoked),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &state.kv_relay().expect("still preserved"),
+        &fresh
+    ));
+
+    let replacement = relay();
+    let prev = state
+        .store_kv_relay(Arc::clone(&replacement))
+        .expect("fresh replacement installs")
+        .expect("returns previous relay");
+    assert!(Arc::ptr_eq(&prev, &fresh));
+    assert!(matches!(
+        state.store_kv_relay(fresh),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &state.kv_relay().expect("replacement stays"),
+        &replacement
+    ));
+}
+
+#[test]
+fn disable_kv_relay_if_pending_disables_pending_and_preserves_ready_relay() {
+    let metrics = || {
+        ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+            },
+            false,
+        )
+        .expect("metrics")
+    };
+    let pending = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    assert!(pending.is_kv_relay_pending());
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Pending));
+    assert!(!pending.kv_relay_subscribed());
+    pending.disable_kv_relay_if_pending();
+    assert!(!pending.is_kv_relay_pending());
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
+    assert!(pending.kv_relay_subscribed());
+    assert!(pending.kv_relay().is_none());
+    pending.disable_kv_relay_if_pending();
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
+
+    let ready_state = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    ready_state.set_kv_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    }));
+    let relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        "ipc:///tmp/unused",
+        None,
+        "kv",
+        1,
+    ));
+    assert!(ready_state
+        .store_kv_relay(Arc::clone(&relay))
+        .expect("install relay")
+        .is_none());
+    assert!(!ready_state.is_kv_relay_pending());
+    ready_state.disable_kv_relay_if_pending();
+    assert!(Arc::ptr_eq(
+        &ready_state.kv_relay().expect("ready relay preserved"),
+        &relay
+    ));
+    assert!(relay.load_for_test(None).is_some());
+}
+
+#[test]
+fn install_kv_relay_if_pending_installs_only_from_pending_and_preserves_ready_or_disabled() {
+    let metrics = || {
+        ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+            },
+            false,
+        )
+        .expect("metrics")
+    };
+    let make_relay = || {
+        KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+            "ipc:///tmp/unused",
+            None,
+            "kv",
+            1,
+        ))
+    };
+    let make_source = || {
+        Arc::new(CountingLoadSource {
+            loads: Arc::new(AtomicUsize::new(0)),
+            progress: Arc::new(AtomicUsize::new(0)),
+            closed: watch::channel(false).0,
+        })
+    };
+
+    let pending_with_src = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    pending_with_src.set_kv_load_source(make_source());
+    let bound = make_relay();
+    assert!(bound.bind_load_source(make_source()));
+    assert!(!pending_with_src.install_kv_relay_if_pending(bound));
+    assert!(matches!(
+        pending_with_src.kv_relay_state(),
+        KvRelayState::Pending
+    ));
+    let installed = make_relay();
+    assert!(pending_with_src.install_kv_relay_if_pending(Arc::clone(&installed)));
+    assert!(Arc::ptr_eq(
+        &pending_with_src.kv_relay().expect("installed"),
+        &installed
+    ));
+    assert!(installed.load_for_test(None).is_some());
+
+    let candidate = make_relay();
+    assert!(!pending_with_src.install_kv_relay_if_pending(Arc::clone(&candidate)));
+    assert!(Arc::ptr_eq(
+        &pending_with_src.kv_relay().expect("ready preserved"),
+        &installed
+    ));
+    assert!(installed.load_for_test(None).is_some());
+    assert!(!candidate.is_bound_or_revoked());
+
+    let pending_no_src = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    let revoked = make_relay();
+    let other = shared_with_relay(Some(Arc::clone(&revoked)));
+    other.disable_kv_relay();
+    assert!(!pending_no_src.install_kv_relay_if_pending(revoked));
+    assert!(matches!(
+        pending_no_src.kv_relay_state(),
+        KvRelayState::Pending
+    ));
+    assert!(pending_no_src.install_kv_relay_if_pending(Arc::clone(&candidate)));
+    assert!(Arc::ptr_eq(
+        &pending_no_src.kv_relay().expect("installed without src"),
+        &candidate
+    ));
+    assert!(candidate.load_for_test(None).is_none());
+
+    let disabled = Shared::new(KvRelayState::Disabled, metrics(), None, None);
+    disabled.set_kv_load_source(make_source());
+    let fresh = make_relay();
+    assert!(!disabled.install_kv_relay_if_pending(Arc::clone(&fresh)));
+    assert!(matches!(disabled.kv_relay_state(), KvRelayState::Disabled));
+    assert!(!fresh.is_bound_or_revoked());
+}
+
+#[tokio::test]
+async fn install_handshake_relay_tcp_none_reported_preserves_installed_relay_and_disables_pending()
+{
+    use engine_zmq_adapter::EosTokenIds;
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::kv_events::{install_handshake_relay, EndpointLocality, RankSource, RelayConfig};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let (client, engine) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            1usize,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(
+            &hs,
+            EngineId::from_engine_index(0),
+            default_ready_response(),
+        ),
+    );
+    let client = client.expect("connect");
+    let _engine = engine.expect("mock engine");
+
+    let metrics = || {
+        ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+            },
+            false,
+        )
+        .expect("metrics")
+    };
+    let make_source = || {
+        Arc::new(CountingLoadSource {
+            loads: Arc::new(AtomicUsize::new(0)),
+            progress: Arc::new(AtomicUsize::new(0)),
+            closed: watch::channel(false).0,
+        })
+    };
+
+    let pending = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    install_handshake_relay(&pending, &client, EndpointLocality::LoopbackTcp, "", "", "");
+    assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
+
+    let pending_fallback = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    pending_fallback.set_kv_load_source(make_source());
+    install_handshake_relay(
+        &pending_fallback,
+        &client,
+        EndpointLocality::LoopbackTcp,
+        "tcp://127.0.0.1:5557",
+        "",
+        "kv",
+    );
+    let fallback_relay = pending_fallback
+        .kv_relay()
+        .expect("pending tcp fallback installs relay");
+    assert!(fallback_relay.load_for_test(None).is_some());
+    assert!(fallback_relay.tasks_started_for_test());
+
+    let disabled_fallback = Shared::new(KvRelayState::Disabled, metrics(), None, None);
+    disabled_fallback.set_kv_load_source(make_source());
+    let (disabled_logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+    install_handshake_relay(
+        &disabled_fallback,
+        &client,
+        EndpointLocality::LoopbackTcp,
+        "tcp://127.0.0.1:5557",
+        "",
+        "kv",
+    );
+    assert!(matches!(
+        disabled_fallback.kv_relay_state(),
+        KvRelayState::Disabled
+    ));
+    assert!(disabled_logs.lines_containing("falling back").is_empty());
+    assert!(disabled_logs
+        .lines_containing("leaving KV-event relay disabled")
+        .is_empty());
+    drop(_sub);
+
+    let ready_state = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    ready_state.set_kv_load_source(make_source());
+    let relay = KvEventRelay::new(RelayConfig::for_publisher(
+        "ipc:///tmp/unused",
+        None,
+        "kv",
+        1,
+    ));
+    ready_state
+        .store_kv_relay(Arc::clone(&relay))
+        .expect("install relay");
+    let (ready_logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+    install_handshake_relay(
+        &ready_state,
+        &client,
+        EndpointLocality::LoopbackTcp,
+        "tcp://127.0.0.1:5557",
+        "",
+        "kv",
+    );
+    assert!(Arc::ptr_eq(
+        &ready_state.kv_relay().expect("installed relay preserved"),
+        &relay
+    ));
+    assert!(relay.load_for_test(None).is_some());
+    assert!(ready_logs.lines_containing("falling back").is_empty());
+    drop(_sub);
+
+    let mismatch = KvEventRelay::new(RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 1,
+            endpoint: "ipc:///tmp/wrong-rank".to_string(),
+            replay_endpoint: None,
+            topic: None,
+        }],
+        "kv",
+    ));
+    let same_host = Shared::new(
+        KvRelayState::Ready(Arc::clone(&mismatch)),
+        metrics(),
+        None,
+        None,
+    );
+    same_host.set_kv_load_source(make_source());
+    install_handshake_relay(
+        &same_host,
+        &client,
+        EndpointLocality::SameHost,
+        "tcp://127.0.0.1:5557",
+        "",
+        "kv",
+    );
+    let reconciled = same_host.kv_relay().expect("same-host reconcile replaces");
+    assert!(!Arc::ptr_eq(&reconciled, &mismatch));
+    assert!(mismatch.load_for_test(None).is_none());
+
+    let mismatch2 = KvEventRelay::new(RelayConfig::from_sources(
+        vec![RankSource {
+            rank: 1,
+            endpoint: "ipc:///tmp/wrong-rank-2".to_string(),
+            replay_endpoint: None,
+            topic: None,
+        }],
+        "kv",
+    ));
+    let same_host_disable = Shared::new(
+        KvRelayState::Ready(Arc::clone(&mismatch2)),
+        metrics(),
+        None,
+        None,
+    );
+    same_host_disable.set_kv_load_source(make_source());
+    install_handshake_relay(
+        &same_host_disable,
+        &client,
+        EndpointLocality::SameHost,
+        "",
+        "",
+        "",
+    );
+    assert!(matches!(
+        same_host_disable.kv_relay_state(),
+        KvRelayState::Disabled
+    ));
+    assert!(mismatch2.load_for_test(None).is_none());
+}
+
+#[tokio::test]
+async fn grpc_server_builder_advertises_16_mib_stream_window_and_1_mib_frame_size() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::{mpsc, oneshot},
+    };
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    incoming_tx
+        .send(Ok::<_, std::io::Error>(server_io))
+        .expect("send server io");
+    let health = HealthReporter::new(&[""], Arc::new(|| true));
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(
+        grpc_server_builder()
+            .add_service(HealthServer::new(health))
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                let _ = shutdown_rx.await;
+            }),
+    );
+
+    client_io
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .expect("write h2 preface and settings");
+
+    let mut header = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), client_io.read_exact(&mut header))
+        .await
+        .expect("settings header timeout")
+        .expect("settings header");
+    assert_eq!(header[3], 0x04, "expected HTTP/2 SETTINGS frame");
+    assert_eq!(header[4], 0x00, "expected non-ACK SETTINGS frame");
+    let payload_len =
+        usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
+    let mut payload = vec![0u8; payload_len];
+    tokio::time::timeout(Duration::from_secs(5), client_io.read_exact(&mut payload))
+        .await
+        .expect("settings payload timeout")
+        .expect("settings payload");
+
+    let mut initial_window = None;
+    let mut max_frame = None;
+    for chunk in payload.as_chunks::<6>().0 {
+        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+        match id {
+            0x0004 => initial_window = Some(val),
+            0x0005 => max_frame = Some(val),
+            _ => {}
+        }
+    }
+    assert_eq!(initial_window, Some(16_777_216));
+    assert_eq!(max_frame, Some(1_048_576));
+
+    drop(client_io);
+    drop(incoming_tx);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server stop timeout")
+        .expect("server join")
+        .expect("clean server exit");
+}

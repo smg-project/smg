@@ -6,6 +6,8 @@ mod embed;
 mod encoder_cache;
 mod engine;
 mod generate;
+#[cfg(any(test, feature = "test-util"))]
+mod in_process;
 mod info;
 mod media;
 mod service;
@@ -20,6 +22,8 @@ use engine_zmq_adapter::{
     structured_outputs_backend_from_config, ConstraintKinds, StructuredOutputBackend,
     StructuredOutputsBackendConfig, StructuredOutputsSupport,
 };
+#[cfg(feature = "test-util")]
+pub use in_process::{VllmInProcessHandle, VllmInProcessServicer};
 use llm_tokenizer::traits::Tokenizer;
 use media::MediaGate;
 pub use media::{
@@ -245,10 +249,10 @@ impl VllmServicerServer {
         Self::start_inner(config, Some(tokenizer))
     }
 
-    fn start_inner(
+    pub(super) fn build_parts(
         config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
-    ) -> Result<Self, ServicerError> {
+    ) -> Result<(Arc<State>, Routes, ServicerConfig), ServicerError> {
         config.servicer.validate()?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
@@ -298,17 +302,26 @@ impl VllmServicerServer {
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
         );
+        Ok((state, routes, config.servicer))
+    }
+
+    fn start_inner(
+        mut config: VllmServicerConfig,
+        tokenizer: Option<Arc<dyn Tokenizer>>,
+    ) -> Result<Self, ServicerError> {
+        let parallel_config = std::mem::take(&mut config.parallel_config);
+        let (state, routes, servicer) = Self::build_parts(config, tokenizer)?;
         let connect_state = Arc::clone(&state);
         let stats_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-vllm-servicer",
-            config.servicer,
+            servicer,
             SERVICE_NAME,
             "vLLM",
             &state,
             routes,
             move |mut inputs| {
-                inputs.parallel_config = config.parallel_config;
+                inputs.parallel_config = parallel_config;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the stats log is fire-and-forget; the runtime drop ends it"
