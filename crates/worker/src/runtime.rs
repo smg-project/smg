@@ -2349,6 +2349,7 @@ impl WorkerRuntime {
         self.activity.load().progress_reference_ms()
     }
 
+    /// Record a prefill start; capture [`Self::engine_activity`] once across engine replacements.
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
         self.activity.load().note_prefill_started(tokens, timed);
     }
@@ -2360,6 +2361,7 @@ impl WorkerRuntime {
             .note_prefill_started_at(tokens, timed, now_ms);
     }
 
+    /// Record a prefill end; prefer one captured [`Self::engine_activity`] across replacements.
     pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
         self.activity
             .load()

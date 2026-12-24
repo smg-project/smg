@@ -428,6 +428,8 @@ fn answered_or_handed_off(
     dispatched_ago: Duration,
 ) -> Option<Duration> {
     let answered = answered?;
+    // How far the side is past the later of its deadlines: the initial bound after its dispatch,
+    // or one reprieve window after the worker's last answer.
     let past = answered
         .saturating_sub(reprieve_bound)
         .min(dispatched_ago.saturating_sub(initial_bound));

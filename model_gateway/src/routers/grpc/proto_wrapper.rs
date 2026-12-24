@@ -1138,7 +1138,7 @@ impl PrefillCachedTokens {
 }
 
 /// A [`ProtoStream`] tied to its worker: each response counts as that worker's progress, and the
-/// prompt as pending prefill there until the first response.
+/// prompt stays pending prefill until the first non-control response (`!is_control_frame()`).
 pub struct TrackedStream {
     inner: ProtoStream,
     worker: Arc<dyn Worker>,
@@ -1355,7 +1355,8 @@ impl PrefillTicket {
         }
     }
 
-    /// Settle this ticket on the prefill stream's first non-error response; idempotent so an
+    /// Settle this ticket on the prefill stream's first response that is neither an engine error
+    /// nor a control frame ([`ProtoGenerateResponse::is_control_frame`]); idempotent so an
     /// ahead-read settlement is not double-counted when the stream later replays that item.
     pub(crate) fn first_response_at(&mut self, cached: u64, is_output: bool, now_ms: u64) {
         if !self.released {
