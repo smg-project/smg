@@ -1981,67 +1981,76 @@ def test_standin_probe_matches_installed_sglang_release():
     release = Version(version("sglang")).release
     assert compat.standin_kv_freed() is (release >= (0, 5, 21))
 
-    if release >= (1, 0, 1):
-        import torch
-        from sglang.srt.disaggregation.base.conn import KVPoll
-        from sglang.srt.disaggregation.fake.conn import FakeKVSender
-        from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-        from sglang.srt.disaggregation.utils import DisaggregationMode, TransferBackend
 
-        class RecordingFakeSender(FakeKVSender):
-            def __init__(self):
-                super().__init__(mgr=None, bootstrap_addr="2.2.2.2:0", bootstrap_room=0)
-                self.init(0, 0)
-                self.sent_lengths: list[int] = []
+def test_sglang_101_scheduler_send_kv_passes_empty_final_chunk_to_fake_sender():
+    """Verify SGLang >= 1.0.1 scheduler send_kv sends an empty final chunk accepted by FakeKVSender."""
+    pytest.importorskip("sglang")
+    from importlib.metadata import version
 
-            def send(self, kv_indices, state_indices=None, **kwargs):
-                self.sent_lengths.append(len(kv_indices))
-                return super().send(kv_indices, state_indices)
+    from packaging.version import Version
 
-        sender = RecordingFakeSender()
-        req = SimpleNamespace(
-            rid="warmup-0",
-            bootstrap_host="2.2.2.2",
-            origin_input_ids=[1, 2, 3, 4],
-            extend_end=4,
-            start_send_idx=4,
-            disagg_decode_prefix_len=4,
-            disagg_kv_sender=sender,
-            kv=SimpleNamespace(req_pool_idx=0),
-            kv_state_pool_idx=None,
-            is_retracted=False,
-            grammar=None,
-            output_ids=[],
-            sampling_params=SimpleNamespace(max_new_tokens=1),
-        )
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(
-                page_size=1,
-                translate_kv_indices_for_transfer=lambda indices: indices,
-                storage=None,
-            ),
-            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((1, 8), dtype=torch.int32)),
-            enable_staging=False,
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            transfer_backend=TransferBackend.FAKE,
-            disagg_metadata_buffers=SimpleNamespace(
-                set_buf=lambda *a, **kw: None,
-                set_kv_checksum=lambda *a, **kw: None,
-            ),
-            disagg_prefill_bootstrap_queue=SimpleNamespace(
-                kv_manager=SimpleNamespace(
-                    kv_args=SimpleNamespace(state_types=(), state_sub_pools=())
-                ),
-                kv_checksum_signature=0,
-            ),
-            kv_checksum_computer=None,
-            tree_cache=None,
-            _forget_early_sent_last_chunk=lambda r: False,
-        )
-        scheduler._send_kv = SchedulerDisaggregationPrefillMixin._send_kv.__get__(scheduler)
-        SchedulerDisaggregationPrefillMixin.send_kv(scheduler, req)
-        assert sender.sent_lengths == [0]
-        assert sender.poll() == KVPoll.Success
+    installed = version("sglang")
+    if Version(installed).release < (1, 0, 1):
+        pytest.skip(f"requires sglang >= 1.0.1 (installed: {installed})")
+
+    import torch
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVSender
+    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+    from sglang.srt.disaggregation.utils import DisaggregationMode, TransferBackend
+
+    class RecordingFakeSender(FakeKVSender):
+        def __init__(self):
+            super().__init__(mgr=None, bootstrap_addr="2.2.2.2:0", bootstrap_room=0)
+            self.init(0, 0)
+            self.sent_lengths: list[int] = []
+
+        def send(self, kv_indices, *args, **kwargs):
+            self.sent_lengths.append(len(kv_indices))
+            return super().send(kv_indices, *args, **kwargs)
+
+    sender = RecordingFakeSender()
+    req = SimpleNamespace(
+        rid="warmup-0",
+        bootstrap_host="2.2.2.2",
+        origin_input_ids=[1, 2, 3, 4],
+        extend_end=4,
+        start_send_idx=4,
+        disagg_decode_prefix_len=4,
+        disagg_kv_sender=sender,
+        kv=SimpleNamespace(req_pool_idx=0),
+        kv_state_pool_idx=None,
+        is_retracted=False,
+        grammar=None,
+        output_ids=[],
+        sampling_params=SimpleNamespace(max_new_tokens=1),
+    )
+    scheduler = SimpleNamespace(
+        token_to_kv_pool_allocator=SimpleNamespace(
+            page_size=1,
+            translate_kv_indices_for_transfer=lambda indices: indices,
+            storage=None,
+        ),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((1, 8), dtype=torch.int32)),
+        enable_staging=False,
+        disaggregation_mode=DisaggregationMode.PREFILL,
+        transfer_backend=TransferBackend.FAKE,
+        disagg_metadata_buffers=SimpleNamespace(
+            set_buf=lambda *a, **kw: None,
+            set_kv_checksum=lambda *a, **kw: None,
+        ),
+        disagg_prefill_bootstrap_queue=SimpleNamespace(
+            kv_manager=SimpleNamespace(kv_args=SimpleNamespace(state_types=(), state_sub_pools=())),
+            kv_checksum_signature=0,
+        ),
+        kv_checksum_computer=None,
+        tree_cache=None,
+        _forget_early_sent_last_chunk=lambda r: False,
+    )
+    scheduler._send_kv = SchedulerDisaggregationPrefillMixin._send_kv.__get__(scheduler)
+    SchedulerDisaggregationPrefillMixin.send_kv(scheduler, req)
+    assert sender.sent_lengths == [0]
+    assert sender.poll() == KVPoll.Success
 
 
 def test_auto_checks_empty_final_chunk_support(monkeypatch, caplog):
