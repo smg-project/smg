@@ -841,6 +841,10 @@ fn checked_wire_band(
     Ok((block_rows, block_cols, blocks, block_bytes))
 }
 
+fn block_band_size(blocks: usize, tasks: usize) -> usize {
+    blocks.div_ceil(tasks).max(1)
+}
+
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 fn try_write_image_wire_bf16_fused(
     rgb: &[u8],
@@ -864,16 +868,16 @@ fn try_write_image_wire_bf16_fused(
     let (block_rows, block_cols, blocks, block_bytes) =
         checked_wire_band(rgb, geometry, params, writer.element_size(), band.len())?;
     let (content_h, content_w) = geometry.content;
-    let twin = writer.uses_bf16_affine_twin(PATCH, TEMPORAL, band.len());
     let merged_patch = params.merge * PATCH;
     let full_br = (content_h / merged_patch).min(block_rows);
     let full_bc = (content_w / merged_patch).min(block_cols);
+    if full_br == 0 || full_bc == 0 {
+        return Ok(false);
+    }
+    let twin = writer.uses_bf16_affine_twin(PATCH, TEMPORAL, band.len());
     let all_wrote = AtomicBool::new(true);
     #[cfg(test)]
-    let call_sink = {
-        use std::cell::Cell;
-        tests::FUSED_BAND_CALL_SINK.with(Cell::get)
-    };
+    let stats = tests::current_wire_band_stats();
 
     let call_fused = |src: &[u8], cols: usize, start: usize, dst: &mut [u8]| {
         let wrote = if twin {
@@ -899,8 +903,8 @@ fn try_write_image_wire_bf16_fused(
         };
         if wrote {
             #[cfg(test)]
-            if let Some(sink) = call_sink {
-                sink.fetch_add(1, Ordering::Relaxed);
+            if let Some(stats) = stats {
+                stats.record_fused(dst.len() / block_bytes);
             }
         } else {
             all_wrote.store(false, Ordering::Relaxed);
@@ -908,6 +912,10 @@ fn try_write_image_wire_bf16_fused(
     };
 
     let write_edge = |first_block: usize, dst: &mut [u8], scratch: &mut [u8; 3 * PATCH * PATCH]| {
+        #[cfg(test)]
+        if let Some(stats) = stats {
+            stats.record_edge(dst.len() / block_bytes);
+        }
         if twin {
             write_wire_blocks::<true, _>(
                 rgb,
@@ -935,12 +943,20 @@ fn try_write_image_wire_bf16_fused(
 
     if full_bc == block_cols && full_br == block_rows {
         if tasks <= 1 {
+            #[cfg(test)]
+            if let Some(stats) = stats {
+                stats.record_task(blocks);
+            }
             call_fused(rgb, block_cols, 0, band);
         } else {
-            let band_blocks = blocks.div_ceil(tasks).max(1);
+            let band_blocks = block_band_size(blocks, tasks);
             execution::scope(|spawner| {
                 let call_fused = &call_fused;
                 for (index, sub) in band.chunks_mut(band_blocks * block_bytes).enumerate() {
+                    #[cfg(test)]
+                    if let Some(stats) = stats {
+                        stats.record_task(sub.len() / block_bytes);
+                    }
                     spawner.spawn(move |_| call_fused(rgb, block_cols, index * band_blocks, sub));
                 }
             });
@@ -948,37 +964,63 @@ fn try_write_image_wire_bf16_fused(
         return Ok(all_wrote.load(Ordering::Relaxed));
     }
 
-    let row_bytes = block_cols * block_bytes;
-    let write_row_range = |start_row: usize, slice: &mut [u8]| {
+    let write_block_range = |start_block: usize, mut rem_blocks: usize, mut slice: &mut [u8]| {
         let mut scratch = [0u8; 3 * PATCH * PATCH];
-        for (offset, row_band) in slice.chunks_exact_mut(row_bytes).enumerate() {
-            let br = start_row + offset;
-            if br < full_br {
-                if full_bc > 0 {
-                    let rgb_row = &rgb[br * merged_patch * content_w * 3..];
-                    call_fused(rgb_row, full_bc, 0, &mut row_band[..full_bc * block_bytes]);
-                }
-                if full_bc < block_cols {
-                    write_edge(
-                        br * block_cols + full_bc,
-                        &mut row_band[full_bc * block_bytes..],
-                        &mut scratch,
-                    );
-                }
-            } else {
-                write_edge(br * block_cols, row_band, &mut scratch);
+        let mut br = start_block / block_cols;
+        let mut c0 = start_block % block_cols;
+        let mut block = start_block;
+        while rem_blocks > 0 {
+            if br >= full_br {
+                write_edge(block, slice, &mut scratch);
+                break;
             }
+            let seg_blocks = (block_cols - c0).min(rem_blocks);
+            let c1 = c0 + seg_blocks;
+            let (seg, rest) = slice.split_at_mut(seg_blocks * block_bytes);
+            slice = rest;
+            let fused_end = c1.min(full_bc);
+            if c0 < fused_end {
+                let rgb_row = &rgb[br * merged_patch * content_w * 3..];
+                call_fused(
+                    rgb_row,
+                    full_bc,
+                    c0,
+                    &mut seg[..(fused_end - c0) * block_bytes],
+                );
+            }
+            if fused_end < c1 {
+                let edge_c0 = c0.max(full_bc);
+                write_edge(
+                    br * block_cols + edge_c0,
+                    &mut seg[(edge_c0 - c0) * block_bytes..],
+                    &mut scratch,
+                );
+            }
+            block += seg_blocks;
+            rem_blocks -= seg_blocks;
+            br += 1;
+            c0 = 0;
         }
     };
 
     if tasks <= 1 {
-        write_row_range(0, band);
+        #[cfg(test)]
+        if let Some(stats) = stats {
+            stats.record_task(blocks);
+        }
+        write_block_range(0, blocks, band);
     } else {
-        let band_rows = block_rows.div_ceil(tasks).max(1);
+        let band_blocks = block_band_size(blocks, tasks);
         execution::scope(|spawner| {
-            let write_row_range = &write_row_range;
-            for (index, sub) in band.chunks_mut(band_rows * row_bytes).enumerate() {
-                spawner.spawn(move |_| write_row_range(index * band_rows, sub));
+            let write_block_range = &write_block_range;
+            for (index, sub) in band.chunks_mut(band_blocks * block_bytes).enumerate() {
+                let start = index * band_blocks;
+                let count = (blocks - start).min(band_blocks);
+                #[cfg(test)]
+                if let Some(stats) = stats {
+                    stats.record_task(count);
+                }
+                spawner.spawn(move |_| write_block_range(start, count, sub));
             }
         });
     }
@@ -1167,11 +1209,17 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
             planes,
         );
     };
+    #[cfg(test)]
+    let stats = tests::current_wire_band_stats();
     if tasks <= 1 {
+        #[cfg(test)]
+        if let Some(stats) = stats {
+            stats.record_task(blocks);
+        }
         write_blocks(0, band, &mut scratch()?);
         return Ok(());
     }
-    let band_blocks = blocks.div_ceil(tasks).max(1);
+    let band_blocks = block_band_size(blocks, tasks);
     let mut scratches = (0..blocks.div_ceil(band_blocks))
         .map(|_| scratch())
         .collect::<Result<Vec<_>, _>>()?;
@@ -1179,6 +1227,10 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
         let write_blocks = &write_blocks;
         let bands = band.chunks_mut(band_blocks * block_bytes);
         for (index, (band, planes)) in bands.zip(&mut scratches).enumerate() {
+            #[cfg(test)]
+            if let Some(stats) = stats {
+                stats.record_task(band.len() / block_bytes);
+            }
             spawner.spawn(move |_| write_blocks(index * band_blocks, band, planes));
         }
     });
@@ -3159,30 +3211,96 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    use std::cell::Cell;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    thread_local! {
-        pub(super) static FUSED_BAND_CALL_SINK: Cell<Option<&'static AtomicUsize>> =
-            const { Cell::new(None) };
+    pub(super) struct WireBandStats {
+        fused_calls: AtomicUsize,
+        fused_blocks: AtomicUsize,
+        edge_blocks: AtomicUsize,
+        tasks: AtomicUsize,
+        max_task_blocks: AtomicUsize,
     }
 
-    fn with_fused_call_sink<R>(sink: &'static AtomicUsize, work: impl FnOnce() -> R) -> (usize, R) {
-        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-        struct Reset(Option<&'static AtomicUsize>);
-        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FUSED_BAND_CALL_SINK.with(|cell| cell.set(self.0));
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct WireBandSnapshot {
+        fused_calls: usize,
+        fused_blocks: usize,
+        edge_blocks: usize,
+        tasks: usize,
+        max_task_blocks: usize,
+    }
+
+    impl WireBandStats {
+        const fn new() -> Self {
+            Self {
+                fused_calls: AtomicUsize::new(0),
+                fused_blocks: AtomicUsize::new(0),
+                edge_blocks: AtomicUsize::new(0),
+                tasks: AtomicUsize::new(0),
+                max_task_blocks: AtomicUsize::new(0),
             }
         }
-        let before = sink.load(Ordering::Relaxed);
+
+        fn reset(&self) {
+            self.fused_calls.store(0, Ordering::Relaxed);
+            self.fused_blocks.store(0, Ordering::Relaxed);
+            self.edge_blocks.store(0, Ordering::Relaxed);
+            self.tasks.store(0, Ordering::Relaxed);
+            self.max_task_blocks.store(0, Ordering::Relaxed);
+        }
+
+        fn snapshot(&self) -> WireBandSnapshot {
+            WireBandSnapshot {
+                fused_calls: self.fused_calls.load(Ordering::Relaxed),
+                fused_blocks: self.fused_blocks.load(Ordering::Relaxed),
+                edge_blocks: self.edge_blocks.load(Ordering::Relaxed),
+                tasks: self.tasks.load(Ordering::Relaxed),
+                max_task_blocks: self.max_task_blocks.load(Ordering::Relaxed),
+            }
+        }
+
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-        let _reset = Reset(FUSED_BAND_CALL_SINK.with(|cell| cell.replace(Some(sink))));
+        pub(super) fn record_fused(&self, blocks: usize) {
+            self.fused_calls.fetch_add(1, Ordering::Relaxed);
+            self.fused_blocks.fetch_add(blocks, Ordering::Relaxed);
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(super) fn record_edge(&self, blocks: usize) {
+            self.edge_blocks.fetch_add(blocks, Ordering::Relaxed);
+        }
+
+        pub(super) fn record_task(&self, blocks: usize) {
+            self.tasks.fetch_add(1, Ordering::Relaxed);
+            self.max_task_blocks.fetch_max(blocks, Ordering::Relaxed);
+        }
+    }
+
+    thread_local! {
+        static WIRE_BAND_STATS_SINK: Cell<Option<&'static WireBandStats>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn current_wire_band_stats() -> Option<&'static WireBandStats> {
+        WIRE_BAND_STATS_SINK.with(Cell::get)
+    }
+
+    fn with_wire_band_stats<R>(
+        sink: &'static WireBandStats,
+        work: impl FnOnce() -> R,
+    ) -> (WireBandSnapshot, R) {
+        struct Reset(Option<&'static WireBandStats>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WIRE_BAND_STATS_SINK.with(|cell| cell.set(self.0));
+            }
+        }
+        sink.reset();
+        let _reset = Reset(WIRE_BAND_STATS_SINK.with(|cell| cell.replace(Some(sink))));
         let out = work();
-        (sink.load(Ordering::Relaxed) - before, out)
+        (sink.snapshot(), out)
     }
 
     #[test]
@@ -3205,7 +3323,7 @@ mod tests {
 
         let proc = Glm53FlashProcessor::new();
         let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
-        static WORKER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static WORKER_STATS: WireBandStats = WireBandStats::new();
 
         // Both sides of the 16 MiB twin bound: exact 1 call at tasks=1, exact worker calls at tasks=4.
         for (w, h, tasks, expect_calls) in [
@@ -3232,18 +3350,19 @@ mod tests {
                     (patch_grid_probe::count() - before, got)
                 })
             } else {
-                with_fused_call_sink(&WORKER_CALLS, || {
+                let (snap, got) = with_wire_band_stats(&WORKER_STATS, || {
                     let mut got = vec![0xA5u8; len];
                     write_image_wire_in_bands(rgb, geometry, params, &writer, &mut got, tasks)
                         .unwrap();
                     got
-                })
+                });
+                (snap.fused_calls, got)
             };
             assert_eq!(got, want, "GLM aligned {w}x{h} tasks={tasks}");
             assert_eq!(calls, expect_calls, "GLM call count {w}x{h} tasks={tasks}");
         }
 
-        // Padded 225x197 at tasks=4: exact 7 full-row calls across worker threads.
+        // Padded 225x197 at tasks=4: block-split into 4 tasks of 18 blocks, 56 fused and 16 edge.
         {
             let image = crate::test_support::lcg_rgb_image(225, 197, 31);
             let (params, geometry) = proc.image_geometry(225, 197).unwrap();
@@ -3253,23 +3372,35 @@ mod tests {
             let mut want = vec![0x5Au8; len];
             write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &writer, &mut want, 1)
                 .unwrap();
-            let (calls, got) = with_fused_call_sink(&WORKER_CALLS, || {
+            let (snap, got) = with_wire_band_stats(&WORKER_STATS, || {
                 let mut got = vec![0xA5u8; len];
                 write_image_wire_in_bands(rgb, geometry, params, &writer, &mut got, 4).unwrap();
                 got
             });
             assert_eq!(got, want, "GLM padded 225x197 tasks=4");
+            assert_eq!(snap.tasks, 4, "GLM padded 225x197 tasks=4 task count");
             assert_eq!(
-                calls,
-                if can_dispatch { 197 / 28 } else { 0 },
-                "GLM padded 225x197 tasks=4 call count"
+                snap.max_task_blocks, 18,
+                "GLM padded 225x197 tasks=4 max task blocks"
+            );
+            assert_eq!(
+                snap.fused_blocks,
+                if can_dispatch { 7 * 8 } else { 0 },
+                "GLM padded 225x197 tasks=4 fused blocks"
+            );
+            assert_eq!(
+                snap.edge_blocks,
+                if can_dispatch { 72 - 7 * 8 } else { 0 },
+                "GLM padded 225x197 tasks=4 edge blocks"
             );
         }
 
-        // Short RGB slice must return InvalidShape on both fused bf16 and fallback f32 roads.
+        // Short RGB slice: 112x112 matches default min_pixels (content 112x112 = 37,632 B) so
+        // the intact slice succeeds and removing one byte exercises the boundary on both roads.
         {
-            let image = crate::test_support::lcg_rgb_image(56, 56, 37);
-            let (params, geometry) = proc.image_geometry(56, 56).unwrap();
+            let image = crate::test_support::lcg_rgb_image(112, 112, 37);
+            let (params, geometry) = proc.image_geometry(112, 112).unwrap();
+            assert_eq!(geometry.content, (112, 112));
             let rgb = image.as_rgb8().unwrap().as_raw();
             let short_rgb = &rgb[..rgb.len() - 1];
             for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
@@ -3277,9 +3408,11 @@ mod tests {
                 let len = canvas_elements(params, geometry).unwrap() * w.element_size();
                 for tasks in [1usize, 4usize] {
                     let mut out = vec![0xA5u8; len];
+                    write_image_wire_in_bands(rgb, geometry, params, &w, &mut out, tasks)
+                        .expect("intact 112x112 RGB must succeed");
                     let err =
                         write_image_wire_in_bands(short_rgb, geometry, params, &w, &mut out, tasks)
-                            .expect_err("short RGB must fail");
+                            .expect_err("one-byte-short RGB must fail");
                     assert!(
                         matches!(err, TransformError::InvalidShape { .. }),
                         "short RGB {dtype:?} tasks={tasks}: expected InvalidShape, got {err:?}"
@@ -3485,6 +3618,114 @@ mod tests {
             });
             assert_eq!(calls, 0, "GLM {label} must fall back");
             assert_eq!(got, want, "GLM {label} bytes mismatch");
+        }
+    }
+
+    #[test]
+    fn glm53_bf16_fused_padded_split_matches_old_road_tasks_and_block_counts() {
+        let can_dispatch = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":true,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_image_tokens":1,"max_image_tokens":16000}"#,
+        )
+        .unwrap();
+        let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        static SPLIT_STATS: WireBandStats = WireBandStats::new();
+
+        for (w, h, task_counts) in [
+            (330u32, 250u32, &[1usize, 2, 3, 5, 8][..]),
+            (400, 300, &[1, 2, 3, 5, 8]),
+            (640, 480, &[8]),
+            (1280, 720, &[8]),
+            (1920, 1080, &[8]),
+            (1990, 10, &[1, 2, 3, 5, 8]),
+            (10, 1990, &[1, 2, 3, 5, 8]),
+            (28, 28, &[1, 2, 3, 5, 8]),
+            (2016, 2016, &[8]),
+        ] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            assert_eq!(geometry.content, (h as usize, w as usize), "{w}x{h}");
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
+            let blocks = block_rows * block_cols;
+            let merged_patch = params.merge * params.patch;
+            let full_br = (geometry.content.0 / merged_patch).min(block_rows);
+            let full_bc = (geometry.content.1 / merged_patch).min(block_cols);
+            let has_full = full_br > 0 && full_bc > 0;
+            let full_blocks = full_br * full_bc;
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            for &tasks in task_counts {
+                let band_blocks = if tasks <= 1 {
+                    blocks
+                } else {
+                    block_band_size(blocks, tasks)
+                };
+                let expected_tasks = if tasks <= 1 {
+                    1
+                } else {
+                    blocks.div_ceil(band_blocks)
+                };
+                let (old_stats, want) = with_wire_band_stats(&SPLIT_STATS, || {
+                    let mut out = vec![0x5Au8; len];
+                    write_image_wire_in_bands_of::<true, _>(
+                        rgb, geometry, params, &writer, &mut out, tasks,
+                    )
+                    .unwrap();
+                    out
+                });
+                let (got_stats, got) = with_wire_band_stats(&SPLIT_STATS, || {
+                    let mut out = vec![0xA5u8; len];
+                    write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks)
+                        .unwrap();
+                    out
+                });
+                assert_eq!(got, want, "GLM split bytes {w}x{h} tasks={tasks}");
+                assert_eq!(
+                    old_stats.tasks, expected_tasks,
+                    "old road tasks {w}x{h} tasks={tasks}"
+                );
+                assert_eq!(
+                    old_stats.max_task_blocks, band_blocks,
+                    "old road max task blocks {w}x{h} tasks={tasks}"
+                );
+                assert_eq!(
+                    got_stats.tasks, old_stats.tasks,
+                    "GLM task count must match old road {w}x{h} tasks={tasks}"
+                );
+                assert_eq!(
+                    got_stats.max_task_blocks, old_stats.max_task_blocks,
+                    "GLM largest task must match old road {w}x{h} tasks={tasks}"
+                );
+                let expect_fused = if can_dispatch && has_full {
+                    full_blocks
+                } else {
+                    0
+                };
+                let expect_edge = if can_dispatch && has_full && full_blocks < blocks {
+                    blocks - full_blocks
+                } else {
+                    0
+                };
+                assert_eq!(
+                    got_stats.fused_blocks, expect_fused,
+                    "GLM fused blocks {w}x{h} tasks={tasks}"
+                );
+                assert_eq!(
+                    got_stats.edge_blocks, expect_edge,
+                    "GLM edge blocks {w}x{h} tasks={tasks}"
+                );
+            }
         }
     }
 
