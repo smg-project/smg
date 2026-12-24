@@ -1902,9 +1902,14 @@ async fn an_automatic_removal_asks_the_fence_again_behind_its_locks() {
     let live = Arc::new(AtomicU64::new(TERM));
     let now = time::Instant::now().into_std();
     let by = Principal::replica("controller-0");
+    let (ended, sweep_ended) = mpsc::channel();
     let next = thread::scope(|scope| {
         let booking = door.objects.idle.booking.read();
-        let sweeper = scope.spawn(|| door.sweep_drains(&by, &fenced(&live), now));
+        let sweeper = scope.spawn(|| {
+            let next = door.sweep_drains(&by, &fenced(&live), now);
+            let _ = ended.send(());
+            next
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while door.objects.idle.booking.try_read().is_some() {
             assert!(
@@ -1915,7 +1920,18 @@ async fn an_automatic_removal_asks_the_fence_again_behind_its_locks() {
         }
         // The lease is released while the log still leads the term.
         live.store(0, Ordering::SeqCst);
+        // A removal that went on would raise `leaving` and wait here for the store.
+        let membership = store.lock_workers();
         drop(booking);
+        while sweep_ended.try_recv().is_err() {
+            assert!(
+                !door.objects.leaving(),
+                "a sweep behind a released lease asks the store for no removal"
+            );
+            assert!(Instant::now() < deadline, "the refused sweep ends");
+            thread::yield_now();
+        }
+        drop(membership);
         sweeper.join().expect("the sweep ends")
     });
     assert_eq!(
@@ -1923,9 +1939,10 @@ async fn an_automatic_removal_asks_the_fence_again_behind_its_locks() {
         Some(WorkerStatus::Draining),
         "no removal is written behind a released lease"
     );
-    assert!(
-        next.is_some(),
-        "a refusal inside the term keeps the drain and asks for another sweep"
+    assert_eq!(
+        next,
+        Some(now + super::super::DRAIN_RETRY),
+        "a refusal inside the term keeps the drain and asks for another sweep at the retry interval"
     );
 
     live.store(TERM, Ordering::SeqCst);
@@ -1982,13 +1999,15 @@ async fn an_automatic_removal_asks_the_fence_under_the_stores_membership_lock() 
         Some(WorkerStatus::Draining),
         "no removal is journaled behind a lease released during the wait for the membership lock"
     );
-    assert!(
-        next.is_some(),
-        "a refusal inside the term keeps the drain and asks for another sweep"
+    let retry = now + super::super::DRAIN_RETRY;
+    assert_eq!(
+        next,
+        Some(retry),
+        "a refusal inside the term keeps the drain and asks for another sweep at the retry interval"
     );
 
     live.store(TERM, Ordering::SeqCst);
-    door.sweep_drains(&by, &fenced(&live), now);
+    door.sweep_drains(&by, &fenced(&live), retry);
     assert_eq!(
         door.objects.read_row_under(URL),
         None,

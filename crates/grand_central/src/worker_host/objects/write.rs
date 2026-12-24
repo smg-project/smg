@@ -164,7 +164,8 @@ impl<G: Generation> Objects<G> {
             let _turn = self.turn.lock();
             let mut b = self.row_before(id).filter(|b| b.revision == rev)?;
             let _booking = before_deadline.then(|| self.idle.booking.write());
-            if before_deadline && self.load_of(id) != 0 {
+            // Asked here too: a refusal ahead of `leave_whole` raises no `leaving` flag.
+            if (before_deadline && self.load_of(id) != 0) || !leads() {
                 return None;
             }
             self.take_decided(store, &mut b, Some(term), &leads)
