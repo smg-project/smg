@@ -12,9 +12,9 @@ use smg_worker::{
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
-use crate::engine::view::FixedFacts;
 #[cfg(feature = "follower")]
 use crate::engine::view::WorkerId;
+use crate::engine::view::{FixedFacts, Role};
 
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
@@ -445,6 +445,18 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// do not wait here: waiting blocks event handling and load snapshot updates. A filled cell
     /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
+
+    /// Hands each non-empty current list of `model` for `role`; returns `true` if answered
+    /// (zero callbacks means no worker) or `false` if unsupported. Called off the request path;
+    /// hold no registry guard across `hand` and do not wait.
+    fn role_lists_of(
+        &self,
+        _model: &str,
+        _role: Role,
+        _hand: &mut dyn FnMut(LentList<'_>),
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]

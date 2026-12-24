@@ -5,7 +5,10 @@ use std::{
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
-    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList, RuleCell},
+    engine::{
+        EncodeClasses, EncodeMember, EncoderFacts, LentList, ModelLists, PublishedList, Role,
+        RuleCell,
+    },
     store::{EncodeHandoff, EncodeOffer},
 };
 pub(crate) use smg_worker::registry::RoutingPool;
@@ -379,6 +382,26 @@ impl WorkerRegistryExt for WorkerRegistry {
         // A registry that never published a fleet holds a generation of no worker.
         let fleet = self.global_generation().served_models.clone();
         fleet.unwrap_or_else(|| Arc::new(ServedModels::of(&[], &[])))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RegistryLists(pub(crate) Arc<WorkerRegistry>);
+
+impl ModelLists for RegistryLists {
+    fn lists_of(&self, _model: &str, _hand: &mut dyn FnMut(LentList<'_>)) {}
+
+    fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) -> bool {
+        if role != Role::Single {
+            return false;
+        }
+        let snap = self.0.get_routing_snapshot(model);
+        for pool in [RoutingPool::HttpRegular, RoutingPool::GrpcPipelineRegular] {
+            if !snap.pool(pool).is_empty() {
+                hand(snap.lent(pool));
+            }
+        }
+        true
     }
 }
 
