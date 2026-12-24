@@ -9081,6 +9081,94 @@ fn torch_aa_sums_to_window_try_avx2(_sums: &[[[f32; 4]; 8]], _dst: &mut [f32]) -
     false
 }
 
+#[cfg(target_arch = "x86_64")]
+const TORCH_AA_VERT_TILE: usize = 32;
+
+/// Register-tiled 4-tap vertical accumulation for `torch_aa` (`360p -> 384` uses `4` taps on
+/// `380/384` rows): accumulates 32-float tiles in registers with `w0 * r0` followed by three
+/// fused `mul_add` taps (`torch_aa_plain_until(4) == 0`), matching the generic road bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn torch_aa_vert_4_fma(
+    dst: &mut [f32],
+    rows: &[f32],
+    row: usize,
+    first: usize,
+    kept: usize,
+    weights: &[f32],
+) {
+    let srows: [&[f32]; 4] = std::array::from_fn(|k| &rows[((first + k) % kept) * row..][..row]);
+    let ws: [f32; 4] = std::array::from_fn(|k| weights[k]);
+    let (dst_tiles, dst_rem) = dst.as_chunks_mut::<TORCH_AA_VERT_TILE>();
+    let n_tiles = dst_tiles.len();
+    let tile_rows: [&[[f32; TORCH_AA_VERT_TILE]]; 4] =
+        std::array::from_fn(|k| &srows[k].as_chunks::<TORCH_AA_VERT_TILE>().0[..n_tiles]);
+    for ti in 0..n_tiles {
+        let mut acc = [0.0_f32; TORCH_AA_VERT_TILE];
+        let r0 = &tile_rows[0][ti];
+        for k in 0..TORCH_AA_VERT_TILE {
+            acc[k] = ws[0] * r0[k];
+        }
+        for t in 1..4 {
+            let rt = &tile_rows[t][ti];
+            for k in 0..TORCH_AA_VERT_TILE {
+                acc[k] = ws[t].mul_add(rt[k], acc[k]);
+            }
+        }
+        dst_tiles[ti] = acc;
+    }
+    if !dst_rem.is_empty() {
+        let off = n_tiles * TORCH_AA_VERT_TILE;
+        let rem = dst_rem.len();
+        let rem_rows: [&[f32]; 4] = std::array::from_fn(|k| &srows[k][off..off + rem]);
+        for i in 0..rem {
+            let mut v = ws[0] * rem_rows[0][i];
+            for t in 1..4 {
+                v = ws[t].mul_add(rem_rows[t][i], v);
+            }
+            dst_rem[i] = v;
+        }
+    }
+}
+
+/// Dispatches the 4-tap register-tiled vertical pass on `x86_64+fma`; returns `false` on non-FMA
+/// and non-`x86_64` targets so the generic loop runs without emitting a scalar FMA clone.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+fma"))]
+#[inline(never)]
+fn torch_aa_vert_4(
+    dst: &mut [f32],
+    rows: &[f32],
+    row: usize,
+    first: usize,
+    kept: usize,
+    weights: &[f32],
+) -> bool {
+    multiversion::target::match_target! {
+        "x86_64+fma" => {
+            torch_aa_vert_4_fma(dst, rows, row, first, kept, weights);
+            true
+        }
+        _ => {
+            let _ = (dst, rows, row, first, kept, weights);
+            false
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn torch_aa_vert_4(
+    _dst: &mut [f32],
+    _rows: &[f32],
+    _row: usize,
+    _first: usize,
+    _kept: usize,
+    _weights: &[f32],
+) -> bool {
+    false
+}
+
 #[inline(always)]
 fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
     data: &[u8],
@@ -9244,40 +9332,56 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
                 break;
             }
             let first = start % kept;
-            let wrapped = (first + count).saturating_sub(kept);
-            let mut taps = y.weights[written][..count].iter().zip(
-                rows[first * row..(first + count - wrapped) * row]
-                    .chunks_exact(row)
-                    .chain(rows[..wrapped * row].chunks_exact(row)),
-            );
             let base = in_strip * row;
-            let first = taps.next();
-            if out.len() == base {
-                match first {
-                    Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
-                    None => out.resize(base + row, 0.0),
+            let ran_vert_4 = if count == 4 {
+                if out.len() == base {
+                    out.resize(base + row, 0.0);
                 }
-            } else {
                 let dst = &mut out[base..][..row];
-                match first {
-                    Some((&weight, src)) => {
-                        for (d, &v) in dst.iter_mut().zip(src) {
-                            *d = weight * v;
-                        }
+                torch_aa_vert_4(dst, rows, row, first, kept, &y.weights[written])
+            } else {
+                false
+            };
+            if ran_vert_4 {
+                #[cfg(test)]
+                torch_aa_test::record_vert_taps(true);
+            } else {
+                #[cfg(test)]
+                torch_aa_test::record_vert_taps(false);
+                let wrapped = (first + count).saturating_sub(kept);
+                let mut taps = y.weights[written][..count].iter().zip(
+                    rows[first * row..(first + count - wrapped) * row]
+                        .chunks_exact(row)
+                        .chain(rows[..wrapped * row].chunks_exact(row)),
+                );
+                let first = taps.next();
+                if out.len() == base {
+                    match first {
+                        Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
+                        None => out.resize(base + row, 0.0),
                     }
-                    // A strip holds the rows of the strip before.
-                    None => dst.fill(0.0),
+                } else {
+                    let dst = &mut out[base..][..row];
+                    match first {
+                        Some((&weight, src)) => {
+                            for (d, &v) in dst.iter_mut().zip(src) {
+                                *d = weight * v;
+                            }
+                        }
+                        // A strip holds the rows of the strip before.
+                        None => dst.fill(0.0),
+                    }
                 }
-            }
-            let dst = &mut out[base..][..row];
-            for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
-                for (d, &v) in dst.iter_mut().zip(src) {
-                    *d += weight * v;
+                let dst = &mut out[base..][..row];
+                for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
+                    for (d, &v) in dst.iter_mut().zip(src) {
+                        *d += weight * v;
+                    }
                 }
-            }
-            for (&weight, src) in taps {
-                for (d, &v) in dst.iter_mut().zip(src) {
-                    *d = weight.mul_add(v, *d);
+                for (&weight, src) in taps {
+                    for (d, &v) in dst.iter_mut().zip(src) {
+                        *d = weight.mul_add(v, *d);
+                    }
                 }
             }
             written += 1;
@@ -10841,7 +10945,34 @@ mod torch_aa_test {
         static SUMS_AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
         static SUMS_AVX2_QUAD_PAIRS: Cell<usize> = const { Cell::new(0) };
         static SUMS_AVX2_ODD_ROWS: Cell<usize> = const { Cell::new(0) };
+        static VERT_CONST_4: Cell<usize> = const { Cell::new(0) };
+        static VERT_GENERIC: Cell<usize> = const { Cell::new(0) };
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_vert_taps(specialized: bool) {
+        if specialized {
+            VERT_CONST_4.set(VERT_CONST_4.get() + 1);
+        } else {
+            VERT_GENERIC.set(VERT_GENERIC.get() + 1);
+        }
+    }
+
+    pub(super) fn take_vert_taps() -> (usize, usize) {
+        (VERT_CONST_4.replace(0), VERT_GENERIC.replace(0))
+    }
+
+    /// True when `torch_aa_vert_4` dispatches to its FMA clone (no AVX-512 float `torch_aa`
+    /// arm exists, so AVX-512 hosts also run `x86_64+fma`; non-x86 takes the generic road).
+    pub(super) fn vert_4_available() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
