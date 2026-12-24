@@ -2394,7 +2394,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
         });
         assert_eq!(out_own.text, out_bor.text);
 
-        // `continue_final_message: true` inserts `wo_eos` without mutating borrowed input.
+        // `continue_final_message: true` omits trailing EOS without mutating borrowed input.
         let cont_msgs = vec![
             json!({ "role": "user", "content": "hi" }),
             json!({ "role": "assistant", "content": "partial" }),

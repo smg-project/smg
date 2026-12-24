@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use openai_protocol::profile::ProviderProfile;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::*;
+use super::{super::common::ResponsesProfile, *};
 use crate::{
     middleware::TenantRequestMeta,
     routers::{
@@ -2207,6 +2208,10 @@ async fn first_turn_background_refusal_records_one_terminal_error_without_server
         let params = ResponsesCallContext {
             headers: None,
             model_id: MODEL.to_string(),
+            profile: ResponsesProfile {
+                provider: ProviderProfile::for_model(MODEL),
+                prompt_effort: None,
+            },
             response_id: Some(id.to_string()),
             tenant_request_meta: tenant,
         };
@@ -2297,6 +2302,10 @@ async fn dropped_caller_before_first_turn_refusal_closes_background_record_with_
     let params = ResponsesCallContext {
         headers: None,
         model_id: MODEL.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(MODEL),
+            prompt_effort: None,
+        },
         response_id: Some(ID.to_string()),
         tenant_request_meta: tenant,
     };
@@ -2494,6 +2503,10 @@ async fn run_two_turn_streaming_mcp_loop_stored(
     let params = ResponsesCallContext {
         headers: None,
         model_id: model.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(model),
+            prompt_effort: None,
+        },
         response_id: background_id.map(str::to_string),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
     };
@@ -2555,7 +2568,14 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
 
     ::metrics::with_local_recorder(&recorder, || {
         runtime.block_on(async {
-            let cases: [(&str, bool, Option<&str>, &str, bool); 3] = [
+            let cases: [(&str, bool, Option<&str>, &str, bool); 4] = [
+                (
+                    "later-turn-removed-model",
+                    true,
+                    None,
+                    "model_not_found",
+                    false,
+                ),
                 (
                     "later-turn-fg-stored-model",
                     true,
@@ -2585,7 +2605,11 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
                     store,
                     background_id,
                     |registry, worker_id, tokenizers| {
-                        if drop_worker {
+                        if expected_code == "model_not_found" {
+                            Box::new(move || {
+                                assert!(registry.remove(&worker_id).is_some());
+                            })
+                        } else if drop_worker {
                             Box::new(move || {
                                 registry.transition_status(&worker_id, WorkerStatus::NotReady);
                             })
@@ -2667,8 +2691,21 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
                     );
                 }
                 expected_metric += 1.0;
+                let rendered = handle.render();
+                let errors: Vec<_> = rendered
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("smg_router_request_errors_total{")
+                            && line.contains(&format!("model=\"{model}\""))
+                    })
+                    .collect();
+                assert_eq!(errors.len(), 1, "{model}: {rendered}");
+                assert!(
+                    errors[0].contains(r#"endpoint="responses""#) && errors[0].ends_with(" 1"),
+                    "{model}: {rendered}"
+                );
                 assert_eq!(
-                    failure_metric_sum(&handle.render()),
+                    failure_metric_sum(&rendered),
                     expected_metric,
                     "{model}: stream failure metric must increment"
                 );
@@ -2709,6 +2746,10 @@ async fn caller_dropped_after_startup_rejection_is_queued_still_closes_backgroun
     let params = ResponsesCallContext {
         headers: None,
         model_id: MODEL.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(MODEL),
+            prompt_effort: None,
+        },
         response_id: Some(ID.to_string()),
         tenant_request_meta: tenant,
     };
@@ -2782,6 +2823,10 @@ async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
     let params = ResponsesCallContext {
         headers: None,
         model_id: MODEL.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(MODEL),
+            prompt_effort: None,
+        },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
     };
@@ -2866,6 +2911,10 @@ async fn competing_first_turn_background_terminal_writes_commit_once_with_real_e
     let params = ResponsesCallContext {
         headers: None,
         model_id: MODEL.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(MODEL),
+            prompt_effort: None,
+        },
         response_id: Some(ID.to_string()),
         tenant_request_meta: tenant,
     };
@@ -2945,6 +2994,10 @@ async fn foreground_oversized_startup_refusal_preserves_full_error_body() {
     let params = ResponsesCallContext {
         headers: None,
         model_id: MODEL.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(MODEL),
+            prompt_effort: None,
+        },
         response_id: None,
         tenant_request_meta: tenant,
     };
@@ -3085,6 +3138,10 @@ async fn dropped_foreground_caller_before_spawn_skips_first_turn_dispatch() {
     let params = ResponsesCallContext {
         headers: None,
         model_id: MODEL.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(MODEL),
+            prompt_effort: None,
+        },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
     };

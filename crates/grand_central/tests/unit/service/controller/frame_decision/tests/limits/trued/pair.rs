@@ -250,7 +250,6 @@ fn holding_pairs() -> PolicySpec {
     let admission = json!({
         "load_limits": { "prefill": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -330,15 +329,18 @@ fn a_held_pairs_turn_keeps_the_word_made_again_under_its_lease() {
     );
 }
 
-/// Band 0 counts from the active spec, passed first and would-hold second.
+/// Band 0 counts from the active spec, passed first and held second.
 pub(super) fn band_counts(store: &MemoryStore) -> [u64; 2] {
     let mut counts = [0; 2];
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
         admitted.expect("an admission is on").counts(|count| {
             if count.band == Some(0) {
-                let held = count.result == crate::engine::AdmissionResult::WouldHold;
-                counts[usize::from(held)] = count.count;
+                match count.result {
+                    crate::engine::AdmissionResult::Passed => counts[0] = count.count,
+                    crate::engine::AdmissionResult::Held => counts[1] = count.count,
+                    _ => {}
+                }
             }
         });
     });

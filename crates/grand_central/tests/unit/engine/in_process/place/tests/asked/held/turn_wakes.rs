@@ -188,7 +188,7 @@ fn synchronous_waker_dropping_turn_future_during_redial_asks_again_does_not_dead
 #[test]
 fn synchronous_waker_dropping_turn_future_during_credit_grant_does_not_deadlock() {
     block_in_thread("State::has_room", || async {
-        let mut document = admitting("enforce");
+        let mut document = admitting();
         let batch = document.admissions.get_mut("batch").expect("the admission");
         let scheduler = batch.scheduler.as_mut().expect("a scheduler");
         scheduler.queues[0].timeout_ms = Some(5_000);
@@ -702,7 +702,7 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
 
     block_paused_in_thread("panicking decide reader waker", || async {
         let grace = Peer::grace();
-        let mut document = admitting("enforce");
+        let mut document = admitting();
         let batch = document.admissions.get_mut("batch").expect("the admission");
         let scheduler = batch.scheduler.as_mut().expect("a scheduler");
         scheduler.queues[0].timeout_ms = Some(5_000);

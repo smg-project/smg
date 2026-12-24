@@ -827,6 +827,7 @@ impl Deciding {
         // Taken behind every frame, so the next frame finds none; for a `Busy` or a panic it ends
         // here.
         let would_refuse = in_process::take_would_refuse();
+        let refusal = in_process::take_asked_refusal();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
@@ -846,6 +847,7 @@ impl Deciding {
                 } else {
                     (request.into_id(), None)
                 };
+                let refusal = refusal.filter(|_| decision.pick().is_none());
                 wire::Decided::Decision {
                     id,
                     term,
@@ -854,6 +856,7 @@ impl Deciding {
                     encode,
                     minted,
                     would_refuse,
+                    refusal,
                 }
             }
             Ok(Err(reason)) => {
@@ -1049,6 +1052,7 @@ impl Deciding {
                             }
                             world.front().count_answered(&decision);
                         }
+                        world.spec().refusals().note_asked_overload(&decision);
                         Ok((term, decision, None))
                     }
                     Ok(Some(lease)) => Ok((

@@ -51,7 +51,7 @@ use super::{
 };
 use crate::{
     middleware::{ReportedRefusal, RequestStarted},
-    observability::metrics::Metrics,
+    observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
@@ -75,6 +75,7 @@ use crate::{
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
+            pipeline::ResponsesInputs,
             proto_wrapper::ClientGone,
             utils,
         },
@@ -99,9 +100,10 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
-            Some(message_index_map),
+            Some(ResponsesInputs(message_index_map)),
             params.headers,
             params.model_id,
+            params.profile.provider,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),
@@ -931,6 +933,7 @@ async fn execute_tool_loop_streaming_internal(
             &mcp_chat_tools,
             &mut folded,
             &input_item_indices,
+            params.profile,
         );
         let (mut chat_request, input_indices) = match converted {
             Ok(converted) => converted,
@@ -958,9 +961,10 @@ async fn execute_tool_loop_streaming_internal(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
-            Some(Arc::clone(&input_indices)),
+            Some(ResponsesInputs(Arc::clone(&input_indices))),
             params.headers.clone(),
             params.model_id.clone(),
+            params.profile.provider,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),
@@ -979,6 +983,13 @@ async fn execute_tool_loop_streaming_internal(
                     reject_before_start(startup, response, is_background).await,
                 ));
             }
+            // The outer route already returned 200. A refused follow-up has no stream
+            // source of its own to account for this error.
+            ctx.pipeline.record_labeled_error(
+                metrics_labels::ENDPOINT_RESPONSES,
+                &params.model_id,
+                &response,
+            );
             if response.extensions().get::<ReportedRefusal>().is_some() {
                 debug!(
                     "Streaming tool loop error: Pipeline execution failed with status {}",

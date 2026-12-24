@@ -3,17 +3,16 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Barrier,
+        Arc,
     },
     thread,
-    time::Duration,
 };
 
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    credit_size_row, ensure_root_rows, intern_tenant, InternedTenant, NodeTenants, SizeKey,
-    SizeMap, TenantBitset, TenantHashBuilder, TenantId, TenantMap, BITSET_INLINE_SLOTS,
+    credit_size_row, ensure_root_rows, intern_tenant, InternedTenant, SizeKey, SizeMap,
+    TenantBitset, TenantHashBuilder, TenantId, TenantMap, BITSET_INLINE_SLOTS,
     BITSET_OVERFLOW_CHUNK_WORDS, BITSET_OVERFLOW_DIR, TENANT_ROW_WRITES,
 };
 use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
@@ -452,7 +451,7 @@ fn tenant_bitset_inline_overflow_bounds_clear_and_debug() {
 fn ensure_root_rows_populates_once_and_respects_bitset() {
     let written = || TENANT_ROW_WRITES.with(|writes| writes.get());
     let bitset = TenantBitset::new();
-    let root_map = NodeTenants::new();
+    let root_map: TenantMap<u64> = TenantMap::with_hasher(TenantHashBuilder::default());
     let counts: SizeMap = SizeMap::with_hasher(TenantHashBuilder::default());
 
     let key = (0..80_usize)
@@ -464,7 +463,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     ensure_root_rows(&bitset, &root_map, &counts, &key);
     assert_eq!(written() - before, 2);
     assert!(bitset.contains(key.slot()));
-    assert_eq!(root_map.get(&key), Some(0));
+    assert_eq!(root_map.get(&key).map(|v| *v), Some(0));
     assert_eq!(counts.get(&key).map(|v| *v), Some(0));
 
     ensure_root_rows(&bitset, &root_map, &counts, &key);
@@ -476,7 +475,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     ensure_root_rows(&bitset, &root_map, &counts, &preset_counts);
     assert_eq!(written() - before_preset, 1);
     assert_eq!(counts.get(&preset_counts).map(|v| *v), Some(42));
-    assert_eq!(root_map.get(&preset_counts), Some(0));
+    assert_eq!(root_map.get(&preset_counts).map(|v| *v), Some(0));
     assert!(bitset.contains(preset_counts.slot()));
 
     let preset_root = intern_tenant("http://ensure-root-preset-root:8000");
@@ -484,7 +483,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     let before_root = written();
     ensure_root_rows(&bitset, &root_map, &counts, &preset_root);
     assert_eq!(written() - before_root, 1);
-    assert_eq!(root_map.get(&preset_root), Some(99));
+    assert_eq!(root_map.get(&preset_root).map(|v| *v), Some(99));
     assert_eq!(counts.get(&preset_root).map(|v| *v), Some(0));
     assert!(bitset.contains(preset_root.slot()));
 
@@ -495,78 +494,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     assert_eq!(written() - before_gated, 0);
     assert!(!root_map.contains_key(&gated));
     assert!(!counts.contains_key(&gated));
-
-    let inline_map = NodeTenants::new();
-    let t1 = intern_tenant("http://node-tenants-race-1:8000");
-    let t2 = intern_tenant("http://node-tenants-race-2:8000");
-    assert_eq!(inline_map.insert(t1.clone(), 7), None);
-    let before_inline = written();
-    let inline_guard = inline_map.ensure_zero_guard(&t1);
-    drop(inline_guard);
-    assert_eq!(written() - before_inline, 0);
-    assert_eq!(inline_map.get(&t1), Some(7));
-
-    assert!(!inline_map.write_lock().upsert_locked(&t1, 0, |v| {
-        v.store(19, Ordering::Relaxed);
-    }));
-    assert_eq!(inline_map.get(&t1), Some(19));
-    assert!(inline_map.write_lock().upsert_locked(&t2, 23, |_| {}));
-    assert!(!inline_map.write_lock().upsert_locked(&t2, 0, |v| {
-        v.store(29, Ordering::Relaxed);
-    }));
-    assert_eq!(inline_map.get(&t2), Some(29));
-
-    let (done_tx, done_rx) = mpsc::channel();
-    let read_guard = inline_map.read_lock();
-    let (worker_result, recv_result) = thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            assert!(inline_map.touch_existing(&t1, 31));
-            assert_eq!(inline_map.get(&t1), Some(31));
-            assert_eq!(inline_map.insert(t2.clone(), 37), Some(29));
-            assert_eq!(inline_map.get(&t2), Some(37));
-            assert!(!inline_map.upsert_max(&t1, 41));
-            assert_eq!(inline_map.get(&t1), Some(41));
-            assert!(!inline_map.upsert_max(&t1, 10));
-            assert_eq!(inline_map.get(&t1), Some(41));
-            inline_map.store_existing(&t1, 17);
-            assert_eq!(inline_map.get(&t1), Some(17));
-            inline_map.set(&t1, 13);
-            assert_eq!(inline_map.get(&t1), Some(13));
-            assert!(inline_map.first_key().is_some());
-            let touched = inline_map.touch_first(53).expect("touch_first");
-            assert_eq!(inline_map.get(&touched), Some(53));
-            let _existing_zero = inline_map.ensure_zero_guard(&t1);
-            let _ = done_tx.send(());
-        });
-        let recv_result = done_rx.recv_timeout(Duration::from_secs(2));
-        drop(read_guard);
-        (worker.join(), recv_result)
-    });
-    worker_result.expect("shared-lock updates panicked");
-    recv_result.expect("shared-lock updates blocked on a held read guard");
-
-    let t3 = intern_tenant("http://node-tenants-race-3:8000");
-    inline_map.store_existing(&t3, 88);
-    assert!(!inline_map.contains_key(&t3));
-    inline_map.set(&t3, 88);
-    assert_eq!(inline_map.get(&t3), Some(88));
-
-    for _ in 0..64 {
-        assert!(inline_map.insert(t1.clone(), 5).is_some());
-        let start = Barrier::new(2);
-        let (old_a, old_b) = thread::scope(|scope| {
-            let a = scope.spawn(|| {
-                start.wait();
-                inline_map.insert(t1.clone(), 10).expect("a replaced")
-            });
-            let b = scope.spawn(|| {
-                start.wait();
-                inline_map.insert(t1.clone(), 12).expect("b replaced")
-            });
-            (a.join().unwrap(), b.join().unwrap())
-        });
-        let mut seen = [old_a, old_b, inline_map.get(&t1).expect("final")];
-        seen.sort_unstable();
-        assert_eq!(seen, [5, 10, 12]);
-    }
 }
+
+#[path = "node_tenants_tests.rs"]
+mod node_tenants_tests;

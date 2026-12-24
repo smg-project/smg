@@ -147,7 +147,13 @@ pub(crate) fn prepare(
             if constraint.is_json_schema()
     );
     let keeps_special_tokens = reading.as_ref().is_ok_and(|read| {
-        symphony::keeps_special_tokens_for(read, model, &ctx.components.templates, tokenizer)
+        symphony::keeps_special_tokens_for(
+            read,
+            model,
+            &ctx.components.templates,
+            tokenizer,
+            asks.past_the_end(),
+        )
     });
     Ok(Prepared {
         constraint,
@@ -1508,7 +1514,10 @@ mod tests {
                             let (reasoning_open, thought_closed) =
                                 reasoning_decision(ctx, SERVED, &prompt, |_| true);
                             Auto {
-                                request: AutoRequest::Chat(Arc::clone(&chat)),
+                                request: AutoRequest::Chat(
+                                    Arc::clone(&chat),
+                                    ProviderProfile::for_model(SERVED),
+                                ),
                                 reasoning_open,
                                 thought_closed,
                             }

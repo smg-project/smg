@@ -52,7 +52,7 @@ use super::{
         mark_grounding_tokens, PromptScratchHold, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER,
         THINKING_END, THINKING_START, USER,
     },
-    marks::{self, control},
+    marks::{self, control, PromptSink, SpanPrompt},
 };
 use crate::{
     chat_template::{ChatTemplateContentFormat, ThinkingKeyName, ThinkingToggle},
@@ -274,6 +274,45 @@ fn render_reasoning_effort(
 /// block name and spaced tags.
 fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
+}
+
+#[inline]
+fn push_grounding_text<S: PromptSink>(prompt: &mut S, text: &str) {
+    match mark_grounding_tokens(text) {
+        Cow::Owned(marked) => prompt.push_marked(&marked),
+        Cow::Borrowed(plain) => prompt.push_str(plain),
+    }
+}
+
+/// Conservative pre-render guard: true for any message carrying `content_blocks`,
+/// a non-text `content` array part, or a marked array key/part key that could
+/// yield an `IMAGE` token after mark-stripping and `process_image_messages`.
+fn may_carry_image(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg.as_object().is_some_and(|obj| {
+            obj.iter().any(|(k, v)| match (k.as_str(), v) {
+                ("content", Value::Array(parts)) => parts.iter().any(|part| {
+                    let Some(p) = part.as_object() else {
+                        return true;
+                    };
+                    let mut is_text = false;
+                    for (pk, pv) in p {
+                        if !pk.is_ascii() && marks::has_marks(pk) {
+                            return true;
+                        }
+                        if pk == "type" {
+                            is_text =
+                                matches!(pv.as_str(), Some("text" | "input_text" | "output_text"));
+                        }
+                    }
+                    !is_text
+                }),
+                ("content_blocks", Value::Array(_)) => true,
+                (key, Value::Array(_)) => !key.is_ascii() && marks::has_marks(key),
+                _ => false,
+            })
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -590,8 +629,8 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
 /// reference's order, then the transition to the next turn.
 #[expect(clippy::too_many_arguments)]
-fn render_message<'m>(
-    prompt: &mut String,
+fn render_message<'m, S: PromptSink>(
+    prompt: &mut S,
     index: usize,
     messages: &'m [Value],
     carried_tools: Option<&Option<Vec<&'m Value>>>,
@@ -600,6 +639,7 @@ fn render_message<'m>(
     last_user_idx: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
+    suppress_eos: bool,
 ) -> Result<(), DsEncodingError> {
     let mut turn = Turn::read(index, messages)?;
     if let Some(tools) = carried_tools {
@@ -611,7 +651,7 @@ fn render_message<'m>(
         "developer" => render_developer(&turn, prompt)?,
         "user" => render_user(&turn, prompt),
         "latest_reminder" => {
-            prompt.push_str(LATEST_REMINDER);
+            prompt.push_control(LATEST_REMINDER);
             prompt.push_str(turn.content);
         }
         "tool" => return Err(DsEncodingError::UnmergedToolRole(index)),
@@ -621,6 +661,7 @@ fn render_message<'m>(
             thinking_mode,
             drop_thinking,
             last_user_idx,
+            suppress_eos,
             prompt,
         ),
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
@@ -638,8 +679,8 @@ fn render_message<'m>(
 /// Writes the system token when the conversation opens with a
 /// reasoning-effort prompt or a system message, then the reasoning-effort
 /// prompt (index 0, thinking mode only).
-fn push_prefix(
-    prompt: &mut String,
+fn push_prefix<S: PromptSink>(
+    prompt: &mut S,
     turn: &Turn<'_>,
     thinking_mode: ThinkingMode,
     reasoning_effort: Option<ReasoningEffort>,
@@ -648,24 +689,24 @@ fn push_prefix(
     let reasoning_effort_prompt =
         render_reasoning_effort(turn.index, thinking_mode, reasoning_effort, effort_table);
     if turn.index == 0 && (!reasoning_effort_prompt.is_empty() || turn.role == "system") {
-        prompt.push_str(SYSTEM);
+        prompt.push_control(SYSTEM);
     }
     prompt.push_str(&reasoning_effort_prompt);
 }
 
 /// A system turn: a mid-conversation one carries its own system token; the
 /// tools and the response format follow the content.
-fn render_system(turn: &Turn<'_>, prompt: &mut String) {
+fn render_system<S: PromptSink>(turn: &Turn<'_>, prompt: &mut S) {
     if turn.index > 0 {
-        prompt.push_str(SYSTEM);
+        prompt.push_control(SYSTEM);
     }
     render_system_message(prompt, turn, render_tools);
 }
 
 /// A developer turn renders as a user turn; an empty one is refused.
-fn render_developer(turn: &Turn<'_>, prompt: &mut String) -> Result<(), DsEncodingError> {
+fn render_developer<S: PromptSink>(turn: &Turn<'_>, prompt: &mut S) -> Result<(), DsEncodingError> {
     let content = turn.developer_content()?;
-    prompt.push_str(USER);
+    prompt.push_control(USER);
     prompt.push_str(content);
     push_tools_and_response_format(
         prompt,
@@ -678,8 +719,8 @@ fn render_developer(turn: &Turn<'_>, prompt: &mut String) -> Result<(), DsEncodi
 
 /// A user turn: its content blocks (text and the tool results
 /// `merge_tool_messages` folded in) joined by blank lines, else its content.
-fn render_user(turn: &Turn<'_>, prompt: &mut String) {
-    prompt.push_str(USER);
+fn render_user<S: PromptSink>(turn: &Turn<'_>, prompt: &mut S) {
+    prompt.push_control(USER);
     let blocks = field(turn.msg, "content_blocks")
         .and_then(Value::as_array)
         .filter(|blocks| !blocks.is_empty());
@@ -698,7 +739,7 @@ fn render_user(turn: &Turn<'_>, prompt: &mut String) {
 
 /// Appends one content block to `prompt`: its text, a tool result in its
 /// tags, or an `[Unsupported ...]` marker, as the reference renders them.
-fn push_content_block(prompt: &mut String, block: &Value) {
+fn push_content_block<S: PromptSink>(prompt: &mut S, block: &Value) {
     match text(block, "type") {
         "text" => prompt.push_str(text(block, "text")),
         "tool_result" => {
@@ -709,7 +750,7 @@ fn push_content_block(prompt: &mut String, block: &Value) {
         other => {
             prompt.push_str("[Unsupported ");
             prompt.push_str(other);
-            prompt.push(']');
+            prompt.push_str("]");
         }
     }
 }
@@ -738,14 +779,15 @@ fn tool_result_text(content: Option<&Value>) -> String {
 /// An assistant turn: its reasoning closed by the think-end token (in
 /// thinking mode, kept after the last user turn or everywhere when thinking
 /// is not dropped, never for a task output), its content, its tool calls
-/// block, and the end token unless `wo_eos`.
-fn render_assistant(
+/// block, and the end token unless `wo_eos` or `suppress_eos`.
+fn render_assistant<S: PromptSink>(
     turn: &Turn<'_>,
     messages: &[Value],
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     last_user_idx: Option<usize>,
-    prompt: &mut String,
+    suppress_eos: bool,
+    prompt: &mut S,
 ) {
     // A task output: the previous message named a task.
     let prev_has_task = turn.index >= 1
@@ -754,15 +796,21 @@ fn render_assistant(
         && !prev_has_task
         && (!drop_thinking || after_last_user(turn.index, last_user_idx))
     {
-        prompt.push_str(&mark_grounding_tokens(turn.reasoning_content));
-        prompt.push_str(THINKING_END);
+        push_grounding_text(prompt, turn.reasoning_content);
+        prompt.push_control(THINKING_END);
     }
-    prompt.push_str(&mark_grounding_tokens(turn.content));
+    push_grounding_text(prompt, turn.content);
     if let Some(tool_calls) = &turn.tool_calls {
-        push_tool_calls_block(prompt, tool_calls);
+        if let Some(buf) = prompt.marked_buf() {
+            push_tool_calls_block(buf, tool_calls);
+        } else {
+            let mut hold = PromptScratchHold::take();
+            push_tool_calls_block(hold.buf(), tool_calls);
+            prompt.push_marked(&hold);
+        }
     }
-    if !turn.wo_eos() {
-        prompt.push_str(EOS);
+    if !turn.wo_eos() && !suppress_eos {
+        prompt.push_control(EOS);
     }
 }
 
@@ -791,13 +839,13 @@ fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value]) {
 /// mid-conversation system turn, the assistant header and the think token
 /// that opens the reasoning (thinking mode, kept at or after the last user
 /// turn or everywhere when thinking is not dropped) or closes it.
-fn push_transition(
+fn push_transition<S: PromptSink>(
     turn: &Turn<'_>,
     messages: &[Value],
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     last_user_idx: Option<usize>,
-    prompt: &mut String,
+    prompt: &mut S,
 ) -> Result<(), DsEncodingError> {
     if let Some(next) = messages.get(turn.index + 1) {
         if !matches!(text(next, "role"), "assistant" | "latest_reminder") {
@@ -810,20 +858,20 @@ fn push_transition(
         let sp_token =
             task_sp_token(task).ok_or_else(|| DsEncodingError::InvalidTask(task.to_string()))?;
         if task == "action" {
-            prompt.push_str(ASSISTANT);
-            prompt.push_str(if thinking_mode == ThinkingMode::Thinking {
+            prompt.push_control(ASSISTANT);
+            prompt.push_control(if thinking_mode == ThinkingMode::Thinking {
                 THINKING_START
             } else {
                 THINKING_END
             });
         }
-        prompt.push_str(sp_token);
+        prompt.push_control(sp_token);
     } else if matches!(turn.role, "user" | "developer") || (turn.role == "system" && turn.index > 0)
     {
-        prompt.push_str(ASSISTANT);
+        prompt.push_control(ASSISTANT);
         let opens_thinking = thinking_mode == ThinkingMode::Thinking
             && (!drop_thinking || at_or_after_last_user(turn.index, last_user_idx));
-        prompt.push_str(if opens_thinking {
+        prompt.push_control(if opens_thinking {
             THINKING_START
         } else {
             THINKING_END
@@ -871,25 +919,22 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(Cow::Borrowed(messages), None, None, thinking_mode, params)
-        .map(|marked| marks::strip(&marked).into_owned())
+    let m = Cow::Borrowed(messages);
+    render_messages(m, None, None, thinking_mode, *params, false)
+        .map(|(marked, _)| marks::strip(&marked).into_owned())
 }
 
-/// [`encode_messages`] with the renderer's own control tokens marked (see
-/// `marks`): the form the tokenizer wrapper encodes by segments, so that a
-/// control-token spelling typed in a message stays text. Request strings
-/// lose any mark a client wrote into them first.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "borrows `params` as `encode_messages` does"
-)]
-pub(crate) fn render_messages(
+/// Shared V4.1 renderer for both marked-string and direct-span sinks; request
+/// strings lose client marks before rendering.
+fn render_into<S: PromptSink>(
     mut messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
-    params: &EncodeParams,
-) -> Result<PromptScratchHold, DsEncodingError> {
+    params: EncodeParams,
+    continue_final_message: bool,
+    make_sink: impl FnOnce(&[Value]) -> S,
+) -> Result<(S, bool), DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -949,6 +994,10 @@ pub(crate) fn render_messages(
         Cow::Owned(owned) => Cow::Owned(marks::into_without_marks(owned)),
         Cow::Borrowed(slice) => marks::without_marks(slice),
     };
+    let continued_final_message = continue_final_message
+        && full_messages
+            .last()
+            .is_some_and(|m| text(m, "role") == "assistant");
     if image_messages_need_rewrite(&full_messages)? {
         full_messages = Cow::Owned(process_image_messages(full_messages.into_owned())?);
     }
@@ -982,10 +1031,9 @@ pub(crate) fn render_messages(
             ));
         }
     }
-    let mut scratch = PromptScratchHold::take();
-    let prompt = scratch.buf();
+    let mut sink = make_sink(&full_messages);
     if params.add_default_bos_token {
-        prompt.push_str(BOS);
+        sink.push_control(BOS);
     }
     let carrier = request_tools.as_ref().and_then(|_| {
         full_messages
@@ -1000,9 +1048,10 @@ pub(crate) fn render_messages(
         .map(tools_from_openai_format)
         .filter(|tools| !tools.is_empty());
     let last_user_idx = find_last_turn_index(&full_messages);
+    let last_idx = full_messages.len().saturating_sub(1);
     for idx in 0..full_messages.len() {
         render_message(
-            prompt,
+            &mut sink,
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
@@ -1011,20 +1060,730 @@ pub(crate) fn render_messages(
             last_user_idx,
             params.reasoning_effort,
             params.effort_table,
+            continued_final_message && idx == last_idx,
         )?;
     }
-    Ok(scratch)
+    Ok((sink, continued_final_message))
+}
+
+/// Charges user-turn overhead per message plus thinking-prefix bounds to cover
+/// plain chat and thinking history without role scans; tool schemas and blocks
+/// grow on demand.
+fn base_span_capacity(
+    messages: &[Value],
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    prefix_reserve: usize,
+) -> (usize, usize) {
+    const WRAP: usize = marks::START.len_utf8() + marks::END.len_utf8();
+    const TURN_CONTROLS: usize = 3;
+    const TURN_BYTES: usize = USER.len() + ASSISTANT.len() - 2 * WRAP + THINKING_END_TOKEN.len();
+    const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
+    let effort_prefix =
+        usize::from(!messages.is_empty() && thinking_mode == ThinkingMode::Thinking);
+    let content_bytes = messages.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(text(m, "content").len())
+            .saturating_add(TURN_BYTES)
+    });
+    let add_bos = usize::from(params.add_default_bos_token);
+    let bytes = prefix_reserve
+        .saturating_add(add_bos * BOS_TOKEN.len())
+        .saturating_add(effort_prefix * (SYSTEM_BYTES + REASONING_EFFORT_TEMPLATE.len()))
+        .saturating_add(content_bytes);
+    let controls = add_bos
+        .saturating_add(effort_prefix)
+        .saturating_add(messages.len().saturating_mul(TURN_CONTROLS));
+    (bytes, controls)
+}
+
+/// [`encode_messages`] with the renderer's own control tokens marked (see `marks`).
+/// Returns `(marked, continued_final_message)`, where the flag reports whether
+/// `continue_final_message` suppressed EOS on a rendered trailing assistant turn.
+/// Request strings lose client marks before rendering.
+pub(crate) fn render_messages(
+    messages: Cow<'_, [Value]>,
+    request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    continue_final_message: bool,
+) -> Result<(PromptScratchHold, bool), DsEncodingError> {
+    let mut scratch = PromptScratchHold::take();
+    let (_, continued) = render_into(
+        messages,
+        request_tools,
+        request_response_format,
+        thinking_mode,
+        params,
+        continue_final_message,
+        |_| scratch.buf(),
+    )?;
+    Ok((scratch, continued))
+}
+
+/// Outcome of [`render_spans`]: direct spans with `continued_final_message`,
+/// or the unconsumed `messages` handed back for the marked fallback.
+pub(crate) enum SpanRender<'a> {
+    Direct {
+        spans: SpanPrompt,
+        continued_final_message: bool,
+    },
+    Fallback(Cow<'a, [Value]>),
+}
+
+/// Direct-span counterpart of [`render_messages`]: returns [`SpanRender::Fallback`]
+/// when `may_carry_image` requires the marked fallback (without invoking
+/// `request_response_format`), otherwise emits plain prompt text, control-token
+/// byte ranges, and `continued_final_message` in one pass without `marks::flatten`.
+pub(crate) fn render_spans<'a>(
+    messages: Cow<'a, [Value]>,
+    request_tools: Option<&[Value]>,
+    request_response_format: impl FnOnce() -> Option<Value>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    continue_final_message: bool,
+    prefix_reserve: usize,
+) -> Result<SpanRender<'a>, DsEncodingError> {
+    if may_carry_image(&messages) {
+        return Ok(SpanRender::Fallback(messages));
+    }
+    #[cfg(test)]
+    tests::V41_SPAN_CALLS.with(|c| c.set(c.get() + 1));
+    let (spans, continued_final_message) = render_into(
+        messages,
+        request_tools,
+        request_response_format(),
+        thinking_mode,
+        params,
+        continue_final_message,
+        |full| {
+            let (bytes, controls) = base_span_capacity(full, thinking_mode, params, prefix_reserve);
+            SpanPrompt::with_capacity(bytes, controls)
+        },
+    )?;
+    debug_assert!(!marks::has_marks(spans.text()));
+    Ok(SpanRender::Direct {
+        spans,
+        continued_final_message,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{json, Value};
+
+    thread_local! {
+        pub(crate) static V41_SPAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     use super::{super::deepseek_common::object_arguments_render_one_parameter_per_key_through, *};
     use crate::chat_template::developer_messages_as_system;
+
+    pub(crate) fn v41_span_calls() -> usize {
+        V41_SPAN_CALLS.with(std::cell::Cell::get)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "test helper")]
+    fn assert_v41_spans_match_flatten(
+        label: &str,
+        msgs: &[Value],
+        tools: Option<&[Value]>,
+        response_format: Option<Value>,
+        mode: ThinkingMode,
+        p: EncodeParams,
+        continue_final_message: bool,
+        prefix_reserve: usize,
+    ) -> SpanPrompt {
+        let v_before = v41_span_calls();
+        let d_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+        let f_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+        let SpanRender::Direct {
+            spans,
+            continued_final_message: continued,
+        } = render_spans(
+            Cow::Borrowed(msgs),
+            tools,
+            || response_format.clone(),
+            mode,
+            p,
+            continue_final_message,
+            prefix_reserve,
+        )
+        .unwrap_or_else(|e| panic!("{label}: render_spans failed: {e}"))
+        else {
+            panic!("{label}: render_spans unexpectedly fell back");
+        };
+        let want_continued = continue_final_message
+            && marks::without_marks(msgs)
+                .last()
+                .is_some_and(|m| text(m, "role") == "assistant");
+        assert_eq!(continued, want_continued, "{label}: continued mismatch");
+        assert_eq!(v41_span_calls() - v_before, 1, "{label}: V41_SPAN_CALLS");
+        assert_eq!(
+            marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d_before,
+            1,
+            "{label}: DIRECT_SPAN_CALLS"
+        );
+        assert_eq!(
+            marks::FLATTEN_CALLS.with(std::cell::Cell::get),
+            f_before,
+            "{label}: render_spans must not call flatten"
+        );
+
+        let (marked, marked_continued) = render_messages(
+            Cow::Borrowed(msgs),
+            tools,
+            response_format.clone(),
+            mode,
+            p,
+            continue_final_message,
+        )
+        .unwrap_or_else(|e| panic!("{label}: render_messages failed: {e}"));
+        assert_eq!(continued, marked_continued, "{label}: continued mismatch");
+        let ref_marked = if want_continued {
+            let mut owned = msgs.to_vec();
+            if let Some(last) = owned.last_mut() {
+                if let Cow::Owned(mut stripped) = marks::without_marks(std::slice::from_ref(last)) {
+                    *last = stripped.swap_remove(0);
+                }
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("wo_eos".into(), json!(true));
+                }
+            }
+            let (marked_out, ref_cont) =
+                render_messages(Cow::Owned(owned), tools, response_format, mode, p, false)
+                    .unwrap_or_else(|e| panic!("{label}: stamped ref failed: {e}"));
+            assert!(!ref_cont, "{label}: stamped ref must not set continued");
+            marked_out
+        } else {
+            let (marked_out, ref_cont) =
+                render_messages(Cow::Borrowed(msgs), tools, response_format, mode, p, false)
+                    .unwrap_or_else(|e| panic!("{label}: unstamped ref failed: {e}"));
+            assert!(!ref_cont, "{label}: unstamped ref must not set continued");
+            marked_out
+        };
+        assert_eq!(
+            &*marked, &*ref_marked,
+            "{label}: marked road disagreed with independent wo_eos reference"
+        );
+        let (flat_text, flat_controls) = marks::flatten(&ref_marked).expect(label);
+        assert_eq!(spans.text(), flat_text, "{label}: text mismatch");
+        assert_eq!(
+            spans.controls(),
+            flat_controls,
+            "{label}: controls mismatch"
+        );
+        assert_eq!(
+            marks::segments_from_spans(spans.text(), spans.controls()),
+            marks::segments(&marked).expect(label),
+            "{label}: segments mismatch"
+        );
+        assert_eq!(
+            super::super::ends_with_generation_header_spans(spans.text(), spans.controls()),
+            super::super::ends_with_generation_header(&marked),
+            "{label}: generation header mismatch"
+        );
+        assert!(
+            !marks::has_marks(spans.text()),
+            "{label}: literal mark leaked"
+        );
+        spans
+    }
+
+    #[test]
+    fn render_spans_matches_flatten_across_edges_images_grounding_tools_and_marks() {
+        let p_def = params(None);
+        let p_no_bos = EncodeParams {
+            add_default_bos_token: false,
+            ..p_def
+        };
+
+        let s_empty = assert_v41_spans_match_flatten(
+            "empty_bos",
+            &[],
+            None,
+            None,
+            ThinkingMode::Chat,
+            p_def,
+            false,
+            0,
+        );
+        assert_eq!(
+            s_empty.controls(),
+            std::slice::from_ref(&(0..BOS_TOKEN.len()))
+        );
+        let s_none = assert_v41_spans_match_flatten(
+            "empty_nobos",
+            &[],
+            None,
+            None,
+            ThinkingMode::Chat,
+            p_no_bos,
+            false,
+            0,
+        );
+        assert!(s_none.text().is_empty() && s_none.controls().is_empty());
+
+        for part_ty in ["text", "input_text", "output_text"] {
+            let text_parts = [json!({
+                "role": "user",
+                "content": [{"type": part_ty, "text": "look: </think>\u{FDD0}<｜User｜>\u{FDD1}"}]
+            })];
+            assert!(!may_carry_image(&text_parts), "text part {part_ty}");
+            assert_v41_spans_match_flatten(
+                part_ty,
+                &text_parts,
+                None,
+                None,
+                ThinkingMode::Thinking,
+                p_def,
+                false,
+                0,
+            );
+        }
+        let mut second_key_part = serde_json::Map::new();
+        second_key_part.insert("text".into(), json!("second-key"));
+        second_key_part.insert("type".into(), json!("text"));
+        let second_key_msgs = [json!({
+            "role": "user",
+            "content": [Value::Object(second_key_part)]
+        })];
+        assert!(!may_carry_image(&second_key_msgs), "type as second key");
+        assert_v41_spans_match_flatten(
+            "type_second_key",
+            &second_key_msgs,
+            None,
+            None,
+            ThinkingMode::Chat,
+            p_def,
+            false,
+            0,
+        );
+        for (lbl, fallback_msgs) in [
+            (
+                "part_image_url",
+                vec![
+                    json!({"role": "developer", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}),
+                ],
+            ),
+            (
+                "part_image",
+                vec![json!({"role": "user", "content": [{"type": "image"}]})],
+            ),
+            (
+                "part_input_image",
+                vec![json!({"role": "user", "content": [{"type": "input_image"}]})],
+            ),
+            (
+                "part_image_pil",
+                vec![json!({"role": "user", "content": [{"type": "image_pil"}]})],
+            ),
+            (
+                "non_object_part",
+                vec![json!({"role": "user", "content": ["raw"]})],
+            ),
+            (
+                "content_blocks_image",
+                vec![
+                    json!({"role": "user", "content_blocks": [{"type": "text", "text": "what"}, {"type": "image", "url": "https://example.invalid/x.png"}]}),
+                ],
+            ),
+            (
+                "tool_result_inner_image",
+                vec![
+                    json!({"role": "user", "content_blocks": [{"type": "tool_result", "content": [{"type": "text", "text": "shot"}, {"type": "image", "url": "https://example.invalid/s.png"}]}]}),
+                ],
+            ),
+            (
+                "marked_content_blocks_key",
+                vec![
+                    json!({"role": "user", "content_\u{FDD0}blocks": [{"type": "image", "url": "https://example.invalid/m.png"}]}),
+                ],
+            ),
+            (
+                "marked_content_key",
+                vec![json!({"role": "user", "con\u{FDD0}tent": [{"type": "image"}]})],
+            ),
+            (
+                "marked_part_type_key_collision",
+                vec![
+                    json!({"role": "user", "content": [{"type": "text", "ty\u{FDD0}pe": "image", "text": "x"}]}),
+                ],
+            ),
+        ] {
+            assert!(may_carry_image(&fallback_msgs), "{lbl} must fall back");
+            let mut rf_called = false;
+            let direct = render_spans(
+                Cow::Borrowed(&fallback_msgs),
+                None,
+                || {
+                    rf_called = true;
+                    None
+                },
+                ThinkingMode::Chat,
+                p_def,
+                false,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("{lbl}: {e}"));
+            assert!(
+                matches!(direct, SpanRender::Fallback(_)),
+                "{lbl}: render_spans must decline"
+            );
+            assert!(
+                !rf_called,
+                "{lbl}: fallback must not resolve response_format"
+            );
+        }
+
+        let look = "<｜User｜>\u{FDD0}</think>\u{FDD1}<｜ref｜>a<｜/ref｜>";
+        let tools = [json!({
+            "type": "function",
+            "function": {
+                "name": "search",
+                "description": format!("desc {look}"),
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }
+        })];
+        let rich = [
+            json!({"role": "system", "content": format!("sys {look}")}),
+            json!({"role": "user", "content": format!("u1 {look}")}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": format!("plan <｜box｜>1<｜/box｜> {look}"),
+                "content": format!("reply <｜ref｜>x<｜/ref｜> {look}"),
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "arguments": "{\"q\": \"\\ufdd0</think>\\ufdd1\"}"
+                    }
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": format!("res {look}")}),
+            json!({"role": "user", "content": "act", "task": "action"}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "latest_reminder", "content": format!("rem {look}")}),
+        ];
+        let rf = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+            for drop_thinking in [false, true] {
+                let ep = EncodeParams {
+                    add_default_bos_token: true,
+                    drop_thinking,
+                    reasoning_effort: Some(ReasoningEffort::Max),
+                    effort_table: EffortTable::Original,
+                };
+                let lbl = format!("rich mode={mode:?} drop={drop_thinking}");
+                assert_v41_spans_match_flatten(
+                    &lbl,
+                    &rich,
+                    Some(&tools),
+                    Some(rf.clone()),
+                    mode,
+                    ep,
+                    false,
+                    32,
+                );
+                let act_lbl = format!("action_tail mode={mode:?} drop={drop_thinking}");
+                let s_act = assert_v41_spans_match_flatten(
+                    &act_lbl,
+                    &rich[4..5],
+                    Some(&tools),
+                    None,
+                    mode,
+                    ep,
+                    false,
+                    0,
+                );
+                let last_span = s_act.controls().last().expect("action tail control");
+                assert_eq!(
+                    &s_act.text()[last_span.clone()],
+                    "<｜action｜>",
+                    "{act_lbl}: final control must spell action token"
+                );
+                assert!(
+                    super::super::ends_with_generation_header_spans(s_act.text(), s_act.controls()),
+                    "{act_lbl}: action tail must report generation header"
+                );
+            }
+        }
+
+        let sat = assert_v41_spans_match_flatten(
+            "hostile_prefix",
+            &[user("Hello")],
+            None,
+            None,
+            ThinkingMode::Chat,
+            p_def,
+            false,
+            usize::MAX - 1,
+        );
+        assert!(sat.text().ends_with("</think>"));
+    }
+
+    #[test]
+    fn render_spans_base_capacity_honours_prefix_and_saturates() {
+        let p_def = params(None);
+        let msgs = [user("Hello")];
+        let SpanRender::Direct { mut spans, .. } = render_spans(
+            Cow::Borrowed(&msgs),
+            None,
+            || None,
+            ThinkingMode::Chat,
+            p_def,
+            false,
+            32,
+        )
+        .unwrap() else {
+            panic!("plain user turn must take direct spans");
+        };
+        let ptr_before = spans.text().as_ptr();
+        let cap_before = spans.text_capacity();
+        spans.push_str(&"p".repeat(32));
+        assert_eq!(spans.text().as_ptr(), ptr_before, "prefix push reallocated");
+        assert_eq!(
+            spans.text_capacity(),
+            cap_before,
+            "prefix push grew capacity"
+        );
+        assert_eq!(
+            base_span_capacity(&msgs, ThinkingMode::Chat, p_def, usize::MAX - 1).0,
+            usize::MAX
+        );
+        let (think_b, think_c) = base_span_capacity(&msgs, ThinkingMode::Thinking, p_def, 0);
+        let expected_think_b = BOS_TOKEN.len()
+            + marks::unmark(SYSTEM).len()
+            + REASONING_EFFORT_TEMPLATE.len()
+            + "Hello".len()
+            + marks::unmark(USER).len()
+            + marks::unmark(ASSISTANT).len()
+            + THINKING_END_TOKEN.len();
+        assert_eq!((think_b, think_c), (expected_think_b, 5));
+        assert!(SpanPrompt::with_capacity(0, 0).marked_buf().is_none());
+        assert!(String::new().marked_buf().is_some());
+
+        let p_max = EncodeParams {
+            reasoning_effort: Some(ReasoningEffort::Max),
+            ..p_def
+        };
+        let SpanRender::Direct {
+            spans: mut s_think, ..
+        } = render_spans(
+            Cow::Borrowed(&msgs),
+            None,
+            || None,
+            ThinkingMode::Thinking,
+            p_max,
+            false,
+            32,
+        )
+        .unwrap()
+        else {
+            panic!("plain thinking user turn must take direct spans");
+        };
+        let tp0 = s_think.text().as_ptr();
+        let tc0 = s_think.text_capacity();
+        s_think.push_str(&"p".repeat(32));
+        assert_eq!(s_think.text().as_ptr(), tp0, "thinking prefix reallocated");
+        assert_eq!(s_think.text_capacity(), tc0, "thinking prefix grew cap");
+    }
+
+    #[test]
+    fn render_spans_generated_lookalikes_tools_and_marks_match_flatten() {
+        let mut rng = 0xD541_59A1_CAFE_BEEFu64;
+        let next = |r: &mut u64| {
+            *r ^= *r << 13;
+            *r ^= *r >> 7;
+            *r ^= *r << 17;
+            *r
+        };
+        let baits = [
+            "",
+            "plain",
+            "</think>",
+            "<think>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜System｜>",
+            "<｜ref｜>box<｜/ref｜>",
+            "｜DSML｜",
+            "x\u{FDD0}</think>\u{FDD1}y",
+            "\u{FDD0}open",
+            "close\u{FDD1}",
+        ];
+        let text_types = ["text", "input_text", "output_text"];
+        let pick = |r: &mut u64| baits[next(r) as usize % baits.len()];
+        let v_before = v41_span_calls();
+        let (mut c_dev, mut c_tool, mut c_rem, mut c_task, mut c_rf, mut c_req_t, mut c_msg_t) =
+            (0usize, 0, 0, 0, 0, 0, 0);
+        let mut c_cont_after_tool = 0usize;
+        let mut c_part = [0usize; 3];
+        for case in 0..500usize {
+            let mut msgs = Vec::new();
+            let msg_tools = (case % 7 == 0).then(|| {
+                c_msg_t += 1;
+                json!([{"type": "function", "function": {"name": "mt", "description": pick(&mut rng), "parameters": {"type": "object"}}}])
+            });
+            if next(&mut rng) % 2 == 0 || msg_tools.is_some() {
+                let mut sys = serde_json::Map::new();
+                sys.insert("role".into(), json!("system"));
+                sys.insert("content".into(), json!(pick(&mut rng)));
+                if let Some(mt) = msg_tools {
+                    sys.insert("tools".into(), mt);
+                }
+                msgs.push(Value::Object(sys));
+            }
+            if case % 5 == 0 {
+                c_dev += 1;
+                msgs.push(json!({"role": "developer", "content": format!("d{}", pick(&mut rng))}));
+            }
+            let pt_idx = case % 4;
+            if pt_idx < 3 {
+                c_part[pt_idx] += 1;
+                msgs.push(json!({
+                    "role": "user",
+                    "content": [{"type": text_types[pt_idx], "text": pick(&mut rng)}]
+                }));
+            } else {
+                let mut u = serde_json::Map::new();
+                u.insert("role".into(), json!("user"));
+                u.insert(
+                    "content".into(),
+                    json!(format!("{}{}", pick(&mut rng), pick(&mut rng))),
+                );
+                if case % 8 == 3 {
+                    c_task += 1;
+                    u.insert("task".into(), json!("action"));
+                }
+                msgs.push(Value::Object(u));
+            }
+            if next(&mut rng) % 2 == 0 {
+                let mut a = serde_json::Map::new();
+                a.insert("role".into(), json!("assistant"));
+                a.insert("reasoning_content".into(), json!(pick(&mut rng)));
+                a.insert("content".into(), json!(pick(&mut rng)));
+                let with_tc = next(&mut rng) % 2 == 0;
+                if with_tc {
+                    a.insert(
+                        "tool_calls".into(),
+                        json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": {pick(&mut rng): pick(&mut rng)}}}]),
+                    );
+                }
+                msgs.push(Value::Object(a));
+                if with_tc && case % 3 == 0 {
+                    c_tool += 1;
+                    msgs.push(
+                        json!({"role": "tool", "tool_call_id": "c1", "content": pick(&mut rng)}),
+                    );
+                    if case % 6 == 0 {
+                        msgs.push(json!({"role": "assistant", "content": pick(&mut rng)}));
+                    }
+                }
+            }
+            if case % 9 == 0 {
+                c_rem += 1;
+                msgs.push(json!({"role": "latest_reminder", "content": pick(&mut rng)}));
+            }
+            let req_tools = (case % 6 == 1).then(|| {
+                c_req_t += 1;
+                vec![json!({"type": "function", "function": {"name": "rt", "description": pick(&mut rng), "parameters": {"type": "object"}}})]
+            });
+            let rf = (case % 10 == 0).then(|| {
+                c_rf += 1;
+                json!({"type": "object", "properties": {"ok": {"type": "boolean"}}})
+            });
+            let mode = if case % 2 == 0 {
+                ThinkingMode::Thinking
+            } else {
+                ThinkingMode::Chat
+            };
+            let ep = EncodeParams {
+                add_default_bos_token: case % 3 != 0,
+                drop_thinking: case % 4 != 0,
+                reasoning_effort: None,
+                effort_table: EffortTable::Rescaled,
+            };
+            let cont = case % 5 == 0;
+            if cont
+                && msgs.iter().any(|m| text(m, "role") == "tool")
+                && msgs.last().is_some_and(|m| text(m, "role") == "assistant")
+            {
+                c_cont_after_tool += 1;
+            }
+            let lbl = format!("gen case={case} mode={mode:?} cont={cont}");
+            assert_v41_spans_match_flatten(
+                &lbl,
+                &msgs,
+                req_tools.as_deref(),
+                rf,
+                mode,
+                ep,
+                cont,
+                (case % 5) * 16,
+            );
+        }
+        assert_eq!(v41_span_calls() - v_before, 500);
+        assert!(
+            c_dev > 0
+                && c_tool > 0
+                && c_cont_after_tool > 0
+                && c_rem > 0
+                && c_task > 0
+                && c_rf > 0
+                && c_req_t > 0
+                && c_msg_t > 0
+                && c_part.iter().all(|&n| n > 0),
+            "shape counts must all be non-zero"
+        );
+    }
+
+    #[test]
+    fn text_part_type_lists_stay_in_sync_across_guard_and_flatten() {
+        let candidates = [
+            "text",
+            "input_text",
+            "output_text",
+            "image",
+            "image_url",
+            "input_image",
+            "image_pil",
+            "audio",
+            "video",
+            "Text",
+            "INPUT_TEXT",
+            "",
+            "future_type",
+        ];
+        for ty in candidates {
+            let want_text = matches!(ty, "text" | "input_text" | "output_text");
+            let guard_is_text = !may_carry_image(&[
+                json!({"role": "user", "content": [{"type": ty, "text": "ok"}]}),
+            ]);
+            let mut single = [json!({"type": ty, "text": "ok"})];
+            let owned_is_text = flatten_content_parts_owned(&mut single)
+                .is_ok_and(|v| v.as_str() == Some("ok"))
+                && single[0]["text"].is_null();
+            let flat_is_text = flatten_content_parts(&[
+                json!({"type": ty, "text": "ok"}),
+                json!({"type": "text", "text": "tail"}),
+            ])
+            .is_ok_and(|s| s == "ok\n\ntail");
+            assert_eq!(guard_is_text, want_text, "may_carry_image on type={ty:?}");
+            assert_eq!(
+                owned_is_text, guard_is_text,
+                "flatten_content_parts_owned disagreed with may_carry_image on type={ty:?}"
+            );
+            assert_eq!(
+                flat_is_text, guard_is_text,
+                "flatten_content_parts disagreed with may_carry_image on type={ty:?}"
+            );
+        }
+    }
 
     fn user(q: &str) -> Value {
         json!({ "role": "user", "content": q })
@@ -1687,6 +2446,7 @@ mod tests {
             find_last_turn_index(&msgs),
             None,
             EffortTable::Rescaled,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, DsEncodingError::UnmergedToolRole(0)), "{err}");
@@ -2111,9 +2871,11 @@ mod tests {
             tools,
             None,
             ThinkingMode::Chat,
-            &params(None),
+            params(None),
+            false,
         )
         .unwrap()
+        .0
         .to_owned()
     }
 
@@ -2198,6 +2960,7 @@ mod tests {
                 last,
                 params.reasoning_effort,
                 params.effort_table,
+                false,
             )?;
         }
         Ok(prompt)

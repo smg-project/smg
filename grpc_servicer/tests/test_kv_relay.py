@@ -2285,6 +2285,7 @@ async def bridge(request):
             topic=config.topic,
             zmq_context=ctx,
             load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
             **options,
         ):
             yield batch
@@ -2313,11 +2314,12 @@ async def bridge(request):
         response_deserializer=common_pb2.KvEventBatch.FromString,
     )
 
-    def subscribe(cursor=0, *, load_records_before_first_batch=False):
+    def subscribe(cursor=0, *, load_records_before_first_batch=False, publisher_incarnation=0):
         return rpc(
             common_pb2.SubscribeKvEventsRequest(
                 start_sequence_number=cursor,
                 load_records_before_first_batch=load_records_before_first_batch,
+                publisher_incarnation=publisher_incarnation,
             )
         )
 
@@ -2423,6 +2425,33 @@ async def test_a_gap_is_filled_from_that_ranks_replay_before_later_batches(bridg
     assert hashes[3] == (0, 1)
     await bridge.publish(1, 4)
     assert (await read(call)).events[0].stored.blocks[0].block_hash == 5
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [{"publisher_incarnation": 77}], indirect=True)
+async def test_the_batches_of_a_gap_replay_are_marked_replayed_and_live_ones_are_not(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(1, 0)
+    assert (await read(call)).replayed is False
+    await bridge.publish(1, 3)  # 1 and 2 skipped
+    identity, start = await bridge.replay_request(1)
+    assert start == 1
+    await bridge.publish(0, 0)
+    for seq in (1, 2, 3):  # the replay overlaps the live batch 3
+        await bridge.replay_send(1, identity, seq)
+    await bridge.replay_send(1, identity, -1)
+    marks = []
+    for _ in range(4):
+        batch = await read(call)
+        assert batch.publisher_incarnation == 77  # a marked batch keeps the relay's stamp
+        marks.append((batch.dp_rank, batch.sequence_number, batch.replayed))
+    # Rank 1's replay is marked; rank 0's live batch, forwarded after it, is not.
+    assert marks == [(1, 1, True), (1, 2, True), (1, 3, True), (0, 0, False)]
+    await bridge.publish(1, 4)
+    batch = await read(call)
+    assert (batch.sequence_number, batch.replayed) == (4, False)
     call.cancel()
 
 
@@ -2910,3 +2939,89 @@ async def test_a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes(brid
 
     assert len(quiet_beats) >= 2
     assert rank_zero_batches >= 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [{"publisher_incarnation": 77}], indirect=True)
+async def test_relay_stamps_publisher_incarnation_and_rejects_mismatch(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    batch = await read(call)
+    inc = batch.publisher_incarnation
+    assert inc == 77
+    call.cancel()
+
+    # Matching explicit incarnation with cursor 0 is accepted.
+    same = bridge.subscribe(cursor=0, publisher_incarnation=inc)
+    await bridge.subscribed()
+    await bridge.publish(0, 1)
+    second = await read(same)
+    assert second.publisher_incarnation == inc
+    same.cancel()
+
+    # Stale non-zero incarnation is rejected with OUT_OF_RANGE.
+    stale = bridge.subscribe(cursor=0, publisher_incarnation=inc ^ 1 or 2)
+    with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+        await stale.read()
+    assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
+
+
+@pytest.mark.asyncio
+async def test_relay_rejects_tagged_resume_after_in_process_restart(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    first = await read(call)
+    old_inc = first.publisher_incarnation
+    assert old_inc != 0
+    await bridge.publish(0, 1)
+    await read(call)
+    # In-process upstream publisher restart regresses the sequence and aborts the stream.
+    await bridge.publish(0, 0)
+    assert await read_error(call) == grpc.StatusCode.DATA_LOSS
+
+    # Reconnecting with (0, old_inc) must be rejected with OUT_OF_RANGE so the subscriber clears.
+    stale = bridge.subscribe(cursor=0, publisher_incarnation=old_inc)
+    assert await read_error(stale) == grpc.StatusCode.OUT_OF_RANGE
+
+    # Resubscribing from (0, 0) succeeds under a fresh incarnation.
+    fresh = bridge.subscribe(cursor=0, publisher_incarnation=0)
+    await bridge.subscribed()
+    await bridge.publish(0, 1)
+    second = await read(fresh)
+    assert second.publisher_incarnation != 0
+    assert second.publisher_incarnation != old_inc
+    fresh.cancel()
+
+    # Even without observing a mid-stream regression (disconnected at seq 0), a stateless
+    # per-RPC relay cannot prove publisher continuity and rejects (0, last_inc).
+    again = bridge.subscribe(cursor=0, publisher_incarnation=second.publisher_incarnation)
+    assert await read_error(again) == grpc.StatusCode.OUT_OF_RANGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_relay_stamps_publisher_incarnation_on_load_only_heartbeats(bridge):
+    _LOADS.record.running_requests = 2
+    call = bridge.subscribe(load_records_before_first_batch=True)
+    await bridge.subscribed()
+    beats = [await read(call) for _ in range(2)]
+    assert all(b.load.load_only for b in beats)
+    incarnation = beats[0].publisher_incarnation
+    assert incarnation != 0
+    assert all(b.publisher_incarnation == incarnation for b in beats)
+    await bridge.publish(0, 1)
+    deadline = asyncio.get_running_loop().time() + 3.0
+    real = None
+    while real is None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0, "timed out waiting for rank-0 sequence-1 data batch"
+        batch = await asyncio.wait_for(call.read(), remaining)
+        if batch.load.load_only:
+            assert batch.publisher_incarnation == incarnation
+            continue
+        assert (batch.dp_rank, batch.sequence_number) == (0, 1)
+        real = batch
+    assert real.publisher_incarnation == incarnation
+    call.cancel()
