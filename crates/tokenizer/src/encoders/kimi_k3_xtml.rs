@@ -373,8 +373,15 @@ pub(crate) fn render_kimi_k3_xtml_prompt_cow(
     params: &ChatTemplateParams,
     assistant_prefix: Option<&str>,
 ) -> Result<RenderedXtml> {
-    let mut out = render_xtml_cow(model, messages, params, Some(DEFAULT_THINKING_EFFORT))?;
-    if let Some(prefix) = assistant_prefix {
+    let prefix = assistant_prefix.filter(|s| !s.is_empty());
+    let mut out = render_xtml_cow(
+        model,
+        messages,
+        params,
+        Some(DEFAULT_THINKING_EFFORT),
+        prefix.is_some(),
+    )?;
+    if let Some(prefix) = prefix {
         push_control(&mut out.segments, prefix);
     }
     Ok(out)
@@ -422,8 +429,8 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 
 /// Upper bound on pre-reserved `PromptSegment` slots in `render_xtml_cow` so a
 /// hostile request with many ignored or empty turns cannot force unbounded
-/// memory. Covers a 20-turn tool-call conversation (~530 segments) with
-/// headroom (`640 * size_of::<PromptSegment>() = 20 KiB`).
+/// memory. Covers a 20-turn tool-call conversation (534 served segments) with
+/// headroom (`640 * size_of::<PromptSegment>() = 20 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 640;
 
 fn initial_segment_capacity(
@@ -431,16 +438,18 @@ fn initial_segment_capacity(
     has_tools: bool,
     thinking: bool,
     add_generation_prompt: bool,
+    has_prefix: bool,
 ) -> usize {
     let fixed = usize::from(has_tools) * 16
         + usize::from(thinking) * 16
-        + usize::from(add_generation_prompt) * if thinking { 10 } else { 7 };
+        + usize::from(add_generation_prompt) * 10
+        + usize::from(has_prefix);
     let msg_segs = match messages.len() {
         n if n > 0 && messages[0].is_object() => {
             if has_tools {
-                n.saturating_mul(26)
+                n.saturating_mul(25)
             } else {
-                let per_extra = if thinking { 19 } else { 15 };
+                let per_extra = if thinking { 18 } else { 15 };
                 12usize.saturating_add((n - 1).saturating_mul(per_extra))
             }
         }
@@ -455,7 +464,13 @@ fn render_xtml(
     params: &ChatTemplateParams,
     default_effort: Option<&str>,
 ) -> Result<RenderedXtml> {
-    render_xtml_cow(model, Cow::Borrowed(messages), params, default_effort)
+    render_xtml_cow(
+        model,
+        Cow::Borrowed(messages),
+        params,
+        default_effort,
+        false,
+    )
 }
 
 fn render_xtml_cow(
@@ -463,6 +478,7 @@ fn render_xtml_cow(
     messages: Cow<'_, [Value]>,
     params: &ChatTemplateParams,
     default_effort: Option<&str>,
+    has_prefix: bool,
 ) -> Result<RenderedXtml> {
     // The engine's renderer rewrites a `developer` message as a `system` one
     // (and merges the system messages when one is not first) before the
@@ -483,9 +499,10 @@ fn render_xtml_cow(
 
     let mut out: Vec<PromptSegment> = Vec::with_capacity(initial_segment_capacity(
         &messages,
-        params.tools.is_some_and(|t| !t.is_empty()),
+        tools.is_some(),
         thinking,
         params.add_generation_prompt,
+        has_prefix,
     ));
 
     if params.tools.is_some_and(|t| !t.is_empty()) {
