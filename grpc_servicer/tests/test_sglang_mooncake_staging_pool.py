@@ -152,6 +152,7 @@ def _make_fake_encoder(
     gpu_id=0,
     with_shared_mr=True,
     embedding_pool=None,
+    mm_global_cache=None,
 ):
     encoder = SimpleNamespace(
         rank=rank,
@@ -160,6 +161,7 @@ def _make_fake_encoder(
         gpu_id=gpu_id,
         engine=engine,
         embedding_pool=embedding_pool,
+        mm_global_cache=mm_global_cache,
         preprocessor=SimpleNamespace(
             process_batch_mm_items=lambda *a, **k: None,
             get_num_patches=lambda *a, **k: 1,
@@ -301,81 +303,272 @@ def test_pool_lifecycle_alignment_coalescing_gc_and_deferred_close_without_torch
     assert bad_engine.register_calls == [] and bad_engine.deregister_calls == []
 
 
-def test_pin_stalled_transfer_retains_slot_and_skips_slab_deregister(monkeypatch):
-    """Stalled transfers on a pooled slot pin it past release/close and never deregister the slab."""
-    fake_torch = _install_fake_torch(monkeypatch)
+def test_gc_reentrancy_under_aggressive_threshold_never_deadlocks(monkeypatch):
+    """Cyclic leases collected during locked allocator work defer instead of self-deadlocking."""
+    _install_fake_torch(monkeypatch)
     engine = _FakeMooncakeEngine()
-    enc = _make_fake_encoder(engine)
+    pool = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=2048, engine=engine)
 
-    def _orig_pin_stalled(future, *, embedding=None, mm_data=None, source_address=0, owns_mr=False):
-        del embedding
-        deregister_on_done = owns_mr
-        if mm_data is not None and mm_data._mr_ptr == source_address:
-            mm_data._mr_ptr = None
-            deregister_on_done = True
+    done = threading.Event()
+    errors = []
 
-        def _done(_fut):
-            if deregister_on_done:
-                engine.deregister(source_address)
+    def _stress():
+        prev_threshold = gc.get_threshold()
+        try:
+            gc.set_threshold(1, 1, 1)
+            for _ in range(64):
+                alloc = pool.try_alloc(256)
+                if alloc is not None:
+                    lease = pool.acquire_lease(alloc[2])
+                    # Leak inside a reference cycle so only cyclic GC reclaims the lease.
+                    cycle = [lease]
+                    cycle.append(cycle)
+                    del lease, cycle
+                # Interleave normal alloc+release to trigger gen-0 GC inside locked regions.
+                normal = pool.try_alloc(256)
+                if normal is not None:
+                    pool.release(normal[2])
+            pool.close()
+            gc.collect()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            gc.set_threshold(*prev_threshold)
+            done.set()
 
-        future.add_done_callback(_done)
+    worker = threading.Thread(target=_stress, daemon=True)
+    worker.start()
+    assert done.wait(timeout=5.0), "cyclic GC finalizer deadlocked MooncakeStagingPool._lock"
+    worker.join(timeout=1.0)
+    assert not errors, f"reentrant GC stress worker failed: {errors[0]!r}"
+    assert pool.in_flight_slots == 0
+    assert engine.deregister_calls == [pool.base]
+    assert pool._buffer is None
 
-    enc._pin_stalled_transfer = _orig_pin_stalled
-    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
+
+def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
+    """Delayed async device copies finish before batch publication, direct RDMA, or rollback."""
+    pending_copies = []
+    synced_events = []
+
+    class _DelayedEvent:
+        def __init__(self):
+            self._ops = []
+            self.synced = False
+
+        def record(self, stream):
+            del stream
+            self._ops = list(pending_copies)
+            pending_copies.clear()
+
+        def synchronize(self):
+            for op in self._ops:
+                op()
+            self._ops.clear()
+            self.synced = True
+            synced_events.append(self)
+
+    class _AsyncByteTensor(_FakeByteTensor):
+        def copy_(self, src, non_blocking=False):
+            payload = bytes(src._buf[src._offset : src._offset + src.nbytes])
+
+            def _apply():
+                self._buf[self._offset : self._offset + self.nbytes] = payload
+
+            if non_blocking and self.device.type != "cpu":
+                pending_copies.append(_apply)
+            else:
+                _apply()
+            return self
+
+        def __getitem__(self, slc):
+            start = 0 if slc.start is None else slc.start
+            stop = self.nbytes if slc.stop is None else slc.stop
+            return _AsyncByteTensor(self._buf, self._offset + start, stop - start, self.device)
+
+        def view(self, dtype):
+            return _AsyncByteTensor(self._buf, self._offset, self.nbytes, self.device, dtype=dtype)
+
+        def reshape(self, shape):
+            return _AsyncByteTensor(
+                self._buf, self._offset, self.nbytes, self.device, dtype=self.dtype, shape=shape
+            )
+
+    cuda_mod = SimpleNamespace(
+        Event=_DelayedEvent,
+        current_stream=lambda dev: ("stream", dev),
+    )
+    fake_torch = SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        device=_FakeDevice,
+        no_grad=nullcontext,
+        empty=lambda size, dtype="uint8", device="cpu": _AsyncByteTensor(
+            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
+        ),
+        get_device_module=lambda kind: cuda_mod if kind == "cuda" else SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 256)
+
+    # 1. With _stage_embedding_batch: reused slot stays async during loop and fences before publish.
+    engine = _FakeMooncakeEngine()
+    enc = _make_fake_encoder(engine, device="cuda:0")
+    published = []
+    enc._stage_embedding_batch = lambda batch: published.extend(batch)
     pool = epd_encoder._install_mooncake_staging_pool(enc)
     assert pool is not None
 
-    # Stage at offset 0 (source_address == pool.base): deregistering it would corrupt the slab.
-    src0 = _FakeByteTensor(bytearray(b"X" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
-    mm0 = SimpleNamespace(req_id="stalled-0", embedding=src0, _mr_ptr=None)
-    enc._register_shared_mr(mm0, src0)
-    assert mm0._mr_ptr == pool.base
+    dev = _FakeDevice("cuda", 0)
+    src_a = _AsyncByteTensor(bytearray(b"A" * 256), 0, 256, dev, dtype="f32")
+    mm_a = SimpleNamespace(req_id="a", embedding=src_a, _mr_ptr=None)
+    enc._register_shared_mr(mm_a, src_a)
+    enc._stage_embedding_batch([mm_a])
+    assert engine.transfer_sync("p0", mm_a._mr_ptr, 0x1000, 256) == 0
+    assert engine.transfers[-1][4] == b"A" * 256
+    enc._deregister_shared_mr(mm_a)
 
-    async def _run():
-        loop = asyncio.get_running_loop()
-        f1, f2 = loop.create_future(), loop.create_future()
-        enc._pin_stalled_transfer(
-            f1, embedding=mm0.embedding, mm_data=mm0, source_address=pool.base, owns_mr=False
-        )
-        assert mm0._mr_ptr == pool.base, "other ranks must still observe shared MR ptr"
-        enc._pin_stalled_transfer(
-            f2, embedding=mm0.embedding, mm_data=mm0, source_address=pool.base, owns_mr=False
-        )
+    # Reuse the same slot for B: before _stage_embedding_batch, the async copy has not landed yet.
+    src_b = _AsyncByteTensor(bytearray(b"B" * 256), 0, 256, dev, dtype="f32")
+    mm_b = SimpleNamespace(req_id="b", embedding=src_b, _mr_ptr=None)
+    enc._register_shared_mr(mm_b, src_b)
+    assert mm_b._mr_ptr == pool.base, "second request should reuse slot 0"
+    assert getattr(mm_b, "_smg_staging_event", None) is not None
+    assert mm_b.embedding.raw_bytes() == b"A" * 256, "copy should remain async until publish fence"
 
-        # Owner release and pool close must keep the slot and slab alive while DMA is stalled.
-        enc._deregister_shared_mr(mm0)
-        pool.close()
-        assert pool.in_flight_slots == 1, "slot must remain pinned while both transfers stall"
-        assert engine.deregister_calls == [], "slab must not deregister while stalled DMA runs"
-        assert pool._buffer is not None
+    # Publishing through _stage_embedding_batch must sync the event before RDMA reads the slot.
+    enc._stage_embedding_batch([mm_b])
+    assert mm_b._smg_staging_event is None
+    assert engine.transfer_sync("p0", mm_b._mr_ptr, 0x2000, 256) == 0
+    assert engine.transfers[-1][4] == b"B" * 256
+    enc._deregister_shared_mr(mm_b)
 
-        f1.set_result(-1)
-        await asyncio.sleep(0)
-        assert pool.in_flight_slots == 1, "slot must remain pinned until second transfer completes"
-        assert engine.deregister_calls == []
+    # 2. Rollback before _stage_embedding_batch syncs the pending copy before freeing the slot.
+    src_r = _AsyncByteTensor(bytearray(b"R" * 256), 0, 256, dev, dtype="f32")
+    mm_r = SimpleNamespace(req_id="rollback", embedding=src_r, _mr_ptr=None)
+    enc._register_shared_mr(mm_r, src_r)
+    rollback_event = mm_r._smg_staging_event
+    assert rollback_event is not None and not rollback_event.synced
+    enc._deregister_shared_mr(mm_r)
+    assert rollback_event.synced and mm_r._smg_staging_event is None
+    assert pool.in_flight_slots == 0
+    pool.close()
 
-        f2.set_result(-1)
-        await asyncio.sleep(0)
-        assert pool.in_flight_slots == 0, "slot must release once all stalled transfers finish"
-        assert engine.deregister_calls == [pool.base], "deferred close must deregister slab once"
-        assert pool._buffer is None
+    # 3. Without _stage_embedding_batch: _register_shared_mr synchronizes before publishing _mr_ptr.
+    engine2 = _FakeMooncakeEngine()
+    enc2 = _make_fake_encoder(engine2, device="cuda:0")
+    pool2 = epd_encoder._install_mooncake_staging_pool(enc2)
+    assert pool2 is not None
+    src_c = _AsyncByteTensor(bytearray(b"C" * 256), 0, 256, dev, dtype="f32")
+    mm_c = SimpleNamespace(req_id="c", embedding=src_c, _mr_ptr=None)
+    enc2._register_shared_mr(mm_c, src_c)
+    assert mm_c._smg_staging_event is None
+    assert engine2.transfer_sync("p0", mm_c._mr_ptr, 0x3000, 256) == 0
+    assert engine2.transfers[-1][4] == b"C" * 256
+    enc2._deregister_shared_mr(mm_c)
+    pool2.close()
 
-        # Non-pooled fallback MR still transfers deregistration ownership to _orig_pin_stalled.
-        fb = _FakeByteTensor(bytearray(b"Y" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
-        mm_fb = SimpleNamespace(req_id="stalled-fb", embedding=fb, _mr_ptr=None)
-        enc._register_shared_mr(mm_fb, fb)  # pool is closing -> fallback per-request register
-        fb_ptr = fb.data_ptr()
-        assert mm_fb._mr_ptr == fb_ptr
-        f_fb = loop.create_future()
-        enc._pin_stalled_transfer(
-            f_fb, embedding=fb, mm_data=mm_fb, source_address=fb_ptr, owns_mr=False
-        )
-        assert mm_fb._mr_ptr is None
-        f_fb.set_result(-1)
-        await asyncio.sleep(0)
-        assert engine.deregister_calls == [pool.base, fb_ptr]
 
-    asyncio.run(_run())
+def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
+    monkeypatch, tmp_path
+):
+    """Outer launcher cleanup closes the staging pool before backend.stop() on early exit."""
+    from smg_grpc_servicer.sglang import epd_launcher, model_artifacts
+
+    _install_fake_torch(monkeypatch)
+    engine = _FakeMooncakeEngine()
+    pool = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=engine)
+    order = []
+
+    orig_close = pool.close
+
+    def _track_close():
+        order.append("pool.close")
+        return orig_close()
+
+    pool.close = _track_close
+
+    class _FakeServer:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def reserve_cpu_bytes(self, _size):
+            raise AssertionError("unused")
+
+        def drain(self):
+            pass
+
+        def active(self):
+            return 0
+
+        def running(self):
+            return True
+
+        def last_error(self):
+            return None
+
+        def stop(self, _timeout):
+            pass
+
+    async def _stop_backend():
+        order.append("backend.stop")
+
+    async def _fail_http_bind(*_a, **_k):
+        raise OSError("address already in use")
+
+    backend = SimpleNamespace(
+        encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
+            _smg_mooncake_staging_pool=pool,
+            preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+            model_config=SimpleNamespace(
+                hidden_size=4096,
+                hf_config=SimpleNamespace(
+                    model_type="qwen3_vl",
+                    vision_config={
+                        "patch_size": 16,
+                        "temporal_patch_size": 2,
+                        "spatial_merge_size": 2,
+                        "in_chans": 3,
+                    },
+                ),
+            ),
+            model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+        ),
+        scheduler=SimpleNamespace(max_batch_size=8),
+        tp_processes=[],
+        start=lambda: None,
+        stop=_stop_backend,
+    )
+
+    monkeypatch.setitem(
+        sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_FakeServer)
+    )
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
+    monkeypatch.setattr(epd_encoder, "serve_native", _fail_http_bind)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-sockets"))
+    monkeypatch.setenv(epd_launcher.WARMUP_ENV, "off")
+
+    args = SimpleNamespace(model_path="m", served_model_name=None, host="127.0.0.1", port=30000)
+    config = dict(
+        max_active=32,
+        max_context_bytes=epd_launcher.MAX_CONTEXT_BYTES,
+        max_control_bytes=256 * 1024**2,
+        max_artifact_bytes=388 * 1024**2,
+        max_receivers=8,
+        embedding_dtype="bfloat16",
+        embedding_backend="mooncake",
+        processor_options={"model_id": "m"},
+        shutdown_timeout_seconds=1.0,
+    )
+
+    with pytest.raises(OSError, match="address already in use"):
+        asyncio.run(epd_launcher.serve(config, args))
+
+    assert order == ["pool.close", "backend.stop"]
+    assert engine.deregister_calls == [pool.base]
+    assert pool._buffer is None
 
 
 def test_env_var_parsing_rejects_invalid_values_and_honors_zero_and_auto_vram_cap(monkeypatch):
@@ -419,6 +612,7 @@ def test_install_preconditions_skip_zmq_followers_older_sglang_and_native_pool(m
         _make_fake_encoder(SimpleNamespace(register=lambda *a: None)),
         _make_fake_encoder(None),
         _make_fake_encoder(_FakeMooncakeEngine(), embedding_pool=object()),
+        _make_fake_encoder(_FakeMooncakeEngine(), mm_global_cache=object()),
     ]
     for enc in cases:
         orig_reg = getattr(enc, "_register_shared_mr", None)
@@ -452,6 +646,18 @@ def test_install_falls_back_cleanly_on_startup_register_error(monkeypatch, caplo
     assert enc._register_shared_mr is orig_reg
     assert enc._deregister_shared_mr is orig_dereg
     assert "falling back to per-request MR registration" in caplog.text
+
+    # Auto-sizing disable under low free VRAM logs an actionable warning naming the env var.
+    caplog.clear()
+    monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
+    monkeypatch.setattr(
+        epd_encoder, "_available_device_memory_bytes", lambda _dev: 128 * 1024 * 1024
+    )
+    low_vram_enc = _make_fake_encoder(_FakeMooncakeEngine(), device="cuda:0")
+    with caplog.at_level(logging.WARNING):
+        assert epd_encoder._install_mooncake_staging_pool(low_vram_enc) is None
+    assert "too little free memory" in caplog.text
+    assert epd_encoder.MOONCAKE_POOL_MB_ENV in caplog.text
 
 
 def test_pool_concurrent_threads_alloc_and_release_never_overlap_or_leak():
@@ -843,22 +1049,7 @@ def test_real_sglang_stage_send_multirank_and_release_uses_zero_per_request_mr(m
         assert engine.deregister_calls == [], "pooled rid-0 release must not call engine.deregister"
 
         # Release remaining pooled (rid-1) and fallback (rid-2) requests.
-        if callable(getattr(encoder, "_pin_stalled_transfer", None)):
-            mm1 = encoder.req_states["rid-1"].embedding_data
-            stalled_fut = asyncio.get_running_loop().create_future()
-            encoder._pin_stalled_transfer(
-                stalled_fut,
-                embedding=mm1.embedding,
-                mm_data=mm1,
-                source_address=mm1.embedding.data_ptr(),
-                owns_mr=False,
-            )
-            await encoder.release_request("rid-1")
-            assert pool.in_flight_slots == 1, "stalled transfer must keep pooled rid-1 slot pinned"
-            stalled_fut.set_result(-1)
-            await asyncio.sleep(0)
-        else:
-            await encoder.release_request("rid-1")
+        await encoder.release_request("rid-1")
         fallback_ptr = encoder.req_states["rid-2"].embedding_data._mr_ptr
         await encoder.release_request("rid-2")
         assert pool.in_flight_slots == 0

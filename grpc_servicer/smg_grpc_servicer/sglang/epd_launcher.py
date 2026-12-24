@@ -476,6 +476,9 @@ async def serve(config, args):
                 await asyncio.wait_for(
                     asyncio.gather(native_task, return_exceptions=True), timeout=remaining()
                 )
+            staging_pool = getattr(backend.encoder, "_smg_mooncake_staging_pool", None)
+            if staging_pool is not None:
+                staging_pool.close()
             await asyncio.wait_for(backend.stop(), timeout=remaining())
             if pending_warmup:
                 tasks = list(pending_warmup)
