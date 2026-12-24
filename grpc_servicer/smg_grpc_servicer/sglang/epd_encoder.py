@@ -1152,37 +1152,43 @@ def _prepare_device_sync(device):
     return None, None, device_sync
 
 
+def _is_device_event_complete(event):
+    """Non-blocking check whether a recorded device event has completed."""
+    query = getattr(event, "query", None)
+    if not callable(query):
+        return False
+    try:
+        return bool(query())
+    except Exception:
+        return False
+
+
 class _StagingSlotLease:
     """At-most-once ownership handle for one ``MooncakeStagingPool`` slot.
 
-    Explicit ``release_now()`` detaches any GC backstop and releases synchronously once
-    device copy completion is confirmed. The GC backstop is armed only for confirmed slots
-    (at creation for synchronous/CPU copies or via ``mark_ready()`` once the post-copy device
-    event synchronizes), so GC never recycles a slot with an unconfirmed device write while
-    confirmed slots still reclaim if dropped on an unexpected error path.
+    Explicit ``release_now()`` detaches the GC backstop and releases synchronously once
+    device copy completion is confirmed. If an unexpected exception drops ``EmbeddingData``
+    without calling ``_deregister_shared_mr``, the finalizer queues ``slot_id`` via
+    ``pool.release_deferred`` with any pending device event still attached so GC never blocks
+    on ``pool._lock``, never recycles a slot whose copy is still pending, and still reclaims
+    completed orphaned slots.
     """
 
-    def __init__(self, pool, slot_id, *, ready=True):
-        """Track ownership of ``slot_id`` and arm the GC backstop once ``ready``."""
+    def __init__(self, pool, slot_id, *, event=None):
+        """Bind a non-blocking GC backstop for ``slot_id``, gated on ``event`` until ``mark_ready()``."""
         self._pool = pool
         self._slot_id = slot_id
-        self._released = False
-        self._finalizer = None
-        if ready:
-            self.mark_ready()
+        self._event_box = [event]
+        self._finalizer = weakref.finalize(self, pool.release_deferred, slot_id, self._event_box)
 
     def mark_ready(self):
-        """Arm the non-blocking GC backstop after the slot's device copy completes."""
-        if not self._released and self._finalizer is None:
-            self._finalizer = weakref.finalize(self, self._pool.release_deferred, self._slot_id)
+        """Clear the pending device event reference once the slot's copy has synchronized."""
+        self._event_box[0] = None
 
     def release_now(self):
         """Release the slot synchronously once copy completion is confirmed (idempotent)."""
-        self._released = True
-        finalizer = self._finalizer
-        self._finalizer = None
-        if finalizer is not None:
-            finalizer.detach()
+        self._event_box[0] = None
+        self._finalizer.detach()
         self._pool.release(self._slot_id)
 
 
@@ -1216,6 +1222,7 @@ class MooncakeStagingPool:
         self._segments_free = [(0, size_bytes)]
         self._inflight = {}
         self._deferred_releases = deque()
+        self._pending_event_releases = []
         self._next_slot_id = 0
         self._total_inflight = 0
         self._closing = False
@@ -1301,9 +1308,9 @@ class MooncakeStagingPool:
         self._drain_deferred_nonblocking()
         return result
 
-    def acquire_lease(self, slot_id, *, ready=True):
-        """Create an at-most-once lease that releases ``slot_id`` deterministically or on GC."""
-        return _StagingSlotLease(self, slot_id, ready=ready)
+    def acquire_lease(self, slot_id, *, event=None):
+        """Create an at-most-once lease for ``slot_id``, gating GC reclamation on ``event`` until ``mark_ready()``."""
+        return _StagingSlotLease(self, slot_id, event=event)
 
     def _coalesce_free_locked(self, off, length):
         """Insert ``(off, length)`` into the sorted free list and merge adjacent segments."""
@@ -1328,13 +1335,29 @@ class MooncakeStagingPool:
         self._coalesce_free_locked(off, aligned)
 
     def _drain_deferred_locked(self):
-        """Drain GC-deferred slot releases while holding ``self._lock``."""
+        """Drain GC-deferred slot releases whose device copies have completed."""
+        pending = self._pending_event_releases
+        self._pending_event_releases = []
+        still_pending = []
+        for slot_id, event in pending:
+            if slot_id not in self._inflight:
+                continue
+            if _is_device_event_complete(event):
+                self._release_slot_locked(slot_id)
+            else:
+                still_pending.append((slot_id, event))
         while True:
             try:
-                slot_id = self._deferred_releases.popleft()
+                slot_id, event = self._deferred_releases.popleft()
             except IndexError:
                 break
-            self._release_slot_locked(slot_id)
+            if slot_id not in self._inflight:
+                continue
+            if event is None or _is_device_event_complete(event):
+                self._release_slot_locked(slot_id)
+            else:
+                still_pending.append((slot_id, event))
+        self._pending_event_releases = still_pending
 
     def _check_teardown_locked(self):
         """Mark the slab deregistered and return its base address when teardown can proceed."""
@@ -1369,9 +1392,10 @@ class MooncakeStagingPool:
                 self._buffer = None
             self._drain_deferred_nonblocking()
 
-    def release_deferred(self, slot_id):
+    def release_deferred(self, slot_id, event_box=None):
         """Reclaim ``slot_id`` from a GC finalizer without blocking on ``self._lock``."""
-        self._deferred_releases.append(slot_id)
+        event = event_box[0] if event_box is not None else None
+        self._deferred_releases.append((slot_id, event))
         self._drain_deferred_nonblocking()
 
     def release(self, slot_id):
@@ -1414,7 +1438,27 @@ class MooncakeStagingPool:
         with self._lock:
             self._closing = True
             self._drain_deferred_locked()
+            pending = list(self._pending_event_releases)
             teardown_base = self._check_teardown_locked()
+        if pending and teardown_base is None:
+            confirmed = []
+            for slot_id, event in pending:
+                try:
+                    event.synchronize()
+                except Exception as sync_err:
+                    logger.warning(
+                        "Mooncake staging copy sync failed during close; keeping slot %d pinned: %s",
+                        slot_id,
+                        sync_err,
+                    )
+                else:
+                    confirmed.append(slot_id)
+            if confirmed:
+                with self._lock:
+                    for slot_id in confirmed:
+                        self._release_slot_locked(slot_id)
+                    self._drain_deferred_locked()
+                    teardown_base = self._check_teardown_locked()
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1508,7 +1552,7 @@ def _install_mooncake_staging_pool(encoder):
                         sync_attempted = True
                         device_sync()
                         copy_confirmed = True
-                    lease = pool.acquire_lease(slot_id, ready=event is None)
+                    lease = pool.acquire_lease(slot_id, event=event)
                 except BaseException:
                     safe_to_release = not copy_started or copy_confirmed
                     if not safe_to_release and not sync_attempted:

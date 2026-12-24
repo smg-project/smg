@@ -397,6 +397,9 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
             self._ops = list(pending_copies)
             pending_copies.clear()
 
+        def query(self):
+            return not self._ops
+
         def synchronize(self):
             for op in self._ops:
                 op()
@@ -538,6 +541,11 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
                 raise RuntimeError("injected event.record failure")
             super().record(stream)
 
+        def query(self):
+            if record_mode["fail_sync"]:
+                return False
+            return super().query()
+
         def synchronize(self):
             if record_mode["fail_sync"]:
                 raise RuntimeError("injected event.synchronize failure")
@@ -626,15 +634,22 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
 
     cuda_mod2.Event = _FailSecondOnceEvent
     batch_t = []
+    batch_t_events = []
     for idx in range(3):
         src_t = _AsyncByteTensor(bytearray(bytes([65 + idx]) * 256), 0, 256, dev, dtype="f32")
         mm_t = SimpleNamespace(req_id=f"t{idx}", embedding=src_t, _mr_ptr=None)
         enc4._register_shared_mr(mm_t, src_t)
         batch_t.append(mm_t)
+        batch_t_events.append(mm_t._smg_staging_event)
     with pytest.raises(RuntimeError, match="transient event.synchronize failure"):
         enc4._stage_embedding_batch(batch_t)
-    for mm_t in batch_t:
+    assert (
+        batch_t_events[0].synced and not batch_t_events[1].synced and not batch_t_events[2].synced
+    )
+    for mm_t, ev in zip(batch_t, batch_t_events):
         enc4._deregister_shared_mr(mm_t)
+        assert ev.synced, "each rollback deregistration must synchronize its pending event"
+        assert mm_t._smg_staging_event is None
     assert pool4.in_flight_slots == 0, (
         "confirmed rollback must release all slots after transient err"
     )
@@ -642,8 +657,78 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
     pool4.close()
     assert engine4.deregister_calls == [pool4.base]
 
+    # Interrupted rollback where an orphaned sibling's GPU copy HAS completed (query() == True):
+    # GC reclaims the completed sibling immediately and close() deregisters the slab.
+    engine_done = _FakeMooncakeEngine()
+    enc_done = _make_fake_encoder(engine_done, device="cuda:0")
+    enc_done._stage_embedding_batch = lambda batch: batch
+    pool_done = epd_encoder._install_mooncake_staging_pool(enc_done)
+    assert pool_done is not None
+
+    class _CompletedOnQueryEvent(_DelayedEvent):
+        def query(self):
+            return True
+
+    cuda_mod2.Event = _CompletedOnQueryEvent
+    src_orphan = _AsyncByteTensor(bytearray(b"O" * 256), 0, 256, dev, dtype="f32")
+    mm_orphan = SimpleNamespace(req_id="orphan-completed", embedding=src_orphan, _mr_ptr=None)
+    enc_done._register_shared_mr(mm_orphan, src_orphan)
+    assert pool_done.in_flight_slots == 1
+    del mm_orphan
+    gc.collect()
+    assert pool_done.in_flight_slots == 0, "orphaned slot with completed event must reclaim on GC"
+    pool_done.close()
+    assert engine_done.deregister_calls == [pool_done.base]
+
+    # Interrupted rollback where an orphaned sibling's GPU copy is still pending (query() == False)
+    # during GC, then completes later -> stays pinned while pending and reclaims once completed.
+    engine_later = _FakeMooncakeEngine()
+    enc_later = _make_fake_encoder(engine_later, device="cuda:0")
+    enc_later._stage_embedding_batch = lambda batch: batch
+    pool_later = epd_encoder._install_mooncake_staging_pool(enc_later)
+    assert pool_later is not None
+
+    later_done = {"ready": False}
+
+    class _EventuallyDoneEvent(_DelayedEvent):
+        def query(self):
+            return later_done["ready"]
+
+    cuda_mod2.Event = _EventuallyDoneEvent
+    src_lat = _AsyncByteTensor(bytearray(b"L" * 256), 0, 256, dev, dtype="f32")
+    mm_lat = SimpleNamespace(req_id="orphan-later", embedding=src_lat, _mr_ptr=None)
+    enc_later._register_shared_mr(mm_lat, src_lat)
+    del mm_lat
+    gc.collect()
+    assert pool_later.in_flight_slots == 1, (
+        "pending orphaned slot must stay pinned while query=False"
+    )
+    later_done["ready"] = True
+    assert pool_later.in_flight_slots == 0, "orphaned slot must reclaim once event.query() is True"
+    pool_later.close()
+    assert engine_later.deregister_calls == [pool_later.base]
+
+    # close() synchronizes any still-pending orphaned event and deregisters once confirmed.
+    engine_close_sync = _FakeMooncakeEngine()
+    enc_close_sync = _make_fake_encoder(engine_close_sync, device="cuda:0")
+    enc_close_sync._stage_embedding_batch = lambda batch: batch
+    pool_close_sync = epd_encoder._install_mooncake_staging_pool(enc_close_sync)
+    assert pool_close_sync is not None
+    cuda_mod2.Event = _DelayedEvent
+    src_cs = _AsyncByteTensor(bytearray(b"Z" * 256), 0, 256, dev, dtype="f32")
+    mm_cs = SimpleNamespace(req_id="orphan-close-sync", embedding=src_cs, _mr_ptr=None)
+    enc_close_sync._register_shared_mr(mm_cs, src_cs)
+    cs_event = mm_cs._smg_staging_event
+    del mm_cs
+    gc.collect()
+    assert pool_close_sync.in_flight_slots == 1 and not cs_event.synced
+    pool_close_sync.close()
+    assert cs_event.synced and pool_close_sync.in_flight_slots == 0
+    assert engine_close_sync.deregister_calls == [pool_close_sync.base]
+
     # Deregistration-only failure on [a, b]: a's sync raises and interrupts the rollback loop
-    # before visiting b; neither a nor unvisited b may be recycled by GC while unconfirmed.
+    # before visiting b; neither a nor unvisited b may be recycled by GC while unconfirmed,
+    # and close() must keep both pinned when synchronize() keeps failing.
     engine5 = _FakeMooncakeEngine()
     enc5 = _make_fake_encoder(engine5, device="cuda:0")
     enc5._stage_embedding_batch = lambda batch: batch
@@ -664,6 +749,8 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
     assert pool5.in_flight_slots == 2, (
         "neither failed deregister slot nor unvisited rollback sibling may be recycled by GC"
     )
+    pool5.close()
+    assert engine5.deregister_calls == [], "close() must not deregister slab with unconfirmed copy"
     pending_copies.clear()
 
 
