@@ -158,7 +158,8 @@ impl ChainIndex {
                 {
                     let (_, used) = self.arena.partials_shape(window.partials);
                     for slot in self.arena.words(window.partials + 2, used) {
-                        let entry = slot.load(Ordering::Relaxed);
+                        // Acquire pairs with partial_remove's Release TOMB; re-read sees promotion.
+                        let entry = slot.load(Ordering::Acquire);
                         if entry != 0 && entry != TOMB && partials < MAX_PARTIAL {
                             partial[partials] = entry;
                             partials += 1;
