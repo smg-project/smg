@@ -2240,22 +2240,28 @@ mod tests {
     }
 
     #[test]
-    fn an_http_workers_engine_builds_no_table() {
+    fn an_http_workers_engine_takes_the_table_of_its_local_tokenizer() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = Config {
             tokenizer_path: dir.path().display().to_string(),
             ..Config::default()
         };
-        assert!(cfg.engine_for("http:18000").output_table.is_none());
         write_word_tokenizer(&cfg.tokenizer_path, 300);
-        assert!(
-            cfg.engine_for("grpc:19000").output_table.is_some(),
-            "the HTTP worker built none"
-        );
-        assert!(
-            cfg.engine_for("http:18000").output_table.is_none(),
-            "the HTTP worker takes none"
-        );
+        let http = cfg
+            .engine_for("http:18000")
+            .output_table
+            .expect("the HTTP worker takes the table");
+        let grpc = cfg
+            .engine_for("grpc:19000")
+            .output_table
+            .expect("the gRPC worker takes the table");
+        assert_eq!(http, grpc);
+
+        let unnamed = Config {
+            tokenizer_path: "no-such-tokenizer".to_string(),
+            ..Config::default()
+        };
+        assert!(unnamed.engine_for("http:18000").output_table.is_none());
     }
 
     #[test]

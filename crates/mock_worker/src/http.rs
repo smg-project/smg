@@ -584,7 +584,7 @@ fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
 struct Submitted {
     request_id: String,
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
-    cut: Option<(u32, u16, Arc<AtomicU64>)>,
+    cut: Cut,
     prompt_tokens: u32,
 }
 
@@ -704,6 +704,11 @@ async fn completion_response(
 
     let include_usage = wants_usage(&parsed);
     if let Some(engine) = &state.engine {
+        let prompt_ids = if matches!(route, Route::Generate) {
+            extract_input_ids(&parsed).unwrap_or(prompt_ids)
+        } else {
+            prompt_ids
+        };
         let Submitted {
             request_id,
             rx,
@@ -1003,7 +1008,7 @@ async fn messages_realistic_body(
     mut rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: &str,
     prompt_tokens: u32,
-    cut: Option<(u32, u16, Arc<AtomicU64>)>,
+    cut: Cut,
 ) -> Response {
     let mut completion_tokens = 0u32;
     let mut finish_reason = "stop";
@@ -1011,13 +1016,10 @@ async fn messages_realistic_body(
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
-                completion_tokens += 1;
-                if let Some((after, status, cut_total)) = &cut {
-                    if completion_tokens > *after {
-                        cut_total.fetch_add(1, Ordering::Relaxed);
-                        return injected_error(*status);
-                    }
+                if let Some(status) = cut_after(&cut, completion_tokens) {
+                    return injected_error(status);
                 }
+                completion_tokens += 1;
             }
             engine::GenEvent::Done {
                 completion_tokens: c,
@@ -1049,20 +1051,20 @@ fn messages_realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: String,
     prompt_tokens: u32,
-    cut: Option<(u32, u16, Arc<AtomicU64>)>,
+    cut: Cut,
 ) -> impl Stream<Item = Result<Event, io::Error>> {
     enum St {
         Start {
             rx: mpsc::UnboundedReceiver<engine::GenEvent>,
-            cut: Option<(u32, u16, Arc<AtomicU64>)>,
+            cut: Cut,
         },
         BlockStart {
             rx: mpsc::UnboundedReceiver<engine::GenEvent>,
-            cut: Option<(u32, u16, Arc<AtomicU64>)>,
+            cut: Cut,
         },
         Active {
             rx: mpsc::UnboundedReceiver<engine::GenEvent>,
-            cut: Option<(u32, u16, Arc<AtomicU64>)>,
+            cut: Cut,
             served: u32,
         },
         MessageDelta {
@@ -1090,12 +1092,9 @@ fn messages_realistic_frames(
                     served,
                 } => match rx.recv().await {
                     Some(engine::GenEvent::Token { .. }) => {
-                        if let Some((after, status, cut_total)) = &cut {
-                            if served >= *after {
-                                cut_total.fetch_add(1, Ordering::Relaxed);
-                                let cut = io::Error::other(format!("injected {status}"));
-                                return Some((Err(cut), (St::Ended, model)));
-                            }
+                        if let Some(status) = cut_after(&cut, served) {
+                            let cut = io::Error::other(format!("injected {status}"));
+                            return Some((Err(cut), (St::Ended, model)));
                         }
                         (
                             text_delta_event("x"),
@@ -1551,20 +1550,17 @@ async fn realistic_completion(
     model: String,
     prompt_tokens: u32,
     endpoint: Endpoint,
-    cut: Option<(u32, u16, Arc<AtomicU64>)>,
+    cut: Cut,
 ) -> Response {
     let mut completion_tokens = 0u32;
     let mut done = None;
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
-                completion_tokens += 1;
-                if let Some((after, status, cut_total)) = &cut {
-                    if completion_tokens > *after {
-                        cut_total.fetch_add(1, Ordering::Relaxed);
-                        return injected_error(*status);
-                    }
+                if let Some(status) = cut_after(&cut, completion_tokens) {
+                    return injected_error(status);
                 }
+                completion_tokens += 1;
             }
             engine::GenEvent::Done {
                 finish_reason,
@@ -1615,13 +1611,13 @@ fn realistic_frames(
     model: String,
     endpoint: Endpoint,
     include_usage: bool,
-    cut: Option<(u32, u16, Arc<AtomicU64>)>,
+    cut: Cut,
 ) -> impl Stream<Item = Result<Event, io::Error>> {
     enum St {
         Active {
             rx: mpsc::UnboundedReceiver<engine::GenEvent>,
             served: u32,
-            cut: Option<(u32, u16, Arc<AtomicU64>)>,
+            cut: Cut,
         },
         Usage(Value),
         Closing,
@@ -1644,15 +1640,9 @@ fn realistic_frames(
                     cut,
                 } => match rx.recv().await {
                     Some(engine::GenEvent::Token { .. }) => {
-                        if let Some((after, status, cut_total)) = &cut {
-                            if served >= *after {
-                                cut_total.fetch_add(1, Ordering::Relaxed);
-                                let err = io::Error::other(format!("injected {status}"));
-                                return Some((
-                                    Err(err),
-                                    (St::Ended, request_id, model, token_frame),
-                                ));
-                            }
+                        if let Some(status) = cut_after(&cut, served) {
+                            let err = io::Error::other(format!("injected {status}"));
+                            return Some((Err(err), (St::Ended, request_id, model, token_frame)));
                         }
                         (
                             Event::default().data(token_frame.as_str()),
@@ -1971,6 +1961,16 @@ fn extract_n(route: Route, v: &Value) -> usize {
     n.and_then(Value::as_u64)
         .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX))
         .max(1)
+}
+
+fn extract_input_ids(v: &Value) -> Option<Vec<u32>> {
+    let ids = v.get("input_ids")?.as_array()?;
+    if ids.is_empty() {
+        return None;
+    }
+    ids.iter()
+        .map(|el| el.as_u64().and_then(|n| u32::try_from(n).ok()))
+        .collect()
 }
 
 fn extract_max_tokens(v: &Value) -> Option<u32> {
@@ -2434,6 +2434,35 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(cuts.load(Ordering::Relaxed), 1, "the cut is counted once");
+    }
+
+    #[tokio::test]
+    async fn a_cut_messages_answer_stops_after_the_given_tokens() {
+        let cuts = Arc::new(AtomicU64::new(0));
+        let cut = |n| Some((n, 502, Arc::clone(&cuts)));
+        let resp =
+            messages_realistic_body(gen_events(&[1, 2, 3], Some("length")), "m", 4, cut(1)).await;
+        assert_eq!(
+            (resp.status(), cuts.load(Ordering::Relaxed)),
+            (StatusCode::BAD_GATEWAY, 1)
+        );
+        let ok =
+            messages_realistic_body(gen_events(&[1, 2, 3], Some("length")), "m", 4, cut(3)).await;
+        assert_eq!(
+            (ok.status(), cuts.load(Ordering::Relaxed)),
+            (StatusCode::OK, 1)
+        );
+        let frames: Vec<_> = messages_realistic_frames(
+            gen_events(&[1, 2, 3], Some("length")),
+            "m".into(),
+            4,
+            cut(1),
+        )
+        .collect()
+        .await;
+        assert!(frames.len() == 4 && frames[..3].iter().all(Result::is_ok));
+        assert!(matches!(&frames[3], Err(e) if e.to_string() == "injected 502"));
+        assert_eq!(cuts.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
@@ -3024,35 +3053,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn realistic_generate_stream_satisfies_usage_reader() {
-        let state = realistic_state("http:realistic-generate-usage-reader", 4);
-        let body = json!({"text": "one two three four five", "stream": true}).to_string();
-        let raw = text_of(handle(Route::Generate, state, Bytes::from(body)).await).await;
-        let frames: Vec<&str> = raw
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .collect();
-        assert_eq!(frames.last().copied(), Some("[DONE]"), "{raw}");
-        let mut latest: Option<(u64, u64)> = None;
-        for data in &frames[..frames.len() - 1] {
-            if data.contains("\"finish_reason\":null") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let m = &v["meta_info"];
-            let (Some(p), Some(c)) = (m["prompt_tokens"].as_u64(), m["completion_tokens"].as_u64())
-            else {
-                continue;
-            };
-            if !m["finish_reason"].is_null() {
-                let placed = v.get("index").is_some_and(|i| !i.is_null());
-                let input = if !placed && latest.is_none() { p } else { 0 };
-                latest = Some((input, latest.map_or(0, |(_, o)| o) + c));
-            }
+    async fn realistic_generate_reads_input_ids_and_keys_cache() {
+        let state = realistic_state("http:realistic-generate-input-ids", 3);
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        let plain = json_of(post(json!({"input_ids": [1, 2, 3], "stream": false})).await).await;
+        assert_eq!(plain["meta_info"]["prompt_tokens"], 3, "{plain}");
+        assert_recorded(plain["meta_info"]["id"].as_str().unwrap(), 3, 0);
+
+        let chunks =
+            sse_chunks(&text_of(post(json!({"input_ids": [1, 2, 3], "stream": true})).await).await);
+        assert_eq!(chunks.len(), 4, "{chunks:?}");
+        assert!(chunks.iter().all(|c| c["meta_info"]["prompt_tokens"] == 3));
+        assert_recorded(chunks[3]["meta_info"]["id"].as_str().unwrap(), 3, 0);
+
+        let both =
+            json_of(post(json!({"text": "one two three four five", "input_ids": [1, 2, 3]})).await)
+                .await;
+        assert_eq!(both["meta_info"]["prompt_tokens"], 3, "{both}");
+
+        for bad in [
+            json!([]),
+            json!([1, -2, 3]),
+            json!([[1, 2], [3, 4]]),
+            json!([1, "2"]),
+            json!([1, 2.5]),
+            json!([1, u64::from(u32::MAX) + 1]),
+        ] {
+            let with_text =
+                json_of(post(json!({"text": "alpha beta", "input_ids": bad})).await).await;
+            let bare = json_of(post(json!({"input_ids": bad})).await).await;
+            assert_eq!(with_text["meta_info"]["prompt_tokens"], 2, "bad={bad}");
+            assert_eq!(bare["meta_info"]["prompt_tokens"], 0, "bad={bad}");
         }
-        assert_eq!(latest, Some((5, 4)), "{raw}");
+
+        let ids: Vec<u32> = (10..42).collect();
+        let cold = json_of(post(json!({"input_ids": ids})).await).await;
+        let warm = json_of(post(json!({"input_ids": ids})).await).await;
+        assert_eq!(
+            (
+                &cold["meta_info"]["cached_tokens"],
+                &warm["meta_info"]["cached_tokens"]
+            ),
+            (&json!(0), &json!(16))
+        );
+        assert_recorded(warm["meta_info"]["id"].as_str().unwrap(), 32, 16);
+    }
+
+    #[tokio::test]
+    async fn realistic_generate_output_ids_stay_within_local_tokenizer_vocab() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let vocab: String = (0..300)
+            .map(|id| format!(r#""w{id}":{id}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let special = r#"{"id":300,"content":"</s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}"#;
+        let tok = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{special}],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{vocab}}},"unk_token":"w0"}}}}"#
+        );
+        std::fs::write(dir.path().join("tokenizer.json"), tok).expect("write tokenizer");
+
+        let name = "http:realistic-generate-vocab";
+        script::register(name);
+        let cfg = Arc::new(Config {
+            realistic: true,
+            tokenizer_path: dir.path().display().to_string(),
+            output_tokens: 48,
+            engine: engine::EngineParams {
+                timing: engine::TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..engine::EngineParams::default()
+            },
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), name, None);
+        state.engine = Some(Engine::spawn_named(
+            cfg.engine_for(name),
+            name.to_string(),
+            true,
+        ));
+        let state = Arc::new(state);
+
+        let req =
+            |stream| Bytes::from(json!({"text": "hello world", "stream": stream}).to_string());
+        let plain = json_of(handle(Route::Generate, Arc::clone(&state), req(false)).await).await;
+        let ids = plain["output_ids"].as_array().expect("output_ids");
+        assert!(
+            ids.len() == 48
+                && ids
+                    .iter()
+                    .all(|v| v.as_u64().is_some_and(|id| (100..300).contains(&id)))
+        );
+
+        let chunks = sse_chunks(&text_of(handle(Route::Generate, state, req(true)).await).await);
+        assert_eq!(chunks.len(), 49);
+        let stream_ids: Vec<u64> = chunks[..48]
+            .iter()
+            .flat_map(|c| c["output_ids"].as_array().unwrap())
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert!(stream_ids.len() == 48 && stream_ids.iter().all(|id| (100..300).contains(id)));
     }
 
     #[tokio::test]

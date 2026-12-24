@@ -442,8 +442,9 @@ experiments against it transfer to engines:
   local tokenizer: a benchmark must then separately verify those IDs against
   its pinned tokenizer and special IDs. The worker logs a warning when local
   tokenizer files give no such table (they do not load, or decode no ID of
-  the range); a `--tokenizer` that is no local path stays quiet. An HTTP
-  worker sends text and no IDs, so it loads no tokenizer for this.
+  the range); a `--tokenizer` that is no local path stays quiet. A realistic
+  `/generate` states `output_ids`, so an HTTP worker's engine takes the same
+  table.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
