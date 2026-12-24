@@ -743,8 +743,9 @@ fn emit_messages_owned(
                     _ => {}
                 }
             }
-            // Role rules intentionally stay separate from `MessageFields::build` and `read_wide` for codegen;
-            // `owned_and_borrowed_role_rules_stay_equal` and `cow_owned_render_matches_borrowed_over_generated_turns` pin parity.
+            // Role rules intentionally stay separate from `MessageFields::build` and `read_wide`
+            // for codegen; `owned_and_borrowed_role_rules_stay_equal` and
+            // `owned_and_borrowed_match_across_seeded_wide_and_narrow_conversations` pin parity.
             match role {
                 "user" => OwnedFields::Role(static_attr!("user"), name, content),
                 "system" => match tools.filter(|t| !t.is_empty()) {
