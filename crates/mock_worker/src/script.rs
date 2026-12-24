@@ -535,21 +535,36 @@ impl Answer {
             return self;
         }
         self.output_ids.truncate(limit);
-        if let Some(pieces) = &mut self.output_text {
-            if pieces.len() == units {
-                pieces.truncate(limit);
-            }
+        match &mut self.output_text {
+            Some(pieces) if pieces.len() == units => pieces.truncate(limit),
+            _ => self.output_text = None,
         }
-        if let Some(logprobs) = &mut self.logprobs {
-            if logprobs.len() == units {
-                logprobs.truncate(limit);
-            }
+        match &mut self.logprobs {
+            Some(logprobs) if logprobs.len() == units => logprobs.truncate(limit),
+            _ => self.logprobs = None,
         }
         self.finish_reason = "length".to_string();
         self.matched_stop = None;
         self.chunks = None;
         self.completion_tokens = None;
         self
+    }
+
+    pub fn http_cut_refusal(&self, max_new_tokens: Option<u32>) -> Option<String> {
+        let limit = usize::try_from(max_new_tokens?).unwrap_or(usize::MAX);
+        let ids = self.output_ids.len();
+        if limit == 0 || limit >= ids {
+            return None;
+        }
+        let pieces = self.output_text.as_deref()?;
+        if pieces.len() == ids || pieces.iter().all(String::is_empty) {
+            return None;
+        }
+        let noun = if pieces.len() == 1 { "piece" } else { "pieces" };
+        Some(format!(
+            "output_text is {} {noun} for {ids} output_ids; token limit {limit} cuts inside it and an HTTP worker has no tokenizer: give one piece per id",
+            pieces.len(),
+        ))
     }
 
     pub(crate) fn counted_on(mut self, wire: SchedulerWire) -> Self {
@@ -2750,6 +2765,160 @@ mod tests {
             .answer
             .cut_to(Some(2));
         assert_eq!(cut.completion_tokens(), 2);
+    }
+
+    #[test]
+    fn cut_to_drops_text_pieces_and_logprobs_that_are_not_one_per_unit() {
+        let answer = |raw: &str| parse(raw).expect("answer").answer;
+        let ids_pieces = answer(r#"{"output_ids":[10,11,12],"output_text":["a","b","c"]}"#);
+        let mut two_lp = ids_pieces.clone();
+        two_lp.logprobs = Some(vec![-0.1, -0.2]);
+        let rows = [
+            (
+                "ids only",
+                answer(r#"{"output_ids":[10,11,12],"matched_stop":12,"token_id_logprobs":[-0.4]}"#),
+                true,
+                0,
+                0,
+            ),
+            (
+                "pieces only",
+                answer(r#"{"output_text":["a","b","c"],"matched_stop":"\n"}"#),
+                false,
+                3,
+                0,
+            ),
+            ("3 ids + 3 pieces", ids_pieces, true, 3, 0),
+            (
+                "3 ids + 1 piece",
+                answer(
+                    r#"{"output_ids":[10,11,12],"output_text":"abc","token_id_logprobs":[-0.4]}"#,
+                ),
+                true,
+                1,
+                0,
+            ),
+            (
+                "3 ids + 1 piece + 3 logprobs",
+                answer(
+                    r#"{"output_ids":[10,11,12],"output_text":"abc","logprobs":[-0.1,-0.2,-0.3]}"#,
+                ),
+                true,
+                1,
+                3,
+            ),
+            ("3 ids + 3 pieces + 2 logprobs", two_lp, true, 3, 2),
+        ];
+        for (name, base, has_ids, piece_len, lp_len) in rows {
+            for limit in [Some(0), Some(1), Some(2), Some(3), None] {
+                let cut = base.clone().cut_to(limit);
+                let Some(n) = limit.filter(|&n| n < 3) else {
+                    assert_eq!(cut, base, "{name} uncut at {limit:?}");
+                    assert_eq!(
+                        (cut.completion_tokens(), cut.finish_reason.as_str()),
+                        (3, "stop")
+                    );
+                    continue;
+                };
+                let n = n as usize;
+                let exp_ids = if has_ids {
+                    vec![10, 11, 12][..n].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let exp_text = (piece_len == 3).then(|| {
+                    ["a", "b", "c"][..n]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                });
+                let exp_lp = (lp_len == 3).then(|| vec![-0.1, -0.2, -0.3][..n].to_vec());
+                assert_eq!(cut.output_ids, exp_ids, "{name} ids at {n}");
+                assert_eq!(cut.output_text, exp_text, "{name} pieces at {n}");
+                assert_eq!(cut.logprobs, exp_lp, "{name} logprobs at {n}");
+                assert_eq!(cut.completion_tokens(), n as u32, "{name} count at {n}");
+                assert_eq!(
+                    (cut.finish_reason.as_str(), cut.matched_stop),
+                    ("length", None)
+                );
+                assert_eq!(
+                    cut.token_id_logprobs, base.token_id_logprobs,
+                    "{name} at {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cut_to_after_encoded_with_drops_unmatched_text_and_reports_zero_at_limit_zero() {
+        let encoded = parse(r#"{"output_text": "Hello world test"}"#)
+            .expect("answer")
+            .answer
+            .encoded_with(&llm_tokenizer::MockTokenizer::new())
+            .expect("encoded");
+        assert!(
+            encoded.output_ids.len() > 1,
+            "ids: {:?}",
+            encoded.output_ids
+        );
+        let zero = encoded.clone().cut_to(Some(0));
+        assert_eq!(
+            (
+                zero.output_ids.len(),
+                zero.output_text.as_ref(),
+                zero.completion_tokens(),
+                zero.finish_reason.as_str(),
+            ),
+            (0, None, 0, "length")
+        );
+        let one = encoded.cut_to(Some(1));
+        assert_eq!(
+            (
+                one.output_ids.len(),
+                one.output_text.as_ref(),
+                one.completion_tokens(),
+                one.finish_reason.as_str(),
+            ),
+            (1, None, 1, "length")
+        );
+    }
+
+    #[test]
+    fn http_cut_refusal_refuses_only_positive_cuts_inside_unmatched_non_empty_text() {
+        let answer = |raw: &str| parse(raw).expect("answer").answer;
+        let unmatched = answer(r#"{"output_ids":[10,11,12],"output_text":"one two three"}"#);
+        for limit in [Some(1), Some(2)] {
+            let why = unmatched
+                .http_cut_refusal(limit)
+                .expect("positive cut inside unmatched text is refused");
+            assert!(why.contains("1 piece for 3 output_ids"), "{why}");
+            assert!(why.contains(&format!("limit {}", limit.unwrap())), "{why}");
+            assert!(why.contains("give one piece per id"), "{why}");
+        }
+        for limit in [Some(0), Some(3), Some(5), None] {
+            assert_eq!(unmatched.http_cut_refusal(limit), None, "{limit:?}");
+        }
+        let mut two_pieces = unmatched.clone();
+        two_pieces.output_text = Some(vec!["one".to_string(), " two three".to_string()]);
+        let why = two_pieces
+            .http_cut_refusal(Some(2))
+            .expect("2 pieces for 3 ids is refused");
+        assert!(why.contains("2 pieces for 3 output_ids"), "{why}");
+
+        let mut two_empty = unmatched;
+        two_empty.output_text = Some(vec![String::new(), String::new()]);
+        let allowed = [
+            answer(r#"{"output_ids":[10,11,12]}"#),
+            answer(r#"{"output_text":["a","b","c"]}"#),
+            answer(r#"{"output_text":"abc"}"#),
+            answer(r#"{"output_ids":[10,11,12],"output_text":["a","b","c"]}"#),
+            answer(r#"{"output_ids":[10,11,12],"output_text":""}"#),
+            two_empty,
+        ];
+        for item in &allowed {
+            assert_eq!(item.http_cut_refusal(Some(1)), None, "{item:?}");
+            assert_eq!(item.http_cut_refusal(Some(2)), None, "{item:?}");
+        }
     }
 
     #[test]
