@@ -37,6 +37,8 @@ ITEM_CACHE_MB_ENV = "SMG_SGLANG_ENCODER_ITEM_CACHE_MB"
 _DEFAULT_MOONCAKE_POOL_MB = 2048
 _MIN_AUTO_MOONCAKE_POOL_FREE_BYTES = 256 * 1024 * 1024
 _STAGING_POOL_WARN_INTERVAL_SECONDS = 60.0
+_STAGING_POOL_POLL_INTERVAL_SECONDS = 0.005
+_STAGING_POOL_MAX_CLOSING_RECHECKS = 100
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
 _ROUTES = {
     "scheduler_receive_meta_data": "metadata",
@@ -1152,15 +1154,15 @@ def _prepare_device_sync(device):
     return None, None, device_sync
 
 
-def _is_device_event_complete(event):
-    """Non-blocking check whether a recorded device event has completed."""
+def _query_device_event(event):
+    """Poll a recorded device event non-blockingly, returning ``(complete, error)``."""
     query = getattr(event, "query", None)
     if not callable(query):
-        return False
+        return False, None
     try:
-        return bool(query())
-    except Exception:
-        return False
+        return bool(query()), None
+    except Exception as err:
+        return False, err
 
 
 class _StagingSlotLease:
@@ -1223,6 +1225,10 @@ class MooncakeStagingPool:
         self._inflight = {}
         self._deferred_releases = deque()
         self._pending_event_releases = []
+        self._pinned_failed_slots = set()
+        self._recheck_timer = None
+        self._recheck_cancelled = False
+        self._closing_rechecks = 0
         self._next_slot_id = 0
         self._total_inflight = 0
         self._closing = False
@@ -1242,9 +1248,10 @@ class MooncakeStagingPool:
     def in_flight_bytes(self):
         """Return aligned bytes currently leased from the staging slab."""
         with self._lock:
-            self._drain_deferred_locked()
+            query_errors, parked = self._drain_deferred_locked()
             total = self._total_inflight
             teardown_base = self._check_teardown_locked()
+        self._log_drain_events(query_errors, parked)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1254,9 +1261,10 @@ class MooncakeStagingPool:
     def in_flight_slots(self):
         """Return the number of currently leased staging slots."""
         with self._lock:
-            self._drain_deferred_locked()
+            query_errors, parked = self._drain_deferred_locked()
             count = len(self._inflight)
             teardown_base = self._check_teardown_locked()
+        self._log_drain_events(query_errors, parked)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1281,7 +1289,7 @@ class MooncakeStagingPool:
         result = None
         teardown_base = None
         with self._lock:
-            self._drain_deferred_locked()
+            query_errors, parked = self._drain_deferred_locked()
             if self._closing or self._buffer is None:
                 teardown_base = self._check_teardown_locked()
             else:
@@ -1302,7 +1310,10 @@ class MooncakeStagingPool:
                             break
                     if result is not None or not self._deferred_releases:
                         break
-                    self._drain_deferred_locked()
+                    more_errors, more_parked = self._drain_deferred_locked()
+                    query_errors.extend(more_errors)
+                    parked.extend(more_parked)
+        self._log_drain_events(query_errors, parked)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1339,11 +1350,17 @@ class MooncakeStagingPool:
         pending = self._pending_event_releases
         self._pending_event_releases = []
         still_pending = []
+        query_errors = []
+        newly_parked = []
         for slot_id, event in pending:
             if slot_id not in self._inflight:
                 continue
-            if _is_device_event_complete(event):
+            complete, err = _query_device_event(event)
+            if complete:
                 self._release_slot_locked(slot_id)
+            elif err is not None:
+                self._pinned_failed_slots.add(slot_id)
+                query_errors.append((slot_id, err))
             else:
                 still_pending.append((slot_id, event))
         while True:
@@ -1353,11 +1370,38 @@ class MooncakeStagingPool:
                 break
             if slot_id not in self._inflight:
                 continue
-            if event is None or _is_device_event_complete(event):
+            if event is None:
                 self._release_slot_locked(slot_id)
+                continue
+            complete, err = _query_device_event(event)
+            if complete:
+                self._release_slot_locked(slot_id)
+            elif err is not None:
+                self._pinned_failed_slots.add(slot_id)
+                query_errors.append((slot_id, err))
             else:
                 still_pending.append((slot_id, event))
+                newly_parked.append(slot_id)
         self._pending_event_releases = still_pending
+        return query_errors, newly_parked
+
+    def _log_drain_events(self, query_errors, newly_parked):
+        """Log parked unconfirmed orphans and ``event.query()`` faults outside ``self._lock``."""
+        for slot_id in newly_parked:
+            logger.warning(
+                "Mooncake staging slot %d on %s was dropped before its device copy completed; "
+                "deferring reclamation until completion",
+                slot_id,
+                self.device,
+            )
+        for slot_id, err in query_errors:
+            logger.warning(
+                "Mooncake staging copy event.query() failed for slot %d on %s; "
+                "keeping slot pinned: %s",
+                slot_id,
+                self.device,
+                err,
+            )
 
     def _check_teardown_locked(self):
         """Mark the slab deregistered and return its base address when teardown can proceed."""
@@ -1366,22 +1410,65 @@ class MooncakeStagingPool:
             return self.base
         return None
 
-    def _drain_deferred_nonblocking(self):
+    def _drain_deferred_nonblocking(self, *, poll_pending=False):
         """Drain GC-deferred releases without blocking if ``self._lock`` is already held."""
-        while self._deferred_releases:
+        while self._deferred_releases or poll_pending:
+            poll_pending = False
             if not self._lock.acquire(blocking=False):
                 return
             teardown_base = None
+            query_errors = []
+            parked = []
             try:
-                self._drain_deferred_locked()
+                query_errors, parked = self._drain_deferred_locked()
                 teardown_base = self._check_teardown_locked()
             finally:
                 self._lock.release()
+            self._log_drain_events(query_errors, parked)
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
 
+    def _cancel_closing_recheck(self, *, permanently=False):
+        """Cancel any active closing recheck timer."""
+        if not permanently and self._recheck_timer is None:
+            return
+        with self._lock:
+            if permanently:
+                self._recheck_cancelled = True
+            timer = self._recheck_timer
+            self._recheck_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_closing_recheck(self):
+        """Schedule one bounded recheck tick while closing with live or pending slots."""
+        timer = None
+        with self._lock:
+            if (
+                not self._closing
+                or self._deregistered
+                or self._recheck_cancelled
+                or self._recheck_timer is not None
+                or self._closing_rechecks >= _STAGING_POOL_MAX_CLOSING_RECHECKS
+                or not (set(self._inflight) - self._pinned_failed_slots)
+            ):
+                return
+            self._closing_rechecks += 1
+            timer = threading.Timer(_STAGING_POOL_POLL_INTERVAL_SECONDS, self._run_closing_recheck)
+            timer.daemon = True
+            self._recheck_timer = timer
+        timer.start()
+
+    def _run_closing_recheck(self):
+        """Poll pending orphaned copy events during closing and reschedule within budget."""
+        with self._lock:
+            self._recheck_timer = None
+        self._drain_deferred_nonblocking(poll_pending=True)
+        self._schedule_closing_recheck()
+
     def _teardown_registered_buffer(self, base):
         """Deregister the pre-registered slab outside the pool lock and then drop the tensor."""
+        self._cancel_closing_recheck(permanently=True)
         try:
             if base is not None and self.engine is not None:
                 self.engine.deregister(base)
@@ -1402,8 +1489,9 @@ class MooncakeStagingPool:
         """Return a leased slot to the free list (idempotent) and finish deferred teardown."""
         with self._lock:
             self._release_slot_locked(slot_id)
-            self._drain_deferred_locked()
+            query_errors, parked = self._drain_deferred_locked()
             teardown_base = self._check_teardown_locked()
+        self._log_drain_events(query_errors, parked)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1433,35 +1521,59 @@ class MooncakeStagingPool:
                 MOONCAKE_POOL_MB_ENV,
             )
 
-    def close(self):
-        """Stop accepting allocations and deregister the slab once all in-flight slots drain."""
+    def _begin_close(self, *, schedule_recheck):
+        """Mark closing, poll completed deferred slots non-blockingly, and tear down if empty."""
         with self._lock:
             self._closing = True
-            self._drain_deferred_locked()
-            pending = list(self._pending_event_releases)
+            query_errors, parked = self._drain_deferred_locked()
             teardown_base = self._check_teardown_locked()
-        if pending and teardown_base is None:
-            confirmed = []
-            for slot_id, event in pending:
-                try:
-                    event.synchronize()
-                except Exception as sync_err:
-                    logger.warning(
-                        "Mooncake staging copy sync failed during close; keeping slot %d pinned: %s",
-                        slot_id,
-                        sync_err,
-                    )
-                else:
-                    confirmed.append(slot_id)
-            if confirmed:
-                with self._lock:
-                    for slot_id in confirmed:
-                        self._release_slot_locked(slot_id)
-                    self._drain_deferred_locked()
-                    teardown_base = self._check_teardown_locked()
+        self._log_drain_events(query_errors, parked)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
+        if schedule_recheck:
+            self._schedule_closing_recheck()
+
+    def close(self):
+        """Stop accepting allocations and deregister once all in-flight slots drain (non-blocking)."""
+        self._begin_close(schedule_recheck=True)
+
+    async def aclose(self, *, timeout=0.0):
+        """Close the pool and poll pending orphaned copy events within ``timeout`` seconds."""
+        self._cancel_closing_recheck(permanently=True)
+        self._begin_close(schedule_recheck=False)
+        budget = max(0.0, float(timeout))
+        deadline = time.monotonic() + budget
+        try:
+            while True:
+                with self._lock:
+                    query_errors, parked = self._drain_deferred_locked()
+                    teardown_base = self._check_teardown_locked()
+                    done = self._deregistered or (
+                        not self._pending_event_releases and not self._deferred_releases
+                    )
+                self._log_drain_events(query_errors, parked)
+                if teardown_base is not None:
+                    self._teardown_registered_buffer(teardown_base)
+                if done:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    with self._lock:
+                        pending_count = len(self._pending_event_releases)
+                        inflight_count = len(self._inflight)
+                    if pending_count:
+                        logger.warning(
+                            "Mooncake encoder staging pool close timed out after %.3fs with "
+                            "%d pending orphan event(s) (%d slot(s) in flight); keeping slab pinned",
+                            budget,
+                            pending_count,
+                            inflight_count,
+                        )
+                    break
+                await asyncio.sleep(min(_STAGING_POOL_POLL_INTERVAL_SECONDS, rem))
+        finally:
+            self._cancel_closing_recheck(permanently=True)
 
 
 def _install_mooncake_staging_pool(encoder):
@@ -2776,7 +2888,10 @@ async def serve_native(config, backend, reserve_cpu=None):
                     pass
             staging_pool = getattr(backend.encoder, "_smg_mooncake_staging_pool", None)
             if staging_pool is not None:
-                staging_pool.close()
+                if callable(getattr(staging_pool, "aclose", None)):
+                    await staging_pool.aclose(timeout=remaining())
+                else:
+                    staging_pool.close()
             commands.close()
             events.close()
             context.term()
