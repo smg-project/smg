@@ -142,10 +142,14 @@ impl Shared {
         tokenizer_dir: Option<String>,
         warmup_nonce: Option<String>,
     ) -> Self {
+        let kv_relay = kv_relay.into();
+        if let KvRelayState::Ready(relay) = &kv_relay {
+            let _ = relay.claim();
+        }
         let engine = EngineLink::default();
         let loads = LoadTracker::new(engine.load_signal.clone());
         Self {
-            kv_relay: RwLock::new(kv_relay.into()),
+            kv_relay: RwLock::new(kv_relay),
             kv_load_source: OnceLock::new(),
             tokenizer_dir,
             engine,
@@ -302,6 +306,10 @@ impl Shared {
         }
     }
 
+    pub(crate) fn is_kv_relay_pending(&self) -> bool {
+        matches!(self.kv_relay_state(), KvRelayState::Pending)
+    }
+
     pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.kv_load_source.set(Arc::clone(&source));
         if let Some(relay) = self.kv_relay() {
@@ -325,16 +333,22 @@ impl Shared {
         }
     }
 
+    fn prepare_kv_relay(&self, relay: &KvEventRelay) -> bool {
+        if !relay.claim() {
+            return false;
+        }
+        match self.kv_load_source.get() {
+            Some(source) => relay.bind_load_source(Arc::clone(source)),
+            None => true,
+        }
+    }
+
     pub(crate) fn store_kv_relay(
         &self,
         relay: Arc<KvEventRelay>,
     ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
-        let ok = match self.kv_load_source.get() {
-            Some(source) => relay.bind_load_source(Arc::clone(source)),
-            None => !relay.is_bound_or_revoked(),
-        };
-        if !ok {
-            let msg = "KV event relay already has a load source or was revoked".to_string();
+        if !self.prepare_kv_relay(&relay) {
+            let msg = "KV event relay already installed, bound, or revoked".to_string();
             return Err(ServicerError::InvalidConfig(msg));
         }
         Ok(self.replace_kv_relay(KvRelayState::Ready(relay)))
@@ -344,6 +358,18 @@ impl Shared {
         if self.store_kv_relay(Arc::clone(&relay)).is_ok() {
             relay.start_at_boot();
         }
+    }
+
+    pub(crate) fn install_kv_relay_if_pending(&self, relay: Arc<KvEventRelay>) -> bool {
+        let mut slot = self
+            .kv_relay
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*slot, KvRelayState::Pending) || !self.prepare_kv_relay(&relay) {
+            return false;
+        }
+        *slot = KvRelayState::Ready(relay);
+        true
     }
 
     pub(crate) fn disable_kv_relay(&self) {
@@ -461,10 +487,14 @@ pub(crate) async fn own_handshake_endpoint(handshake_address: &str) -> Option<St
         .then(|| path.to_owned())
 }
 
-pub(crate) async fn await_handshake_release(path: &str, bound: Duration) -> bool {
+pub(crate) async fn await_release_while(
+    path: &str,
+    bound: Duration,
+    mut still_present: impl FnMut() -> bool,
+) -> bool {
     let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
-    while std::fs::metadata(path).is_ok() {
+    while still_present() {
         if tokio::time::Instant::now() >= deadline {
             warn!(path, "the IPC endpoint file outlived the servicer's stop");
             return false;
@@ -476,6 +506,10 @@ pub(crate) async fn await_handshake_release(path: &str, bound: Duration) -> bool
         }
     }
     true
+}
+
+pub(crate) async fn await_handshake_release(path: &str, bound: Duration) -> bool {
+    await_release_while(path, bound, || std::fs::metadata(path).is_ok()).await
 }
 
 impl Server {

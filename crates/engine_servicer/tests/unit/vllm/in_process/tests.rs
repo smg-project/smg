@@ -130,7 +130,7 @@ impl AsyncWrite for RecordingIo {
     }
 }
 
-fn test_config(dir: &Path) -> VllmServicerConfig {
+pub(super) fn test_config(dir: &Path) -> VllmServicerConfig {
     let handshake = handshake_address(dir);
     VllmServicerConfig {
         servicer: servicer_config(dir, &handshake),
@@ -149,7 +149,7 @@ fn test_config(dir: &Path) -> VllmServicerConfig {
     }
 }
 
-fn tcp_test_config() -> VllmServicerConfig {
+pub(super) fn tcp_test_config() -> VllmServicerConfig {
     let port = portpicker::pick_unused_port().expect("unused tcp port");
     let tcp = format!("tcp://127.0.0.1:{port}");
     let mut servicer = ServicerConfig::new("127.0.0.1:0", tcp.clone(), tcp);
@@ -170,7 +170,7 @@ fn tcp_test_config() -> VllmServicerConfig {
     }
 }
 
-async fn connect_channel(addr: std::net::SocketAddr) -> Channel {
+pub(super) async fn connect_channel(addr: std::net::SocketAddr) -> Channel {
     Channel::from_shared(format!("http://{addr}"))
         .expect("channel uri")
         .connect()
@@ -179,14 +179,20 @@ async fn connect_channel(addr: std::net::SocketAddr) -> Channel {
         .expect("connect channel")
 }
 
-async fn wait_started(server: &JoinHandle<Result<(), ServicerError>>, rt_slot: &RuntimeSlot) {
+pub(super) async fn wait_started(
+    server: &JoinHandle<Result<(), ServicerError>>,
+    rt_slot: &RuntimeSlot,
+) {
     while !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Serving(_)) {
         assert!(!server.is_finished(), "servicer exited before starting");
         tokio::task::yield_now().await;
     }
 }
 
-async fn connect_mock_engine(handshake: &str, handle: &VllmInProcessHandle) -> MockEngine {
+pub(super) async fn connect_mock_engine(
+    handshake: &str,
+    handle: &VllmInProcessHandle,
+) -> MockEngine {
     let engine = connect_to_frontend(
         handshake,
         EngineId::from_engine_index(0),
@@ -762,7 +768,7 @@ async fn aborting_mid_handshake_cleans_tasks_ipc_sockets_and_revokes_relay() {
         .client
         .set(live_client.expect("live client"));
     let _live_engine = _live_engine.expect("live mock engine");
-    assert!(relay.load_for_test(None).is_some());
+    assert!(relay.load_for_test(None).is_none());
 
     let (incoming_tx, incoming_rx) =
         mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
@@ -803,6 +809,7 @@ async fn aborting_mid_handshake_cleans_tasks_ipc_sockets_and_revokes_relay() {
     }
     .bounded()
     .await;
+    assert!(relay.load_for_test(None).is_some());
 
     server.abort();
     let _ = server.await;
@@ -1152,7 +1159,7 @@ async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_tim
 
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = format!("{}-missing.sock", dir.path().join("engine").display());
-    assert_eq!(own_ipc_data_path(&missing), Some(None));
+    assert!(matches!(own_ipc_data_path(&missing), Some(None)));
     assert!(path_file_id(&missing).is_none());
 
     let handshake_path = dir.path().join("handshake");
@@ -1165,11 +1172,14 @@ async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_tim
     let prior_hs = path_file_id(&handshake_str);
     let prior_in = path_file_id(&stale_in);
     let prior_out = path_file_id(&stale_out);
+    let pin_in = own_ipc_data_path(&stale_in)
+        .expect("owned stale -in.sock")
+        .expect("pinned stale -in.sock");
     assert!(prior_hs.is_some());
     assert!(prior_in.is_some());
     assert!(prior_out.is_some());
     assert_ne!(prior_in, prior_out);
-    assert!(is_unchanged_prior(&stale_in, prior_in));
+    assert!(is_unchanged_prior(&stale_in, Some(&pin_in)));
 
     let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
     let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
@@ -1186,11 +1196,13 @@ async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_tim
     assert_eq!(path_file_id(&stale_in), prior_in);
     assert_eq!(path_file_id(&stale_out), prior_out);
 
-    let replacement_in = format!("{}-in-new.sock", dir.path().join("engine").display());
-    drop(UnixListener::bind(&replacement_in).expect("bind replacement -in.sock"));
-    std::fs::rename(&replacement_in, &stale_in).expect("replace stale -in.sock atomically");
-    assert_ne!(path_file_id(&stale_in), prior_in);
-    assert!(!is_unchanged_prior(&stale_in, prior_in));
+    for _ in 0..16 {
+        std::fs::remove_file(&stale_in).expect("unlink stale -in.sock");
+        drop(UnixListener::bind(&stale_in).expect("immediately rebind -in.sock"));
+        assert!(!is_unchanged_prior(&stale_in, Some(&pin_in)));
+    }
+    std::fs::remove_file(&stale_in).expect("remove rebound -in.sock");
+    assert!(!is_unchanged_prior(&stale_in, Some(&pin_in)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1199,6 +1211,16 @@ async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while
     let handle = servicer.handle();
     let rt_slot = Arc::clone(&servicer.runtime);
     let ext_state = Arc::clone(&servicer.state);
+    let pre_relay = KvEventRelay::new(RelayConfig::for_publisher(
+        "ipc:///tmp/unused-pre-stop",
+        None,
+        "kv",
+        1,
+    ));
+    assert!(handle
+        .install_kv_relay(Arc::clone(&pre_relay))
+        .expect("pre-serve install")
+        .is_none());
     let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
     #[expect(clippy::disallowed_methods, reason = "awaited below")]
@@ -1210,6 +1232,7 @@ async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while
             .await
     });
     wait_started(&server, &rt_slot).await;
+    assert!(ext_state.shared.kv_relay().is_some());
 
     let _ = shutdown_tx.send(Duration::ZERO);
     let err = server
@@ -1221,6 +1244,12 @@ async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while
         *rt_slot.lock().expect("rt"),
         RuntimeState::Stopped
     ));
+    assert!(ext_state.shared.kv_relay().is_none());
+    assert!(matches!(
+        ext_state.shared.kv_relay_state(),
+        servicer::KvRelayState::Disabled
+    ));
+    assert!(pre_relay.load_for_test(None).is_none());
 
     handle.set_serving(true);
     assert!(!ext_state.shared.registry.is_accepting());
@@ -1266,7 +1295,7 @@ async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while
     ));
 }
 
-fn simple_generate_req(id: &str) -> vllm::GenerateRequest {
+pub(super) fn simple_generate_req(id: &str) -> vllm::GenerateRequest {
     vllm::GenerateRequest {
         request_id: id.to_string(),
         input: Some(vllm::generate_request::Input::Tokenized(

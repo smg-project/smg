@@ -703,9 +703,7 @@ impl Config {
 impl Config {
     pub fn engine_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine_params_for(worker);
-        if !worker.starts_with("http:") {
-            params.output_table = crate::script::output_table(self);
-        }
+        params.output_table = crate::script::output_table(self);
         params
     }
 

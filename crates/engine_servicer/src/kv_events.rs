@@ -494,7 +494,7 @@ pub(crate) fn install_handshake_relay(
             .unwrap_or_default();
         warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
     }
-    let install_offset = || {
+    let install_offset = |if_pending: bool| {
         let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
         let mut sources = Vec::with_capacity(managed.len());
         let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
@@ -529,9 +529,14 @@ pub(crate) fn install_handshake_relay(
                      single host"
                 );
             }
-            shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
-                sources, boot_topic,
-            )));
+            let relay = KvEventRelay::new(RelayConfig::from_sources(sources, boot_topic));
+            if if_pending {
+                if shared.install_kv_relay_if_pending(Arc::clone(&relay)) {
+                    relay.start_at_boot();
+                }
+            } else {
+                shared.install_kv_relay(relay);
+            }
         } else {
             warn!(
                 endpoint = %boot_endpoint,
@@ -542,7 +547,11 @@ pub(crate) fn install_handshake_relay(
                 "fallback KV-event sources are not one distinct publisher per connected engine; \
                  disabling relay"
             );
-            shared.disable_kv_relay();
+            if if_pending {
+                shared.disable_kv_relay_if_pending();
+            } else {
+                shared.disable_kv_relay();
+            }
         }
     };
     match sources_from_engines(client.engines(), locality) {
@@ -553,9 +562,9 @@ pub(crate) fn install_handshake_relay(
         HandshakeKvSources::Unroutable => {
             shared.disable_kv_relay();
         }
-        HandshakeKvSources::NoneReported if same_host => install_offset(),
+        HandshakeKvSources::NoneReported if same_host => install_offset(false),
         HandshakeKvSources::NoneReported => {
-            if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
+            if shared.is_kv_relay_pending() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
                     boot_endpoint,
                     boot_replay_endpoint,
@@ -572,7 +581,7 @@ pub(crate) fn install_handshake_relay(
                     );
                     shared.disable_kv_relay_if_pending();
                 } else {
-                    install_offset();
+                    install_offset(true);
                 }
             } else {
                 shared.disable_kv_relay_if_pending();
@@ -1027,8 +1036,10 @@ impl RelayCounts {
         self.undecodable_batches += other.undecodable_batches;
         self.publisher_gaps += other.publisher_gaps;
         self.gap_batches_recovered += other.gap_batches_recovered;
-        self.gap_batches_lost += other.gap_batches_lost;
-        self.unknown_before_start += other.unknown_before_start;
+        self.gap_batches_lost = self.gap_batches_lost.saturating_add(other.gap_batches_lost);
+        self.unknown_before_start = self
+            .unknown_before_start
+            .saturating_add(other.unknown_before_start);
         self.primed_batches += other.primed_batches;
         self.publisher_restarts += other.publisher_restarts;
         self.live_duplicates += other.live_duplicates;
@@ -1199,13 +1210,15 @@ impl RankRecord {
         let Some(last) = self.cursor else {
             return Admission::Accept;
         };
-        if seq == last + 1 {
-            return Admission::Accept;
-        }
-        if seq > last + 1 {
-            return Admission::Gap {
-                from: last + 1,
-                to: seq - 1,
+        if seq > last {
+            let next = last + 1;
+            return if seq == next {
+                Admission::Accept
+            } else {
+                Admission::Gap {
+                    from: next,
+                    to: seq - 1,
+                }
             };
         }
         let restart = |reason| Admission::Restart { reason, last };
@@ -1363,7 +1376,7 @@ impl GlobalState {
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
-        record.counts.gap_batches_lost += lost;
+        record.counts.gap_batches_lost = record.counts.gap_batches_lost.saturating_add(lost);
         let cleared = lost > GAP_CLEAR_THRESHOLD;
         if cleared {
             self.state.clear_rank(dp_rank);
@@ -1426,7 +1439,9 @@ impl AllRanks<'_> {
     }
 
     fn unknown_before(&self) -> u64 {
-        self.ranks.iter().map(|r| r.unknown_before()).sum()
+        self.ranks
+            .iter()
+            .fold(0, |total, rank| total.saturating_add(rank.unknown_before()))
     }
 
     fn oldest(&self) -> Option<u64> {
@@ -1578,6 +1593,7 @@ pub struct KvEventRelay {
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
     load_revoked: Arc<AtomicBool>,
+    claimed: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
@@ -1675,6 +1691,7 @@ impl KvEventRelay {
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
             load_revoked: Arc::new(AtomicBool::new(false)),
+            claimed: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             transport,
         })
@@ -1702,6 +1719,10 @@ impl KvEventRelay {
 
     pub(crate) fn is_bound_or_revoked(&self) -> bool {
         self.load_revoked.load(Ordering::Acquire) || self.load_source.get().is_some()
+    }
+
+    pub(crate) fn claim(&self) -> bool {
+        !self.is_bound_or_revoked() && !self.claimed.swap(true, Ordering::AcqRel)
     }
 
     #[cfg(test)]
@@ -2918,7 +2939,10 @@ impl Relaying<'_> {
     fn record_start(&self, unknown_before: u64, primed: u64) -> RelayCounts {
         {
             let mut record = self.rank();
-            record.counts.unknown_before_start += unknown_before;
+            record.counts.unknown_before_start = record
+                .counts
+                .unknown_before_start
+                .saturating_add(unknown_before);
             record.counts.primed_batches += primed;
         }
         self.shared.counts()
@@ -3266,7 +3290,7 @@ impl Relaying<'_> {
                         first_known = Some(sequence);
                     }
                     if expected < sequence {
-                        filled.lost += sequence - expected;
+                        filled.lost = filled.lost.saturating_add(sequence - expected);
                         self.lose(expected, sequence - 1);
                     }
                     self.relay(sequence, &payload);
@@ -3275,9 +3299,12 @@ impl Relaying<'_> {
                 }
             }
         }
-        filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
+        filled.unknown_before =
+            first_known.map_or_else(|| (to - from).saturating_add(1), |first| first - from);
         if expected <= to {
-            filled.lost += to + 1 - expected;
+            filled.lost = filled
+                .lost
+                .saturating_add((to - expected).saturating_add(1));
             self.lose(expected, to);
         }
         self.rank().counts.gap_batches_recovered += filled.recovered;
@@ -3743,3 +3770,7 @@ pub(crate) mod golden;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/sequence_overflow_tests.rs"]
+mod sequence_overflow_tests;

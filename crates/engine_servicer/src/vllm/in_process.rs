@@ -94,11 +94,26 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for CancelIo<IO> {
     }
 }
 
+async fn wait_state_drop(
+    weak: &Weak<State>,
+    signal: &engine_zmq_client::LoadSignal,
+    budget: Duration,
+) -> bool {
+    timeout(budget, async {
+        while let (v, true) = (signal.version(), weak.strong_count() > 0) {
+            signal.changed(v).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 struct TeardownGuard {
     connect_task: Option<JoinHandle<()>>,
     stats_task: Option<JoinHandle<()>>,
     cancel_tx: Option<watch::Sender<()>>,
     runtime: RuntimeSlot,
+    serve_rt: Handle,
     state: Option<Arc<State>>,
 }
 
@@ -124,7 +139,19 @@ impl Drop for TeardownGuard {
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
         if let Some(state) = self.state.take() {
             Self::stop_state(&state);
+            let client = state.shared.engine.client.get().cloned();
+            let weak = Arc::downgrade(&state);
+            let signal = state.shared.engine.load_signal.clone();
             drop(state);
+            if let Some(client) = client {
+                drop(self.serve_rt.spawn(async move {
+                    let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
+                    let rem = || deadline.saturating_duration_since(Instant::now());
+                    let _ = wait_state_drop(&weak, &signal, rem()).await;
+                    let _ = timeout(rem(), client.flush_aborts()).await;
+                    drop(client);
+                }));
+            }
         }
     }
 }
@@ -143,45 +170,146 @@ impl Drop for PanicRecorder {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const O_PATH_NOFOLLOW: i32 = 0x1020000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const O_PATH_NOFOLLOW: i32 = 0o10100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "sparc",
+        target_arch = "sparc64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+const O_PATH_NOFOLLOW: i32 = 0o10400000;
+
+#[cfg(target_os = "linux")]
+type FileId = (u64, u64);
+#[cfg(all(unix, not(target_os = "linux")))]
 type FileId = (u64, u64, i64, i64);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct PriorFile {
+    id: FileId,
+    #[expect(dead_code, reason = "pins unlinked socket inode against reuse")]
+    pin: std::fs::File,
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[derive(Debug)]
+struct PriorFile {
+    id: FileId,
+}
+
 #[cfg(not(unix))]
-type FileId = ();
+#[derive(Debug)]
+struct PriorFile;
 
 #[cfg(unix)]
 fn file_id(meta: &std::fs::Metadata) -> FileId {
     use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    #[cfg(target_os = "linux")]
+    {
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
 }
 
-#[cfg(not(unix))]
-fn file_id(_meta: &std::fs::Metadata) -> FileId {}
-
+#[cfg(unix)]
 fn path_file_id(path: &str) -> Option<FileId> {
     std::fs::symlink_metadata(path).ok().map(|m| file_id(&m))
 }
 
-fn own_ipc_data_path(path: &str) -> Option<Option<FileId>> {
-    match std::fs::symlink_metadata(path) {
+fn open_prior_meta(path: &str) -> io::Result<(PriorFile, std::fs::Metadata)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let pin = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH_NOFOLLOW)
+            .open(path)?;
+        let meta = pin.metadata()?;
+        Ok((
+            PriorFile {
+                id: file_id(&meta),
+                pin,
+            },
+            meta,
+        ))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((PriorFile { id: file_id(&meta) }, meta))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((PriorFile, meta))
+    }
+}
+
+fn capture_prior(path: &str) -> Option<PriorFile> {
+    open_prior_meta(path).ok().map(|(prior, _)| prior)
+}
+
+fn own_ipc_data_path(path: &str) -> Option<Option<PriorFile>> {
+    match open_prior_meta(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
         #[cfg(unix)]
-        Ok(meta) => {
+        Ok((prior, meta)) => {
             use std::os::unix::fs::FileTypeExt;
-            meta.file_type().is_socket().then(|| Some(file_id(&meta)))
+            meta.file_type().is_socket().then_some(Some(prior))
         }
         _ => None,
     }
 }
 
-fn is_unchanged_prior(path: &str, prior: Option<FileId>) -> bool {
+fn is_unchanged_prior(path: &str, prior: Option<&PriorFile>) -> bool {
     #[cfg(unix)]
     {
-        prior.is_some_and(|id| path_file_id(path) == Some(id))
+        prior.is_some_and(|p| path_file_id(path) == Some(p.id))
     }
     #[cfg(not(unix))]
     {
         let _ = (path, prior);
         false
+    }
+}
+
+struct HandshakeWatch {
+    path: String,
+    prior: Option<PriorFile>,
+    bound: Mutex<Option<PriorFile>>,
+}
+
+impl HandshakeWatch {
+    fn observe(&self) {
+        let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        if bound.is_none() && !is_unchanged_prior(&self.path, self.prior.as_ref()) {
+            *bound = capture_prior(&self.path);
+        }
     }
 }
 
@@ -290,8 +418,6 @@ impl VllmInProcessServicer {
         let parallel_config = std::mem::take(&mut config.parallel_config);
         let (state, routes, cfg) = VllmServicerServer::build_parts(config, tokenizer)?;
         let weak = Arc::downgrade(&state);
-        let source = Arc::new(LoadFromState(weak.clone()));
-        state.shared.set_kv_load_source(source);
         let probe = Arc::new(move || weak.upgrade().is_some_and(|s| s.shared.is_serving()));
         let health = crate::health::HealthReporter::new(&["", SERVICE_NAME], probe);
         Ok(Self {
@@ -355,11 +481,19 @@ impl VllmInProcessServicer {
         IE: Into<Box<dyn std::error::Error + Send + Sync>>,
         F: Future<Output = Duration> + Send + 'static,
     {
+        let handshake_ipc =
+            match servicer::own_handshake_endpoint(&self.inputs.handshake_address).await {
+                Some(path) => {
+                    let prior = capture_prior(&path);
+                    Some(Arc::new(HandshakeWatch {
+                        path,
+                        prior,
+                        bound: Mutex::new(None),
+                    }))
+                }
+                None => None,
+            };
         let mut ipc = Vec::new();
-        if let Some(path) = servicer::own_handshake_endpoint(&self.inputs.handshake_address).await {
-            let prior = path_file_id(&path);
-            ipc.push((path, prior));
-        }
         if let Some(base) = self
             .inputs
             .ipc_base_url
@@ -377,9 +511,13 @@ impl VllmInProcessServicer {
         let signal = self.state.shared.engine.load_signal.clone();
         let (cancel_tx, cancel_rx) = watch::channel(());
         let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        let serve_rt = Handle::current();
         {
             let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            *rt = RuntimeState::Serving(Handle::current());
+            *rt = RuntimeState::Serving(serve_rt.clone());
+            self.state
+                .shared
+                .set_kv_load_source(Arc::new(LoadFromState(weak.clone())));
             if let Some(relay) = self.state.shared.kv_relay() {
                 relay.start_at_boot();
             }
@@ -387,6 +525,7 @@ impl VllmInProcessServicer {
         let connect_state = Arc::clone(&self.state);
         let connect_last_error = Arc::clone(&self.inputs.last_error);
         let inputs = self.inputs;
+        let connect_watch = handshake_ipc.clone();
         #[cfg(test)]
         let connect_hook = self.connect_hook;
         #[expect(
@@ -396,7 +535,16 @@ impl VllmInProcessServicer {
         let connect_task = tokio::spawn(async move {
             let mut on_panic =
                 PanicRecorder(Some((Arc::clone(&connect_state), connect_last_error)));
-            connect_engine(connect_state, inputs).await;
+            let connect_fut = connect_engine(connect_state, inputs);
+            tokio::pin!(connect_fut);
+            futures::future::poll_fn(|cx| {
+                let poll = connect_fut.as_mut().poll(cx);
+                if let Some(watch) = &connect_watch {
+                    watch.observe();
+                }
+                poll
+            })
+            .await;
             #[cfg(test)]
             if let Some(hook) = connect_hook {
                 hook();
@@ -415,6 +563,7 @@ impl VllmInProcessServicer {
             stats_task: Some(stats_task),
             cancel_tx: Some(cancel_tx),
             runtime: self.runtime,
+            serve_rt,
             state: Some(self.state),
         };
         let shutdown: crate::Shutdown = shutdown
@@ -481,14 +630,7 @@ impl VllmInProcessServicer {
             tracing::warn!("in-process servicer connections outlived shutdown");
             timed_out = true;
         }
-        if timeout(rem(), async {
-            while let (v, true) = (signal.version(), weak.strong_count() > 0) {
-                signal.changed(v).await;
-            }
-        })
-        .await
-        .is_err()
-        {
+        if !wait_state_drop(&weak, &signal, rem()).await {
             tracing::warn!("in-process servicer state outlived shutdown");
             timed_out = true;
         }
@@ -499,8 +641,24 @@ impl VllmInProcessServicer {
             }
             drop(client);
         }
+        if let Some(hs) = &handshake_ipc {
+            let bound = hs
+                .bound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(file) = bound {
+                if !servicer::await_release_while(&hs.path, rem(), || {
+                    is_unchanged_prior(&hs.path, Some(&file))
+                })
+                .await
+                {
+                    timed_out = true;
+                }
+            }
+        }
         for (path, prior) in &ipc {
-            if is_unchanged_prior(path, *prior) {
+            if is_unchanged_prior(path, prior.as_ref()) {
                 continue;
             }
             if !servicer::await_handshake_release(path, rem()).await {
@@ -521,3 +679,7 @@ impl VllmInProcessServicer {
 #[cfg(test)]
 #[path = "../../tests/unit/vllm/in_process/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/vllm/in_process/teardown_tests.rs"]
+mod teardown_tests;

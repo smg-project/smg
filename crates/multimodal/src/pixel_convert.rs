@@ -217,6 +217,17 @@ impl WireWriter {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(crate) fn f32_formula(&self) -> Option<F32Formula> {
+        match self {
+            Self::Single { formula, .. } => formula.filter(|f| {
+                let (s, o, d) = f.params();
+                F32Formula::finite_nonzero(s, o, d)
+            }),
+            Self::Half { .. } => None,
+        }
+    }
+
     pub(crate) fn of_table(table: &[[f32; 256]; 3], dtype: EncoderDtype) -> Option<Self> {
         let half = |convert: fn(f32) -> u16| Self::Half {
             tables: Box::new(table.map(|channel| channel.map(convert))),
@@ -1478,16 +1489,25 @@ mod formula {
     }
 
     impl F32Formula {
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn finite_nonzero(scale: f32, offset: [f32; 3], divisor: [f32; 3]) -> bool {
+            scale.is_finite()
+                && offset.iter().all(|v| v.is_finite())
+                && divisor.iter().all(|&d| d.is_finite() && d != 0.0)
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(crate) fn params(self) -> (f32, [f32; 3], [f32; 3]) {
+            (self.scale, self.offset, self.divisor)
+        }
+
         /// Verifies all 768 table words after finite and non-zero-divisor checks;
         /// deliberately x86-64-only (not measured on NEON).
         pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
             #[cfg(not(target_arch = "x86_64"))]
             let _ = (norm, table);
             #[cfg(target_arch = "x86_64")]
-            if norm.scale.is_finite()
-                && norm.offset.iter().all(|v| v.is_finite())
-                && norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
-            {
+            if Self::finite_nonzero(norm.scale, norm.offset, norm.divisor) {
                 return Self::reproducing(norm, &table.map(|c| c.map(f32::to_bits)));
             }
             None
@@ -2519,7 +2539,12 @@ pub(crate) mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn f32_words(chunk: [u8; 16], scale: __m256, offset: __m256, divisor: __m256) -> [u8; 64] {
+    pub(crate) fn f32_words(
+        chunk: [u8; 16],
+        scale: __m256,
+        offset: __m256,
+        divisor: __m256,
+    ) -> [u8; 64] {
         let [low, high] = widen(chunk);
         bytemuck::must_cast([
             _mm256_div_ps(scaled(low, scale, offset), divisor),
