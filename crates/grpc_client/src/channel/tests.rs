@@ -1,6 +1,7 @@
 mod credentials;
 #[cfg(feature = "engine-port")]
 mod policy;
+mod probe;
 
 use std::{
     future::{poll_fn, Future},
