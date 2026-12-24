@@ -83,10 +83,11 @@ pub trait PushedLoadSink: Send + Sync {
     /// attestations when the load stream connects; one that drops them does nothing.
     fn stream_connected(&self, worker: &Arc<dyn Worker>);
 
-    /// A reconcile found that the registered worker needs no stream, whether it had one or not; a
-    /// sink that forwards records to a monitor withdraws its pushed loads here. Runs under the
-    /// collector's slot lock, which every worker's stream shares, so it must not block or call the
-    /// collector.
+    /// A reconcile found that the registered worker needs no stream (whether it had one or not),
+    /// or the host refused the carrier's stream with terminal
+    /// [`KvEventOpen::Skip`](super::KvEventOpen::Skip); a sink that forwards records to a monitor
+    /// withdraws its pushed loads here. Runs under the collector's slot lock, which every worker's
+    /// stream shares, so it must not block or call the collector.
     fn stream_retired(&self, _worker: &Arc<dyn Worker>) {}
 
     #[doc(hidden)]

@@ -17,15 +17,16 @@ use serde_json::Value;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
-        drop_thinking_would_change, field, find_last_user_index, push_response_format, text,
-        to_json, tool_schemas, tools_from_openai_format, PromptScratchHold, Turn, ASSISTANT,
-        ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
+        drop_thinking_would_change, field, find_last_user_index, push_response_format,
+        resolve_request_tools_schemas, text, to_json, tool_schemas, PromptScratchHold, Turn,
+        ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
+        USER_SP_TOKEN,
     },
     marks::{self, PromptSink, SpanPrompt},
     RendererProfile,
 };
 use crate::{
-    chat_template::{ThinkingKeyName, ThinkingToggle},
+    chat_template::{PreparedTools, ThinkingKeyName, ThinkingToggle},
     traits::{RendererCapabilities, ToolTurn},
 };
 
@@ -203,25 +204,30 @@ fn equals_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
 // render.
 // ---------------------------------------------------------------------------
 
+fn push_tools_schemas<S: PromptSink>(prompt: &mut S, schemas: &str) {
+    if schemas.is_empty() {
+        return;
+    }
+    static TOOLS_HEAD: OnceLock<String> = OnceLock::new();
+    let head = TOOLS_HEAD.get_or_init(|| {
+        #[expect(clippy::expect_used, reason = "fixed </functions> suffix")]
+        render_tools_template("")
+            .strip_suffix("\n</functions>\n")
+            .expect("render_tools_template ends with \\n</functions>\\n")
+            .to_owned()
+    });
+    prompt.push_str("\n\n");
+    prompt.push_marked(head);
+    prompt.push_str(schemas);
+    prompt.push_str("\n</functions>\n");
+}
+
 fn push_tools_and_response_format<S: PromptSink>(
     prompt: &mut S,
-    tools: Option<&[&Value]>,
+    schemas: &str,
     response_format: Option<&Value>,
 ) {
-    if let Some(tools) = tools {
-        static TOOLS_HEAD: OnceLock<String> = OnceLock::new();
-        let head = TOOLS_HEAD.get_or_init(|| {
-            #[expect(clippy::expect_used, reason = "fixed </functions> suffix")]
-            render_tools_template("")
-                .strip_suffix("\n</functions>\n")
-                .expect("render_tools_template ends with \\n</functions>\\n")
-                .to_owned()
-        });
-        prompt.push_str("\n\n");
-        prompt.push_marked(head);
-        prompt.push_str(&tool_schemas(tools));
-        prompt.push_str("\n</functions>\n");
-    }
+    push_tools_schemas(prompt, schemas);
     push_response_format(prompt, response_format);
 }
 
@@ -241,7 +247,12 @@ fn render_message<S: PromptSink>(
     match turn.role {
         "system" => {
             prompt.push_str(turn.content);
-            push_tools_and_response_format(prompt, turn.tools.as_deref(), turn.response_format);
+            let owned_schemas = turn.tools.as_deref().map(tool_schemas);
+            push_tools_and_response_format(
+                prompt,
+                owned_schemas.as_deref().unwrap_or(""),
+                turn.response_format,
+            );
         }
         "developer" => render_developer(prompt, &turn, opens_thinking)?,
         "user" => render_user(prompt, turn.content, opens_thinking),
@@ -277,12 +288,29 @@ fn render_developer<S: PromptSink>(
     opens_thinking: bool,
 ) -> Result<(), DsEncodingError> {
     let content = turn.developer_content()?;
+    let owned_schemas = turn.tools.as_deref().map(tool_schemas);
+    render_developer_validated(
+        prompt,
+        content,
+        owned_schemas.as_deref().unwrap_or(""),
+        turn.response_format,
+        opens_thinking,
+    );
+    Ok(())
+}
+
+fn render_developer_validated<S: PromptSink>(
+    prompt: &mut S,
+    content: &str,
+    schemas: &str,
+    response_format: Option<&Value>,
+    opens_thinking: bool,
+) {
     prompt.push_control(USER);
-    push_tools_and_response_format(prompt, turn.tools.as_deref(), turn.response_format);
+    push_tools_and_response_format(prompt, schemas, response_format);
     let _ = write!(prompt, "\n\n# The user's message is: {content}");
     prompt.push_control(ASSISTANT);
     prompt.push_control(thinking_token(opens_thinking));
-    Ok(())
 }
 
 /// A user message: its content between the user and assistant tokens, then
@@ -584,6 +612,7 @@ pub fn encode_messages(
 fn render_into<S: PromptSink>(
     messages: &[Value],
     request_tools: Option<&[Value]>,
+    prepared_tools: Option<&PreparedTools>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     make_sink: impl FnOnce(&[Value]) -> S,
@@ -641,29 +670,33 @@ fn render_into<S: PromptSink>(
             .and_then(|m| field(m, "role"))
             .and_then(Value::as_str)
             == Some("system");
-        let clean_tools = marks::without_marks(request_tools);
-        let converted = tools_from_openai_format(&clean_tools);
-        let carried = (!converted.is_empty()).then_some(converted.as_slice());
         if !first_is_system {
+            let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
             synthetic_leading_system = true;
-            if let Some(tools) = carried {
-                push_tools_and_response_format(prompt, Some(tools), None);
-            }
+            push_tools_and_response_format(prompt, &schemas, None);
         } else if let Some(first) = full_messages.first() {
             // Mirrors `render_message`'s system/developer arms inline so the main loop stays single-caller.
             match text(first, "role") {
                 "system" => {
                     let turn = Turn::read(0, full_messages)?;
+                    let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
                     prompt.push_str(turn.content);
-                    push_tools_and_response_format(prompt, carried, turn.response_format);
+                    push_tools_and_response_format(prompt, &schemas, turn.response_format);
                     idx = 1;
                 }
                 "developer" => {
-                    let mut turn = Turn::read(0, full_messages)?;
-                    turn.tools = (!converted.is_empty()).then_some(converted);
+                    let turn = Turn::read(0, full_messages)?;
+                    let content = turn.developer_content()?;
+                    let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
                     let opens_thinking =
                         equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
-                    render_developer(prompt, &turn, opens_thinking)?;
+                    render_developer_validated(
+                        prompt,
+                        content,
+                        &schemas,
+                        turn.response_format,
+                        opens_thinking,
+                    );
                     idx = 1;
                 }
                 _ => {}
@@ -765,7 +798,9 @@ pub(crate) fn render_messages(
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
     let mut scratch = PromptScratchHold::take();
-    render_into(messages, None, thinking_mode, *params, |_| scratch.buf())?;
+    render_into(messages, None, None, thinking_mode, *params, |_| {
+        scratch.buf()
+    })?;
     Ok(scratch)
 }
 
@@ -782,9 +817,14 @@ pub(crate) fn render_messages_with_tools(
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
     let mut scratch = PromptScratchHold::take();
-    render_into(messages, request_tools, thinking_mode, *params, |_| {
-        scratch.buf()
-    })?;
+    render_into(
+        messages,
+        request_tools,
+        None,
+        thinking_mode,
+        *params,
+        |_| scratch.buf(),
+    )?;
     Ok(scratch)
 }
 
@@ -798,6 +838,7 @@ pub(crate) fn render_messages_with_tools(
 pub(crate) fn render_spans(
     messages: &[Value],
     request_tools: Option<&[Value]>,
+    prepared_tools: Option<&PreparedTools>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
     prefix_reserve: usize,
@@ -805,11 +846,19 @@ pub(crate) fn render_spans(
     #[cfg(test)]
     tests::V32_SPAN_CALLS.with(|c| c.set(c.get() + 1));
     let mut last_is_assistant = false;
-    let spans = render_into(messages, request_tools, thinking_mode, *params, |full| {
-        last_is_assistant = full.last().is_some_and(|m| text(m, "role") == "assistant");
-        let (bytes, ctrls) = base_span_capacity(full, params.add_default_bos_token, prefix_reserve);
-        SpanPrompt::with_capacity(bytes, ctrls)
-    })?;
+    let spans = render_into(
+        messages,
+        request_tools,
+        prepared_tools,
+        thinking_mode,
+        *params,
+        |full| {
+            last_is_assistant = full.last().is_some_and(|m| text(m, "role") == "assistant");
+            let (bytes, ctrls) =
+                base_span_capacity(full, params.add_default_bos_token, prefix_reserve);
+            SpanPrompt::with_capacity(bytes, ctrls)
+        },
+    )?;
     Ok((spans, last_is_assistant))
 }
 
@@ -828,9 +877,11 @@ pub(crate) mod tests {
     use super::{
         super::deepseek_common::{
             kept_prompt_scratch_capacity, object_arguments_render_one_parameter_per_key_through,
+            render_request_tools_schemas,
         },
         *,
     };
+    use crate::chat_template::NativeToolsFormat;
 
     fn user(text: &str) -> Value {
         json!({ "role": "user", "content": text })
@@ -879,7 +930,7 @@ pub(crate) mod tests {
         let direct_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let flatten_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
         let (spans, last_is_assistant) =
-            render_spans(msgs, None, mode, &params, prefix_reserve).expect(label);
+            render_spans(msgs, None, None, mode, &params, prefix_reserve).expect(label);
         assert_eq!(
             last_is_assistant,
             marks::without_marks(msgs)
@@ -1051,6 +1102,7 @@ pub(crate) mod tests {
         let (mut spans, _) = render_spans(
             &msgs,
             None,
+            None,
             ThinkingMode::Chat,
             &EncodeParams::default(),
             32,
@@ -1082,7 +1134,8 @@ pub(crate) mod tests {
             + ASSISTANT_SP_TOKEN.len()
             + THINKING_END_TOKEN.len();
         assert_eq!(base_span_capacity(&msgs, true, 0), (expected_len, 4));
-        let (spans, _) = render_spans(&msgs, None, ThinkingMode::Chat, &default_p, 0).unwrap();
+        let (spans, _) =
+            render_spans(&msgs, None, None, ThinkingMode::Chat, &default_p, 0).unwrap();
         let text = spans.into_text();
         assert_eq!(text.len(), expected_len);
 
@@ -1487,8 +1540,10 @@ pub(crate) mod tests {
                 let v32_before = v32_span_calls();
                 let direct_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
                 let flatten_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
-                let (spans, last_is_assistant) = render_spans(msgs, tools.as_deref(), mode, &p, 0)
-                    .unwrap_or_else(|e| panic!("{label} mode={mode:?} spans borrowed failed: {e}"));
+                let (spans, last_is_assistant) =
+                    render_spans(msgs, tools.as_deref(), None, mode, &p, 0).unwrap_or_else(|e| {
+                        panic!("{label} mode={mode:?} spans borrowed failed: {e}")
+                    });
                 assert_eq!(
                     v32_span_calls() - v32_before,
                     1,
@@ -1607,6 +1662,7 @@ pub(crate) mod tests {
         let (keep_spans, _) = render_spans(
             &keep_msgs,
             Some(std::slice::from_ref(&tool)),
+            None,
             ThinkingMode::Thinking,
             &EncodeParams::default(),
             0,
@@ -1627,6 +1683,7 @@ pub(crate) mod tests {
         let Err(DsEncodingError::InvalidMessage { msg, .. }) = render_spans(
             &diff_a_msgs,
             Some(std::slice::from_ref(&tool)),
+            None,
             ThinkingMode::Chat,
             &EncodeParams::default(),
             0,
@@ -1651,6 +1708,7 @@ pub(crate) mod tests {
         let (diff_b_spans, _) = render_spans(
             &diff_b_msgs,
             Some(std::slice::from_ref(&tool)),
+            None,
             ThinkingMode::Chat,
             &EncodeParams::default(),
             0,
@@ -1685,6 +1743,7 @@ pub(crate) mod tests {
             let Err(got_spans_err) = render_spans(
                 &lead_tool,
                 Some(std::slice::from_ref(t)),
+                None,
                 ThinkingMode::Chat,
                 &p,
                 0,
@@ -1700,6 +1759,945 @@ pub(crate) mod tests {
                 ),
                 "{kind}: got {got_spans_err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn native_tools_text_charges_tojson_budget_enforces_boundary_and_handles_empty() {
+        let empty_prep = PreparedTools::new(vec![]);
+        let empty_out = empty_prep
+            .native_tools_text(&[], NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(empty_out, Cow::Borrowed("")));
+        assert_eq!(empty_prep.native_builds(), 0);
+        assert!(!empty_prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+
+        let make_tools = |count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": format!("tool_{i}"),
+                            "description": format!("Tool {i} executes indexed operations."),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"q": {"type": "string"}},
+                                "required": ["q"]
+                            }
+                        }
+                    })
+                })
+                .collect()
+        };
+
+        for count in [4usize, 64] {
+            let tools = make_tools(count);
+            let want = render_request_tools_schemas(&tools);
+            let prep = PreparedTools::new(tools);
+            let first = prep
+                .native_tools_text(prep.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert!(matches!(first, Cow::Borrowed(_)), "count={count}");
+            assert_eq!(&*first, want, "count={count}");
+            assert!(prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert_eq!(prep.native_builds(), 1, "count={count}");
+            assert_eq!(prep.budget_used(), want.len(), "count={count}");
+            let weight_texts =
+                prep.compact_json_len_for_test() * PreparedTools::KEPT_TOJSON_TEXTS_PER_TOOL;
+            assert!(
+                prep.budget_used() <= weight_texts,
+                "count={count}: kept {} B exceeded gateway texts weight {weight_texts} B",
+                prep.budget_used()
+            );
+            let first_ptr = first.as_ptr();
+            let second = prep
+                .native_tools_text(prep.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert_eq!(second.as_ptr(), first_ptr, "count={count}");
+            assert_eq!(prep.native_builds(), 1, "count={count}");
+        }
+
+        // Exact budget boundary: fits at cap vs. 1 byte over remaining budget.
+        let boundary_tools = make_tools(2);
+        let want_boundary = render_request_tools_schemas(&boundary_tools);
+        let prep_at_cap = PreparedTools::new(boundary_tools.clone());
+        let cap = prep_at_cap.budget_cap_for_native();
+        assert!(cap > want_boundary.len());
+        assert!(prep_at_cap.precharge_budget_for_test(cap - want_boundary.len()));
+        let got_at = prep_at_cap
+            .native_tools_text(prep_at_cap.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_at, Cow::Borrowed(_)));
+        assert_eq!(&*got_at, want_boundary);
+        assert!(prep_at_cap.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_at_cap.budget_used(), cap);
+
+        let prep_over = PreparedTools::new(boundary_tools.clone());
+        let pre_over = cap - want_boundary.len() + 1;
+        assert!(prep_over.precharge_budget_for_test(pre_over));
+        let got_over_first = prep_over
+            .native_tools_text(prep_over.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_over_first, Cow::Owned(_)));
+        assert_eq!(&*got_over_first, want_boundary);
+        assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_over.budget_used(), pre_over);
+        let got_over_second = prep_over
+            .native_tools_text(prep_over.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_over_second, Cow::Owned(_)));
+        assert_eq!(&*got_over_second, want_boundary);
+
+        let msgs = [user("hi")];
+        let ep = EncodeParams::default();
+        let (want_sp, _) = render_spans(
+            &msgs,
+            Some(&boundary_tools),
+            None,
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        let prep_over_render = PreparedTools::new(boundary_tools);
+        assert!(prep_over_render.precharge_budget_for_test(pre_over));
+        let builds_before = prep_over_render.native_builds();
+        assert_eq!(builds_before, 0);
+        for pass in ["cold", "warm"] {
+            let (got_sp, _) = render_spans(
+                &msgs,
+                Some(prep_over_render.tools()),
+                Some(&prep_over_render),
+                ThinkingMode::Chat,
+                &ep,
+                0,
+            )
+            .unwrap();
+            assert_eq!(got_sp.text(), want_sp.text(), "over-budget render {pass}");
+            assert_eq!(
+                prep_over_render.native_builds(),
+                builds_before + 1,
+                "over-budget render build count {pass}"
+            );
+            assert!(!prep_over_render.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert_eq!(prep_over_render.budget_used(), pre_over);
+        }
+
+        // Per-slot 128 KiB limit checked before TojsonBudget: exact limit kept,
+        // one byte over and 200 KiB single-tool rejected with 0 B budget charged.
+        use crate::chat_template::MAX_NATIVE_TOOLS_TEXT_BYTES;
+        let sized_tool = |desc_len: usize| -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "sized",
+                    "description": "z".repeat(desc_len),
+                    "parameters": {"type": "object"}
+                }
+            })]
+        };
+        let overhead = render_request_tools_schemas(&sized_tool(0)).len();
+        let at_slot_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead);
+        let at_slot_want = render_request_tools_schemas(&at_slot_tools);
+        assert_eq!(at_slot_want.len(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+        let prep_at_slot = PreparedTools::new(at_slot_tools);
+        let got_at_slot = prep_at_slot
+            .native_tools_text(prep_at_slot.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_at_slot, Cow::Borrowed(_)));
+        assert_eq!(&*got_at_slot, at_slot_want);
+        assert!(prep_at_slot.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_at_slot.budget_used(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+
+        for (label, extra) in [
+            ("one_over_slot", MAX_NATIVE_TOOLS_TEXT_BYTES - overhead + 1),
+            ("200kib_tool", 200 * 1024),
+        ] {
+            let big_tools = sized_tool(extra);
+            let big_want = render_request_tools_schemas(&big_tools);
+            assert!(big_want.len() > MAX_NATIVE_TOOLS_TEXT_BYTES, "{label}");
+            let prep_big = PreparedTools::new(big_tools);
+            let got_cold = prep_big
+                .native_tools_text(prep_big.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert!(matches!(got_cold, Cow::Owned(_)), "{label} cold");
+            assert_eq!(&*got_cold, big_want, "{label} cold text");
+            assert!(
+                !prep_big.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{label} must not retain oversized schema"
+            );
+            assert_eq!(
+                prep_big.budget_used(),
+                0,
+                "{label} must check slot limit before charging TojsonBudget"
+            );
+            let got_warm = prep_big
+                .native_tools_text(prep_big.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert!(matches!(got_warm, Cow::Owned(_)), "{label} warm");
+            assert_eq!(&*got_warm, big_want, "{label} warm text");
+            assert_eq!(prep_big.budget_used(), 0, "{label} warm budget_used");
+        }
+    }
+
+    #[test]
+    fn prepared_tools_cache_matches_uncached_strips_marks_guards_slices_and_ignores_embedded() {
+        let mk_fn = |name: &str, desc: &str| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"]
+                    }
+                }
+            })
+        };
+        let marked_tool = mk_fn(
+            "m\u{FDD0}ar\u{FDD1}ked",
+            "desc <\u{ff5c}User\u{ff5c}> \u{FDD0}hi\u{FDD1} \u{4e2d}\u{6587}",
+        );
+        let tool_lists: [(&str, Vec<Value>); 5] = [
+            ("empty", vec![]),
+            ("non_fn", vec![json!({"type": "code_interpreter"})]),
+            ("one", vec![mk_fn("alpha", "First tool")]),
+            (
+                "four",
+                (0..4)
+                    .map(|i| mk_fn(&format!("t_{i}"), &format!("Tool {i}")))
+                    .collect(),
+            ),
+            ("marked", vec![marked_tool]),
+        ];
+        let msgs_table: [(&str, Vec<Value>); 4] = [
+            ("user_only", vec![user("hi")]),
+            (
+                "system_rf",
+                vec![
+                    json!({
+                        "role": "system",
+                        "content": "Be brief.",
+                        "response_format": {"type": "json_object"}
+                    }),
+                    user("hi"),
+                ],
+            ),
+            (
+                "colliding_dev",
+                vec![
+                    json!({
+                        "role": "system",
+                        "ro\u{FDD0}le": "developer",
+                        "content": "Dev body.",
+                        "response_format": {"type": "json_object"}
+                    }),
+                    user("hi"),
+                ],
+            ),
+            (
+                "multi_turn",
+                vec![
+                    json!({"role": "system", "content": "Sys."}),
+                    user("q1"),
+                    json!({"role": "assistant", "content": "a1"}),
+                    user("q2"),
+                ],
+            ),
+        ];
+        let ep = EncodeParams {
+            add_default_bos_token: true,
+            drop_thinking: false,
+        };
+        for (tlabel, list) in &tool_lists {
+            for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+                for (mlabel, msgs) in &msgs_table {
+                    let prep = PreparedTools::new(list.clone());
+                    assert!(
+                        !prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                        "fresh prep must start cold {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    let (want, want_a) =
+                        render_spans(msgs, Some(list), None, mode, &ep, 0).unwrap();
+                    let (cold, cold_a) =
+                        render_spans(msgs, Some(prep.tools()), Some(&prep), mode, &ep, 0).unwrap();
+                    assert_eq!(
+                        prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                        !list.is_empty(),
+                        "slot fill after cold {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    let (warm, warm_a) =
+                        render_spans(msgs, Some(prep.tools()), Some(&prep), mode, &ep, 0).unwrap();
+                    assert_eq!(
+                        prep.native_builds(),
+                        usize::from(!list.is_empty()),
+                        "warm must not rebuild {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert_eq!(
+                        cold.text(),
+                        want.text(),
+                        "cold text {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert_eq!(
+                        cold.controls(),
+                        want.controls(),
+                        "cold controls {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert_eq!(
+                        cold_a, want_a,
+                        "cold last_is_assistant {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert_eq!(
+                        warm.text(),
+                        want.text(),
+                        "warm text {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert_eq!(
+                        warm.controls(),
+                        want.controls(),
+                        "warm controls {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert_eq!(
+                        warm_a, want_a,
+                        "warm last_is_assistant {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    assert!(
+                        !marks::has_marks(warm.text()),
+                        "marks leaked into cached text {tlabel}/{mlabel}/{mode:?}"
+                    );
+                    if *mlabel == "colliding_dev" && *tlabel == "one" {
+                        let fn_pos = warm
+                            .text()
+                            .find("\"name\": \"alpha\"")
+                            .expect("developer tool schema");
+                        let rf_pos = warm
+                            .text()
+                            .find("## Response Format:")
+                            .expect("developer response format");
+                        let body_pos = warm
+                            .text()
+                            .find("# The user's message is: Dev body.")
+                            .expect("developer heading");
+                        assert!(
+                            fn_pos < rf_pos && rf_pos < body_pos,
+                            "developer tool/response_format/heading order {tlabel}/{mlabel}/{mode:?}"
+                        );
+                    }
+                }
+            }
+            // Cross-context reuse: one PreparedTools warmed in Chat reused across modes and shapes.
+            let shared_prep = PreparedTools::new(list.clone());
+            for (mode, (mlabel, msgs)) in [
+                (ThinkingMode::Chat, &msgs_table[0]),
+                (ThinkingMode::Thinking, &msgs_table[1]),
+                (ThinkingMode::Thinking, &msgs_table[2]),
+                (ThinkingMode::Chat, &msgs_table[3]),
+            ] {
+                let (want, _) = render_spans(msgs, Some(list), None, mode, &ep, 0).unwrap();
+                let (got, _) = render_spans(
+                    msgs,
+                    Some(shared_prep.tools()),
+                    Some(&shared_prep),
+                    mode,
+                    &ep,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(
+                    got.text(),
+                    want.text(),
+                    "cross-context reuse {tlabel}/{mlabel}/{mode:?}"
+                );
+            }
+            assert_eq!(
+                shared_prep.native_builds(),
+                usize::from(!list.is_empty()),
+                "cross-context reuse built more than once for {tlabel}"
+            );
+            if *tlabel == "marked" {
+                let (sp, _) = render_spans(
+                    &[user("hi")],
+                    Some(shared_prep.tools()),
+                    Some(&shared_prep),
+                    ThinkingMode::Chat,
+                    &ep,
+                    0,
+                )
+                .unwrap();
+                let functions_start = sp.text().find("<functions>\n").expect("functions block");
+                let block = &sp.text()[functions_start..];
+                assert!(block.contains("\"name\": \"marked\""));
+                assert!(block.contains("desc <\u{ff5c}User\u{ff5c}> hi \u{4e2d}\u{6587}"));
+                assert!(!block.contains(marks::START));
+                assert!(!block.contains(marks::END));
+            }
+        }
+
+        // Prefix sub-slice shares as_ptr() with prep_four.tools() and differs only in len().
+        let four_tools = &tool_lists[3].1;
+        let prep_four = PreparedTools::new(four_tools.clone());
+        let (want_prefix, _) = render_spans(
+            &[user("hi")],
+            Some(&four_tools[..1]),
+            None,
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        let (cold_prefix, _) = render_spans(
+            &[user("hi")],
+            Some(&prep_four.tools()[..1]),
+            Some(&prep_four),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            cold_prefix.text(),
+            want_prefix.text(),
+            "cold prefix sub-slice"
+        );
+        assert!(!prep_four.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let _ = render_spans(
+            &[user("warm")],
+            Some(prep_four.tools()),
+            Some(&prep_four),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert!(prep_four.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let (warm_prefix, _) = render_spans(
+            &[user("hi")],
+            Some(&prep_four.tools()[..1]),
+            Some(&prep_four),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            warm_prefix.text(),
+            want_prefix.text(),
+            "warm prefix sub-slice"
+        );
+        assert!(!warm_prefix.text().contains("\"name\": \"t_1\""));
+
+        let prep_a = PreparedTools::new(vec![mk_fn("tool_a", "A")]);
+        let tools_b = vec![mk_fn("tool_b", "B")];
+        let _ = render_spans(
+            &[user("warm")],
+            Some(prep_a.tools()),
+            Some(&prep_a),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert!(prep_a.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let (guarded_warm, _) = render_spans(
+            &[user("hi")],
+            Some(&tools_b),
+            Some(&prep_a),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert!(guarded_warm.text().contains("\"name\": \"tool_b\""));
+        assert!(!guarded_warm.text().contains("\"name\": \"tool_a\""));
+
+        let prep_cold = PreparedTools::new(vec![mk_fn("tool_a", "A")]);
+        let (guarded_cold, _) = render_spans(
+            &[user("hi")],
+            Some(&tools_b),
+            Some(&prep_cold),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert!(guarded_cold.text().contains("\"name\": \"tool_b\""));
+        assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+
+        let embedded_msgs = [
+            json!({"role": "system", "content": "Sys.", "tools": [mk_fn("embedded_fn", "Emb")]}),
+            user("hi"),
+        ];
+        for req_slice in [None, Some([].as_slice())] {
+            let prep_req = PreparedTools::new(vec![mk_fn("req_only", "Req")]);
+            let (sp, _) = render_spans(
+                &embedded_msgs,
+                req_slice,
+                Some(&prep_req),
+                ThinkingMode::Chat,
+                &ep,
+                0,
+            )
+            .unwrap();
+            assert!(
+                sp.text().contains("\"name\": \"embedded_fn\""),
+                "embedded tool missing for req_slice={req_slice:?}"
+            );
+            assert!(
+                !sp.text().contains("\"name\": \"req_only\""),
+                "request tool leaked for req_slice={req_slice:?}"
+            );
+            assert!(
+                !prep_req.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "cache filled for req_slice={req_slice:?}"
+            );
+        }
+
+        let prep_ov = PreparedTools::new(vec![mk_fn("override_fn", "Ov")]);
+        let (want_ov, _) = render_spans(
+            &embedded_msgs,
+            Some(prep_ov.tools()),
+            None,
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        let (got_ov, _) = render_spans(
+            &embedded_msgs,
+            Some(prep_ov.tools()),
+            Some(&prep_ov),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(got_ov.text(), want_ov.text());
+        assert!(got_ov.text().contains("\"name\": \"override_fn\""));
+        assert!(!got_ov.text().contains("\"name\": \"embedded_fn\""));
+
+        let diff_a_msgs = [
+            json!({"role": "system", "ro\u{FDD0}le": "developer", "content": ""}),
+            user("u"),
+        ];
+        let prep_empty_dev = PreparedTools::new(vec![mk_fn("empty_dev_fn", "Ed")]);
+        let Err(want_err) = render_spans(
+            &diff_a_msgs,
+            Some(prep_empty_dev.tools()),
+            None,
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        ) else {
+            panic!("expected uncached InvalidMessage on empty colliding developer turn");
+        };
+        let Err(got_err) = render_spans(
+            &diff_a_msgs,
+            Some(prep_empty_dev.tools()),
+            Some(&prep_empty_dev),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        ) else {
+            panic!("expected InvalidMessage on empty colliding developer turn with prepared_tools");
+        };
+        assert_eq!(got_err.to_string(), want_err.to_string());
+        assert_eq!(
+            prep_empty_dev.native_builds(),
+            0,
+            "empty developer turn must reject before serializing request tools"
+        );
+        assert!(!prep_empty_dev.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let DsEncodingError::InvalidMessage { msg, .. } = got_err else {
+            panic!("expected InvalidMessage, got {got_err:?}");
+        };
+        assert!(!msg.contains("\"tools\""));
+
+        let empty_dev_embedded = [
+            json!({"role": "developer", "content": "", "tools": [mk_fn("emb_dev", "E")]}),
+            user("u"),
+        ];
+        assert!(matches!(
+            render_spans(&empty_dev_embedded, None, None, ThinkingMode::Chat, &ep, 0),
+            Err(DsEncodingError::InvalidMessage { .. })
+        ));
+
+        let diff_b_msgs = [
+            json!({
+                "role": "system",
+                "tools": [mk_fn("embedded_fn", "E")],
+                "to\u{FDD0}ols": [mk_fn("spoof_fn", "S")],
+                "content": "Sys."
+            }),
+            user("u"),
+        ];
+        let (want_b, _) = render_spans(
+            &diff_b_msgs,
+            Some(prep_ov.tools()),
+            None,
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        let (got_b, _) = render_spans(
+            &diff_b_msgs,
+            Some(prep_ov.tools()),
+            Some(&prep_ov),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(got_b.text(), want_b.text());
+        assert!(got_b.text().contains("\"name\": \"override_fn\""));
+        assert!(!got_b.text().contains("\"name\": \"spoof_fn\""));
+        assert!(!got_b.text().contains("\"name\": \"embedded_fn\""));
+
+        let first_text = {
+            let p1 = PreparedTools::new(vec![mk_fn("seq_first", "1")]);
+            let (s1, _) = render_spans(
+                &[user("hi")],
+                Some(p1.tools()),
+                Some(&p1),
+                ThinkingMode::Chat,
+                &ep,
+                0,
+            )
+            .unwrap();
+            s1.into_text()
+        };
+        let p2 = PreparedTools::new(vec![mk_fn("seq_second", "2")]);
+        let (s2, _) = render_spans(
+            &[user("hi")],
+            Some(p2.tools()),
+            Some(&p2),
+            ThinkingMode::Chat,
+            &ep,
+            0,
+        )
+        .unwrap();
+        assert!(first_text.contains("\"name\": \"seq_first\""));
+        assert!(s2.text().contains("\"name\": \"seq_second\""));
+        assert!(!s2.text().contains("\"name\": \"seq_first\""));
+    }
+
+    #[test]
+    fn prepared_tools_cache_concurrent_64_threads_builds_once_with_one_text() {
+        use std::sync::{Arc, Barrier};
+
+        let tools: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("race_{i}"),
+                        "description": format!("Concurrent tool {i}"),
+                        "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                    }
+                })
+            })
+            .collect();
+        let want_schemas = render_request_tools_schemas(&tools);
+
+        let prep_direct = Arc::new(PreparedTools::new(tools.clone()));
+        let barrier = Arc::new(Barrier::new(64));
+        let direct_results: Vec<(usize, String)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..64)
+                .map(|_| {
+                    let p = Arc::clone(&prep_direct);
+                    let bar = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        bar.wait();
+                        let text = p
+                            .native_tools_text(p.tools(), NativeToolsFormat::DeepseekSchemas)
+                            .unwrap();
+                        assert!(matches!(text, Cow::Borrowed(_)));
+                        (text.as_ptr() as usize, text.into_owned())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(prep_direct.native_builds(), 1);
+        let (first_ptr, ref first_str) = direct_results[0];
+        assert_eq!(first_str, &want_schemas);
+        for (tid, (ptr, txt)) in direct_results.iter().enumerate() {
+            assert_eq!(*ptr, first_ptr, "thread {tid} pointer mismatch");
+            assert_eq!(txt, first_str, "thread {tid} text mismatch");
+        }
+
+        // Over-budget 64-thread race: one keep/reject decision, every caller still gets full text.
+        let prep_over = Arc::new(PreparedTools::new(tools.clone()));
+        let cap = prep_over.budget_cap_for_native();
+        assert!(prep_over.precharge_budget_for_test(cap));
+        let barrier_over = Arc::new(Barrier::new(64));
+        let over_results: Vec<(bool, String)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..64)
+                .map(|_| {
+                    let p = Arc::clone(&prep_over);
+                    let bar = Arc::clone(&barrier_over);
+                    s.spawn(move || {
+                        bar.wait();
+                        let text = p
+                            .native_tools_text(p.tools(), NativeToolsFormat::DeepseekSchemas)
+                            .unwrap();
+                        let owned = matches!(text, Cow::Owned(_));
+                        (owned, text.into_owned())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(prep_over.native_builds(), 1);
+        assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        for (tid, (owned, txt)) in over_results.iter().enumerate() {
+            assert!(*owned, "over-budget thread {tid} must return Cow::Owned");
+            assert_eq!(txt, &want_schemas, "over-budget thread {tid} text mismatch");
+        }
+
+        let msgs = [user("hi")];
+        let msgs_ref: &[Value] = &msgs;
+        let ep = EncodeParams::default();
+        let (want, _) =
+            render_spans(msgs_ref, Some(&tools), None, ThinkingMode::Chat, &ep, 0).unwrap();
+        let prep_spans = Arc::new(PreparedTools::new(tools.clone()));
+        let barrier2 = Arc::new(Barrier::new(64));
+        let outputs: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..64)
+                .map(|_| {
+                    let p = Arc::clone(&prep_spans);
+                    let bar = Arc::clone(&barrier2);
+                    s.spawn(move || {
+                        bar.wait();
+                        let (sp, _) = render_spans(
+                            msgs_ref,
+                            Some(p.tools()),
+                            Some(&p),
+                            ThinkingMode::Chat,
+                            &ep,
+                            0,
+                        )
+                        .unwrap();
+                        sp.into_text()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(prep_spans.native_builds(), 1);
+        for (tid, out) in outputs.iter().enumerate() {
+            assert_eq!(out, want.text(), "thread {tid} rendered prompt mismatch");
+        }
+
+        let prep_spans_over = Arc::new(PreparedTools::new(tools));
+        assert!(prep_spans_over.precharge_budget_for_test(cap));
+        let barrier3 = Arc::new(Barrier::new(64));
+        let over_outputs: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..64)
+                .map(|_| {
+                    let p = Arc::clone(&prep_spans_over);
+                    let bar = Arc::clone(&barrier3);
+                    s.spawn(move || {
+                        bar.wait();
+                        let (sp, _) = render_spans(
+                            msgs_ref,
+                            Some(p.tools()),
+                            Some(&p),
+                            ThinkingMode::Chat,
+                            &ep,
+                            0,
+                        )
+                        .unwrap();
+                        sp.into_text()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(prep_spans_over.native_builds(), 1);
+        assert!(!prep_spans_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        for (tid, out) in over_outputs.iter().enumerate() {
+            assert_eq!(
+                out,
+                want.text(),
+                "over-budget thread {tid} rendered prompt mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_tools_cache_shared_by_v32_and_v41_and_untouched_by_v4_kimi_k3_or_jinja() {
+        use crate::{
+            chat_template::ChatTemplateParams, huggingface::HuggingFaceTokenizer,
+            tiktoken::TiktokenTokenizer, traits::Tokenizer,
+        };
+
+        let minimal_tok = r#"{
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"},
+            "added_tokens": []
+        }"#;
+        let load_hf = |cfg: &str, tok_cfg: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let tok_path = dir.path().join("tokenizer.json");
+            std::fs::write(&tok_path, minimal_tok).unwrap();
+            std::fs::write(dir.path().join("config.json"), cfg).unwrap();
+            if let Some(tc) = tok_cfg {
+                std::fs::write(dir.path().join("tokenizer_config.json"), tc).unwrap();
+            }
+            HuggingFaceTokenizer::from_file(tok_path.to_str().unwrap()).unwrap()
+        };
+        let load_kimi_k3 = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures":["KimiK3ForConditionalGeneration"]}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+            TiktokenTokenizer::from_dir(dir.path()).unwrap()
+        };
+        let v32 = load_hf(
+            r#"{"architectures":["DeepseekV32ForCausalLM"],"model_type":"deepseek_v32"}"#,
+            None,
+        );
+        let v4 = load_hf(
+            r#"{"architectures":["DeepseekV4ForCausalLM"],"model_type":"deepseek_v4"}"#,
+            None,
+        );
+        let v41 = load_hf(
+            r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#,
+            None,
+        );
+        let kimi_k3 = load_kimi_k3();
+        let jinja = load_hf(
+            r#"{"architectures":["LlamaForCausalLM"]}"#,
+            Some(
+                r#"{"chat_template":"{% for t in tools %}{{ t.function.name }}{% endfor %}{% for m in messages %}{{ m.content }}{% endfor %}"}"#,
+            ),
+        );
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "Ping endpoint",
+                "parameters": {"type": "object", "properties": {"host": {"type": "string"}}}
+            }
+        })];
+        let msgs = [user("hi")];
+
+        let v32_uncached = v32
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let warmed_v32 = PreparedTools::new(tools.clone());
+        let v32_cached = v32
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(warmed_v32.tools()),
+                    prepared_tools: Some(&warmed_v32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v32_cached, v32_uncached);
+        assert!(warmed_v32.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+
+        let v41_uncached = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fresh_v41 = PreparedTools::new(tools.clone());
+        let v41_cold = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(fresh_v41.tools()),
+                    prepared_tools: Some(&fresh_v41),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v41_cold, v41_uncached);
+        assert!(fresh_v41.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let v41_from_v32 = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(warmed_v32.tools()),
+                    prepared_tools: Some(&warmed_v32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v41_from_v32, v41_uncached);
+        assert_eq!(warmed_v32.native_builds(), 1);
+
+        let non_users: [(&str, &dyn Tokenizer); 3] = [
+            ("deepseek-v4", &v4),
+            ("kimi-k3", &kimi_k3),
+            ("jinja", &jinja),
+        ];
+        for (label, tok) in non_users {
+            let uncached = tok
+                .apply_chat_template(
+                    &msgs,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(&tools),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let fresh = PreparedTools::new(tools.clone());
+            let with_fresh = tok
+                .apply_chat_template(
+                    &msgs,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(fresh.tools()),
+                        prepared_tools: Some(&fresh),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(with_fresh, uncached, "{label} cold prepared mismatch");
+            assert!(
+                !fresh.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{label} must not consult or fill native tools cache"
+            );
+            let with_warm = tok
+                .apply_chat_template(
+                    &msgs,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(warmed_v32.tools()),
+                        prepared_tools: Some(&warmed_v32),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(with_warm, uncached, "{label} warm-V3.2 prepared mismatch");
         }
     }
 
@@ -2724,6 +3722,7 @@ pub(crate) mod tests {
             render_spans(
                 std::slice::from_ref(&sys7),
                 None,
+                None,
                 ThinkingMode::Chat,
                 &EncodeParams::default(),
                 0,
@@ -2734,6 +3733,7 @@ pub(crate) mod tests {
             render_spans(
                 std::slice::from_ref(&sys7),
                 Some(std::slice::from_ref(&tool)),
+                None,
                 ThinkingMode::Chat,
                 &EncodeParams::default(),
                 0,
@@ -2746,6 +3746,7 @@ pub(crate) mod tests {
             render_spans(
                 std::slice::from_ref(&sys6),
                 None,
+                None,
                 ThinkingMode::Chat,
                 &EncodeParams::default(),
                 0,
@@ -2756,6 +3757,7 @@ pub(crate) mod tests {
             render_spans(
                 std::slice::from_ref(&sys6),
                 Some(std::slice::from_ref(&tool)),
+                None,
                 ThinkingMode::Chat,
                 &EncodeParams::default(),
                 0,
@@ -2808,6 +3810,7 @@ pub(crate) mod tests {
         let rendered = render_spans(
             &wide_convo,
             Some(std::slice::from_ref(&tool)),
+            None,
             ThinkingMode::Chat,
             &EncodeParams::default(),
             0,
