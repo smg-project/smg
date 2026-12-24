@@ -229,6 +229,45 @@ async fn slow_subscriber_evicted_past_live_and_history_gets_data_loss_and_rebuil
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_lag_refill_keeps_the_mark_of_an_engine_replayed_batch() {
+    let lab = start_relay(1, 8, 2).await;
+    let mut fast = lab.subscribe(0).expect("fast subscriber");
+    let mut slow = lab.subscribe(0).expect("slow subscriber");
+
+    let initial = store_batch(0, 0, None, &[100, 101]);
+    emit_batch(&lab.relay, &initial);
+    assert_batch_eq(read(&mut fast).await, &initial, &lab.relay);
+    assert_batch_eq(read(&mut slow).await, &initial, &lab.relay);
+
+    // The relay stores a batch that it took from the engine's replay with its mark, between two
+    // live ones. Three batches overflow the slow subscriber's two-slot channel.
+    let mut from_engine_replay = store_batch(0, 2, Some(102), &[103]);
+    from_engine_replay.replayed = true;
+    let burst = [
+        store_batch(0, 1, Some(101), &[102]),
+        from_engine_replay,
+        store_batch(0, 3, Some(103), &[104]),
+    ];
+    for batch in &burst {
+        emit_batch(&lab.relay, batch);
+        assert_batch_eq(read(&mut fast).await, batch, &lab.relay);
+    }
+
+    let mut marks = Vec::new();
+    for expected in &burst {
+        let got = read(&mut slow).await;
+        marks.push(got.replayed);
+        assert_batch_eq(got, expected, &lab.relay);
+    }
+    assert_eq!(
+        marks,
+        [false, true, false],
+        "a lag refill adds no mark of its own and keeps the one of the engine's replay"
+    );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn slow_subscriber_lagging_past_live_channel_only_recovers_via_history_refill() {
     let lab = start_relay(1, 8, 2).await;
     let mut fast = lab.subscribe(0).expect("fast subscriber");

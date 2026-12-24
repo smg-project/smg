@@ -67,8 +67,9 @@ message KvEventBatch {
   // window since a snapshot's cut that a late joiner reads, or an engine
   // replay): its timestamp is older than its send for a reason other than
   // delivery, so a subscriber observes no lag for it. A slow subscriber's
-  // refill stays false, so real delivery lag is still observed, and so do the
-  // batches that reach a snapshot's first subscriber through the live channel.
+  // refill adds no mark of its own, so real delivery lag is still observed,
+  // and a refilled batch keeps the mark it had. The batches that reach a
+  // snapshot's first subscriber through the live channel get no mark either.
   // Unset from servicers that predate it.
   bool replayed = 10;
 }

@@ -2210,8 +2210,8 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
-    /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so they
-    /// stay unmarked.
+    /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so the
+    /// refill adds no mark of its own (a batch taken from the engine's replay keeps its mark).
     refilled: bool,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
