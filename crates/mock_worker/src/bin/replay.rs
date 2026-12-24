@@ -2718,7 +2718,7 @@ mod tests {
 
         let mixed = {
             let eols = [
-                "\r\n", "\n", "\r", "\r", "\r\n", "\n", "\r", "\r\n", "\n", "\r\n", "",
+                "\r\n", "\n", "\r", "\r", "\n", "\n", "\r", "\r\n", "\n", "\r\n", "",
             ];
             let mut s = String::new();
             for (line, eol) in lines.iter().zip(eols) {
@@ -2792,6 +2792,12 @@ mod tests {
 
         let with_done = b"data: {\"n\":3}\ndata: [DONE]\n\n";
         assert_eq!(reader.feed_vec(with_done), vec![json!({"n": 3})]);
+
+        let nested = b"data: {\"usage\":\ndata: {\"prompt_tokens\":8}\ndata: }\n\n";
+        assert_eq!(
+            reader.feed_vec(nested),
+            vec![json!({"usage": {"prompt_tokens": 8}})]
+        );
     }
 
     #[test]
