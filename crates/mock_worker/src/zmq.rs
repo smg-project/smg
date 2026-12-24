@@ -2293,7 +2293,7 @@ mod tests {
         let resumed: Vec<_> = out2[1..].iter().filter(|o| o.events.is_some()).collect();
         assert_eq!(resumed.len(), 1);
         let resumed_times = assert_events(resumed[0], &[E::Preempted, E::Scheduled], "dec-2-res");
-        assert!(first_times[1] <= resumed_times[0]);
+        assert!(first_times[1] < resumed_times[0]);
 
         let mut pre_cfg = test_config();
         pre_cfg.engine = EngineParams {
