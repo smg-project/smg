@@ -1,7 +1,7 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{atomic::Ordering::SeqCst, Arc},
 };
 
@@ -9,8 +9,32 @@ use rustc_hash::FxHashMap;
 
 use super::{Admitted, Bookings, Part, Standing, SHARDS};
 
+type PutStep = Box<dyn FnOnce()>;
+
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+    static PUT_STEP: RefCell<Option<PutStep>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_put_step() {
+    if let Some(step) = PUT_STEP.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+pub(in crate::engine::framework::admission) struct PutHookGuard;
+
+impl Drop for PutHookGuard {
+    fn drop(&mut self) {
+        PUT_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub(in crate::engine::framework::admission) fn at_the_put(
+    step: impl FnOnce() + 'static,
+) -> PutHookGuard {
+    PUT_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    PutHookGuard
 }
 
 pub(super) fn looked_up() {

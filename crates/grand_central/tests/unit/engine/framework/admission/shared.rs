@@ -424,6 +424,7 @@ fn listed(room: &Room, part: Part) -> Arc<Listed> {
             &room.load_limits,
             (part, FIRST, -50),
             &target,
+            None,
             Carried::default(),
         )
         .expect("listed")

@@ -508,9 +508,9 @@ fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
     };
     assert!(room.pick(1, 0, part), "the fourth of four");
     let listed = (part, FIRST, -50);
-    let listed = room
-        .admitted
-        .list_placed(&room.load_limits, listed, &target, Carried::default());
+    let listed =
+        room.admitted
+            .list_placed(&room.load_limits, listed, &target, None, Carried::default());
     assert!(listed.is_some(), "listed");
     assert_ne!(word(&room, 0) & OVER, 0, "over the first's mark");
     assert_eq!(room.load_limits.put_out(0, None), Some(-50));

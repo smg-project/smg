@@ -22,7 +22,7 @@ use super::put_out::OfLease;
 use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},
-    member_among, reaches,
+    member_for_booking, member_for_send, reaches,
     worker::one,
     Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
     Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
@@ -616,12 +616,30 @@ impl Booking {
         pool: usize,
         named: (WorkerId, u16),
     ) {
-        let Some(member) = member_among(senders, load_limits, pool, named) else {
+        let Some(member) = member_for_booking(senders, load_limits, pool, named) else {
             return;
         };
         member.picked(self.part, self.left_in(pool));
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
+        }
+    }
+
+    fn listed_load(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+    ) -> Option<Option<Weak<WorkerLoad>>> {
+        let bit = 1u8 << pool;
+        if self.pools & bit == 0 {
+            return None;
+        }
+        match self.on[pool].as_ref() {
+            Some(member) if Arc::ptr_eq(&member.load_limits, load_limits) => {
+                Some(Some(Arc::downgrade(&member.load)))
+            }
+            None => Some(None),
+            Some(_) => None,
         }
     }
 
@@ -1053,9 +1071,28 @@ impl Admitted {
 
     #[cfg(feature = "controller")]
     pub(crate) fn counted_decode(&self, lease: u64, placed: &Target, tokens: u32) {
-        let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        if let Some(OfLease::Listed { room, listed }) = standing.outs.get_mut(&lease) {
-            listed.set_decode(Some(self), room, placed, tokens);
+        let update = {
+            let standing = self.bookings.of(Key::Lease(lease)).lock();
+            standing.outs.get(&lease).and_then(|kept| {
+                let OfLease::Listed { room, listed } = kept else {
+                    return None;
+                };
+                let booked = standing
+                    .booked
+                    .get(&Key::Lease(lease))
+                    .and_then(|booking| booking.listed_load(room, 1));
+                Some((Arc::clone(room), Arc::clone(listed), booked))
+            })
+        };
+        if let Some((room, listed, booked)) = update {
+            let on = match booked {
+                Some(load) => load,
+                None => {
+                    let [_, on] = self.members_of(&room, DECODE_POOL, placed);
+                    on
+                }
+            };
+            listed.set_decode_on(on, tokens);
         }
     }
 
@@ -1130,6 +1167,8 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
+        #[cfg(test)]
+        tests::run_the_put_step();
         if pools & FIRST_POOL != 0 {
             booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
@@ -1148,7 +1187,7 @@ impl Admitted {
     ) -> [Option<Weak<WorkerLoad>>; 2] {
         let senders = self.senders.load();
         let member = |pool, named| {
-            member_among(&senders, load_limits, pool, named)
+            member_for_booking(&senders, load_limits, pool, named)
                 .map(|member| Arc::downgrade(&member.load))
         };
         let first = if pools & FIRST_POOL == 0 {
@@ -1159,6 +1198,67 @@ impl Admitted {
         let decode = picked.pair.filter(|_| pools & DECODE_POOL != 0);
         let second = decode.and_then(|pair| member(1, (pair.decode_id, pair.decode_dp_rank)));
         [first, second]
+    }
+
+    pub(super) fn sent_member(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: u8,
+        placed: &Target,
+    ) -> Option<Weak<WorkerLoad>> {
+        let (index, named) = match pool {
+            FIRST_POOL => (0, (placed.id, placed.dp_rank)),
+            DECODE_POOL => {
+                let pair = placed.pair?;
+                (1, (pair.decode_id, pair.decode_dp_rank))
+            }
+            _ => return None,
+        };
+        let senders = self.senders.load();
+        member_for_send(&senders, load_limits, index, named)
+            .map(|member| Arc::downgrade(&member.load))
+    }
+
+    pub(super) fn listed_members(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pools: u8,
+        picked: &Target,
+        booked: Option<BookingKey>,
+    ) -> [Option<Weak<WorkerLoad>>; 2] {
+        let mut on = [None, None];
+        let mut covered = 0u8;
+        if let Some((generation, key)) = booked {
+            let same = generation == self.generation;
+            let other = (!same).then(|| self.active.get()?.of(generation)).flatten();
+            let own = same.then(|| self.bookings.get().map(Arc::as_ref)).flatten();
+            if let Some(table) = own.or(other.as_deref()) {
+                let standing = table.of(key).lock();
+                if let Some(booking) = standing.booked.get(&key) {
+                    for (pool, slot) in on.iter_mut().enumerate() {
+                        let bit = 1u8 << pool;
+                        if pools & bit == 0 {
+                            continue;
+                        }
+                        if let Some(load) = booking.listed_load(load_limits, pool) {
+                            *slot = load;
+                            covered |= bit;
+                        }
+                    }
+                }
+            }
+        }
+        let missing = pools & !covered;
+        if missing != 0 {
+            let [first, second] = self.members_of(load_limits, missing, picked);
+            if missing & FIRST_POOL != 0 {
+                on[0] = first;
+            }
+            if missing & DECODE_POOL != 0 {
+                on[1] = second;
+            }
+        }
+        on
     }
 
     /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
@@ -1654,7 +1754,8 @@ impl Admitted {
         let mut reopened = false;
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
-                if since.load.live_worker.is_some()
+                if !since.is_retired()
+                    && since.load.live_worker.is_some()
                     && !but.is_some_and(|but| Arc::ptr_eq(but, since))
                 {
                     reopened |= since.judged();
@@ -1668,7 +1769,7 @@ impl Admitted {
     pub(crate) fn rejudge_in_flight(&self, worker: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
-                if since.load.live_worker.is_some() {
+                if !since.is_retired() && since.load.live_worker.is_some() {
                     since.rejudged();
                 }
             }
@@ -1683,7 +1784,7 @@ impl Admitted {
             .map_or_else(Vec::new, |members| {
                 members
                     .iter()
-                    .filter(|since| since.load.live_worker.is_some())
+                    .filter(|since| !since.is_retired() && since.load.live_worker.is_some())
                     .map(|since| since.load.in_flight())
                     .collect()
             })

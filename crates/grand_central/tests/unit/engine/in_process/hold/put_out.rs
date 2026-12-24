@@ -3809,3 +3809,172 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
     assert!(put_out(&wait).is_some());
     drop((fill, fill_a, listed, wait));
 }
+
+#[test]
+fn fallback_dispatch_to_replacement_worker_relinks_preemption_listing() {
+    use crate::engine::{records::WorkerVerdict, view::Role, worker_id};
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let engine = engine_of_two(4);
+    let members_a = PublishedList::new(pool(1));
+    let members_b = PublishedList::new(pool(1));
+    let id = worker_id(members_a.workers()[0].as_ref());
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits low-priority victim");
+    let wait = wait.expect("low-priority victim is listed");
+
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission");
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "victim booking fills worker A"
+    );
+
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "rebind to replacement worker B must replace booked worker A before dispatch"
+    );
+    assert!(put_out(&wait).is_none());
+
+    victim.sent(Side::Single);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "fallback dispatch must fill replacement worker B's only slot"
+    );
+
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "high-priority arrival must queue against full replacement worker B"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "preemption must evict the dispatched victim while replacement worker B remains registered"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((victim, wait, members_b, members_a));
+}
+
+#[test]
+fn relinked_fallback_dispatch_does_not_credit_old_in_flight_guard_against_replacement() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::engine::{records::WorkerVerdict, view::Role, worker_id};
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    fn in_flight_engine() -> &'static InProcess {
+        let document = holding(
+            stock("round_robin"),
+            1,
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            4,
+        );
+        in_flight::counting_hosted(&putting_out(document))
+    }
+
+    let engine = in_flight_engine();
+    let members_a = PublishedList::new(pool(1));
+    let members_b = PublishedList::new(pool(1));
+    let id = worker_id(members_a.workers()[0].as_ref());
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits low-priority victim");
+    let wait = wait.expect("low-priority victim is listed");
+
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission");
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    let unrelated_b = WorkerLoadGuard::with_key(Arc::clone(&members_b.workers()[0]), None);
+    assert_eq!(members_b.workers()[0].load(), 1);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "unrelated guard must fill replacement worker B"
+    );
+
+    let victim_guard = victim.guard(None);
+    assert_eq!(members_a.workers()[0].load(), 1);
+    assert_eq!(members_b.workers()[0].load(), 1);
+
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "high-priority arrival must queue while unrelated guard fills replacement worker B"
+    );
+    assert!(
+        put_out(&wait).is_none(),
+        "relinked listing must not credit worker A's in-flight guard against replacement worker B"
+    );
+    assert_eq!(counted_out(engine), None);
+    assert_eq!(members_b.workers()[0].load(), 1);
+    drop((
+        victim_guard,
+        victim,
+        wait,
+        unrelated_b,
+        members_b,
+        members_a,
+    ));
+
+    let shared_engine = in_flight_engine();
+    let shared_a = PublishedList::new(pool(1));
+    let shared_b = PublishedList::new(pool(1));
+    let (shared_victim, shared_wait) = shared_engine.preemptible(|| {
+        shared_engine
+            .place(&ask(&shared_a, -100))
+            .map(Placement::kept)
+    });
+    let mut shared_victim = shared_victim.expect("worker A admits low-priority victim");
+    let shared_wait = shared_wait.expect("low-priority victim is listed");
+
+    assert!(shared_b.workers()[0].inherit_shared_state_from(&*shared_a.workers()[0]));
+    shared_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(shared_engine.place(&ask(&shared_b, -100)).is_err());
+    shared_b.workers()[0].set_status(WorkerStatus::Ready);
+    shared_engine.sweep(Instant::now());
+
+    let shared_guard = shared_victim.guard(None);
+    assert_eq!(shared_b.workers()[0].load(), 1);
+    let shared_arrival = shared_engine.place(&ask(&shared_b, -5));
+    assert!(
+        matches!(shared_arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "high-priority arrival must queue against full shared-runtime replacement worker B"
+    );
+    assert!(
+        put_out(&shared_wait).is_some(),
+        "replacement worker sharing A's runtime must still evict victim whose guard frees it"
+    );
+    assert_eq!(counted_out(shared_engine), Some(1));
+    drop(shared_guard);
+    assert_eq!(shared_b.workers()[0].load(), 0);
+    drop((shared_victim, shared_wait, shared_b, shared_a));
+}

@@ -21,7 +21,8 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    OVER_MASK, RETIRED, SLACK, SUSPENDED, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -133,7 +134,8 @@ impl Held {
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
+        if self.rebind_failed || (!changed && self.valid_through != 0 && now <= self.valid_through)
+        {
             return Some((self.valid_through, false));
         }
         let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
@@ -163,7 +165,8 @@ impl Verdicts<'_> {
         }
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
-            return None;
+            let word = member.load.over.load(SeqCst);
+            return (word & RETIRED == 0 || word & SUSPENDED != 0).then_some(Err(()));
         }
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
@@ -423,6 +426,11 @@ impl LoadLimits {
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
+    }
+
+    fn open_uncounted(&self, rule: &LoadLimitRule, over: u64) -> bool {
+        self.counts_nothing(rule)
+            || (rule.reads_report() && over & UNREPORTED != 0 && over & RETIRED == 0)
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -768,17 +776,23 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let over = self.load.over.load(SeqCst);
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
             for (at, ((rule, stated), row)) in
                 limits.readings(&self.load).zip(&mut rooms).enumerate()
             {
+                if rule.pool != self.pool || stated.room.is_none() {
+                    continue;
+                }
+                if over & uncounted_bit(at) != 0 || limits.counts_nothing(rule) {
+                    if limits.open_uncounted(rule, over) {
+                        row.fill(f64::INFINITY);
+                    }
+                    continue;
+                }
                 let (held, cap) = stated.read();
-                let skip = rule.pool != self.pool
-                    || stated.room.is_none()
-                    || cap.is_infinite()
-                    || over & uncounted_bit(at) != 0;
-                if skip || limits.counts_nothing(rule) {
+                if cap.is_infinite() {
+                    row.fill(f64::INFINITY);
                     continue;
                 }
                 let live = if rule.reads_sends() {
@@ -881,7 +895,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                let _ = load_limits.moved(self.pool, was, was | marks);
                 true
             }
         };
@@ -1006,13 +1020,22 @@ impl Since {
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
             let mut next = was;
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
             let rules = load_limits.readings(&self.load);
             for (at, ((rule, stated), row)) in rules.zip(&mut rooms).enumerate() {
+                if rule.pool != self.pool {
+                    continue;
+                }
                 let counts = was & uncounted_bit(at) == 0;
                 let track = stated.room.is_some() && !load_limits.counts_nothing(rule);
-                if rule.pool != self.pool || !counts || (!rule.reads_sends() && !track) {
+                if stated.room.is_some()
+                    && (!counts || !track)
+                    && load_limits.open_uncounted(rule, was)
+                {
+                    row.fill(f64::INFINITY);
+                }
+                if !counts || (!rule.reads_sends() && !track) {
                     continue;
                 }
                 let (held, cap) = stated.read();
@@ -1026,7 +1049,7 @@ impl Since {
                 }
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
-                    if track && !cap.is_infinite() {
+                    if track {
                         *slot = load_limits.room_of(over, held, added);
                     }
                     if !rule.reads_sends() {
@@ -1140,39 +1163,89 @@ impl Since {
         }
     }
 
-    pub(super) fn reactivate(&self) {
-        let _judging = self.load.judging.lock();
-        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
-        for stated in &self.load.stated {
-            stated.load.store(0.0_f64.to_bits(), SeqCst);
-            stated.sends.store(0.0_f64.to_bits(), SeqCst);
-            stated.reported.store(0.0_f64.to_bits(), SeqCst);
-            stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-            if let Some(room) = stated.room.as_deref() {
-                for slot in room {
-                    slot.store(f64::INFINITY.to_bits(), Release);
-                }
-            }
-        }
-        self.load.report_at.store(0, SeqCst);
-        self.load.load_panicked.store(false, SeqCst);
-        self.last_unobservable_in_flight.store(0, SeqCst);
-        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
-        self.memberships.store(2, SeqCst);
+    /// A booking can outlive the worker. A retired member counts again only if `take_parked`
+    /// revives it under `Admitted::kept` for the identical registration; `sync_senders` restores
+    /// `memberships`.
+    pub(super) fn gone(&self) {
+        self.retire_with(false);
     }
 
-    /// A booking can outlive the worker. A retired member does not count unless reactivated.
-    pub(super) fn gone(&self) {
-        self.memberships.store(0, SeqCst);
+    pub(super) fn suspend(&self) {
+        self.retire_with(true);
+    }
+
+    fn retire_with(&self, suspended: bool) {
         let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
         if slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
                 sizing.unregister(slot, &self.load);
             }
         }
-        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        let _judging = self.load.judging.lock();
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = if suspended {
+                ((was | UNCOUNTED | RETIRED) & !UNREPORTED) | SUSPENDED
+            } else {
+                (was | UNCOUNTED | RETIRED) & !SUSPENDED
+            };
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    let _ = self.load_limits.moved(self.pool, was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
+        self.memberships.store(0, SeqCst);
+        if suspended && self.load_limits.reads_request() {
+            self.invalidate_rooms();
+        }
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.load.over.load(SeqCst) & RETIRED != 0
+    }
+
+    /// A member suspended by a failed automatic rebind stays in senders only to veto its key, so
+    /// bookings and put-out listings skip it; a merely retired one still takes them for a revival.
+    pub(super) fn is_suspended(&self) -> bool {
+        self.load.over.load(SeqCst) & SUSPENDED != 0
+    }
+
+    /// Clears `RETIRED` while preserving overload marks for the first restate under
+    /// `Admitted::kept`, balancing retired-member accounting. Stores provisional `memberships = 2`
+    /// so a booked send reaches live peers until `sync_senders` sets the exact count.
+    pub(super) fn revive(&self) {
+        let _judging = self.load.judging.lock();
+        let _turn = Turn::begin(&self.load.restating);
+        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        for stated in &*self.load.stated {
+            stated.load.store(0.0_f64.to_bits(), SeqCst);
+            stated.sends.store(0.0_f64.to_bits(), SeqCst);
+            stated.reported.store(0.0_f64.to_bits(), SeqCst);
+            stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+        }
+        self.load.report_at.store(0, SeqCst);
+        self.load.load_panicked.store(false, SeqCst);
+        self.last_unobservable_in_flight.store(0, SeqCst);
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = (was & OVER_MASK) | UNCOUNTED;
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    let _ = self.load_limits.moved(self.pool, was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
+        if self.load_limits.reads_request() {
+            self.invalidate_rooms();
+        }
+        self.memberships.store(2, SeqCst);
     }
 }
 
@@ -1267,6 +1340,18 @@ fn observe_liveness(live: bool) -> bool {
     #[cfg(test)]
     super::tests::load_panics::run_the_liveness_step();
     live
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn rebind_failed((id, rank): Key, first: bool, panic: Box<dyn Any + Send>) {
+    defer_or_release(panic);
+    if first {
+        warn!(
+            worker_id = id.0,
+            rank, "a worker's automatic rebind panicked"
+        );
+    }
 }
 
 #[cold]

@@ -299,7 +299,6 @@ fn singles_read_holders(spec: &AppliedSpec) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct PoolMembers {
-    pub(super) live: OnceLock<Arc<()>>,
     workers: Arc<[Arc<dyn Worker>]>,
     rotation: OwnWord,
     ruled_draws: OwnWord,
@@ -316,6 +315,7 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
+    live: OnceLock<Arc<()>>,
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1069,7 +1069,7 @@ impl InProcess {
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
-            self.lease_said(held, said, None);
+            self.lease_said(held, said, sends.admitted().map(Arc::as_ref), None);
             self.wake_owed_in_word(document);
             return;
         }
@@ -1084,24 +1084,19 @@ impl InProcess {
 
     #[inline(never)]
     fn told_listed(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let admitted = document.spec.engine().admitted().map(Arc::as_ref);
         if let Said::Dispatched(dispatch, _) = said {
-            if document
-                .spec
-                .engine()
-                .admitted()
-                .is_some_and(|admitted| admitted.reads_in_flight())
-            {
+            if admitted.is_some_and(|admitted| admitted.reads_in_flight()) {
                 self.listings.mark_sent(held.lease.id.0, dispatch.side);
             }
         }
         self.told_taken(document, held, said);
         if !document.settles {
-            self.lease_said(held, said, None);
+            self.lease_said(held, said, admitted, None);
             self.wake_owed_in_word(document);
             return;
         }
-        let admitted = document.spec.engine().admitted();
-        let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
+        let untrued = self.lease_said(held, said, admitted, admitted);
         self.wake_owed_in_word(document);
         self.settling(document, held, said, untrued);
     }
@@ -1399,7 +1394,6 @@ impl InProcess {
     pub(crate) fn pool_members(&self, pool: &Arc<[Arc<dyn Worker>]>) -> PoolMembers {
         let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
         PoolMembers {
-            live: OnceLock::new(),
             workers: Arc::clone(pool),
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
             ruled_draws: OwnWord(AtomicU64::new(0)),
@@ -1415,6 +1409,7 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
+            live: OnceLock::new(),
         }
     }
 }

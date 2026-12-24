@@ -335,7 +335,7 @@ impl<'d> Loaded<'_, 'd> {
                 continue;
             }
             let r = m.records(spec, &self.clock);
-            let cut = (labels != 0).then_some(r.carrying(labels));
+            let cut = (labels != 0).then(|| r.carrying(labels));
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
@@ -1026,8 +1026,10 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            self.note_upkeep(admitted.reported(loads, &self.clock, now));
+            let (deferred, faults) = admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(faults);
             self.tickets.reported(&*document, now);
+            drop(deferred);
         }
     }
 

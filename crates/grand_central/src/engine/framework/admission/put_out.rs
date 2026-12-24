@@ -16,15 +16,18 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 
+#[cfg(feature = "controller")]
+use super::booked::Key;
 use super::{
-    booked::{Booked, Left, DECODES, FIRST},
+    booked::{Booked, BookingKey, Left, DECODES, FIRST},
     fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
     WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
-    engine::decision::Target,
+    engine::{decision::Target, view::WorkerId},
     tracking::{lease::Side, rank_credit::SendSize},
 };
 
@@ -184,6 +187,75 @@ pub(crate) enum Handoff {
     Done,
 }
 
+fn same_weak<T: ?Sized>(a: Option<&Weak<T>>, b: Option<&Weak<T>>) -> bool {
+    a.and_then(Weak::upgrade)
+        .zip(b.and_then(Weak::upgrade))
+        .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct GuardOwner {
+    worker: Option<Weak<dyn Worker>>,
+    runtime: Option<Weak<WorkerRuntime>>,
+}
+
+impl GuardOwner {
+    fn of(first: Option<&Weak<WorkerLoad>>, worker: Option<&Arc<dyn Worker>>) -> Self {
+        let from_load = first.and_then(Weak::upgrade);
+        if let Some(worker) = worker {
+            if let Some(load) = from_load.as_ref().filter(|load| {
+                load.live_worker
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|live| Arc::ptr_eq(&live, worker))
+            }) {
+                return Self {
+                    worker: load.live_worker.clone(),
+                    runtime: load.live_runtime.clone(),
+                };
+            }
+            return Self {
+                worker: Some(Arc::downgrade(worker)),
+                runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
+            };
+        }
+        from_load.map_or_else(Self::default, |load| Self {
+            worker: load.live_worker.clone(),
+            runtime: load.live_runtime.clone(),
+        })
+    }
+
+    pub(super) fn matches(
+        &self,
+        worker: Option<&Weak<dyn Worker>>,
+        runtime: Option<&Weak<WorkerRuntime>>,
+    ) -> bool {
+        same_weak(self.worker.as_ref(), worker) || same_weak(self.runtime.as_ref(), runtime)
+    }
+}
+
+fn keep_or_relink(
+    slot: &mut Option<Weak<WorkerLoad>>,
+    target: Option<(WorkerId, u16)>,
+    found: Option<Weak<WorkerLoad>>,
+) {
+    if found.is_some() {
+        *slot = found;
+    } else if !target.is_some_and(|target| {
+        slot.as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|load| load.can_stand_for(target))
+    }) {
+        *slot = None;
+    }
+}
+
+#[derive(Debug)]
+struct FirstState {
+    on: Option<Weak<WorkerLoad>>,
+    part: Option<Part>,
+}
+
 #[derive(Debug)]
 struct DecodeState {
     on: Option<Weak<WorkerLoad>>,
@@ -197,14 +269,13 @@ pub(crate) struct Listed {
     mark: Mark,
     band: i32,
     part: Part,
-    parts: AtomicU64,
     pools: u8,
-    holding: AtomicU8,
     sent: AtomicU8,
     live_guards: AtomicU32,
+    guard_owner: GuardOwner,
     handoff: Mutex<Handoff>,
-    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
-    on: Option<Weak<WorkerLoad>>,
+    /// Active pool 0 membership and credit (`None` when not holding) under one lock.
+    first: Mutex<FirstState>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -327,17 +398,26 @@ impl Listed {
         pool & self.pools
     }
 
-    fn packed(part: Part) -> u64 {
-        (u64::from(part.tokens) << 32) | u64::from(part.uncached)
+    #[cfg(test)]
+    fn first_part(&self) -> Part {
+        self.first.lock().part.unwrap_or_default()
     }
 
-    fn first_part(&self) -> Part {
-        let word = self.parts.load(Relaxed);
-        Part {
-            tokens: (word >> 32) as u32,
-            uncached: word as u32,
-            output: 0,
-        }
+    fn first_frees(&self, sized: bool) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+        let (part, on) = {
+            let first = self.first.lock();
+            let Some(part) = first.part else {
+                return ([0; 3], None);
+            };
+            (part, first.on.as_ref().and_then(Weak::upgrade))
+        };
+        let frees = if sized {
+            let whole = Left(part).whole();
+            [1, whole.tokens.into(), whole.uncached.into()]
+        } else {
+            [1, part.tokens.into(), 0]
+        };
+        (frees, on)
     }
 
     fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
@@ -352,7 +432,9 @@ impl Listed {
     }
 
     fn clear_holding(&self) {
-        self.holding.store(0, Relaxed);
+        if self.pools & FIRST != 0 {
+            self.first.lock().part = None;
+        }
         if self.pools & DECODES != 0 {
             self.decode.lock().tokens = None;
         }
@@ -377,13 +459,20 @@ impl Listed {
         admitted: Option<&Admitted>,
         room: &Arc<LoadLimits>,
         placed: &Target,
+        booked: Option<BookingKey>,
         tokens: u32,
     ) {
         if self.pools & DECODES != 0 {
             let on = admitted.and_then(|admitted| {
-                let [_, on] = admitted.members_of(room, DECODES, placed);
+                let [_, on] = admitted.listed_members(room, DECODES, placed, booked);
                 on
             });
+            self.set_decode_on(on, tokens);
+        }
+    }
+
+    pub(super) fn set_decode_on(&self, on: Option<Weak<WorkerLoad>>, tokens: u32) {
+        if self.pools & DECODES != 0 {
             let tokens = Some(SendSize::stated(tokens).tokens());
             *self.decode.lock() = DecodeState { on, tokens };
         }
@@ -488,6 +577,7 @@ impl List {
         &self,
         (part, pools, band): (Part, u8, i32),
         on: [Option<Weak<WorkerLoad>>; 2],
+        guard_owner: GuardOwner,
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -508,17 +598,19 @@ impl List {
             mark,
             band,
             part,
-            parts: AtomicU64::new(Listed::packed(part)),
             pools,
-            holding: AtomicU8::new(pools & FIRST),
             sent: AtomicU8::new(pools & DECODES),
             live_guards: AtomicU32::new(0),
+            guard_owner,
             handoff: Mutex::new(Handoff::Pending),
+            first: Mutex::new(FirstState {
+                on: first,
+                part: (pools & FIRST != 0).then_some(Part { output: 0, ..part }),
+            }),
             decode: Mutex::new(DecodeState {
                 on: decode,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
-            on: first,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
@@ -783,8 +875,13 @@ impl LoadLimits {
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
         // already lowered `worker.load()` before this restate is reflected here.
         let dispatched = listed.sent_on(pool);
-        let live_guards = if pool == 0 {
+        let raw_guards = if pool == 0 {
             i64::from(listed.live_guards())
+        } else {
+            0
+        };
+        let live_guards = if raw_guards > 0 && load.shares_in_flight(&listed.guard_owner) {
+            raw_guards
         } else {
             0
         };
@@ -792,10 +889,12 @@ impl LoadLimits {
             0
         } else if dispatched {
             live_guards
+        } else if raw_guards > 0 {
+            // `ahead` / `guard_ahead` already transferred the unsent booking unit into the
+            // guard(s) on `guard_owner`.
+            live_guards
         } else {
-            // An unsent placement may already hold several `ahead` / `guard_ahead` guards; evicting
-            // it releases all of them, or its unsent booking unit when no guard exists yet.
-            off.0.max(live_guards)
+            off.0
         };
         let entries = &self.hold.entries;
         let on = load.on.read();
@@ -902,7 +1001,7 @@ impl LoadLimits {
         let unchanged = load.restating.load(SeqCst) == turn
             && (pool != 0
                 || (listed.sent_on(pool) == dispatched
-                    && i64::from(listed.live_guards()) == live_guards));
+                    && i64::from(listed.live_guards()) == raw_guards));
         frees && unchanged
     }
 
@@ -920,16 +1019,48 @@ impl LoadLimits {
 
     /// A missing credit means that side sent nothing.
     pub(crate) fn sent_listed(&self, listed: &Listed, side: Side, held: Option<(u32, u32)>) {
+        self.sent_listed_with(listed, side, held, None);
+    }
+
+    fn sent_listed_with(
+        &self,
+        listed: &Listed,
+        side: Side,
+        held: Option<(u32, u32)>,
+        relink: Option<(&Admitted, &Arc<Self>, &Target)>,
+    ) {
         let pool = listed.pool_sent_by(side);
         if pool == 0 {
             return;
         }
         if pool == DECODES {
-            listed.decode.lock().tokens = held.map(|(tokens, _)| SendSize::stated(tokens).tokens());
+            let tokens = held.map(|(tokens, _)| SendSize::stated(tokens).tokens());
+            let mut decode = listed.decode.lock();
+            if tokens.is_some() {
+                if let Some((admitted, room, placed)) = relink {
+                    let target = placed
+                        .pair
+                        .map(|pair| (pair.decode_id, pair.decode_dp_rank));
+                    let keep = target.is_some_and(|target| {
+                        decode
+                            .on
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|load| load.is_live_for(target))
+                    });
+                    if !keep {
+                        drop(decode);
+                        let on = admitted.sent_member(room, pool, placed);
+                        decode = listed.decode.lock();
+                        keep_or_relink(&mut decode.on, target, on);
+                    }
+                }
+            }
+            decode.tokens = tokens;
             return;
         }
         let Some((tokens, held)) = held else {
-            listed.holding.fetch_and(!pool, AcqRel);
+            listed.first.lock().part = None;
             return;
         };
         let uncached = if self.sized() {
@@ -937,32 +1068,35 @@ impl LoadLimits {
         } else {
             0
         };
-        let part = Listed::packed(Part {
+        let part = Part {
             tokens,
             uncached,
             output: 0,
-        });
-        listed.parts.store(part, Relaxed);
+        };
+        let mut first = listed.first.lock();
+        if let Some((admitted, room, placed)) = relink {
+            let target = (placed.id, placed.dp_rank);
+            let keep = first
+                .on
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|load| load.is_live_for(target));
+            if !keep {
+                drop(first);
+                let on = admitted.sent_member(room, pool, placed);
+                first = listed.first.lock();
+                keep_or_relink(&mut first.on, Some(target), on);
+            }
+        }
+        first.part = Some(part);
         listed.sent.fetch_or(pool, AcqRel);
-        listed.holding.fetch_or(pool, AcqRel);
     }
 
     fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
         if pool != 0 {
             return listed.decode_frees();
         }
-        if listed.holding.load(Acquire) & FIRST == 0 {
-            return ([0; 3], None);
-        }
-        let on = listed.on.as_ref().and_then(Weak::upgrade);
-        let part = listed.first_part();
-        let frees = if self.sized() {
-            let whole = Left(part).whole();
-            [1, whole.tokens.into(), whole.uncached.into()]
-        } else {
-            [1, part.tokens.into(), 0]
-        };
-        (frees, on)
+        listed.first_frees(self.sized())
     }
 
     #[cfg(test)]
@@ -1080,16 +1214,42 @@ impl LoadLimits {
 }
 
 impl Admitted {
+    #[cfg(test)]
     pub(crate) fn list_placed(
+        &self,
+        room: &Arc<LoadLimits>,
+        stated: (Part, u8, i32),
+        placed: &Target,
+        booked: Option<BookingKey>,
+        carried: Carried,
+    ) -> Option<Arc<Listed>> {
+        self.list_placed_on(room, stated, placed, booked, carried, None)
+    }
+
+    pub(crate) fn list_placed_on(
         &self,
         room: &Arc<LoadLimits>,
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
+        booked: Option<BookingKey>,
         carried: Carried,
+        worker: Option<&Arc<dyn Worker>>,
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
+        let on = self.listed_members(room, pools, placed, booked);
+        let guard_owner = if room.reads_in_flight() {
+            GuardOwner::of(on[0].as_ref(), worker)
+        } else {
+            GuardOwner::default()
+        };
+        list.list_as(
+            (part, pools, band),
+            on,
+            guard_owner,
+            Mark::new(),
+            Some(carried),
+            |_| {},
+        )
     }
 
     #[cfg(feature = "controller")]
@@ -1098,12 +1258,36 @@ impl Admitted {
         room: &Arc<LoadLimits>,
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
+        booked: Option<Key>,
         waker: Waker,
         sent: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
+        let on = self.listed_members(
+            room,
+            pools,
+            placed,
+            booked.map(|key| (self.generation, key)),
+        );
+        list.list_as(
+            (part, pools, band),
+            on,
+            GuardOwner::default(),
+            Mark::waking(waker),
+            None,
+            sent,
+        )
+    }
+
+    pub(crate) fn sent_listed(
+        &self,
+        room: &Arc<LoadLimits>,
+        listed: &Listed,
+        side: Side,
+        placed: &Target,
+        held: Option<(u32, u32)>,
+    ) {
+        room.sent_listed_with(listed, side, held, Some((self, room, placed)));
     }
 }
 
