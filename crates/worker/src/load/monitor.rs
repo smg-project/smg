@@ -4180,7 +4180,7 @@ async fn poll_group<G: Generation>(
     }
 
     let mut told = false;
-    let mut recovered_this_tick: FxHashSet<usize> = FxHashSet::default();
+    let mut recovery_polled_this_tick: FxHashSet<usize> = FxHashSet::default();
     while let Some(first) = by(ends, futures::StreamExt::next(&mut open.answers))
         .await
         .flatten()
@@ -4206,7 +4206,7 @@ async fn poll_group<G: Generation>(
             .flat_map(|answer| &answer.engine)
             .map(|(worker, _)| Arc::as_ptr(worker).addr())
             .collect();
-        recovered_this_tick.extend(
+        recovery_polled_this_tick.extend(
             engines
                 .iter()
                 .filter(|answer| answer.recovery_only && answer.asked >= now)
@@ -4253,7 +4253,7 @@ async fn poll_group<G: Generation>(
                     .filter(|worker| {
                         let key = Arc::as_ptr(worker).addr();
                         (late_keys.contains(&engine_of(worker.as_ref()))
-                            && !recovered_this_tick.contains(&key))
+                            && !recovery_polled_this_tick.contains(&key))
                             || late_recovery.contains(&key)
                     })
                     .cloned()
