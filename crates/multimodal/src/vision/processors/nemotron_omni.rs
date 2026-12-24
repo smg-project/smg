@@ -1413,7 +1413,7 @@ mod avx2 {
             }
             out.extend_from_slice(patch.as_flattened().as_flattened());
             #[cfg(all(test, not(target_feature = "avx2")))]
-            super::tests::record_f32_strip_append(patch.as_flattened().as_flattened().len());
+            super::tests::record_f32_strip_append();
         }
         true
     }
@@ -4990,8 +4990,11 @@ mod tests {
                 })
                 .unwrap();
 
-                let mut got_scalar = Vec::new();
-                let mut got_fast = Vec::new();
+                let frame_len = rows * cols * PATCH_VALUES;
+                let mut got_scalar = Vec::with_capacity(frame_len);
+                let (scalar_cap, scalar_ptr) = (got_scalar.capacity(), got_scalar.as_ptr());
+                let mut got_fast = Vec::with_capacity(frame_len);
+                let (fast_cap, fast_ptr) = (got_fast.capacity(), got_fast.as_ptr());
                 weights
                     .resize_strips_with_scratch(&raw, PATCH_SIZE, &mut scratch, |strip| {
                         assert!(write_resized_f32_strip_floats_scalar(
@@ -5013,6 +5016,26 @@ mod tests {
                         ));
                     })
                     .unwrap();
+                assert_eq!(
+                    got_scalar.capacity(),
+                    scalar_cap,
+                    "{w}x{h} seed={seed} scalar capacity grew"
+                );
+                assert_eq!(
+                    got_scalar.as_ptr(),
+                    scalar_ptr,
+                    "{w}x{h} seed={seed} scalar buffer moved"
+                );
+                assert_eq!(
+                    got_fast.capacity(),
+                    fast_cap,
+                    "{w}x{h} seed={seed} fast capacity grew"
+                );
+                assert_eq!(
+                    got_fast.as_ptr(),
+                    fast_ptr,
+                    "{w}x{h} seed={seed} fast buffer moved"
+                );
                 let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&got_scalar), bits(&ref_out), "{w}x{h} seed={seed}");
                 assert_eq!(bits(&got_fast), bits(&ref_out), "{w}x{h} seed={seed}");
@@ -5113,16 +5136,12 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     thread_local! {
-        static RESIZED_F32_STRIP_APPENDS: std::cell::Cell<(usize, usize)> =
-            const { std::cell::Cell::new((0, 0)) };
+        static RESIZED_F32_STRIP_APPENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    pub(super) fn record_f32_strip_append(floats: usize) {
-        RESIZED_F32_STRIP_APPENDS.with(|c| {
-            let (calls, total) = c.get();
-            c.set((calls + 1, total + floats));
-        });
+    pub(super) fn record_f32_strip_append() {
+        RESIZED_F32_STRIP_APPENDS.set(RESIZED_F32_STRIP_APPENDS.get() + 1);
     }
 
     #[test]
@@ -5134,13 +5153,15 @@ mod tests {
         let one_patch = vec![128.0_f32; PATCH_SIZE * PATCH_SIZE * 3];
 
         let mut fresh = Vec::new();
-        let (calls0, floats0) = RESIZED_F32_STRIP_APPENDS.get();
+        let calls0 = RESIZED_F32_STRIP_APPENDS.get();
         assert!(avx2::write_resized_f32_strip_floats(
             &one_patch, 1, &mut fresh
         ));
-        let (calls1, floats1) = RESIZED_F32_STRIP_APPENDS.get();
-        assert_eq!(calls1 - calls0, 1, "fresh Vec must append once per patch");
-        assert_eq!(floats1 - floats0, PATCH_VALUES);
+        assert_eq!(
+            RESIZED_F32_STRIP_APPENDS.get() - calls0,
+            1,
+            "fresh Vec must append once per patch"
+        );
         assert_eq!(fresh.len(), PATCH_VALUES);
         assert_eq!(
             fresh.capacity(),
@@ -5152,29 +5173,22 @@ mod tests {
             let strip = vec![128.0_f32; cols * PATCH_SIZE * PATCH_SIZE * 3];
             let mut out = Vec::with_capacity(cols * PATCH_VALUES);
             let cap_before = out.capacity();
-            let (calls0, floats0) = RESIZED_F32_STRIP_APPENDS.get();
+            let calls0 = RESIZED_F32_STRIP_APPENDS.get();
             assert!(avx2::write_resized_f32_strip_floats(&strip, cols, &mut out));
-            let (calls1, floats1) = RESIZED_F32_STRIP_APPENDS.get();
             assert_eq!(
-                calls1 - calls0,
+                RESIZED_F32_STRIP_APPENDS.get() - calls0,
                 cols,
                 "cols={cols}: expected one extend_from_slice per patch"
-            );
-            assert_eq!(
-                floats1 - floats0,
-                cols * PATCH_VALUES,
-                "cols={cols}: expected PATCH_VALUES floats per patch"
             );
             assert_eq!(out.len(), cols * PATCH_VALUES, "cols={cols} output len");
             assert_eq!(out.capacity(), cap_before, "cols={cols} must not grow");
         }
         let mut out = Vec::new();
-        let (calls0, floats0) = RESIZED_F32_STRIP_APPENDS.get();
+        let calls0 = RESIZED_F32_STRIP_APPENDS.get();
         assert!(!avx2::write_resized_f32_strip_floats(
             &[0.0; 12], 2, &mut out
         ));
-        let (calls1, floats1) = RESIZED_F32_STRIP_APPENDS.get();
-        assert_eq!((calls1 - calls0, floats1 - floats0), (0, 0));
+        assert_eq!(RESIZED_F32_STRIP_APPENDS.get() - calls0, 0);
         assert!(out.is_empty());
         assert_eq!(out.capacity(), 0);
     }
