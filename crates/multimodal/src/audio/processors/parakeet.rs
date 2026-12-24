@@ -589,7 +589,10 @@ fn power_and_mel_chunk(
     for mel in 0..n_mels {
         // Full-row fallback keeps `0.0 * inf = NaN` without changing finite lanes.
         let (first, last) = if chunk_finite { bands[mel] } else { (0, BINS) };
-        debug_assert!(first <= last && last <= BINS);
+        debug_assert!(
+            first <= last && last <= BINS,
+            "parakeet mel band out of range: {first}..{last} (max {BINS})"
+        );
         // Release clamps keep bin indexing bounds-check-free; an out-of-range band
         // reads `ln(LOG_ZERO_GUARD)` (empty range) or drops bins >= BINS.
         let last = last.min(BINS);
@@ -1280,9 +1283,19 @@ mod tests {
     #[test]
     fn parakeet_malformed_bands_panic_in_debug() {
         for bad_band in [(300, 320), (200, 300), (10, 5)] {
-            let res =
-                std::panic::catch_unwind(move || call_power_and_mel_with_malformed_band(bad_band));
-            assert!(res.is_err(), "band {bad_band:?} must panic in debug builds");
+            let err = std::panic::catch_unwind(move || {
+                call_power_and_mel_with_malformed_band(bad_band);
+            })
+            .expect_err("malformed band must panic in debug builds");
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("parakeet mel band out of range"),
+                "band {bad_band:?}: unexpected panic payload: {msg:?}"
+            );
         }
     }
 
