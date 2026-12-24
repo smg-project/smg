@@ -153,6 +153,7 @@ def _make_fake_encoder(
     with_shared_mr=True,
     embedding_pool=None,
     mm_global_cache=None,
+    pin_stalled_transfer=None,
 ):
     encoder = SimpleNamespace(
         rank=rank,
@@ -169,6 +170,8 @@ def _make_fake_encoder(
             preproc_executor=SimpleNamespace(submit=lambda *a, **k: None),
         ),
     )
+    if pin_stalled_transfer is not None:
+        encoder._pin_stalled_transfer = pin_stalled_transfer
     if with_shared_mr:
 
         def _orig_register(mm_data, embedding):
@@ -345,6 +348,38 @@ def test_gc_reentrancy_under_aggressive_threshold_never_deadlocks(monkeypatch):
     assert engine.deregister_calls == [pool.base]
     assert pool._buffer is None
 
+    # A final deferred release colliding with contains_ptr() still drains and tears down the slab.
+    engine2 = _FakeMooncakeEngine()
+    pool2 = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=512, engine=engine2)
+    _, ptr0, slot0 = pool2.try_alloc(256)
+    pool2.close()
+    assert engine2.deregister_calls == []
+
+    orig_lock = pool2._lock
+
+    class _ContendingLock:
+        def __enter__(self):
+            orig_lock.acquire()
+            # Simulate finalizer firing on another thread while contains_ptr holds _lock.
+            pool2.release_deferred(slot0)
+            return self
+
+        def __exit__(self, *exc):
+            orig_lock.release()
+
+        def acquire(self, *args, **kwargs):
+            return orig_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            return orig_lock.release()
+
+    pool2._lock = _ContendingLock()
+    pool2.contains_ptr(ptr0)
+    assert engine2.deregister_calls == [pool2.base], (
+        "contains_ptr must drain deferred releases after unlocking so teardown never strands"
+    )
+    assert pool2._buffer is None
+
 
 def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
     """Delayed async device copies finish before batch publication, direct RDMA, or rollback."""
@@ -467,6 +502,93 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
     assert engine2.transfers[-1][4] == b"C" * 256
     enc2._deregister_shared_mr(mm_c)
     pool2.close()
+
+    # 4. Event-record failure synchronizes the issuing stream before freeing the slot;
+    #    unconfirmable stream/event sync failures quarantine the slot and propagate errors.
+    class _FailingStream:
+        def __init__(self, *, fail_sync=False):
+            self.fail_sync = fail_sync
+            self.synced = False
+
+        def synchronize(self):
+            if self.fail_sync:
+                raise RuntimeError("injected stream sync failure")
+            for op in list(pending_copies):
+                op()
+            pending_copies.clear()
+            self.synced = True
+
+    record_mode = {"fail_record": True, "fail_sync": False}
+
+    class _ControllableEvent(_DelayedEvent):
+        def record(self, stream):
+            if record_mode["fail_record"]:
+                raise RuntimeError("injected event.record failure")
+            super().record(stream)
+
+        def synchronize(self):
+            if record_mode["fail_sync"]:
+                raise RuntimeError("injected event.synchronize failure")
+            super().synchronize()
+
+    active_stream = _FailingStream(fail_sync=False)
+    cuda_mod2 = SimpleNamespace(
+        Event=_ControllableEvent,
+        current_stream=lambda _dev: active_stream,
+    )
+    fake_torch2 = SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        device=_FakeDevice,
+        no_grad=nullcontext,
+        empty=lambda size, dtype="uint8", device="cpu": _AsyncByteTensor(
+            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
+        ),
+        get_device_module=lambda kind: cuda_mod2 if kind == "cuda" else SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch2)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
+
+    engine3 = _FakeMooncakeEngine()
+    enc3 = _make_fake_encoder(engine3, device="cuda:0")
+    enc3._stage_embedding_batch = lambda batch: batch
+    pool3 = epd_encoder._install_mooncake_staging_pool(enc3)
+    assert pool3 is not None
+
+    # 4a. event.record fails, stream.synchronize succeeds -> pending copy drains, slot freed.
+    src_f1 = _AsyncByteTensor(bytearray(b"F" * 256), 0, 256, dev, dtype="f32")
+    mm_f1 = SimpleNamespace(req_id="f1", embedding=src_f1, _mr_ptr=None)
+    with pytest.raises(RuntimeError, match="injected event.record failure"):
+        enc3._register_shared_mr(mm_f1, src_f1)
+    assert active_stream.synced and not pending_copies
+    assert pool3.in_flight_slots == 0
+
+    # 4b. Both event.record and stream.synchronize fail -> slot is quarantined from reuse.
+    active_stream = _FailingStream(fail_sync=True)
+    src_f2 = _AsyncByteTensor(bytearray(b"Q" * 256), 0, 256, dev, dtype="f32")
+    mm_f2 = SimpleNamespace(req_id="f2", embedding=src_f2, _mr_ptr=None)
+    with pytest.raises(RuntimeError, match="injected event.record failure"):
+        enc3._register_shared_mr(mm_f2, src_f2)
+    assert pool3.in_flight_slots == 1, "unconfirmed slot must stay quarantined"
+    pending_copies.clear()
+
+    # 4c. event.synchronize fails in _stage_embedding_batch and _deregister_shared_mr ->
+    #     event stays set, slot stays quarantined even across GC, and error propagates.
+    record_mode["fail_record"] = False
+    record_mode["fail_sync"] = True
+    src_f3 = _AsyncByteTensor(bytearray(b"S" * 256), 0, 256, dev, dtype="f32")
+    mm_f3 = SimpleNamespace(req_id="f3", embedding=src_f3, _mr_ptr=None)
+    enc3._register_shared_mr(mm_f3, src_f3)
+    assert mm_f3._mr_ptr == pool3.base + 256, "allocation must skip quarantined slot 0"
+    with pytest.raises(RuntimeError, match="injected event.synchronize failure"):
+        enc3._stage_embedding_batch([mm_f3])
+    assert mm_f3._smg_staging_event is not None, "event must remain set after failed sync"
+    with pytest.raises(RuntimeError, match="injected event.synchronize failure"):
+        enc3._deregister_shared_mr(mm_f3)
+    del mm_f3
+    gc.collect()
+    assert pool3.in_flight_slots == 2, "quarantined slots must not return to free list on GC"
+    pending_copies.clear()
 
 
 def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
@@ -613,6 +735,7 @@ def test_install_preconditions_skip_zmq_followers_older_sglang_and_native_pool(m
         _make_fake_encoder(None),
         _make_fake_encoder(_FakeMooncakeEngine(), embedding_pool=object()),
         _make_fake_encoder(_FakeMooncakeEngine(), mm_global_cache=object()),
+        _make_fake_encoder(_FakeMooncakeEngine(), pin_stalled_transfer=lambda *a, **k: None),
     ]
     for enc in cases:
         orig_reg = getattr(enc, "_register_shared_mr", None)
