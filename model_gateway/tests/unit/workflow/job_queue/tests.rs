@@ -1185,6 +1185,11 @@ async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() 
     let released = registry.reserve_id_for_url(url);
     registry.release_reservation_if_id(url, &released);
     let standing = registry.reserve_id_for_url(url);
+    assert_eq!(
+        cancel_registration(queue, url, &released).await,
+        Ok(None),
+        "with nothing in flight, the first listing answers on its own"
+    );
     QueueTest::hold_url_for_tests(queue, url, Job::REGISTRATION_TYPE);
 
     let marks = QueueTest::state(queue).cancelled_before_start;
