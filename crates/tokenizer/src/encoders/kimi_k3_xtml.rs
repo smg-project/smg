@@ -420,6 +420,35 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
     developer: true,
 };
 
+/// Upper bound on pre-reserved `PromptSegment` slots in `render_xtml_cow` so a
+/// hostile request with many ignored or empty turns cannot force unbounded
+/// memory. Covers a 20-turn tool-call conversation (~530 segments) with
+/// headroom (`640 * size_of::<PromptSegment>() = 20 KiB`).
+const MAX_INITIAL_SEGMENTS: usize = 640;
+
+fn initial_segment_capacity(
+    messages: &[Value],
+    has_tools: bool,
+    thinking: bool,
+    add_generation_prompt: bool,
+) -> usize {
+    let fixed = usize::from(has_tools) * 16
+        + usize::from(thinking) * 16
+        + usize::from(add_generation_prompt) * if thinking { 10 } else { 7 };
+    let msg_segs = match messages.len() {
+        n if n > 0 && messages[0].is_object() => {
+            if has_tools {
+                n.saturating_mul(26)
+            } else {
+                let per_extra = if thinking { 19 } else { 15 };
+                12usize.saturating_add((n - 1).saturating_mul(per_extra))
+            }
+        }
+        _ => 0,
+    };
+    fixed.saturating_add(msg_segs).min(MAX_INITIAL_SEGMENTS)
+}
+
 fn render_xtml(
     model: KimiXtml,
     messages: &[Value],
@@ -452,7 +481,12 @@ fn render_xtml_cow(
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
-    let mut out: Vec<PromptSegment> = Vec::new();
+    let mut out: Vec<PromptSegment> = Vec::with_capacity(initial_segment_capacity(
+        &messages,
+        params.tools.is_some_and(|t| !t.is_empty()),
+        thinking,
+        params.add_generation_prompt,
+    ));
 
     if params.tools.is_some_and(|t| !t.is_empty()) {
         push_request_tool_declare(&mut out, params)?;
