@@ -1,3 +1,5 @@
+//! Run with `cargo test -p smg-worker --features runtime --lib metrics::writers::tests`.
+
 use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::{
@@ -889,6 +891,77 @@ fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
 }
 
 #[test]
+fn dropping_a_load_guard_after_removal_leaves_the_address_out_of_the_interner() {
+    use crate::{
+        identity::basic::WorkerLoadGuard,
+        test_support::{ready_worker, WorkerRegistry},
+    };
+
+    let registry = WorkerRegistry::new();
+    for keep in [true, false] {
+        handles::force_on_this_thread(Some(keep));
+        for key in [None, Some("sticky")] {
+            let url = format!("http://removed-guard-{keep}-{}", key.is_some());
+            let worker = ready_worker(&url, "m");
+            let id = registry.register(Arc::clone(&worker)).expect("registered");
+            let guard = WorkerLoadGuard::with_key(worker, key);
+            assert!(is_interned(&url));
+
+            registry.remove(&id).expect("removed");
+            assert!(!is_interned(&url));
+            drop(guard);
+            assert!(!is_interned(&url), "key: {key:?}, handles kept: {keep}");
+        }
+    }
+    handles::reset();
+}
+
+#[test]
+fn worker_handle_writes_after_removal_leave_the_address_out_of_the_interner() {
+    for keep in [true, false] {
+        let url = format!("http://removed-handle-set-{keep}");
+        let (worker, witness) = held(&url);
+        let worker = worker.as_ref();
+        let metrics = worker.metric_handles().expect("a worker with handles");
+        let load = SchedulerLoadSnapshot::default();
+        let writes: &[(&str, &dyn Fn())] = &[
+            ("requests", &|| Metrics::record_worker_request(worker)),
+            ("engine load", &|| {
+                Metrics::record_engine_rank_load(worker, "m", "null", &load);
+            }),
+            ("active requests", &|| {
+                Metrics::set_worker_requests_active(metrics, 1);
+            }),
+            ("routing keys", &|| {
+                Metrics::set_worker_routing_keys_active(metrics, 1);
+            }),
+            ("success", &|| {
+                Metrics::record_worker_cb_outcome(metrics, "success");
+            }),
+            ("failure", &|| {
+                Metrics::record_worker_cb_outcome(metrics, "failure");
+            }),
+            ("failures", &|| {
+                Metrics::set_worker_cb_consecutive_failures(metrics, 1);
+            }),
+            ("successes", &|| {
+                Metrics::set_worker_cb_consecutive_successes(metrics, 1);
+            }),
+        ];
+        handles::force_on_this_thread(Some(keep));
+        for (_, write) in writes {
+            write();
+        }
+        Metrics::remove_worker_metrics(&url, witness);
+        for (name, write) in writes {
+            write();
+            assert!(!is_interned(&url), "{name}, handles kept: {keep}");
+        }
+    }
+    handles::reset();
+}
+
+#[test]
 fn kept_worker_outcome_counters_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
     let recorder = WorkerSeriesRecorder::new(
@@ -1262,6 +1335,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
             pd,
         }
     }
+    let labels = || handles::EngineLabels::new(Arc::from("http://pd-unit:1"), "m", 0);
     let mut rank = handles::EngineRankHandles::default();
     let kept_roles: Vec<String> = (0..handles::MAX_KEPT_PD_ROLES)
         .map(|i| format!("pd-role-unit-{i}"))
@@ -1277,14 +1351,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
                 prefill_queue_reqs: Some((i + 1) as i64),
                 decode_queue_reqs: None,
             }];
-            Metrics::set_engine_rank_gauges(
-                Some(&mut rank),
-                "http://pd-unit:1",
-                "m",
-                "null",
-                0,
-                &view_of(&pd),
-            );
+            Metrics::set_engine_rank_gauges(Some(&mut rank), labels, "null", &view_of(&pd));
         }
         let after_warmup = recorder.gauge_registrations.load(Ordering::Relaxed);
         assert_eq!(after_warmup, 6 + handles::MAX_KEPT_PD_ROLES);
@@ -1305,14 +1372,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
                 decode_queue_reqs: None,
             },
         ];
-        Metrics::set_engine_rank_gauges(
-            Some(&mut rank),
-            "http://pd-unit:1",
-            "m",
-            "null",
-            0,
-            &view_of(&mixed),
-        );
+        Metrics::set_engine_rank_gauges(Some(&mut rank), labels, "null", &view_of(&mixed));
         assert_eq!(
             recorder.gauge_registrations.load(Ordering::Relaxed),
             after_warmup,
@@ -1326,14 +1386,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
             prefill_queue_reqs: Some(999),
             decode_queue_reqs: None,
         }];
-        Metrics::set_engine_rank_gauges(
-            Some(&mut rank),
-            "http://pd-unit:1",
-            "m",
-            "null",
-            0,
-            &view_of(&overflow),
-        );
+        Metrics::set_engine_rank_gauges(Some(&mut rank), labels, "null", &view_of(&overflow));
         assert!(!is_interned(overflow_role));
         let after_overflow = recorder.gauge_registrations.load(Ordering::Relaxed);
         assert_eq!(after_overflow, after_warmup + 1);
@@ -1346,14 +1399,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
                 prefill_queue_reqs: Some((i + 10) as i64),
                 decode_queue_reqs: None,
             }];
-            Metrics::set_engine_rank_gauges(
-                Some(&mut rank),
-                "http://pd-unit:1",
-                "m",
-                "null",
-                0,
-                &view_of(&pd),
-            );
+            Metrics::set_engine_rank_gauges(Some(&mut rank), labels, "null", &view_of(&pd));
         }
         assert_eq!(
             recorder.gauge_registrations.load(Ordering::Relaxed),

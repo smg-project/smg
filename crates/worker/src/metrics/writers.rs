@@ -1,6 +1,7 @@
 //! The worker's own metric writers and the string interner every writer of the gateway shares.
 
 use std::{
+    cell::LazyCell,
     collections::BTreeMap,
     fmt,
     sync::{
@@ -85,7 +86,7 @@ pub fn is_interned(s: &str) -> bool {
 /// The handles a worker's request, circuit-breaker and engine-load records go through, held by what
 /// writes them (the worker, its breaker, its routing-key load), so a record hashes no address.
 pub struct WorkerHandles {
-    url: String,
+    url: Arc<str>,
     kept: ArcSwap<handles::Kept>,
     pd_window_published: AtomicBool,
 }
@@ -95,7 +96,7 @@ impl WorkerHandles {
     /// so the series that exist are the ones written.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
-            url: url.into(),
+            url: Arc::from(url.into()),
             kept: ArcSwap::new(handles::Kept::none()),
             pd_window_published: AtomicBool::new(false),
         }
@@ -114,6 +115,11 @@ impl WorkerHandles {
         &self.url
     }
 
+    /// A handle can outlive removal. Rebuilding it must never put the address back in the interner.
+    fn url_label(&self) -> Arc<str> {
+        Arc::clone(&self.url)
+    }
+
     fn kept(&self) -> Option<Guard<Arc<handles::Kept>>> {
         handles::keep_handles().then(|| handles::Kept::current(&self.kept))
     }
@@ -125,6 +131,11 @@ impl fmt::Debug for WorkerHandles {
             .field("url", &self.url)
             .finish_non_exhaustive()
     }
+}
+
+/// The `worker` label: the address the handle set holds, interned only for a worker without one.
+fn worker_label(worker: &dyn Worker, handles: Option<&WorkerHandles>) -> Arc<str> {
+    handles.map_or_else(|| intern_string(worker.url()), WorkerHandles::url_label)
 }
 
 mod handles {
@@ -173,22 +184,13 @@ mod handles {
     }
 
     impl EngineLabels {
-        fn new(worker_url: &str, model_id: &str, dp_rank: i32) -> Self {
+        pub(super) fn new(worker: Arc<str>, model_id: &str, dp_rank: i32) -> Self {
             Self {
-                worker: intern_string(worker_url),
+                worker,
                 model: intern_model_label(model_id),
                 dp_rank: rank_label(dp_rank),
             }
         }
-    }
-
-    pub(super) fn engine_labels<'l>(
-        slot: &'l mut Option<EngineLabels>,
-        worker_url: &str,
-        model_id: &str,
-        dp_rank: i32,
-    ) -> &'l EngineLabels {
-        slot.get_or_insert_with(|| EngineLabels::new(worker_url, model_id, dp_rank))
     }
 
     pub(super) struct EngineCoreHandles {
@@ -832,22 +834,19 @@ impl Metrics {
 
     /// A request dispatched to a worker (each attempt, each PD side), counted at the send.
     pub fn record_worker_request(worker: &dyn Worker) {
-        let (worker_url, model_id) = (worker.url(), worker.model_id());
-        let Some(kept) = worker.metric_handles().and_then(WorkerHandles::kept) else {
-            Self::worker_requests(worker_url, intern_model_label(model_id)).increment(1);
-            return;
-        };
-        if let Some(counter) = kept.requests.get() {
+        let metrics = worker.metric_handles();
+        let kept = metrics.and_then(WorkerHandles::kept);
+        if let Some(counter) = kept.as_ref().and_then(|set| set.requests.get()) {
             counter.increment(1);
             return;
         }
         // A label the interner refused is used and not kept, so its sentinel's series is not pinned
         // to this worker for its life.
-        let model = intern_model_label(model_id);
-        let refused = handles::is_sentinel(&model);
-        let counter = Self::worker_requests(worker_url, model);
+        let model = intern_model_label(worker.model_id());
+        let kept = kept.filter(|_| !handles::is_sentinel(&model));
+        let counter = Self::worker_requests(worker_label(worker, metrics), model);
         counter.increment(1);
-        if !refused {
+        if let Some(kept) = kept {
             let _ = kept.requests.set(counter);
         }
     }
@@ -855,13 +854,13 @@ impl Metrics {
     /// A worker registered: its request counter exists from zero, so a worker that gets no traffic
     /// shows as such instead of being absent.
     pub fn init_worker_requests(worker_url: &str, model_id: &str) {
-        Self::worker_requests(worker_url, intern_model_label(model_id)).increment(0);
+        Self::worker_requests(intern_string(worker_url), intern_model_label(model_id)).increment(0);
     }
 
-    fn worker_requests(worker_url: &str, model: Arc<str>) -> metrics::Counter {
+    fn worker_requests(worker_url: Arc<str>, model: Arc<str>) -> metrics::Counter {
         counter!(
             "smg_worker_requests_total",
-            "worker" => intern_string(worker_url),
+            "worker" => worker_url,
             "model" => model
         )
     }
@@ -874,7 +873,7 @@ impl Metrics {
             || {
                 gauge!(
                     "smg_worker_requests_active",
-                    "worker" => intern_string(&worker.url)
+                    "worker" => worker.url_label()
                 )
             },
         );
@@ -910,7 +909,7 @@ impl Metrics {
             || {
                 gauge!(
                     "smg_worker_routing_keys_active",
-                    "worker" => intern_string(&worker.url)
+                    "worker" => worker.url_label()
                 )
             },
         );
@@ -1430,7 +1429,7 @@ impl Metrics {
         let build = || {
             counter!(
                 "smg_worker_cb_outcomes_total",
-                "worker" => intern_string(&worker.url),
+                "worker" => worker.url_label(),
                 "outcome" => outcome
             )
         };
@@ -1490,14 +1489,14 @@ impl Metrics {
     fn worker_cb_failures_gauge(worker: &WorkerHandles) -> metrics::Gauge {
         gauge!(
             "smg_worker_cb_consecutive_failures",
-            "worker" => intern_string(&worker.url)
+            "worker" => worker.url_label()
         )
     }
 
     fn worker_cb_successes_gauge(worker: &WorkerHandles) -> metrics::Gauge {
         gauge!(
             "smg_worker_cb_consecutive_successes",
-            "worker" => intern_string(&worker.url)
+            "worker" => worker.url_label()
         )
     }
 
@@ -1579,8 +1578,10 @@ impl Metrics {
         dp_rank: i32,
         view: &RankMetricsView<'_>,
     ) {
-        let worker_url = worker.url();
-        if let Some(kept) = worker.metric_handles().and_then(WorkerHandles::kept) {
+        let metrics = worker.metric_handles();
+        let labels =
+            || handles::EngineLabels::new(worker_label(worker, metrics), model_id, dp_rank);
+        if let Some(kept) = metrics.and_then(WorkerHandles::kept) {
             let mut kept_loads = kept.engine_loads.lock();
             let by_model = &mut *kept_loads;
             let rank = match by_model.get_mut(model_id) {
@@ -1588,19 +1589,17 @@ impl Metrics {
                 None => handles::engine_rank(by_model, model_id, dp_rank),
             };
             if let Some(rank) = rank {
-                Self::set_engine_rank_gauges(Some(rank), worker_url, model_id, role, dp_rank, view);
+                Self::set_engine_rank_gauges(Some(rank), labels, role, view);
                 return;
             }
         }
-        Self::set_engine_rank_gauges(None, worker_url, model_id, role, dp_rank, view);
+        Self::set_engine_rank_gauges(None, labels, role, view);
     }
 
     fn set_engine_rank_gauges(
         mut rank: Option<&mut handles::EngineRankHandles>,
-        worker_url: &str,
-        model_id: &str,
+        labels: impl FnOnce() -> handles::EngineLabels,
         role: &'static str,
-        dp_rank: i32,
         view: &RankMetricsView<'_>,
     ) {
         let mut unkept_core = None;
@@ -1618,13 +1617,8 @@ impl Metrics {
             *core_slot = None;
             *kv_capacity_slot = None;
         }
-        let mut labels = None;
-        let core = core_slot.get_or_insert_with(|| {
-            handles::EngineCoreHandles::new(
-                handles::engine_labels(&mut labels, worker_url, model_id, dp_rank),
-                role,
-            )
-        });
+        let labels = LazyCell::new(labels);
+        let core = core_slot.get_or_insert_with(|| handles::EngineCoreHandles::new(&labels, role));
         core.running.set(view.num_running_reqs as f64);
         core.waiting.set(view.num_waiting_reqs as f64);
         core.token_usage.set(view.token_usage);
@@ -1633,11 +1627,7 @@ impl Metrics {
         if let Some(capacity) = view.kv_capacity_tokens {
             kv_capacity_slot
                 .get_or_insert_with(|| {
-                    handles::engine_gauge(
-                        "smg_engine_kv_capacity_tokens",
-                        handles::engine_labels(&mut labels, worker_url, model_id, dp_rank),
-                        &core.role,
-                    )
+                    handles::engine_gauge("smg_engine_kv_capacity_tokens", &labels, &core.role)
                 })
                 .set(capacity as f64);
         }
@@ -1677,14 +1667,8 @@ impl Metrics {
                 ),
             ] {
                 if let Some(value) = value {
-                    slot.get_or_insert_with(|| {
-                        handles::engine_pd_gauge(
-                            name,
-                            handles::engine_labels(&mut labels, worker_url, model_id, dp_rank),
-                            &pd.role,
-                        )
-                    })
-                    .set(value);
+                    slot.get_or_insert_with(|| handles::engine_pd_gauge(name, &labels, &pd.role))
+                        .set(value);
                 }
             }
         }
