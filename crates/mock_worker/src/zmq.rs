@@ -983,12 +983,9 @@ async fn forward_request(
                 ..
             } => {
                 let finish = map_finish(finish_reason);
-                let completed_prefill = !matches!(
-                    finish,
-                    EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error
-                );
-                let prefill = (!prefill_reported)
-                    .then(|| prefill_stats(prompt_tokens, cached_tokens, completed_prefill));
+                let prefill = (!prefill_reported).then(|| {
+                    prefill_stats(prompt_tokens, cached_tokens, prefill_completed(finish))
+                });
                 let batch = token_batch(
                     engine_index,
                     request_id,
@@ -1004,6 +1001,13 @@ async fn forward_request(
     }
 }
 
+fn prefill_completed(finish: EngineCoreFinishReason) -> bool {
+    !matches!(
+        finish,
+        EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error
+    )
+}
+
 fn prefill_stats(prompt_tokens: u32, cached_tokens: u32, completed_prefill: bool) -> PrefillStats {
     PrefillStats {
         num_prompt_tokens: prompt_tokens,
@@ -1015,6 +1019,16 @@ fn prefill_stats(prompt_tokens: u32, cached_tokens: u32, completed_prefill: bool
         num_cached_tokens: cached_tokens,
         ..Default::default()
     }
+}
+
+fn scripted_prefill_stats(answer: &Answer, prompt_len: usize) -> PrefillStats {
+    let completed_prefill =
+        !answer.output_ids.is_empty() || prefill_completed(map_finish(&answer.finish_reason));
+    prefill_stats(
+        answer.prompt_tokens(prompt_len),
+        answer.cached_tokens,
+        completed_prefill,
+    )
 }
 
 #[expect(
@@ -1040,13 +1054,7 @@ async fn scripted_request(
             last: true,
         });
     }
-    let prompt_tokens = answer.prompt_tokens(prompt_len);
-    let prefill = PrefillStats {
-        num_prompt_tokens: prompt_tokens,
-        num_computed_tokens: prompt_tokens,
-        num_cached_tokens: answer.cached_tokens,
-        ..Default::default()
-    };
+    let prefill = scripted_prefill_stats(&answer, prompt_len);
     if !answer.stall.is_zero() {
         tokio::time::sleep(answer.stall).await;
     }
@@ -2035,6 +2043,78 @@ mod tests {
         let last_finish = rest.last().and_then(|o| o.finish_reason);
         assert_eq!(last_finish, Some(EngineCoreFinishReason::Abort));
         assert!(rest.iter().all(|o| o.prefill_stats.is_none()), "{rest:?}");
+    }
+
+    fn scripted_answer(
+        ids: &[u32],
+        prompt: Option<u32>,
+        cached: u32,
+        finish: &str,
+    ) -> script::Scripted {
+        Answer::parse(&serde_json::json!({
+            "output_ids": ids, "output_text": "", "prompt_tokens": prompt,
+            "cached_tokens": cached, "finish_reason": finish,
+        }))
+        .expect("script")
+    }
+
+    #[test]
+    fn scripted_prefill_stats_follows_realistic_computed_token_rules() {
+        for (ids, prompt, cached, finish, (p, c, h)) in [
+            (&[20][..], None, 0, "stop", (10, 10, 0)),
+            (&[20], None, 4, "stop", (10, 6, 4)),
+            (&[20], None, 10, "stop", (10, 0, 10)),
+            (&[20], None, 25, "stop", (10, 0, 25)),
+            (&[20], Some(100), 40, "stop", (100, 60, 40)),
+            (&[20], None, 4, "abort", (10, 6, 4)),
+            (&[], None, 4, "stop", (10, 6, 4)),
+            (&[], None, 4, "abort", (10, 0, 4)),
+            (&[], None, 4, "error", (10, 0, 4)),
+        ] {
+            let answer = scripted_answer(ids, prompt, cached, finish).answer;
+            assert_eq!(scripted_prefill_stats(&answer, 10), want_prefill(p, c, h));
+        }
+        let zero_chunks = Answer::parse(&serde_json::json!({
+            "output_text": "", "chunks": [0, 0], "finish_reason": "abort",
+        }))
+        .expect("script")
+        .answer;
+        assert_eq!(
+            scripted_prefill_stats(&zero_chunks, 10),
+            want_prefill(10, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scripted_rank_reports_computed_prompt_tokens_once_over_zmq() {
+        use EngineCoreFinishReason as F;
+        let mut cfg = test_config();
+        cfg.realistic = false;
+        let rank = RunningRank::start(cfg, 4_308).await;
+        for (i, (ids, prompt, cached, reason, frames, finish, (p, c, h))) in [
+            (&[20, 21][..], Some(10), 4, "abort", 2, F::Abort, (10, 6, 4)),
+            (&[], None, 1, "abort", 1, F::Abort, (3, 0, 1)),
+            (&[], None, 1, "error", 1, F::Error, (3, 0, 1)),
+            (&[], None, 1, "stop", 1, F::Stop, (3, 2, 1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            script::enqueue(
+                "zmq:4308",
+                vec![scripted_answer(ids, prompt, cached, reason)],
+            )
+            .expect("rank");
+            let out = drain_outputs(&mut rank.submit(&format!("s-{i}"), &[4, 5, 6], 0).await).await;
+            let tokens: Vec<u32> = out.iter().flat_map(|o| o.new_token_ids.clone()).collect();
+            let want = want_prefill(p, c, h);
+            assert_eq!(
+                (out.len(), tokens.as_slice(), out[0].prefill_stats.as_ref()),
+                (frames, ids, Some(&want))
+            );
+            assert!(out[1..].iter().all(|o| o.prefill_stats.is_none()));
+            assert_eq!(out.last().and_then(|o| o.finish_reason), Some(finish));
+        }
     }
 
     #[tokio::test]
