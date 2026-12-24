@@ -6,28 +6,23 @@ gateway:
 workers:
   - name: a
   - name: b
-    args: [--context-length, "65536", --gen-ms, "60000"]
+    args: [--context-length, "65536", --engine, realistic]
 
 script:
-  # Bias least-load toward `a` during prime so `b` (`--gen-ms 60000`) is staffed without serving it.
-  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 1 } }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 1 }
+  # Prime both workers so both are staffed into admission; either worker answers promptly.
   - send:
       as: prime
       headers: { x-smg-priority: bulk }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 2 }
   # Saturate `a` at its limit of 1 while `b` stays idle and holds the only remaining room.
-  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0 } }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 0 }
   - until:
       report_read: { worker: a, running: 1, waiting: 0 }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0.5 }
-  # Timeout on `b` opens its circuit breaker and must drop `b` from admission room immediately.
+  # Arm a one-shot stall on `b` so `trip` times out, opens `b`'s breaker, and drops `b`'s room at once.
+  - fault: { worker: b, stall_ms: 60000, count: 1 }
   - send:
       as: trip
       headers: { x-pin: b }
@@ -58,7 +53,7 @@ script:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
 
 expect:
-  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - answers: { of: prime, status: 200 }
   - answers: { of: trip, status: 504, code: call_upstream_timeout }
   - metric:
       name: smg_policy_admission_requests_total

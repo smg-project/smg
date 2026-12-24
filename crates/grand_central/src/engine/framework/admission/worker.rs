@@ -928,19 +928,37 @@ impl Since {
         false
     }
 
-    /// Lock-free, close-only readiness sync outside `Admitted::kept`.
+    /// Close-only, and takes no lock: it can run on any publishing thread, even inside
+    /// `Held::restate` under `kept` and `judging`. Bumps `readiness_gen` before reading readiness.
     #[cold]
     #[inline(never)]
     pub(super) fn sync_readiness(&self, worker: &dyn Worker) {
-        self.readiness_gen.fetch_add(1, SeqCst);
+        let seen = self.readiness_gen.fetch_add(1, SeqCst).wrapping_add(1);
         if self.load.over.load(SeqCst) & RETIRED != 0 {
             return;
         }
-        if worker.routing_state().eligible_ignoring_overload() {
-            return;
+        match catch_unwind(AssertUnwindSafe(|| {
+            worker.routing_state().eligible_ignoring_overload()
+        })) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(panic) => {
+                defer_or_release(panic);
+                defer_contained(|| {
+                    warn!(
+                        worker = %worker.redacted_url(),
+                        "a worker's readiness read panicked: treating as not ready"
+                    );
+                });
+            }
         }
+        #[cfg(test)]
+        super::tests::run_the_sync_readiness_step();
         let mut was = self.load.over.load(SeqCst);
         loop {
+            if self.readiness_gen.load(SeqCst) != seen {
+                return;
+            }
             let next = was | NOT_READY;
             if next == was {
                 return;

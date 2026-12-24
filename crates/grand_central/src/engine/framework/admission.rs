@@ -25,6 +25,7 @@ use smg_worker::{
     load::state::{LoadCursor, LoadSnapshot},
     runtime::{
         LoadObserverGuard, ReadinessObserverGuard, WorkerLoadObserver, WorkerReadinessObserver,
+        WorkerRuntime,
     },
 };
 
@@ -2363,13 +2364,21 @@ impl Held {
         new: Self,
         key: Key,
         wake: Option<&InFlightWake>,
+        runtime: Option<&Arc<WorkerRuntime>>,
     ) -> (Arc<dyn Worker>, bool) {
         let old = std::mem::replace(self, new);
         let mut reopened = false;
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
-            let _ = self.join(&member.load_limits, member.pool, key, wake, None);
+            let _ = self.join(
+                &member.load_limits,
+                member.pool,
+                key,
+                wake,
+                None,
+                Some(runtime),
+            );
         }
         (old.worker, reopened)
     }
@@ -2411,14 +2420,20 @@ impl Held {
         (id, first): Key,
         wake: Option<&InFlightWake>,
         rejoin: Option<(&Workers, &ParkedMap)>,
+        resolved_runtime: Option<Option<&Arc<WorkerRuntime>>>,
     ) -> Option<Option<ParkedKey>> {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
             let reads_if = pool == 0 && load_limits.reads_in_flight();
-            #[cfg(test)]
-            tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = self.worker.runtime_state();
+            let runtime = match resolved_runtime {
+                Some(rt) => rt.cloned(),
+                None => {
+                    #[cfg(test)]
+                    tests::run_the_join_step(reads_if, &*self.worker);
+                    self.worker.runtime_state()
+                }
+            };
             let unobservable = reads_if && runtime.is_none();
             let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
             let (since, resumed_key) = match resumed {
@@ -2522,16 +2537,15 @@ impl Held {
         limits: &Arc<LoadLimits>,
         at: usize,
         rule: &LoadLimitRule,
-        held: &mut (f64, f64, u32),
+        held: &mut (f64, f64, u32, u32),
     ) {
-        let needs_report = rule.reads_report();
+        let bit = NOT_READY | uncounted_bit(at) | if rule.reads_report() { UNREPORTED } else { 0 };
         for member in self.of.iter().filter(|member| {
-            let over = member.since.load.over.load(SeqCst);
             member.since.stands_in(limits, rule.pool)
-                && over & NOT_READY == 0
-                && (!needs_report || over & UNREPORTED == 0)
+                && member.since.load.over.load(SeqCst) & bit == 0
         }) {
             if let Some(Some((used, cap, _, _))) = member.parts.get(at) {
+                held.3 += 1;
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
@@ -2835,19 +2849,23 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
-) -> (Arc<dyn Worker>, bool) {
+) -> (Arc<dyn Worker>, bool, Option<Arc<WorkerRuntime>>) {
     let old_valid = held.valid_through;
-    // Build incoming before touching the index so a panicking read leaves both unchanged.
+    // Build incoming and read its runtime before touching indexes or standing members.
     #[cfg(test)]
     tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
+    #[cfg(test)]
+    tests::run_the_join_step(true, &**worker);
+    let runtime = worker.runtime_state();
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    let (old, woke) = held.stand_as(incoming, key, wake, runtime.as_ref());
+    (old, woke, runtime)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -3699,32 +3717,44 @@ impl Admitted {
         let wake = self.in_flight_wake.get();
         let mut resumed_parked = Vec::new();
         for ((_, key), worker) in members {
-            let held = match held.entry(key) {
+            let (held, resolved_runtime) = match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
-                    if !held.holds(worker) {
+                    let rt = if held.holds(worker) {
+                        None
+                    } else {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
-                        mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let old_ranks = held.ranks;
+                        let (old, woke, rt) =
+                            rebind_held(held, worker, key, wake, by_url, expiries);
+                        mark_dirty(dirty, key, old_ranks);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
                         }
                         sync_unobservable(unobservable, key, held);
                         out_workers.push(old);
-                    }
-                    held
+                        Some(rt)
+                    };
+                    (held, rt)
                 }
                 Entry::Vacant(entry) => {
                     let incoming = Held::of(worker);
                     index_url(by_url, &incoming.filed, key);
-                    entry.insert(incoming)
+                    (entry.insert(incoming), None)
                 }
             };
-            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
-            {
+            let rt_arg = resolved_runtime.as_ref().map(Option::as_ref);
+            if let Some(resumed) = held.join(
+                load_limits,
+                pool,
+                key,
+                wake,
+                Some((workers, parked)),
+                rt_arg,
+            ) {
                 mark_dirty(dirty, key, held.ranks);
                 if let Some(pk) = resumed {
                     resumed_parked.push(pk);
@@ -4058,8 +4088,8 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        mark_dirty(dirty, *key, held.ranks);
-                        let (old, woke) = rebind_held(
+                        let old_ranks = held.ranks;
+                        let (old, woke, _) = rebind_held(
                             held,
                             stands,
                             *key,
@@ -4067,6 +4097,7 @@ impl Admitted {
                             by_url,
                             expiries,
                         );
+                        mark_dirty(dirty, *key, old_ranks);
                         if is_sweep {
                             retry.insert(*key, None);
                         } else {
@@ -4832,12 +4863,12 @@ impl Admitted {
                 continue;
             };
             let load_limits = &known.load_limits;
-            for (load_limit, (rule, counted)) in load_limits.limits().enumerate() {
+            for (load_limit, (rule, _)) in load_limits.limits().enumerate() {
                 if load_limits.counts_nothing(rule) {
                     continue;
                 }
-                let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);
-                let workers = counted.load(Relaxed);
+                let (used, ceiling, without_window, workers) =
+                    kept.held(load_limits, load_limit, rule);
                 let idle = workers == 0
                     && rule.pool == LoadLimits::ENCODERS
                     && load_limits.encoders_absent();
@@ -4905,8 +4936,8 @@ impl Kept {
         load_limits: &Arc<LoadLimits>,
         at: usize,
         rule: &LoadLimitRule,
-    ) -> (f64, f64, u32) {
-        let mut held = (0.0, 0.0, 0);
+    ) -> (f64, f64, u32, u32) {
+        let mut held = (0.0, 0.0, 0, 0);
         for worker in self.workers.values() {
             worker.add_usage(load_limits, at, rule, &mut held);
         }

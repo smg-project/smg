@@ -17,18 +17,20 @@ use smg_worker::{
     model_card::ModelCard,
     runtime::StallReason,
     test_support::{
-        count_worker_reads, no_health_check, panicking_reads, ready_worker, without_runtime_state,
-        PANIC_STATUS,
+        count_worker_reads, no_health_check, panicking_reads, panicking_reads_with, ready_worker,
+        without_runtime_state, PANIC_ROUTING_STATE, PANIC_STATUS,
     },
     worker::WorkerStatus,
 };
 
 use super::{
     super::{DeferredPayloads, NOT_READY, RETIRED},
-    at_the_crossing, at_the_rejudge, at_the_restate_cas, clear_set_step, load_limit,
+    at_the_crossing, at_the_rejudge, at_the_restate_cas, at_the_sync_readiness, clear_set_step,
+    load_limit,
     load_panics::on_worker_load,
-    on_set_step, room_holding, Admitted, BandEntries, CostTerm, DispatchCredit, Hold,
-    LoadLimitRule, OwnLimit, Part, Room, SentSettings, WorkerId, COUNT_ONLY, MODEL, QUEUED,
+    on_join_runtime_state, on_set_step, room_holding, Admitted, BandEntries, CostTerm,
+    DispatchCredit, Hold, LoadLimitRule, OwnLimit, Part, Room, SentSettings, WorkerId, COUNT_ONLY,
+    MODEL, QUEUED,
 };
 use crate::{
     document::spec::QueueOrder,
@@ -1091,5 +1093,309 @@ fn verdict_excludes_not_ready_without_marking_worker_overloaded() {
         verdicts.overloaded(Role::Single, (room.ids[1], 0)),
         Some(false),
         "NOT_READY closes PoolRoom::free without marking worker overloaded for has-capacity"
+    );
+}
+
+#[test]
+fn delayed_sync_readiness_does_not_close_worker_after_ready_recovery_and_restate() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally))
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let admitted = Arc::new(admitted);
+    let w0 = ready_worker("http://delayed-recover:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let id = worker_id(&*w0);
+    let clock = Arc::new(DecisionClock::new());
+    let start = Instant::now();
+    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, start);
+    let member = admitted.member_of(&limits, 0, (id, 0)).expect("member");
+    assert!(limits.open());
+
+    // Pause the NotReady callback after reading NotReady; publish Ready and complete a restate
+    // on another thread before the delayed callback reaches its CAS loop.
+    let w_bg = Arc::clone(&w0);
+    let adm_bg = Arc::clone(&admitted);
+    let clock_bg = Arc::clone(&clock);
+    at_the_sync_readiness(move || {
+        thread::spawn(move || {
+            w_bg.set_status(WorkerStatus::Ready);
+            adm_bg.swept(&clock_bg, start + Duration::from_secs(1));
+        })
+        .join()
+        .expect("recovery thread");
+    });
+    w0.set_status(WorkerStatus::NotReady);
+
+    assert_eq!(
+        member.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "delayed NotReady callback must not set NOT_READY after Ready recovery and restate"
+    );
+    assert!(limits.open(), "recovered worker room must stay open");
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 1);
+}
+
+#[test]
+fn delayed_sync_readiness_does_not_close_reactivated_since() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let admitted = Arc::new(admitted);
+    let w0 = ready_worker("http://delayed-reactivate:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let id = worker_id(&*w0);
+    let clock = Arc::new(DecisionClock::new());
+    let start = Instant::now();
+    let token = Arc::new(());
+    let mut deferred = super::super::DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[Some((0, (&workers, Some(&token), &[id], None, 0)))],
+        None,
+        (&clock, start),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    let original = admitted.member_of(&limits, 0, (id, 0)).expect("member");
+    assert!(limits.open());
+
+    // Pause NotReady callback after reading NotReady; another thread retires, parks, and
+    // reactivates the exact same Since while Ready before the stale callback resumes.
+    let w_bg = Arc::clone(&w0);
+    let workers_bg = Arc::clone(&workers);
+    let adm_bg = Arc::clone(&admitted);
+    let lim_bg = Arc::clone(&limits);
+    let clock_bg = Arc::clone(&clock);
+    let orig_bg = Arc::clone(&original);
+    let token_slot = Arc::new(parking_lot::Mutex::new(Some(token)));
+    let token_bg = Arc::clone(&token_slot);
+    let live_token2 = Arc::new(parking_lot::Mutex::new(None));
+    let live_bg = Arc::clone(&live_token2);
+    at_the_sync_readiness(move || {
+        thread::spawn(move || {
+            drop(token_bg.lock().take());
+            adm_bg.swept(&clock_bg, start + Duration::from_secs(1));
+            assert_ne!(orig_bg.load.over.load(SeqCst) & RETIRED, 0);
+            w_bg.set_status(WorkerStatus::Ready);
+            let token2 = Arc::new(());
+            let mut deferred2 = super::super::DeferredDrops::default();
+            adm_bg.staffed_into_pools(
+                &lim_bg,
+                &[Some((0, (&workers_bg, Some(&token2), &[id], None, 0)))],
+                None,
+                (&clock_bg, start + Duration::from_secs(2)),
+                &mut deferred2,
+                (|_| true, |_| {}),
+            );
+            let resumed = adm_bg.member_of(&lim_bg, 0, (id, 0)).expect("reactivated");
+            assert!(Arc::ptr_eq(&orig_bg, &resumed), "must reuse parked Since");
+            assert!(
+                lim_bg.open(),
+                "reactivated Since is open before stale resumes"
+            );
+            *live_bg.lock() = Some(token2);
+        })
+        .join()
+        .expect("reactivation thread");
+    });
+    w0.set_status(WorkerStatus::NotReady);
+
+    assert_eq!(
+        original.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "delayed NotReady callback must not close a reactivated Since"
+    );
+    assert!(limits.open(), "reactivated worker room must stay open");
+    drop(live_token2.lock().take());
+}
+
+#[test]
+fn panicking_routing_state_in_readiness_observer_is_contained_and_closes_room() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(
+        ready_worker("http://obs-panic-0:8000", MODEL),
+        Arc::clone(&mask),
+    );
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let id = worker_id(&*w0);
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, start);
+    assert!(limits.open());
+
+    // Arm routing_state() panic: publishing NotReady must not unwind and must close room.
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    w0.set_status(WorkerStatus::NotReady);
+    assert!(
+        !limits.open(),
+        "panicking routing_state() in observer must close room without unwinding"
+    );
+    let member = admitted.member_of(&limits, 0, (id, 0)).expect("member");
+    assert_ne!(member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    // Payload Drop that re-acquires `kept` during a restate must be deferred until `kept` unlocks.
+    let mask2 = Arc::new(AtomicU8::new(0));
+    let dropped_outside_kept = Arc::new(AtomicBool::new(false));
+    let mut adm2 = Admitted::new(1);
+    let rule2 = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    adm2.admit("batch", (i32::MIN, -1), vec![rule2], enforced_hold(), [0]);
+    let lim2 = adm2.load_limits(0, MODEL).expect("admission active");
+    let adm2 = Arc::new(adm2);
+    let adm_weak = Arc::downgrade(&adm2);
+    let flag = Arc::clone(&dropped_outside_kept);
+    let w2 = panicking_reads_with(
+        ready_worker("http://obs-panic-1:8000", MODEL),
+        Arc::clone(&mask2),
+        Arc::new(move || {
+            if let Some(a) = adm_weak.upgrade() {
+                a.uses(|_| {});
+                flag.store(true, SeqCst);
+            }
+        }),
+    );
+    let ws2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
+    let id2 = worker_id(&*w2);
+    adm2.staffed(&lim2, 0, (&ws2, &[id2], None), None, &clock, start);
+
+    let (tx, rx) = mpsc::channel();
+    let adm_run = Arc::clone(&adm2);
+    let w2_run = Arc::clone(&w2);
+    let mask2_run = Arc::clone(&mask2);
+    let handle = thread::spawn(move || {
+        on_set_step(move || {
+            mask2_run.store(PANIC_ROUTING_STATE, SeqCst);
+            w2_run.set_status(WorkerStatus::NotReady);
+        });
+        adm_run.swept(
+            &DecisionClock::new(),
+            Instant::now() + Duration::from_secs(1),
+        );
+        clear_set_step();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("deferred observer panic payload must not deadlock kept");
+    handle.join().expect("sweep thread");
+    assert!(
+        dropped_outside_kept.load(SeqCst),
+        "panic payload Drop ran cleanly after kept unlocked"
+    );
+    assert!(!lim2.open());
+}
+
+#[test]
+fn replacement_runtime_state_panic_preserves_standing_sent_only_membership() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+
+    let w1 = ready_worker("http://rebind-panic:8000", MODEL);
+    let id = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    admitted.staffed(&limits, 0, (&list1, &[id], None), None, &clock, start);
+    assert!(limits.open());
+
+    let w2 = ready_worker("http://rebind-panic:8000", MODEL);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|_| {
+            panic_any("simulated replacement runtime_state panic");
+        });
+        admitted.staffed(
+            &limits,
+            0,
+            (&list2, &[id], None),
+            None,
+            &clock,
+            start + Duration::from_millis(10),
+        );
+    }));
+    assert!(
+        unwound.is_err(),
+        "replacement runtime_state panic must unwind"
+    );
+
+    // Original binding and its standing membership must remain intact before and after sweep.
+    {
+        let kept = admitted.kept.lock();
+        let held = kept.workers.get(&(id, 0)).expect("original binding kept");
+        assert!(held.holds(&w1), "must keep original worker on unwind");
+        assert!(
+            !held.of.is_empty(),
+            "replacement runtime_state panic must not orphan standing membership"
+        );
+    }
+    drop(list2);
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    assert!(
+        limits.open(),
+        "standing worker stays live and open after sweep while its list remains alive"
+    );
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.ceiling, u.workers)));
+    assert_eq!(uses, [(0.0, 1.0, 1)]);
+}
+
+#[test]
+fn usage_scrape_draining_mid_load_read_keeps_workers_consistent_with_ceiling() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let w0 = ready_worker("http://usage-drain-0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let id = worker_id(&*w0);
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, start);
+
+    // Drain w0 during added_for_usage (after add_usage already checked NOT_READY == 0).
+    let during = {
+        let _hook = on_worker_load(|w| w.set_status(WorkerStatus::Draining));
+        let mut out = Vec::new();
+        admitted.uses(|u| out.push((u.used, u.ceiling, u.workers)));
+        out
+    };
+    assert_eq!(
+        during,
+        [(0.0, 5.0, 1)],
+        "usage scrape must not report 0 workers alongside a positive ceiling"
+    );
+
+    let mut after = Vec::new();
+    admitted.uses(|u| after.push((u.used, u.ceiling, u.workers)));
+    assert_eq!(
+        after,
+        [(0.0, 0.0, 0)],
+        "next scrape excludes the drained worker from both ceiling and worker count"
     );
 }
