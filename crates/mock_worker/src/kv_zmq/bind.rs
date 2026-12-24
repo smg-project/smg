@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use engine_zmq_client::protocol::handshake::KvEventsConfig;
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -15,9 +15,13 @@ pub struct BoundPublisher {
     pub(super) replay: Option<RouterSocket>,
 }
 
-fn advertised(ep: &str) -> String {
-    ep.replace("tcp://0.0.0.0:", "tcp://127.0.0.1:")
-        .replace("tcp://[::]:", "tcp://[::1]:")
+fn is_wildcard(ep: &str) -> bool {
+    let host = ep.strip_prefix("tcp://").and_then(|r| {
+        r.strip_prefix('[')
+            .and_then(|v| v.split_once(']'))
+            .or_else(|| r.rsplit_once(':'))
+    });
+    host.is_some_and(|(h, _)| h == "*" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()))
 }
 
 impl BoundPublisher {
@@ -29,18 +33,20 @@ impl BoundPublisher {
         self.replay_endpoint.as_deref()
     }
 
-    /// Build the handshake [`KvEventsConfig`], rewriting wildcard bind hosts to loopback.
-    pub fn handshake_config(&self, cfg: &KvZmqConfig) -> KvEventsConfig {
-        KvEventsConfig {
+    /// Build the handshake [`KvEventsConfig`], omitting wildcard bind hosts (`0.0.0.0`, `::`, `*`).
+    pub fn handshake_config(&self, cfg: &KvZmqConfig) -> Option<KvEventsConfig> {
+        let ok = !is_wildcard(&self.endpoint)
+            && !self.replay_endpoint.as_deref().is_some_and(is_wildcard);
+        ok.then(|| KvEventsConfig {
             enable_kv_cache_events: true,
             publisher: "zmq".to_string(),
-            endpoint: advertised(&self.endpoint),
-            replay_endpoint: self.replay_endpoint.as_deref().map(advertised),
+            endpoint: self.endpoint.clone(),
+            replay_endpoint: self.replay_endpoint.clone(),
             buffer_steps: u32::try_from(cfg.buffer_steps.max(1)).unwrap_or(u32::MAX),
             hwm: 0,
             max_queue_size: 0,
             topic: cfg.topic.clone(),
-        }
+        })
     }
 
     pub async fn close(self) {
@@ -107,8 +113,12 @@ impl KvPublisherGuard {
         let stop = Arc::new(Semaphore::new(0));
         let mut tasks = JoinSet::new();
         for (engine, kv) in pairs {
+            let sub = (
+                engine.subscribe_published(),
+                engine.fault_status().generation,
+            );
             let stop = Arc::clone(&stop);
-            tasks.spawn(super::run_logged(engine, kv, async move {
+            tasks.spawn(super::run_logged(engine, sub, kv, async move {
                 let _ = stop.acquire().await;
             }));
         }
@@ -287,7 +297,9 @@ mod tests {
             buffer_steps: 256,
             ..KvZmqConfig::default()
         };
-        let hs = first.handshake_config(&cfg);
+        let hs = first
+            .handshake_config(&cfg)
+            .expect("explicit loopback advertises config");
         assert!(hs.enable_kv_cache_events);
         assert_eq!(hs.publisher, "zmq");
         assert_eq!(hs.endpoint, first.endpoint());
@@ -299,52 +311,84 @@ mod tests {
             buffer_steps: 0,
             ..KvZmqConfig::default()
         };
-        assert_eq!(first.handshake_config(&zero_cfg).buffer_steps, 1);
+        assert_eq!(
+            first
+                .handshake_config(&zero_cfg)
+                .expect("explicit loopback advertises config")
+                .buffer_steps,
+            1
+        );
 
         let no_replay = bind_ephemeral(false).await.expect("pub-only bind");
         parse_loopback_port(no_replay.endpoint());
         assert_eq!(no_replay.replay_endpoint(), None);
-        assert_eq!(no_replay.handshake_config(&cfg).replay_endpoint, None);
+        assert_eq!(
+            no_replay
+                .handshake_config(&cfg)
+                .expect("explicit loopback advertises config")
+                .replay_endpoint,
+            None
+        );
     }
 
     #[tokio::test]
-    async fn handshake_config_rewrites_wildcard_endpoints_to_loopback() {
+    async fn handshake_config_omits_wildcard_and_advertises_concrete_endpoints() {
         let cfg = KvZmqConfig {
             host: "0.0.0.0".to_string(),
             ..KvZmqConfig::default()
         };
         let bound_v4 = bind(&cfg).await.expect("ipv4 wildcard bind");
-        let pub_port_v4 = bound_v4
-            .endpoint()
-            .strip_prefix("tcp://0.0.0.0:")
-            .expect("bound ipv4 wildcard endpoint")
-            .to_string();
-        let replay_port_v4 = bound_v4
+        assert!(bound_v4.endpoint().starts_with("tcp://0.0.0.0:"));
+        assert!(bound_v4
             .replay_endpoint()
             .expect("bound ipv4 replay")
-            .strip_prefix("tcp://0.0.0.0:")
-            .expect("bound ipv4 wildcard replay endpoint")
-            .to_string();
-        let hs_v4 = bound_v4.handshake_config(&cfg);
-        assert_eq!(hs_v4.endpoint, format!("tcp://127.0.0.1:{pub_port_v4}"));
-        assert_eq!(
-            hs_v4.replay_endpoint.as_deref(),
-            Some(format!("tcp://127.0.0.1:{replay_port_v4}").as_str())
+            .starts_with("tcp://0.0.0.0:"));
+        assert!(
+            bound_v4.handshake_config(&cfg).is_none(),
+            "wildcard 0.0.0.0 must omit handshake config"
         );
         bound_v4.close().await;
 
-        let synth_v6 = BoundPublisher {
-            endpoint: "tcp://[::]:19100".to_string(),
-            replay_endpoint: Some("tcp://[::]:19110".to_string()),
-            publisher: PubSocket::new(),
-            replay: None,
-        };
-        let hs_v6_synth = synth_v6.handshake_config(&cfg);
-        assert_eq!(hs_v6_synth.endpoint, "tcp://[::1]:19100");
-        assert_eq!(
-            hs_v6_synth.replay_endpoint.as_deref(),
-            Some("tcp://[::1]:19110")
-        );
+        for (endpoint, replay) in [
+            ("tcp://0.0.0.0:19100", None),
+            ("tcp://[::]:19100", Some("tcp://[::]:19110")),
+            ("tcp://[0:0:0:0:0:0:0:0]:19100", None),
+            ("tcp://*:19100", Some("tcp://*:19110")),
+            ("tcp://127.0.0.1:19100", Some("tcp://0.0.0.0:19110")),
+            ("tcp://10.0.0.5:19100", Some("tcp://[::]:19110")),
+        ] {
+            let synth = BoundPublisher {
+                endpoint: endpoint.to_string(),
+                replay_endpoint: replay.map(str::to_string),
+                publisher: PubSocket::new(),
+                replay: None,
+            };
+            assert!(
+                synth.handshake_config(&cfg).is_none(),
+                "wildcard endpoint ({endpoint}, {replay:?}) must return None"
+            );
+        }
+
+        for (endpoint, replay) in [
+            ("tcp://127.0.0.1:19100", Some("tcp://127.0.0.1:19110")),
+            ("tcp://[::1]:19100", Some("tcp://[::1]:19110")),
+            ("tcp://10.0.0.5:19100", Some("tcp://10.0.0.5:19110")),
+            ("tcp://[fd00::1]:19100", Some("tcp://[fd00::1]:19110")),
+            ("ipc:///tmp/kv-pub.sock", Some("ipc:///tmp/kv-replay.sock")),
+            ("ipc:///tmp/kv-pub.sock", None),
+        ] {
+            let synth = BoundPublisher {
+                endpoint: endpoint.to_string(),
+                replay_endpoint: replay.map(str::to_string),
+                publisher: PubSocket::new(),
+                replay: None,
+            };
+            let hs = synth.handshake_config(&cfg).unwrap_or_else(|| {
+                panic!("concrete endpoint ({endpoint}, {replay:?}) must advertise")
+            });
+            assert_eq!(hs.endpoint, endpoint);
+            assert_eq!(hs.replay_endpoint.as_deref(), replay);
+        }
 
         if std::net::TcpListener::bind("[::]:0").is_ok() {
             let cfg_v6 = KvZmqConfig {
@@ -352,22 +396,10 @@ mod tests {
                 ..KvZmqConfig::default()
             };
             let bound_v6 = bind(&cfg_v6).await.expect("ipv6 wildcard bind");
-            let pub_port_v6 = bound_v6
-                .endpoint()
-                .strip_prefix("tcp://[::]:")
-                .expect("bound ipv6 wildcard endpoint")
-                .to_string();
-            let replay_port_v6 = bound_v6
-                .replay_endpoint()
-                .expect("bound ipv6 replay")
-                .strip_prefix("tcp://[::]:")
-                .expect("bound ipv6 wildcard replay endpoint")
-                .to_string();
-            let hs_v6 = bound_v6.handshake_config(&cfg_v6);
-            assert_eq!(hs_v6.endpoint, format!("tcp://[::1]:{pub_port_v6}"));
-            assert_eq!(
-                hs_v6.replay_endpoint.as_deref(),
-                Some(format!("tcp://[::1]:{replay_port_v6}").as_str())
+            assert!(bound_v6.endpoint().starts_with("tcp://[::]:"));
+            assert!(
+                bound_v6.handshake_config(&cfg_v6).is_none(),
+                "wildcard :: must omit handshake config"
             );
             bound_v6.close().await;
         }
@@ -1228,5 +1260,112 @@ mod tests {
         .await
         .expect("dropping KvPublisherGuard must abort task and release ports while engine lives");
         drop(engine);
+    }
+
+    #[test]
+    fn kv_publisher_guard_spawn_subscribes_synchronously_before_first_poll() {
+        use engine_servicer::kv_wire::{WireEvent, WireTokens};
+
+        let engine_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("engine runtime");
+        let pub_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("publisher runtime");
+
+        let (engine, mut observed) = engine_rt.block_on(async {
+            let params = EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..EngineParams::default()
+            };
+            let engine = Engine::spawn(params);
+            let observed = engine.subscribe_published();
+            (engine, observed)
+        });
+
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        let bound = pub_rt.block_on(bind(&cfg)).expect("bind fixed ports");
+
+        let guard = {
+            let _enter = pub_rt.enter();
+            KvPublisherGuard::spawn(vec![(engine.clone(), (cfg, bound))])
+        };
+
+        let prompt: Vec<u32> = (100..132).collect();
+        engine_rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
+            engine.submit(NewRequest {
+                request_id: "sync-sub-0".to_string(),
+                prompt_token_ids: prompt.clone(),
+                max_new: 1,
+                choice: 0,
+                events: tx,
+            });
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            observed.next().await.expect("engine published batch");
+        });
+
+        pub_rt.block_on(async move {
+            let mut dealer = DealerSocket::new();
+            dealer
+                .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+                .await
+                .expect("dealer connects");
+            let mut req = ZmqMessage::from(Vec::new());
+            req.push_back(0u64.to_be_bytes().to_vec().into());
+            let first = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    dealer.send(req.clone()).await.expect("replay req");
+                    let reply = dealer.recv().await.expect("replay reply");
+                    if reply.get(2).map(|f| f.as_ref()) != Some(&END_SEQ[..]) {
+                        break reply;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("batch emitted before first publisher poll must be replayed");
+            assert_eq!(
+                first.get(2).map(|f| f.as_ref()),
+                Some(&0u64.to_be_bytes()[..])
+            );
+            let wire: WireBatch =
+                rmp_serde::from_slice(first.get(3).expect("payload")).expect("decodes");
+            let stored_tokens: Vec<u32> = wire
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    WireEvent::BlockStored(b) => match &b.token_ids {
+                        WireTokens::Ids(ids) => Some(ids.as_slice()),
+                        WireTokens::Bigrams(_) => None,
+                    },
+                    _ => None,
+                })
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(stored_tokens, prompt);
+            let end = dealer.recv().await.expect("end marker");
+            assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+            guard.stop().await;
+            drop(dealer);
+        });
+        drop((observed, engine));
     }
 }

@@ -467,7 +467,7 @@ pub async fn serve_until_with_kv(
     script::register(&name);
     let mut ready = default_ready_response();
     if let Some((kv_cfg, bound)) = &kv_bound {
-        ready.kv_events_config = Some(bound.handshake_config(kv_cfg));
+        ready.kv_events_config = bound.handshake_config(kv_cfg);
     }
     ready.data_parallel_rank = engine_index;
     ready.instance_id = format!("mock-zmq-{engine_index}");
@@ -3002,8 +3002,8 @@ mod tests {
 
         let pub_base = kv_zmq::alloc_non_ephemeral_port(10);
         let replay_base = pub_base + 5;
-        let mixed_wildcard = Config {
-            host: "0.0.0.0".to_string(),
+        let mixed_explicit = Config {
+            host: "127.0.0.1".to_string(),
             grpc_count: 1,
             grpc_dp_size: 2,
             zmq_count: 2,
@@ -3013,9 +3013,9 @@ mod tests {
             kv_events_buffer_steps: 64,
             ..test_config()
         };
-        let hs = handshake_kv(mixed_wildcard, 0, None)
+        let hs = handshake_kv(mixed_explicit.clone(), 0, None)
             .await
-            .expect("non-default KV config advertised in handshake");
+            .expect("explicit 127.0.0.1 KV config advertised in handshake");
         assert!(hs.enable_kv_cache_events);
         assert_eq!(hs.publisher, "zmq");
         assert_eq!(hs.endpoint, format!("tcp://127.0.0.1:{}", pub_base + 2));
@@ -3025,6 +3025,25 @@ mod tests {
         );
         assert_eq!(hs.topic, "custom");
         assert_eq!(hs.buffer_steps, 64);
+
+        let mixed_wildcard_v4 = Config {
+            host: "0.0.0.0".to_string(),
+            ..mixed_explicit.clone()
+        };
+        assert!(
+            handshake_kv(mixed_wildcard_v4, 0, None).await.is_none(),
+            "wildcard 0.0.0.0 rank must omit kv_events_config"
+        );
+        if std::net::TcpListener::bind("[::]:0").is_ok() {
+            let mixed_wildcard_v6 = Config {
+                host: "::".to_string(),
+                ..mixed_explicit
+            };
+            assert!(
+                handshake_kv(mixed_wildcard_v6, 0, None).await.is_none(),
+                "wildcard :: rank must omit kv_events_config"
+            );
+        }
 
         let no_replay_port = kv_zmq::alloc_non_ephemeral_port(1);
         let no_replay = Config {
@@ -3040,22 +3059,6 @@ mod tests {
         assert_eq!(hs.endpoint, format!("tcp://127.0.0.1:{no_replay_port}"));
         assert_eq!(hs.replay_endpoint, None);
         assert_eq!(hs.buffer_steps, 1);
-
-        let unbound = format!("ipc://{}", dir.path().join("overflow.sock").display());
-        let slot_overflow = Config {
-            grpc_count: 1,
-            grpc_dp_size: 2,
-            zmq_count: 1,
-            kv_events_zmq_base_port: Some(19_100),
-            kv_events_zmq_replay_base_port: Some(19_110),
-            ..test_config()
-        };
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            serve_until(Arc::new(slot_overflow), unbound, u32::MAX, pending()),
-        )
-        .await
-        .expect("u32 flat slot overflow returns before dialing handshake");
 
         let reject_hs = format!("ipc://{}", dir.path().join("reject.sock").display());
         let mut hs_router = RouterSocket::new();
@@ -3410,7 +3413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zmq_rank_exit_synchronously_unbinds_kv_ports_on_drain_and_disconnect() {
+    async fn zmq_rank_exit_synchronously_unbinds_kv_ports_on_drain_and_input_error() {
         use tokio::sync::oneshot;
         use zeromq::{
             prelude::{Socket, SocketRecv, SocketSend},

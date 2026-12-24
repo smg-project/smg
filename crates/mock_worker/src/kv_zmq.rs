@@ -155,8 +155,13 @@ pub(crate) fn check_compat(
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
 
-pub(crate) async fn run_logged<T>(e: Engine, (c, b): Bound, s: impl Future<Output = T>) {
-    let res = run_until(e, c, b, futures::FutureExt::map(s, |_| ())).await;
+pub(crate) type Sub = (
+    std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
+    u64,
+);
+
+pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
+    let res = run_sub(e, sub, b, s).await;
     let _ = res.inspect_err(|err| tracing::error!("{err}"));
 }
 
@@ -164,7 +169,8 @@ pub(crate) async fn run_logged<T>(e: Engine, (c, b): Bound, s: impl Future<Outpu
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        run_logged(engine, (cfg, bound), std::future::pending::<()>()).await;
+        let res = run_on(engine, cfg, bound).await;
+        let _ = res.inspect_err(|e| tracing::error!("{e}"));
     }
 }
 
@@ -178,7 +184,20 @@ pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) -> 
 pub async fn run_until(
     engine: Engine,
     cfg: KvZmqConfig,
-    mut bound: BoundPublisher,
+    bound: BoundPublisher,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let sub = (
+        engine.subscribe_published(),
+        engine.fault_status().generation,
+    );
+    run_sub(engine, sub, (cfg, bound), shutdown).await
+}
+
+async fn run_sub(
+    engine: Engine,
+    sub: Sub,
+    (cfg, mut bound): Bound,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     if let Err(e) = check_compat(
@@ -198,10 +217,13 @@ pub async fn run_until(
         bound.replay_endpoint().unwrap_or("off"),
         cfg.topic
     );
+    // Release this handle so an unregistered engine (`Engine::spawn`) closes `events` once its
+    // caller drops it; a fleet engine never closes, so `shutdown` is what ends a rank's loop.
+    drop(engine);
     tokio::select! {
         biased;
         () = shutdown => {}
-        () = run(engine, cfg, &mut bound.publisher, &mut bound.replay) => {}
+        () = run(sub, cfg, &mut bound.publisher, &mut bound.replay) => {}
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
@@ -209,22 +231,17 @@ pub async fn run_until(
 }
 
 async fn run(
-    engine: Engine,
+    (mut events, mut generation): Sub,
     cfg: KvZmqConfig,
     publisher: &mut PubSocket,
     replay: &mut Option<RouterSocket>,
 ) {
-    let mut events = engine.subscribe_published();
     let mut state = Publisher::new(
         cfg.topic.into_bytes(),
         cfg.buffer_steps,
         cfg.dp_rank,
         cfg.wire,
     );
-    let mut generation = engine.fault_status().generation;
-    // Release this handle so an unregistered engine (`Engine::spawn`) closes `events` once its
-    // caller drops it; a fleet engine never closes, so `shutdown` is what ends a rank's loop.
-    drop(engine);
     if cfg.wire == Wire::Sglang {
         // SGLang's scheduler clears its cache at startup and says so.
         let message = state.publish(&startup_cleared(), &[]);

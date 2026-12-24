@@ -825,6 +825,18 @@ pub(super) fn tool_schemas(tools: &[&Value]) -> String {
     schemas.join("\n")
 }
 
+/// Renders borrowed request `tools` into DeepSeek's newline-joined JSON schema
+/// lines after stripping client-supplied mark scalars.
+pub(crate) fn render_request_tools_schemas(tools: &[Value]) -> String {
+    let clean_tools = marks::without_marks(tools);
+    let converted = tools_from_openai_format(&clean_tools);
+    if converted.is_empty() {
+        String::new()
+    } else {
+        tool_schemas(&converted)
+    }
+}
+
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
 #[inline]
 pub(crate) fn has_tools(msg: &Value) -> bool {

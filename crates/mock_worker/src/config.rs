@@ -705,9 +705,7 @@ impl Config {
 impl Config {
     pub fn engine_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine_params_for(worker);
-        if !worker.starts_with("http:") {
-            params.output_table = crate::script::output_table(self);
-        }
+        params.output_table = crate::script::output_table(self);
         params
     }
 
@@ -2650,6 +2648,16 @@ mod tests {
             (r5.port, r5.replay_port, r5.dp_rank),
             (19105, Some(19111), Some(5))
         );
+        let r4 = cfg.try_kv_zmq_for_zmq(4).expect("rank 4").expect("cfg");
+        let r5 = cfg.try_kv_zmq_for_zmq(5).expect("rank 5").expect("cfg");
+        assert_eq!(
+            (r4.port, r4.replay_port, r4.dp_rank),
+            (19104, Some(19110), Some(4))
+        );
+        assert_eq!(
+            (r5.port, r5.replay_port, r5.dp_rank),
+            (19105, Some(19111), Some(5))
+        );
     }
 
     #[test]
@@ -2769,7 +2777,13 @@ mod tests {
         let bound = crate::kv_zmq::bind_ephemeral(false)
             .await
             .expect("ephemeral bind");
-        assert_eq!(bound.handshake_config(&kv).buffer_steps, 1);
+        assert_eq!(
+            bound
+                .handshake_config(&kv)
+                .expect("concrete loopback endpoint")
+                .buffer_steps,
+            1
+        );
         bound.close().await;
     }
 
