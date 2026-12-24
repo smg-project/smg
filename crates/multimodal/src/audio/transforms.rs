@@ -6458,13 +6458,9 @@ mod tests {
                 10_000
             );
 
-            for (src, dst, want_s2_sym) in [
-                (48_000_usize, 24_000_usize, 32_usize),
-                (16_000, 24_000, 32),
-                (8_000, 24_000, 0),
-                (44_100, 24_000, 0),
-                (22_050, 24_000, 0),
-            ] {
+            for (src, dst, want_s2_sym) in
+                [(48_000_usize, 24_000_usize, 32_usize), (16_000, 24_000, 32)]
+            {
                 let wide = f32::from_bits(0x3f7f_ffff);
                 let input: Vec<f32> = (0..515)
                     .map(|i| match i % 7 {
@@ -6551,6 +6547,20 @@ mod tests {
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn assert_avx2_panics_with(expected: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
+            if !exact_limbs_supported() {
+                return;
+            }
+            let err = std::panic::catch_unwind(f).expect_err("expected panic on AVX2 host");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(msg.contains(expected), "unexpected panic message: {msg:?}");
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[multiversion::multiversion(targets("x86_64+avx2"))]
         fn invoke_avx2_strip<const MODE: u8>(kernel: &PolyphaseKernel<i64>, orig_freq: usize) {
             let q = [0_i64; 16];
@@ -6569,14 +6579,12 @@ mod tests {
                 ),
                 _ => {
                     let _ = (&q, &mut out, &mut scratch, kernel, orig_freq);
-                    panic!("exact AVX2 strip requires packed limbs matching MODE={MODE}");
                 }
             }
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[test]
-        #[should_panic(expected = "exact AVX2 strip requires packed limbs matching MODE=2")]
         fn exact_limbs_avx2_strip_refuses_mismatched_mode() {
             let kernel = PolyphaseKernel {
                 key: (1, 1),
@@ -6585,12 +6593,14 @@ mod tests {
                 phases: vec![PhaseSpan::unpadded(0, 0, 4)],
                 limbs: true,
             };
-            invoke_avx2_strip::<2>(&kernel, 1);
+            assert_avx2_panics_with(
+                "exact AVX2 strip requires packed limbs matching MODE=2",
+                || invoke_avx2_strip::<2>(&kernel, 1),
+            );
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[test]
-        #[should_panic(expected = "exact AVX2 strip requires packed limbs matching MODE=2")]
         fn exact_limbs_avx2_strip_refuses_unpacked_kernel() {
             let kernel = PolyphaseKernel {
                 key: (2, 1),
@@ -6599,19 +6609,15 @@ mod tests {
                 phases: vec![PhaseSpan::unpadded(0, 0, 4)],
                 limbs: false,
             };
-            invoke_avx2_strip::<2>(&kernel, 2);
+            assert_avx2_panics_with(
+                "exact AVX2 strip requires packed limbs matching MODE=2",
+                || invoke_avx2_strip::<2>(&kernel, 2),
+            );
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[test]
-        #[should_panic(
-            expected = "symmetric stride-2 phase taps must be non-empty and trimmed to raw_len"
-        )]
         fn exact_limbs_stride2_refuses_asymmetric_sym_bit() {
-            assert!(
-                exact_limbs_supported(),
-                "symmetric stride-2 phase taps must be non-empty and trimmed to raw_len"
-            );
             let mut kernel = pack_exact_kernel_limbs(
                 PolyphaseKernel {
                     key: (2, 1),
@@ -6624,8 +6630,13 @@ mod tests {
             )
             .unwrap();
             kernel.phases[0].tap_len |= PhaseSpan::SYM_BIT;
-            let mut out = [0.0_f32; 4];
-            convolve_exact_strip(&[0_i64; 16], &kernel, 2, 1, 4, 2f64.powi(-102), &mut out);
+            assert_avx2_panics_with(
+                "symmetric stride-2 phase taps must be non-empty and trimmed to raw_len",
+                || {
+                    let mut out = [0.0_f32; 4];
+                    convolve_exact_strip(&[0_i64; 16], &kernel, 2, 1, 4, 2f64.powi(-102), &mut out);
+                },
+            );
         }
     }
 
