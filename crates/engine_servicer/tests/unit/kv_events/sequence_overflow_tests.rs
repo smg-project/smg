@@ -1,6 +1,8 @@
 use std::time::Duration;
 
+use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use futures::StreamExt;
+use smg_grpc_client::common_proto::kv_cache_event;
 use tonic::Code;
 use zeromq::{
     prelude::{Socket, SocketRecv, SocketSend},
@@ -18,7 +20,38 @@ fn batch_at(seq: u64) -> common::KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
+}
+
+fn stored_hashes(batch: &common::KvEventBatch) -> Vec<(Option<i64>, Vec<i64>)> {
+    batch
+        .events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => Some((
+                stored.parent_block_hash,
+                stored.blocks.iter().map(|block| block.block_hash).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn read_batch(stream: &mut BoxStream<common::KvEventBatch>) -> common::KvEventBatch {
+    tokio::time::timeout(MOCK_DEADLINE, stream.next())
+        .await
+        .expect("batch arrived in time")
+        .expect("stream yields batch")
+        .expect("ok batch")
+}
+
+async fn read_error(stream: &mut BoxStream<common::KvEventBatch>) -> Status {
+    tokio::time::timeout(MOCK_DEADLINE, stream.next())
+        .await
+        .expect("status arrived in time")
+        .expect("stream yields status")
+        .expect_err("error status")
 }
 
 async fn bind_relay(
@@ -59,7 +92,7 @@ async fn bind_relay(
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
     });
     relay.start();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(MOCK_DEADLINE, async {
         while !relay.subscribed() {
             tokio::task::yield_now().await;
         }
@@ -70,15 +103,14 @@ async fn bind_relay(
 }
 
 async fn answer_replay(router: &mut RouterSocket, expected_from: u64, batches: &[(u64, &[u8])]) {
-    let request = tokio::time::timeout(Duration::from_secs(5), router.recv())
+    let request = tokio::time::timeout(MOCK_DEADLINE, router.recv())
         .await
         .expect("replay request arrived")
         .expect("router recv");
+    assert_eq!(request.len(), 3, "[identity, empty, start]");
     let identity = request.get(0).expect("identity frame").clone();
-    let asked = request
-        .get(request.len() - 1)
-        .expect("start sequence frame")
-        .as_ref();
+    assert!(request.get(1).expect("empty delimiter frame").is_empty());
+    let asked = request.get(2).expect("start sequence frame").as_ref();
     assert_eq!(asked, expected_from.to_be_bytes());
     for &(seq, payload) in batches {
         let mut msg = ZmqMessage::from(identity.clone());
@@ -100,16 +132,17 @@ async fn prime_at(
     seq: u64,
     payload: &[u8],
 ) -> common::KvEventBatch {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(MOCK_DEADLINE, async {
         loop {
             publisher
                 .send(golden::frame(b"kv", seq, payload))
                 .await
                 .expect("publish initial batch");
-            if let Ok(Some(Ok(batch))) =
-                tokio::time::timeout(Duration::from_millis(25), stream.next()).await
-            {
-                return batch;
+            match tokio::time::timeout(Duration::from_millis(25), stream.next()).await {
+                Ok(Some(Ok(batch))) => return batch,
+                Ok(Some(Err(status))) => panic!("stream failed while priming: {status:?}"),
+                Ok(None) => panic!("stream ended while priming"),
+                Err(_) => {}
             }
         }
     })
@@ -210,12 +243,6 @@ fn history_handles_u64_max_without_overflow() {
     assert_eq!(single.newest(), Some(u64::MAX));
     assert!(single.after(u64::MAX).expect("single caught up").is_empty());
 
-    let mut lost = History::new(4, usize::MAX);
-    lost.push_lost_range(0, u64::MAX);
-    assert_eq!(lost.oldest(), Some(u64::MAX - 3));
-    assert_eq!(lost.newest(), Some(u64::MAX));
-    assert_eq!((lost.len(), lost.holes()), (4, 4));
-
     // Exact boundary `to - from == max_batches` must clear stale non-contiguous state,
     // while `to - from == max_batches - 1` keeps the existing non-contiguous window untouched.
     let mut non_contiguous = History::new(4, usize::MAX);
@@ -232,6 +259,12 @@ fn history_handles_u64_max_without_overflow() {
     assert_eq!(boundary.newest(), Some(14));
     assert_eq!((boundary.len(), boundary.holes()), (4, 4));
 
+    let mut pair = History::new(2, usize::MAX);
+    pair.push_lost_range(0, 2);
+    assert_eq!(pair.oldest(), Some(1));
+    assert_eq!(pair.newest(), Some(2));
+    assert_eq!((pair.len(), pair.holes()), (2, 2));
+
     // Below the boundary (`to - from < max_batches - 1`), contiguous append retains all entries.
     let mut contiguous = History::new(4, usize::MAX);
     contiguous.push(9, EncodedBatch::new(&batch_at(9)));
@@ -239,6 +272,12 @@ fn history_handles_u64_max_without_overflow() {
     assert_eq!(contiguous.oldest(), Some(9));
     assert_eq!(contiguous.newest(), Some(12));
     assert_eq!((contiguous.len(), contiguous.holes()), (4, 3));
+
+    let mut lost = History::new(4, usize::MAX);
+    lost.push_lost_range(0, u64::MAX);
+    assert_eq!(lost.oldest(), Some(u64::MAX - 3));
+    assert_eq!(lost.newest(), Some(u64::MAX));
+    assert_eq!((lost.len(), lost.holes()), (4, 4));
 }
 
 #[test]
@@ -369,6 +408,14 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
     assert_eq!(near_max.lost, 1);
     assert_eq!(near_max.unknown_before, 1);
     assert_eq!(shared2.rank(0).cursor, Some(u64::MAX - 1));
+
+    shared2.restart_rank(0, Some(0));
+    let (at_zero, ()) = tokio::join!(relay2.fill(0..=1), async {
+        answer_replay(&mut router, 0, &[(0, &payload)]).await;
+    });
+    assert_eq!(at_zero.recovered, 1);
+    assert_eq!(at_zero.lost, 1);
+    assert_eq!(at_zero.unknown_before, 0);
 }
 
 #[tokio::test]
@@ -386,11 +433,7 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
         .send(golden::frame(b"kv", u64::MAX, &payload))
         .await
         .expect("publish u64::MAX");
-    let max_batch = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("u64::MAX arrived")
-        .expect("stream yields batch")
-        .expect("ok batch");
+    let max_batch = read_batch(&mut stream).await;
     assert_eq!(max_batch.sequence_number, u64::MAX);
 
     let duplicates_before = relay.counts().live_duplicates;
@@ -398,7 +441,7 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
         .send(golden::frame(b"kv", u64::MAX, &payload))
         .await
         .expect("publish duplicate u64::MAX");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(MOCK_DEADLINE, async {
         while relay.counts().live_duplicates == duplicates_before {
             tokio::task::yield_now().await;
         }
@@ -412,11 +455,7 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
     let mut snapshot_stream = relay
         .subscribe(common::SubscribeKvEventsRequest::default())
         .expect("subscribe snapshot at u64::MAX");
-    let snap = tokio::time::timeout(Duration::from_secs(5), snapshot_stream.next())
-        .await
-        .expect("snapshot chunk arrived")
-        .expect("stream yields chunk")
-        .expect("ok chunk");
+    let snap = read_batch(&mut snapshot_stream).await;
     assert!(snap.snapshot.is_some());
     assert_eq!(snap.sequence_number, u64::MAX);
 
@@ -435,13 +474,11 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
         .expect("publish 0 after u64::MAX");
 
     for (name, sub) in [("live", &mut stream), ("resumed", &mut resumed)] {
-        let ended = tokio::time::timeout(Duration::from_secs(5), sub.next())
-            .await
-            .unwrap_or_else(|_| panic!("{name} subscriber sees restart"))
-            .expect("stream yields status");
+        let ended = read_error(sub).await;
         assert_eq!(
-            ended.expect_err("DATA_LOSS on restart").code(),
-            Code::DataLoss
+            ended.code(),
+            Code::DataLoss,
+            "{name} subscriber sees DATA_LOSS on restart"
         );
     }
     assert_eq!(relay.counts().publisher_restarts, 1);
@@ -450,11 +487,7 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
     let mut after = relay
         .subscribe(common::SubscribeKvEventsRequest::default())
         .expect("resubscribe after restart");
-    let restarted = tokio::time::timeout(Duration::from_secs(5), after.next())
-        .await
-        .expect("post-restart batch")
-        .expect("stream yields batch")
-        .expect("ok batch");
+    let restarted = read_batch(&mut after).await;
     assert_eq!(restarted.sequence_number, 0);
 
     // A second jump to u64::MAX saturates loss counters and restarts cleanly on sequence 1.
@@ -462,11 +495,7 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
         .send(golden::frame(b"kv", u64::MAX, &payload))
         .await
         .expect("publish second u64::MAX");
-    let second_max = tokio::time::timeout(Duration::from_secs(5), after.next())
-        .await
-        .expect("second u64::MAX arrived")
-        .expect("stream yields batch")
-        .expect("ok batch");
+    let second_max = read_batch(&mut after).await;
     assert_eq!(second_max.sequence_number, u64::MAX);
     assert_eq!(relay.counts().gap_batches_lost, u64::MAX);
 
@@ -474,14 +503,8 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
         .send(golden::frame(b"kv", 1, &payload))
         .await
         .expect("publish 1 after second u64::MAX");
-    let second_end = tokio::time::timeout(Duration::from_secs(5), after.next())
-        .await
-        .expect("second restart arrived")
-        .expect("stream yields status");
-    assert_eq!(
-        second_end.expect_err("DATA_LOSS on second restart").code(),
-        Code::DataLoss
-    );
+    let second_end = read_error(&mut after).await;
+    assert_eq!(second_end.code(), Code::DataLoss);
     assert_eq!(relay.counts().publisher_restarts, 2);
 }
 
@@ -492,7 +515,7 @@ async fn live_gap_to_u64_max_recovers_u64_max_minus_one_from_replay() {
     let payload = golden::bytes(golden::BATCH2);
     answer_replay(&mut router, 0, &[(u64::MAX - 2, &payload)]).await;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(MOCK_DEADLINE, async {
         while relay.counts().relayed < 1 {
             tokio::task::yield_now().await;
         }
@@ -501,7 +524,7 @@ async fn live_gap_to_u64_max_recovers_u64_max_minus_one_from_replay() {
     .expect("start replay relayed u64::MAX - 2");
 
     // Confirm ZMQ PUB/SUB delivery with a live copy of the primed sequence before sending the gap.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(MOCK_DEADLINE, async {
         while relay.counts().live_duplicates == 0 {
             publisher
                 .send(golden::frame(b"kv", u64::MAX - 2, &payload))
@@ -529,22 +552,26 @@ async fn live_gap_to_u64_max_recovers_u64_max_minus_one_from_replay() {
     let reply = [(u64::MAX - 1, payload.as_slice())];
     let (received, ()) = tokio::join!(
         async {
-            let mut seqs = Vec::new();
+            let mut batches = Vec::with_capacity(2);
             for _ in 0..2 {
-                let batch = tokio::time::timeout(Duration::from_secs(5), stream.next())
-                    .await
-                    .expect("batch arrived")
-                    .expect("stream yields batch")
-                    .expect("ok batch");
-                seqs.push(batch.sequence_number);
+                batches.push(read_batch(&mut stream).await);
             }
-            seqs
+            batches
         },
         answer_replay(&mut router, u64::MAX - 1, &reply),
     );
-    assert_eq!(received, vec![u64::MAX - 1, u64::MAX]);
+    assert_eq!(
+        received
+            .iter()
+            .map(|batch| batch.sequence_number)
+            .collect::<Vec<_>>(),
+        vec![u64::MAX - 1, u64::MAX]
+    );
+    assert_eq!(stored_hashes(&received[0]), vec![(Some(41), vec![42])]);
+    assert_eq!(stored_hashes(&received[1]), vec![(Some(41), vec![42])]);
     let counts = relay.counts();
     assert_eq!(counts.publisher_gaps, 1);
     assert_eq!(counts.gap_batches_recovered, 1);
     assert_eq!(counts.gap_batches_lost, lost_before);
+    assert_eq!(counts.undecodable_batches, 0);
 }

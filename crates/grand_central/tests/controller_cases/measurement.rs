@@ -52,9 +52,7 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
     let (store, holder) = (controller.store(), controller.workers());
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let feed = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -107,9 +105,7 @@ async fn bytes_a_worker_adds_between_five_and_ten_thousand_workers() {
     let (store, holder) = (controller.store(), controller.workers());
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let feed = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let reached = Cell::new(0);

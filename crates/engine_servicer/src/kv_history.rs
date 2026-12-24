@@ -125,16 +125,15 @@ impl History {
         if to < from {
             return;
         }
-        let span = to - from;
         let max_span = (self.max_batches - 1) as u64;
-        let (start, count) = if span > max_span {
+        let start = if to - from > max_span {
             self.clear();
-            (to - max_span, self.max_batches)
+            to - max_span
         } else {
-            (from, (span + 1) as usize)
+            from
         };
-        for offset in 0..count.min(self.max_batches) {
-            self.push_lost(start + offset as u64);
+        for seq in start..=to {
+            self.push_lost(seq);
         }
     }
 
