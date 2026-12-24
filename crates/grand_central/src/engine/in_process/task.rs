@@ -117,6 +117,8 @@ impl Loads {
         tell: impl FnOnce(&Arc<LoadSnapshot>),
     ) {
         if let Some(feed) = feed {
+            #[cfg(test)]
+            tests::run_at_the_borrow();
             let published = published_loads();
             let newest = Arc::clone(&feed.borrow_and_update());
             // Checked after the borrow: a feed replaced before it may hold a report newer than its

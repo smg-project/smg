@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     future::Future,
     sync::{
@@ -44,6 +45,21 @@ use crate::{
 mod publication_order;
 
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
+
+thread_local! {
+    /// Runs once in `Loads::keep`, right before it borrows the feed's report.
+    static AT_THE_BORROW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_borrow() {
+    if let Some(step) = AT_THE_BORROW.with(RefCell::take) {
+        step();
+    }
+}
+
+fn at_the_borrow(step: impl FnOnce() + 'static) {
+    AT_THE_BORROW.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
 
 fn preset(name: &str) -> Arc<InProcess> {
     Arc::new(InProcess::new(stock(name, 1)))
@@ -751,6 +767,31 @@ fn keep_publishes_newest_before_seen_published() {
 }
 
 #[test]
+fn a_feed_replaced_right_before_the_borrow_is_not_told() {
+    let (feed1, mut rx1) = monitor(&reports(2, 0));
+    let (_feed2, rx2) = monitor(&reports(2, 1));
+    let loads = Arc::new(super::Loads::default());
+    loads.hand_over(rx1.clone());
+    loads.keep(1, Some(&mut rx1), |_| {});
+    let kept = loads.kept().expect("the first feed's report is kept");
+
+    // Right before the borrow the feed is replaced, and the retired feed publishes once more.
+    let replaced = Arc::clone(&loads);
+    at_the_borrow(move || {
+        replaced.hand_over(rx2);
+        feed1.publish(&reports(2, 1));
+    });
+    let mut told = false;
+    loads.keep(1, Some(&mut rx1), |_| told = true);
+    assert!(!told, "a feed replaced before the borrow is not told");
+    assert!(
+        Arc::ptr_eq(&loads.kept().expect("a kept report"), &kept),
+        "the kept report stays the one of the first keep"
+    );
+    assert_eq!(loads.seen_published(), super::UNSEEN);
+}
+
+#[test]
 fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
     let (feed1, mut rx1) = monitor(&reports(2, 0));
     let (_feed2, mut rx2) = monitor(&reports(2, 1));
@@ -782,6 +823,10 @@ fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
     assert!(
         !stale_told,
         "stale feed_gen keep must not run its tell callback"
+    );
+    assert!(
+        !rx1.has_changed().expect("the retired feed is alive"),
+        "a stale keep must borrow the retired feed before its generation check"
     );
     assert_eq!(
         loads.seen_published(),
