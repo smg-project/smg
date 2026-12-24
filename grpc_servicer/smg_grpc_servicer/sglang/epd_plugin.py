@@ -19,7 +19,6 @@ _MM_INPUTS_MODULES = (
     "sglang.srt.managers.req_types",
     "sglang.srt.managers.schedule_batch",
 )
-_MANAGERS_PACKAGES = frozenset({"sglang", "sglang.srt", "sglang.srt.managers"})
 _ENCODER = "sglang.srt.disaggregation.encoder.server.MMEncoder"
 _registered_role = None
 _sender = None
@@ -32,7 +31,7 @@ def _resolve_mm_inputs_release_target() -> str:
         try:
             module = importlib.import_module(module_name)
         except ModuleNotFoundError as exc:
-            if exc.name != module_name and exc.name not in _MANAGERS_PACKAGES:
+            if exc.name != module_name:
                 raise
             continue
         mm_inputs = getattr(module, "MultimodalInputs", None)

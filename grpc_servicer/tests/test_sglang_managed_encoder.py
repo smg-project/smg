@@ -471,9 +471,11 @@ def test_plugin_mm_inputs_resolution_propagates_dependency_import_error(monkeypa
             HookType=SimpleNamespace(AROUND="around", AFTER="after"),
         ),
     )
+    attempted = []
     failure = ModuleNotFoundError("dependency missing", name="missing_dependency")
 
-    def fail_import(_name):
+    def fail_import(name):
+        attempted.append(name)
         raise failure
 
     monkeypatch.setattr(epd_plugin.importlib, "import_module", fail_import)
@@ -483,6 +485,7 @@ def test_plugin_mm_inputs_resolution_propagates_dependency_import_error(monkeypa
     with pytest.raises(ModuleNotFoundError) as raised:
         epd_plugin.register()
     assert raised.value is failure
+    assert attempted == ["sglang.srt.managers.req_types"]
     assert not registered
     assert epd_plugin._registered_role is None
 

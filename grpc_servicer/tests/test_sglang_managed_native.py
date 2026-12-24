@@ -864,10 +864,16 @@ def test_prefill_hooks_apply_cleanly_and_release_pool_owner_on_real_sglang(monke
             monkeypatch.setattr(owner, attr_name, raw_attr)
 
         original_release = MultimodalInputs.release_features
+        caplog.clear()
         with caplog.at_level(logging.ERROR, logger="sglang.srt.plugins.hook_registry"):
             HookRegistry.apply_hooks()
 
-        assert not caplog.records, f"unexpected hook errors: {[r.message for r in caplog.records]}"
+        hook_errors = [
+            record
+            for record in caplog.records
+            if record.name == "sglang.srt.plugins.hook_registry" and record.levelno >= logging.ERROR
+        ]
+        assert not hook_errors, f"unexpected hook errors: {[r.message for r in hook_errors]}"
         assert expected_targets.issubset(HookRegistry._patched)
         assert getattr(MultimodalInputs.release_features, "__wrapped__", None) is original_release
 
