@@ -864,17 +864,19 @@ pub(crate) fn has_tools(msg: &Value) -> bool {
         .is_some_and(|tools| !tools.is_empty())
 }
 
-/// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
-/// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
-/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
-pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+/// Fixed trailer emitted after the schema lines in the V4 family's tools template.
+pub(super) const V4_TOOLS_TAIL: &str =
+    "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+
+/// Renders the V4 family's `TOOLS_TEMPLATE` header ending right before `{tool_schemas}`.
+pub(super) fn render_v4_tools_head(block: &str, tags: &DsmlTags) -> String {
     let dsml = DSML;
     let invoke = tags.invoke;
     let parameter = tags.parameter;
     let tstart = THINKING_START;
     let tend = THINKING_END;
     format!(
-"## Tools
+        "## Tools
 
 You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{dsml}{block}>\" block like the following:
 
@@ -896,11 +898,18 @@ Otherwise, output directly after {tend} with tool calls or final response.
 
 ### Available Tool Schemas
 
-{tool_schemas}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 "
     )
+}
+
+/// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
+/// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
+/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
+pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+    let mut out = render_v4_tools_head(block, tags);
+    out.push_str(tool_schemas);
+    out.push_str(V4_TOOLS_TAIL);
+    out
 }
 
 /// The response-format block shared by all DeepSeek dialects.

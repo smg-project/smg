@@ -38,9 +38,10 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
         merge_tool_messages, push_arguments_dsml, push_response_format,
-        push_tools_and_response_format, render_system_message, render_v4_tools_template,
-        resolve_request_tools_schemas, sort_tool_results_by_call_order, task_sp_token, text,
-        to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        push_tools_and_response_format, render_system_message, render_v4_tools_head,
+        render_v4_tools_template, resolve_request_tools_schemas, sort_tool_results_by_call_order,
+        task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        V4_TOOLS_TAIL,
     },
     truthy, RendererProfile,
 };
@@ -282,20 +283,12 @@ fn push_tools_schemas<S: PromptSink>(prompt: &mut S, schemas: &str) {
     if schemas.is_empty() {
         return;
     }
-    const TOOLS_TAIL: &str =
-        "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
     static TOOLS_HEAD: OnceLock<String> = OnceLock::new();
-    let head = TOOLS_HEAD.get_or_init(|| {
-        #[expect(clippy::expect_used, reason = "fixed V4.1 tools template tail")]
-        render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, "")
-            .strip_suffix(TOOLS_TAIL)
-            .expect("render_v4_tools_template ends with V4.1 tools tail")
-            .to_owned()
-    });
+    let head = TOOLS_HEAD.get_or_init(|| render_v4_tools_head(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS));
     prompt.push_str("\n\n");
     prompt.push_marked(head);
     prompt.push_str(schemas);
-    prompt.push_str(TOOLS_TAIL);
+    prompt.push_str(V4_TOOLS_TAIL);
 }
 
 #[inline]
@@ -964,6 +957,7 @@ pub fn encode_messages(
 
 struct PreparedMessages<'a> {
     full_messages: Cow<'a, [Value]>,
+    /// Caller's raw unstripped tools; only rendered via `resolve_request_tools_schemas`.
     request_tools: Option<&'a [Value]>,
     carrier_rank: usize,
     last_user_idx: Option<usize>,
@@ -2151,13 +2145,15 @@ pub(crate) mod tests {
                 "parameters": {"type": "object", "properties": {"k\u{FDD0}": {"type": "string"}}}
             }
         })];
+        let want_schemas =
+            super::super::deepseek_common::render_request_tools_schemas(&marked_tools);
         let ep = EncodeParams::default();
 
         let plain_msgs = [json!({"role": "system", "content": "sys"}), user("hi")];
         let prep_direct = PreparedTools::new(marked_tools.clone());
         let d0 = v41_span_calls();
         let m0 = v41_marked_calls();
-        for _ in 0..2 {
+        for pass in ["cold", "warm"] {
             let V41Render::Direct { spans, .. } = render_v41_with_prepared(
                 Cow::Borrowed(&plain_msgs),
                 Some(prep_direct.tools()),
@@ -2169,10 +2165,16 @@ pub(crate) mod tests {
                 0,
             )
             .unwrap() else {
-                panic!("expected Direct");
+                panic!("{pass}: expected Direct");
             };
-            assert!(!marks::has_marks(spans.text()));
-            assert!(spans.text().contains("\"name\": \"marked\""));
+            assert!(
+                !marks::has_marks(spans.text()),
+                "{pass}: direct road leaked mark bytes"
+            );
+            assert!(
+                spans.text().contains("\"name\": \"marked\""),
+                "{pass}: direct road missing stripped tool name"
+            );
         }
         assert_eq!(v41_span_calls() - d0, 2);
         assert_eq!(v41_marked_calls() - m0, 0);
@@ -2188,11 +2190,29 @@ pub(crate) mod tests {
                 ]
             }),
         ];
+        let V41Render::Marked {
+            marked: want_marked,
+            ..
+        } = render_v41_with_prepared(
+            Cow::Borrowed(&img_msgs),
+            Some(&marked_tools),
+            None,
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap()
+        else {
+            panic!("uncached: expected Marked");
+        };
+        let want_marked_segs = marks::segments(&want_marked).unwrap();
+
         let prep_marked = PreparedTools::new(marked_tools);
         let d1 = v41_span_calls();
         let m1 = v41_marked_calls();
-        let mut texts = Vec::new();
-        for _ in 0..2 {
+        for pass in ["cold", "warm"] {
             let V41Render::Marked { marked, .. } = render_v41_with_prepared(
                 Cow::Borrowed(&img_msgs),
                 Some(prep_marked.tools()),
@@ -2204,14 +2224,30 @@ pub(crate) mod tests {
                 0,
             )
             .unwrap() else {
-                panic!("expected Marked");
+                panic!("{pass}: expected Marked");
             };
-            let plain = marks::strip(&marked).into_owned();
-            assert!(!marks::has_marks(&plain));
-            assert!(plain.contains("\"name\": \"marked\""));
-            texts.push(plain);
+            let pos = marked
+                .find(&want_schemas)
+                .unwrap_or_else(|| panic!("{pass}: marked output missing verbatim cached schemas"));
+            let schema_span = &marked[pos..pos + want_schemas.len()];
+            assert!(
+                !marks::has_marks(schema_span),
+                "{pass}: mark bytes found inside cached schemas span"
+            );
+            let got_segs = marks::segments(&marked).unwrap();
+            assert_eq!(
+                got_segs, want_marked_segs,
+                "{pass}: marked road segments differed from uncached render"
+            );
+            let user_ctrls = got_segs
+                .iter()
+                .filter(|seg| matches!(seg, marks::Segment::Control(s) if *s == USER_SP_TOKEN))
+                .count();
+            assert_eq!(
+                user_ctrls, 1,
+                "{pass}: forged mark in cached schema elevated a second User control"
+            );
         }
-        assert_eq!(texts[0], texts[1]);
         assert_eq!(v41_span_calls() - d1, 0);
         assert_eq!(v41_marked_calls() - m1, 2);
         assert!(prep_marked.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
@@ -2272,7 +2308,7 @@ pub(crate) mod tests {
 
         let over_cap_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead + 1);
         let prep_over = PreparedTools::new(over_cap_tools);
-        for _ in 0..2 {
+        for pass in ["cold", "warm"] {
             let V41Render::Direct { spans, .. } = render_v41_with_prepared(
                 Cow::Borrowed(&msgs),
                 Some(prep_over.tools()),
@@ -2284,17 +2320,23 @@ pub(crate) mod tests {
                 0,
             )
             .unwrap() else {
-                panic!("expected Direct");
+                panic!("{pass}: expected Direct");
             };
-            assert!(spans.text().contains("\"name\": \"pad\""));
-            assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert!(
+                spans.text().contains("\"name\": \"pad\""),
+                "{pass}: over-cap tool missing from output"
+            );
+            assert!(
+                !prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{pass}: over-cap tool must not populate slot"
+            );
         }
         assert_eq!(prep_over.native_builds(), 1);
 
         let prep_evicted = PreparedTools::new(sized_tool(64));
         let cap = prep_evicted.budget_cap_for_native();
         assert!(prep_evicted.precharge_budget_for_test(cap));
-        for _ in 0..2 {
+        for pass in ["cold", "warm"] {
             let V41Render::Direct { spans, .. } = render_v41_with_prepared(
                 Cow::Borrowed(&msgs),
                 Some(prep_evicted.tools()),
@@ -2306,10 +2348,16 @@ pub(crate) mod tests {
                 0,
             )
             .unwrap() else {
-                panic!("expected Direct");
+                panic!("{pass}: expected Direct");
             };
-            assert!(spans.text().contains(&"x".repeat(64)));
-            assert!(!prep_evicted.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert!(
+                spans.text().contains(&"x".repeat(64)),
+                "{pass}: evicted over-budget tool missing from output"
+            );
+            assert!(
+                !prep_evicted.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{pass}: evicted over-budget tool must not populate slot"
+            );
         }
         assert_eq!(prep_evicted.native_builds(), 1);
     }
