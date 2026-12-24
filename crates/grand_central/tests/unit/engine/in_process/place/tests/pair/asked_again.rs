@@ -980,7 +980,6 @@ fn a_booked_turnless_pair_probe_takes_no_rotation_turn() {
             "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -1539,7 +1538,6 @@ fn a_synchronous_ticket_wake_during_a_pair_decision_keeps_the_prefill_turn() {
                 "decode": [{ "limit": decode_limit, "metrics": [{ "name": "sent.requests" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
@@ -1731,7 +1729,6 @@ fn dropping_a_booked_placement_during_thread_teardown_wakes_waiters_without_pani
             "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

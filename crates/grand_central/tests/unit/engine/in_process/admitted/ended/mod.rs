@@ -129,7 +129,6 @@ fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     let written = json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 1, "timeout_ms": 1000 }],
         },
@@ -190,7 +189,8 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
     let flying: Vec<_> = (0..6).map(|_| sent(engine, &members, 0)).collect();
     swept(engine);
     assert_eq!(load_limits_of(engine), [(8.0, 4.0, 2)], "no end was told");
-    let held = sent(engine, &members, -100);
+    let held = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(held, Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (0, 1),
@@ -200,10 +200,9 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
     swept(engine);
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0, 2)],
-        "the reports, and the one send still in flight"
+        [(2.0, 4.0, 2)],
+        "the reports alone once the sends ended"
     );
-    drop(held);
 }
 
 fn tokens_left() -> Value {
@@ -376,16 +375,22 @@ fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
             hears.contains(EventKind::Completed),
         )
     };
-    let logging = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
+    let mut unscheduled = stock("round_robin");
+    unscheduled.generation = 1;
+    let bare: Admission =
+        serde_json::from_value(json!({ "load_limits": sends_alone(100) })).expect("an admission");
+    unscheduled.admissions.insert("batch".to_owned(), bare);
+    unscheduled.bindings[0].admission = Some("batch".to_owned());
+    let unscheduled = hosted(&unscheduled);
     let holding = holding(stock("round_robin"), sends_alone(100));
-    assert_eq!(takes(logging), (true, true), "under `count-only`");
-    assert_eq!(takes(holding), (true, true), "under `enforce`");
+    assert_eq!(takes(unscheduled), (true, true), "without a scheduler");
+    assert_eq!(takes(holding), (true, true), "with a scheduler");
     assert_eq!(
         takes(hosted(&stock("round_robin"))),
         (false, false),
         "no load limit"
     );
-    for engine in [logging, holding] {
+    for engine in [unscheduled, holding] {
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
         let flying = sent(engine, &members, -100);
@@ -504,9 +509,10 @@ fn the_counts_of_a_logging_admission_follow_the_sends_in_flight() {
     assert_eq!(counted(engine, Some(-100)), (1, 0), "the four sends ended");
     let flying: Vec<_> = (0..3).map(|_| sent(engine, &members, 0)).collect();
     swept(engine);
-    let held = sent(engine, &members, -100);
+    let held = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(held, Err(Unplaced::Held(_))));
     assert_eq!(counted(engine, Some(-100)), (1, 1), "four sends fly");
-    drop((passed, flying, held));
+    drop((passed, flying));
 }
 
 #[test]
@@ -1020,7 +1026,6 @@ fn ended_send_after_worker_join_reopens_under_zero_report_at() {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -1090,7 +1095,6 @@ async fn unreported_report_rule_does_not_suppress_first_fit_end_wake() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -1169,7 +1173,6 @@ fn ended_send_under_sent_ttl_ms_does_not_owe_a_first_fit_wake() {
                     "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,

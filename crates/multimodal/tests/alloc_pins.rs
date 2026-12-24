@@ -3213,10 +3213,9 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
 }
 
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
-/// the same large buffers in each float dtype, counted with nothing idle in the pool
-/// ahead of each call, each call on a thread of its own so that no scratch an earlier
-/// call left on the thread serves it. A buffer added to the write, such as a sample's
-/// planes split out before they are converted, raises the count and fails here.
+/// each float dtype's road-pinned large buffers (4 direct, 11 x86-64 table, 10 elsewhere),
+/// counted with nothing idle in the pool ahead of each call on a fresh thread. A buffer
+/// added to the write raises the count and fails here.
 #[test]
 fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     use llm_multimodal::vision::processors::LlavaNextProcessor;
@@ -3254,16 +3253,191 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
         assert_eq!(shape, [1, 5, 3, 336, 336], "{dtype}");
         assert_eq!(
             count.large,
-            LLAVA_NEXT_WIRE_LARGE.here(),
+            llava_next_wire_large(dtype),
             "{dtype}: {count:?}"
         );
     }
 }
 
-const LLAVA_NEXT_WIRE_LARGE: Large = Large {
-    x86_64: 11,
-    other: 10,
-};
+fn llava_next_wire_large(dtype: EncoderDtype) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let direct = match dtype {
+            EncoderDtype::BFloat16 | EncoderDtype::Float32 => {
+                matches!(row_path(), "avx2" | "avx512")
+            }
+            EncoderDtype::Float16 => runtime_f16c_dispatch_active(),
+            EncoderDtype::Uint8 => false,
+        };
+        if direct {
+            4
+        } else {
+            11
+        }
+    }
+    // Off x86_64 all three float formulas return None and take the 10-buffer table road.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = dtype;
+        10
+    }
+}
+
+#[test]
+fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
+    use llm_multimodal::vision::{LlavaNextProcessor, TransformError};
+
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, image::Rgb([9, 18, 27])));
+    // Test 13,440 (40 * 336) first so a samples() reorder fails cleanly on pre_count.large.
+    let cases: &[(&str, &[(u32, u32)])] = &[
+        ("aligned_13440", &[(13_440, 13_440)]),
+        ("huge_2p30", &[(336, 336), (1 << 30, 1 << 30)]),
+    ];
+    for &(label, pinpoints) in cases {
+        let processor = LlavaNextProcessor {
+            image_grid_pinpoints: pinpoints.to_vec(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                processor.calculate_num_tokens(512, 512),
+                Err(TransformError::ShapeError(_))
+            ),
+            "{label}: calculate_num_tokens expected ShapeError"
+        );
+        let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
+        assert!(
+            matches!(pre_res, Err(TransformError::ShapeError(_))),
+            "{label}: preprocess expected ShapeError"
+        );
+        assert_eq!(
+            pre_count.large, 0,
+            "{label}: preprocess refusal allocated: {pre_count:?}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let (wire_res, wire_count) = counted(|| processor.preprocess_wire(&[&image], dtype));
+            assert!(
+                matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+                "{label} {dtype}: expected ShapeError"
+            );
+            assert_eq!(
+                wire_count.large, 0,
+                "{label} {dtype}: wire refusal allocated: {wire_count:?}"
+            );
+        }
+        let (u8_res, u8_count) =
+            counted(|| processor.preprocess_wire(&[&image], EncoderDtype::Uint8));
+        assert!(
+            u8_res.is_none(),
+            "{label}: uint8 wire declines to preprocess()"
+        );
+        assert_eq!(
+            u8_count.large, 0,
+            "{label}: uint8 decline allocated: {u8_count:?}"
+        );
+    }
+    let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([9, 18, 27, 128])));
+    let rgba_rect = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 63, Rgba([9, 18, 27, 128])));
+    let bilinear_cases: [(&str, serde_json::Value, PreProcessorConfig, &DynamicImage); 3] = [
+        (
+            "bilinear_rgba8_11760_canvas",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[11_760, 11_760]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                ..Default::default()
+            },
+            &rgba,
+        ),
+        (
+            "bilinear_rgba8_11760_overview",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[11_760, 11_760]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                size: Some(std::collections::HashMap::from([(
+                    "shortest_edge".to_string(),
+                    11_760,
+                )])),
+                crop_size: Some(std::collections::HashMap::from([
+                    ("height".to_string(), 11_760),
+                    ("width".to_string(), 11_760),
+                ])),
+                ..Default::default()
+            },
+            &rgba,
+        ),
+        (
+            "bilinear_rgba8_12096_padded_resize",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[12_096, 12_096]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                ..Default::default()
+            },
+            &rgba_rect,
+        ),
+    ];
+    for (case_label, model, cfg, img) in &bilinear_cases {
+        let metadata = ModelMetadata {
+            model_id: "llava-next",
+            tokenizer: &NoTokenizer,
+            config: model,
+        };
+        let bilinear = ModelRegistry::new()
+            .lookup(&metadata)
+            .expect("llava_next spec")
+            .vision_processor(model, cfg, Modality::Image)
+            .expect("bilinear llava_next processor");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (pre_res, pre_count) = counted(|| bilinear.preprocess(&[*img]));
+        assert!(
+            matches!(pre_res, Err(TransformError::ShapeError(_))),
+            "{case_label}: preprocess expected ShapeError"
+        );
+        assert_eq!(
+            pre_count.large, 0,
+            "{case_label}: preprocess refusal allocated: {pre_count:?}"
+        );
+        assert_eq!(
+            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+            0,
+            "{case_label}: preprocess refusal left pooled bytes"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let (wire_res, wire_count) = counted(|| bilinear.preprocess_wire(&[*img], dtype));
+            assert!(
+                matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+                "{case_label} {dtype}: preprocess_wire expected ShapeError"
+            );
+            assert_eq!(
+                wire_count.large, 0,
+                "{case_label} {dtype}: preprocess_wire refusal allocated: {wire_count:?}"
+            );
+            assert_eq!(
+                buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+                0,
+                "{case_label} {dtype}: preprocess_wire refusal left pooled bytes"
+            );
+        }
+    }
+}
 
 #[test]
 fn a_llava_next_wire_is_reserved_after_its_first_patch_on_each_road() {
@@ -5064,7 +5238,19 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         "4-image batch allocated {batch_allocs} frame-sized buffers, expected at most 1"
     );
 
-    let _refuse = common::counting_alloc::refuse(frame_bytes);
+    let spacer = DynamicImage::ImageRgb8(RgbImage::from_raw(28, 28, vec![7; 28 * 28 * 3]).unwrap());
+    let aba_refs = [&images[0], &spacer, &images[1]];
+    let aba_allocs = count_frame_allocs(&|| {
+        processor
+            .preprocess(&aba_refs)
+            .expect("default [A, B, A] batch succeeds");
+    });
+    assert_eq!(
+        aba_allocs, 2,
+        "[A, B, A] must allocate exactly 2 frame-sized buffers (leading A, trailing A)"
+    );
+
+    let refuse_first = common::counting_alloc::refuse(frame_bytes);
     let clip_err = processor
         .preprocess_video_rgb(&rgb_frames, &clip)
         .expect_err("refused resized frame buffer must fail clip");
@@ -5078,6 +5264,23 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
     assert!(
         matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "batch frame OOM must name resized frame, got {batch_err:?}"
+    );
+    let one_frame_err = processor
+        .preprocess_video_rgb(&rgb_frames[..1], &clip)
+        .expect_err("refused resized frame buffer must fail a one-frame clip");
+    assert!(
+        matches!(one_frame_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "one-frame clip OOM must name resized frame, got {one_frame_err:?}"
+    );
+    drop(refuse_first);
+
+    let _refuse_trailing = common::counting_alloc::refuse_nth(frame_bytes, 2);
+    let aba_err = processor
+        .preprocess(&aba_refs)
+        .expect_err("refused trailing resized frame buffer must fail non-adjacent [A, B, A]");
+    assert!(
+        matches!(aba_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "[A, B, A] trailing frame OOM must name resized frame, got {aba_err:?}"
     );
 }
 
