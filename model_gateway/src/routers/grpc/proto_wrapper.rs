@@ -1239,10 +1239,10 @@ impl Drop for OutputTicket {
 }
 
 pub(crate) struct PrefillTicket {
-    runtime: Option<Arc<WorkerRuntime>>,
-    prefill_encoded: Option<Arc<EngineActivity>>,
+    activity: Option<Arc<EngineActivity>>,
     tokens: u64,
     timed: bool,
+    behind_encode: bool,
     cold_encoders: Vec<Arc<EngineActivity>>,
     released: bool,
 }
@@ -1259,7 +1259,8 @@ impl PrefillTicket {
         prompt_tokens: u64,
         now_ms: u64,
     ) -> Option<Self> {
-        (prompt_tokens > 0).then(|| Self::open(worker.runtime_state(), prompt_tokens, true, now_ms))
+        (prompt_tokens > 0)
+            .then(|| Self::open(worker.engine_activity(), prompt_tokens, true, now_ms))
     }
 
     /// Book a prefill side awaiting encode workers, tracking engine-generation cold-start state on
@@ -1280,16 +1281,15 @@ impl PrefillTicket {
     ) -> Option<Self> {
         (prompt_tokens > 0).then(|| {
             let now_ms = now_ms.max(1);
-            let runtime = worker.runtime_state();
-            if let Some(rt) = &runtime {
-                rt.note_prefill_started_at(prompt_tokens, true, now_ms);
-            }
-            let prefill_encoded = worker
-                .engine_activity()
-                .filter(|activity| !activity.encoded_cold_start_answered());
-            if let Some(activity) = &prefill_encoded {
-                activity.note_encoded_cold_start_started_at(now_ms);
-            }
+            let activity = worker.engine_activity();
+            let behind_encode = activity.as_ref().is_some_and(|act| {
+                act.note_prefill_started_at(prompt_tokens, true, now_ms);
+                let cold = !act.encoded_cold_start_answered();
+                if cold {
+                    act.note_encoded_cold_start_started_at(now_ms);
+                }
+                cold
+            });
             let mut cold_encoders = Vec::new();
             for encoder in encoders {
                 let Some(enc_activity) = encoder.engine_activity() else {
@@ -1298,7 +1298,7 @@ impl PrefillTicket {
                 if enc_activity.encoded_cold_start_answered() {
                     continue;
                 }
-                if prefill_encoded
+                if activity
                     .as_ref()
                     .is_some_and(|prefill| Arc::ptr_eq(prefill, &enc_activity))
                     || cold_encoders
@@ -1311,10 +1311,10 @@ impl PrefillTicket {
                 cold_encoders.push(enc_activity);
             }
             Self {
-                runtime,
-                prefill_encoded,
+                activity,
                 tokens: prompt_tokens,
                 timed: true,
+                behind_encode,
                 cold_encoders,
                 released: false,
             }
@@ -1322,20 +1322,20 @@ impl PrefillTicket {
     }
 
     fn open(
-        runtime: Option<Arc<WorkerRuntime>>,
+        activity: Option<Arc<EngineActivity>>,
         prompt_tokens: u64,
         timed: bool,
         now_ms: u64,
     ) -> Self {
-        if let Some(runtime) = &runtime {
+        if let Some(activity) = &activity {
             // 0 is the runtime's unset stamp.
-            runtime.note_prefill_started_at(prompt_tokens, timed, now_ms.max(1));
+            activity.note_prefill_started_at(prompt_tokens, timed, now_ms.max(1));
         }
         Self {
-            runtime,
-            prefill_encoded: None,
+            activity,
             tokens: prompt_tokens,
             timed,
+            behind_encode: false,
             cold_encoders: Vec::new(),
             released: false,
         }
@@ -1343,19 +1343,24 @@ impl PrefillTicket {
 
     /// Settle this ticket on the prefill stream's first non-error response; idempotent so an
     /// ahead-read settlement is not double-counted when the stream later replays that item.
-    pub(crate) fn first_response_at(&mut self, cached: u64, encoded_answered: bool, now_ms: u64) {
+    pub(crate) fn first_response_at(&mut self, cached: u64, is_output: bool, now_ms: u64) {
         if !self.released {
             self.released = true;
             let now_ms = now_ms.max(1);
-            if let Some(runtime) = &self.runtime {
+            if let Some(activity) = &self.activity {
                 // 0 is the runtime's unset stamp.
-                runtime.note_prefill_ended_at(self.tokens, self.timed, Some(cached), now_ms);
-            }
-            if let Some(activity) = &self.prefill_encoded {
-                activity.note_encoded_cold_start_ended_at(encoded_answered, now_ms);
+                activity.note_prefill_ended_at(
+                    self.tokens,
+                    self.timed,
+                    is_output.then_some(cached),
+                    now_ms,
+                );
+                if self.behind_encode {
+                    activity.note_encoded_cold_start_ended_at(is_output, now_ms);
+                }
             }
             for encoder in &self.cold_encoders {
-                encoder.note_encoded_cold_start_ended_at(encoded_answered, now_ms);
+                encoder.note_encoded_cold_start_ended_at(is_output, now_ms);
             }
         }
     }
@@ -1364,11 +1369,11 @@ impl PrefillTicket {
 impl Drop for PrefillTicket {
     fn drop(&mut self) {
         if !self.released {
-            if let Some(runtime) = &self.runtime {
-                runtime.note_prefill_ended(self.tokens, self.timed, None);
-            }
-            if let Some(activity) = &self.prefill_encoded {
-                activity.note_encoded_cold_start_ended(false);
+            if let Some(activity) = &self.activity {
+                activity.note_prefill_ended(self.tokens, self.timed, None);
+                if self.behind_encode {
+                    activity.note_encoded_cold_start_ended(false);
+                }
             }
             for encoder in &self.cold_encoders {
                 encoder.note_encoded_cold_start_ended(false);
@@ -1395,13 +1400,12 @@ impl DispatchBooking {
         dispatched_at: Instant,
     ) -> Self {
         let now_ms = liveness::ms_at(dispatched_at);
-        let activity = streaming.then(|| worker.engine_activity()).flatten();
-        let runtime = (prompt_tokens > 0)
-            .then(|| worker.runtime_state())
+        let activity = (streaming || prompt_tokens > 0)
+            .then(|| worker.engine_activity())
             .flatten();
-        let progress = streaming.then(|| ProgressTicket::open(activity, now_ms));
+        let progress = streaming.then(|| ProgressTicket::open(activity.clone(), now_ms));
         let prefill = (prompt_tokens > 0)
-            .then(|| PrefillTicket::open(runtime, prompt_tokens, streaming, now_ms));
+            .then(|| PrefillTicket::open(activity, prompt_tokens, streaming, now_ms));
         Self {
             prefill,
             progress,

@@ -212,6 +212,14 @@ fn prefill_side_bound_with(
     side_bound_with(worker, prompt_tokens, wedge, 2)
 }
 
+/// [`prefill_side_bound_behind_encoders`] with no per-encoder list.
+pub fn prefill_side_bound_behind_encode(
+    worker: &Arc<dyn Worker>,
+    prompt_tokens: u64,
+) -> Option<Duration> {
+    prefill_side_bound_behind_encoders(worker, std::iter::empty(), prompt_tokens)
+}
+
 /// [`prefill_side_bound`] behind encode workers: waits on encoder forward and transfer before
 /// prefill, keeping cold-shape grace across plain answers until prefill and every assigned encoder
 /// answer an encoded prefill. Before prefill answers anything, grace deducts the max of plain and
@@ -226,9 +234,9 @@ pub fn prefill_side_bound_behind_encoders<'a>(
     prefill_side_bound_behind_encoders_with(worker, encoders, prompt_tokens, wedge)
 }
 
-/// Ordinary prefill reprieve window for [`prefill_side_reprieve`]: `wedge.max(2 * eta)` capped at
-/// the wedge bound cap without cold-start grace, so a side behind encode workers does not let
-/// unrelated plain answers renew its initial behind-encode grace.
+/// Ordinary prefill reprieve window for [`prefill_side_reprieve_within`]: `wedge.max(2 * eta)`
+/// capped at the wedge bound cap without cold-start grace, so a side behind encode workers does
+/// not let unrelated plain answers renew its initial behind-encode grace.
 pub fn prefill_side_reprieve_bound(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
@@ -242,8 +250,8 @@ fn prefill_side_reprieve_bound_with(
     prompt_tokens: u64,
     wedge: Duration,
 ) -> Option<Duration> {
-    let state = worker.runtime_state();
-    side_bound_given(state.as_deref(), prompt_tokens, wedge, 2, Duration::ZERO)
+    let activity = worker.engine_activity();
+    side_bound_given(activity.as_deref(), prompt_tokens, wedge, 2, Duration::ZERO)
 }
 
 fn remaining_encoded_cold_grace(activity: Option<&EngineActivity>) -> Duration {
@@ -269,21 +277,20 @@ fn prefill_side_bound_behind_encoders_with<'a>(
     prompt_tokens: u64,
     wedge: Duration,
 ) -> Option<Duration> {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
     let activity = worker.engine_activity();
+    let activity = activity.as_deref();
     let grace = match worker.prefill_answered_ago() {
         None => {
             // Cap by the prefill worker's own spend-once budget until it proves alive.
-            let plain_spent = state.map_or(Duration::ZERO, WorkerRuntime::prefill_unanswered_total);
+            let plain_spent =
+                activity.map_or(Duration::ZERO, EngineActivity::prefill_unanswered_total);
             let encoded_spent = activity
-                .as_deref()
                 .and_then(EngineActivity::encoded_cold_start_unanswered_total)
                 .unwrap_or(Duration::ZERO);
             COLD_SHAPE_GRACE.saturating_sub(plain_spent.max(encoded_spent))
         }
         Some(_) => {
-            let prefill_grace = remaining_encoded_cold_grace(activity.as_deref());
+            let prefill_grace = remaining_encoded_cold_grace(activity);
             let encoder_grace = encoders
                 .into_iter()
                 .map(|encoder| remaining_encoded_cold_grace(encoder.engine_activity().as_deref()))
@@ -291,10 +298,18 @@ fn prefill_side_bound_behind_encoders_with<'a>(
                 .unwrap_or(Duration::ZERO);
             prefill_grace
                 .max(encoder_grace)
-                .max(cold_shape_grace(state, prompt_tokens))
+                .max(cold_shape_grace_on(activity, prompt_tokens))
         }
     };
-    side_bound_given(state, prompt_tokens, wedge, 2, grace)
+    side_bound_given(activity, prompt_tokens, wedge, 2, grace)
+}
+
+fn cold_shape_grace_on(activity: Option<&EngineActivity>, extra: u64) -> Duration {
+    if activity.is_some_and(|activity| activity.prefill_cold_shape(extra)) {
+        COLD_SHAPE_GRACE
+    } else {
+        Duration::ZERO
+    }
 }
 
 fn side_bound_with(
@@ -303,27 +318,29 @@ fn side_bound_with(
     wedge: Duration,
     times: u32,
 ) -> Option<Duration> {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    let activity = worker.engine_activity();
+    let activity = activity.as_deref();
     side_bound_given(
-        state,
+        activity,
         prompt_tokens,
         wedge,
         times,
-        cold_shape_grace(state, prompt_tokens),
+        cold_shape_grace_on(activity, prompt_tokens),
     )
 }
 
 fn side_bound_given(
-    state: Option<&WorkerRuntime>,
+    activity: Option<&EngineActivity>,
     prompt_tokens: u64,
     wedge: Duration,
     times: u32,
     grace: Duration,
 ) -> Option<Duration> {
     (!wedge.is_zero()).then(|| {
-        let eta = state
-            .map_or(Duration::ZERO, |state| state.prefill_eta(prompt_tokens))
+        let eta = activity
+            .map_or(Duration::ZERO, |activity| {
+                activity.prefill_eta(prompt_tokens)
+            })
             .saturating_mul(times);
         bound_over(wedge, eta.max(grace))
     })
@@ -371,19 +388,33 @@ pub fn prefill_side_reprieve(
     dispatched_ago: Duration,
     backlog: &OnceLock<Duration>,
 ) -> SideReprieve {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    prefill_side_reprieve_within(worker, bound, bound, dispatched_ago, backlog)
+}
+
+/// [`prefill_side_reprieve`] separating a side's initial deadline (`initial_bound`) from the
+/// ordinary reprieve window (`reprieve_bound`) so decode handoffs near `initial_bound` remain
+/// eligible while extensions stay bounded by `reprieve_bound`.
+pub fn prefill_side_reprieve_within(
+    worker: &Arc<dyn Worker>,
+    initial_bound: Duration,
+    reprieve_bound: Duration,
+    dispatched_ago: Duration,
+    backlog: &OnceLock<Duration>,
+) -> SideReprieve {
+    let activity = worker.engine_activity();
+    let activity = activity.as_deref();
     side_reprieve(
-        cold_shape_grace(state, 0),
+        cold_shape_grace_on(activity, 0),
         answered_or_handed_off(
             worker.prefill_answered_ago(),
             worker.prefill_handed_off_ago(),
-            bound,
+            initial_bound,
+            reprieve_bound,
             dispatched_ago,
         ),
-        state.and_then(WorkerRuntime::prefill_unanswered_run),
-        bound,
-        || *backlog.get_or_init(|| backlog_bound(state)),
+        activity.and_then(EngineActivity::prefill_unanswered_run),
+        reprieve_bound,
+        || *backlog.get_or_init(|| backlog_bound_on(activity)),
         dispatched_ago,
     )
 }
@@ -392,22 +423,27 @@ pub fn prefill_side_reprieve(
 fn answered_or_handed_off(
     answered: Option<Duration>,
     handed_off: Option<Duration>,
-    bound: Duration,
+    initial_bound: Duration,
+    reprieve_bound: Duration,
     dispatched_ago: Duration,
 ) -> Option<Duration> {
     let answered = answered?;
-    let past = answered.min(dispatched_ago).saturating_sub(bound);
+    let past = answered
+        .saturating_sub(reprieve_bound)
+        .min(dispatched_ago.saturating_sub(initial_bound));
     Some(match handed_off {
-        Some(handed_off) if handed_off < answered && handed_off < bound && past < bound => {
+        Some(handed_off)
+            if handed_off < answered && handed_off < reprieve_bound && past < reprieve_bound =>
+        {
             handed_off.max(past)
         }
         _ => answered,
     })
 }
 
-fn backlog_bound(state: Option<&WorkerRuntime>) -> Duration {
-    state
-        .map_or(Duration::ZERO, WorkerRuntime::prefill_backlog)
+fn backlog_bound_on(activity: Option<&EngineActivity>) -> Duration {
+    activity
+        .map_or(Duration::ZERO, EngineActivity::prefill_backlog)
         .min(WEDGE_BOUND_CAP)
 }
 
@@ -1654,11 +1690,12 @@ mod tests {
                     runtime.prefill_answered_ago_at(at),
                     runtime.prefill_handed_off_ago_at(at),
                     bound,
+                    bound,
                     waited,
                 ),
                 runtime.prefill_unanswered_run_at(at),
                 bound,
-                || backlog_bound(w.runtime_state().as_deref()),
+                || backlog_bound_on(w.engine_activity().as_deref()),
                 waited,
             )
         };
@@ -1731,8 +1768,13 @@ mod tests {
             [NEVER, 1_000, 3_000, NEVER],  // never answered: no credit
             [2_000, NEVER, 3_000, 2_000],  // no handoff
         ] {
-            let seen =
-                answered_or_handed_off(opt(answered), opt(handed_off), bound, ms(dispatched));
+            let seen = answered_or_handed_off(
+                opt(answered),
+                opt(handed_off),
+                bound,
+                bound,
+                ms(dispatched),
+            );
             assert_eq!(seen, opt(silent), "{answered} {handed_off} {dispatched}");
         }
         let judge = |silent: u64, run: u64, dispatched: u64| {
@@ -4481,8 +4523,10 @@ mod tests {
             Some(COLD_SHAPE_GRACE),
             "plain text answers alone keep behind-encode cold-start grace"
         );
-        w.runtime_state().unwrap().note_encoded_cold_start_started();
-        w.runtime_state()
+        w.engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        w.engine_activity()
             .unwrap()
             .note_encoded_cold_start_ended(true);
         assert_eq!(
@@ -4531,11 +4575,12 @@ mod tests {
         );
 
         // First encoded answer warms both prefill and e1.
-        let e1_rt = e1.runtime_state().unwrap();
-        p_rt.note_encoded_cold_start_started_at(t0 + 100);
-        e1_rt.note_encoded_cold_start_started_at(t0 + 100);
-        p_rt.note_encoded_cold_start_ended_at(true, t0 + 5_000);
-        e1_rt.note_encoded_cold_start_ended_at(true, t0 + 5_000);
+        let p_act = prefill.engine_activity().unwrap();
+        let e1_act = e1.engine_activity().unwrap();
+        p_act.note_encoded_cold_start_started_at(t0 + 100);
+        e1_act.note_encoded_cold_start_started_at(t0 + 100);
+        p_act.note_encoded_cold_start_ended_at(true, t0 + 5_000);
+        e1_act.note_encoded_cold_start_ended_at(true, t0 + 5_000);
         assert_eq!(
             prefill_side_bound_behind_encoders_with(&prefill, [&e1], 35, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
@@ -4553,9 +4598,9 @@ mod tests {
             Some(COLD_SHAPE_GRACE),
             "cold e2 gets grace after e1 answered"
         );
-        let e2_rt = e2.runtime_state().unwrap();
-        e2_rt.note_encoded_cold_start_started_at(t0 + 5_000);
-        e2_rt.note_encoded_cold_start_ended_at(false, t0 + 125_000);
+        let e2_act = e2.engine_activity().unwrap();
+        e2_act.note_encoded_cold_start_started_at(t0 + 5_000);
+        e2_act.note_encoded_cold_start_ended_at(false, t0 + 125_000);
         assert_eq!(
             prefill_side_bound_behind_encoders_with(&prefill, [&e2], 35, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
@@ -4565,16 +4610,16 @@ mod tests {
         // A dead prefill worker never gets a second grace across plain, encoded, or another encoder.
         let dead_p = worker();
         let fresh_e = worker();
-        let dead_rt = dead_p.runtime_state().unwrap();
-        dead_rt.note_prefill_started_at(30, false, t0);
-        dead_rt.note_prefill_ended_at(30, false, None, t0 + 3_000);
+        let dead_act = dead_p.engine_activity().unwrap();
+        dead_act.note_prefill_started_at(30, false, t0);
+        dead_act.note_prefill_ended_at(30, false, None, t0 + 3_000);
         assert_eq!(
             prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
             Some(Duration::from_secs(117)),
             "plain silence deducts from dead prefill worker's budget"
         );
-        dead_rt.note_encoded_cold_start_started_at(t0 + 3_000);
-        dead_rt.note_encoded_cold_start_ended_at(false, t0 + 123_000);
+        dead_act.note_encoded_cold_start_started_at(t0 + 3_000);
+        dead_act.note_encoded_cold_start_ended_at(false, t0 + 123_000);
         assert_eq!(
             prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
@@ -4692,11 +4737,75 @@ mod tests {
             "different-engine prefill replacement starts cold with full grace"
         );
 
+        // Different-engine replacement of a never-answered prefill that spent 120 s plain silence
+        // must not inherit the predecessor's plain_spent or lose its cold-shape grace.
+        let dead_p = build(
+            "grpc://p-dead-rep:30000",
+            "grpc://eng-dead-a:30000",
+            WorkerType::Prefill,
+        );
+        let dead_act = dead_p.engine_activity().unwrap();
+        dead_act.note_prefill_started_at(35, false, t0);
+        dead_act.note_prefill_ended_at(35, false, None, t0 + 120_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&dead_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "predecessor exhausted its own plain spend-once budget"
+        );
+        let fresh_p = build(
+            "grpc://p-dead-rep:30000",
+            "grpc://eng-dead-b:30000",
+            WorkerType::Prefill,
+        );
+        assert!(fresh_p.inherit_shared_state_from(dead_p.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&fresh_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "different-engine replacement starts with a fresh prefill book and full grace"
+        );
+
         // Reprieve bound excludes cold-shape grace so plain answers cannot renew it.
         assert_eq!(
             prefill_side_reprieve_bound_with(&old_p, 128, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
             "reprieve bound ignores cold-shape grace even when prompt exceeds longest_answered"
+        );
+
+        // Handoff near the 120 s initial bound stays eligible and caps extension to 3 s.
+        let initial = COLD_SHAPE_GRACE;
+        let reprieve = DEFAULT_WEDGE;
+        assert_eq!(
+            answered_or_handed_off(
+                Some(Duration::from_secs(130)),
+                Some(Duration::from_secs(1)),
+                initial,
+                reprieve,
+                Duration::from_secs(120),
+            ),
+            Some(Duration::from_secs(1)),
+            "decode handoff at 119 s stays eligible at the 120 s initial deadline"
+        );
+        assert_eq!(
+            answered_or_handed_off(
+                Some(Duration::from_secs(133)),
+                Some(Duration::from_millis(500)),
+                initial,
+                reprieve,
+                Duration::from_secs(123),
+            ),
+            Some(Duration::from_secs(133)),
+            "handoff extension stops once reprieve_bound past initial_bound has elapsed"
+        );
+        assert_eq!(
+            answered_or_handed_off(
+                Some(Duration::from_secs(73)),
+                Some(Duration::from_millis(500)),
+                initial,
+                reprieve,
+                Duration::from_secs(123),
+            ),
+            Some(Duration::from_secs(73)),
+            "an unrelated text answer at 50 s does not extend handoff eligibility past 123 s"
         );
     }
 

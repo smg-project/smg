@@ -2889,8 +2889,13 @@ fn judge_prefill_side(
     phase: &'static str,
 ) -> Result<Duration, tonic::Status> {
     let waited = bound.dispatched.elapsed();
-    let standing =
-        liveness::prefill_side_reprieve(worker, bound.reprieve_bound, waited, &bound.backlog);
+    let standing = liveness::prefill_side_reprieve_within(
+        worker,
+        bound.bound,
+        bound.reprieve_bound,
+        waited,
+        &bound.backlog,
+    );
     if standing.past_bound() {
         if let Some((decode, silence)) = stalled_decode_partner(partner, bound.partner_bound) {
             return Err(decode_partner_silent(
@@ -2915,11 +2920,7 @@ fn judge_prefill_side(
                 bound: bound.bound,
                 waited,
                 silent,
-                window: if silent.is_none() {
-                    window.max(bound.bound)
-                } else {
-                    window
-                },
+                window,
             },
             phase,
         )),
@@ -5082,32 +5083,20 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
         let behind =
             PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
+        let ticket = PrefillTicket::book_behind_encode(&prefill, std::iter::empty(), 95);
         let status = failure(first_media_prompt(&prefill, behind, never_answers()).await);
+        drop(ticket);
         assert!(is_prefill_silence(&status), "{status:?}");
         assert!(
-            status
-                .message()
-                .contains("never answered (a 120.0s window)"),
-            "the verdict names the grace it was judged against: {status:?}"
+            status.message().contains("bound 120.0s")
+                && status.message().contains("answered nothing for 120.0s"),
+            "the verdict names the 120 s initial bound and elapsed silence: {status:?}"
         );
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_secs(120) && elapsed < Duration::from_secs(121),
             "given up on at the grace, not later: {elapsed:?}"
         );
-        prefill
-            .runtime_state()
-            .unwrap()
-            .note_prefill_ended(95, true, None);
-        let t0 = liveness::now_ms().max(1);
-        prefill
-            .runtime_state()
-            .unwrap()
-            .note_prefill_started_at(95, true, t0);
-        prefill
-            .runtime_state()
-            .unwrap()
-            .note_prefill_ended_at(95, true, None, t0 + 120_000);
         let spent =
             PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
         assert_eq!(
@@ -5161,12 +5150,18 @@ pub(crate) mod tests {
         assert!(started.elapsed() >= Duration::from_millis(3_500));
 
         // First encoded answer warms both prefill and e1; second media on e1 uses threshold.
-        text_rt.note_encoded_cold_start_started();
-        text_rt.note_encoded_cold_start_ended(true);
-        e1.runtime_state()
+        prefill
+            .engine_activity()
             .unwrap()
             .note_encoded_cold_start_started();
-        e1.runtime_state()
+        prefill
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+        e1.engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        e1.engine_activity()
             .unwrap()
             .note_encoded_cold_start_ended(true);
         let warm_e1 = PrefillBound::behind_encoders(&prefill, [&e1], 35, Instant::now()).unwrap();
@@ -5376,6 +5371,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .encoded_cold_start_answered(),
             "ahead abort Complete must not warm prefill"
+        );
+        assert!(
+            prefill.prefill_answered_ago().is_none(),
+            "ahead abort Complete must not count as a successful plain prefill answer"
         );
         assert!(
             !e2.engine_activity().unwrap().encoded_cold_start_answered(),

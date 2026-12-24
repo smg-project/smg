@@ -974,9 +974,6 @@ pub struct WorkerRuntime {
     divert_until_ms: AtomicU64,
     /// Per-engine streaming activity counters and busy clock.
     activity: ArcSwap<EngineActivity>,
-    /// One lock for the whole book: a request's end racing another's start would otherwise lose
-    /// the busy interval.
-    prefill: Mutex<PrefillBook>,
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
@@ -999,6 +996,9 @@ pub struct EngineActivity {
     tracked_in_flight: AtomicUsize,
     producing_streams: AtomicUsize,
     last_load_sample: AtomicUsize,
+    /// One lock for the whole book: a request's end racing another's start would otherwise lose
+    /// the busy interval.
+    prefill: Mutex<PrefillBook>,
     encoded_cold_start_answered: AtomicBool,
     encoded_cold_start: Mutex<ColdStartClock>,
 }
@@ -1012,9 +1012,113 @@ impl EngineActivity {
             tracked_in_flight: AtomicUsize::new(0),
             producing_streams: AtomicUsize::new(0),
             last_load_sample: AtomicUsize::new(0),
+            prefill: Mutex::new(PrefillBook::default()),
             encoded_cold_start_answered: AtomicBool::new(false),
             encoded_cold_start: Mutex::new(ColdStartClock::default()),
         }
+    }
+
+    /// Record that a prefill started on this engine generation.
+    pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
+        self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
+        self.prefill.lock().started(tokens, timed, now_ms);
+    }
+
+    /// Record that a prefill finished on this engine generation.
+    pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
+        self.note_prefill_ended_at(
+            tokens,
+            timed,
+            cached,
+            super::health::liveness::now_ms().max(1),
+        );
+    }
+
+    /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_ended_at(
+        &self,
+        tokens: u64,
+        timed: bool,
+        cached: Option<u64>,
+        now_ms: u64,
+    ) {
+        self.prefill.lock().ended(tokens, timed, cached, now_ms);
+    }
+
+    /// Estimated prefill throughput for this engine generation, or `0` until sampled.
+    pub fn prefill_rate_tps(&self) -> u64 {
+        self.prefill.lock().rate_tps
+    }
+
+    /// Estimated time to drain the prefill backlog on this engine generation.
+    pub fn prefill_backlog(&self) -> Duration {
+        self.prefill.lock().eta(0)
+    }
+
+    /// Estimated prefill time for `tokens` behind this engine generation's pending backlog.
+    pub fn prefill_eta(&self, tokens: u64) -> Duration {
+        self.prefill.lock().eta(tokens)
+    }
+
+    /// Time since this engine generation last answered a prefill, or `None` if it never has.
+    pub fn prefill_answered_ago(&self) -> Option<Duration> {
+        self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
+    pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().answered_ago(now_ms)
+    }
+
+    /// Stamp now as the last time a decode worker showed output from KV this engine generation
+    /// handed off.
+    pub fn note_prefill_handoff(&self) {
+        self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_handoff_at(&self, now_ms: u64) {
+        self.prefill.lock().handed_off(now_ms);
+    }
+
+    /// Time since this engine generation's last decode-witnessed KV handoff, or `None`.
+    pub fn prefill_handed_off_ago(&self) -> Option<Duration> {
+        self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
+    pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().handed_off_ago(now_ms)
+    }
+
+    /// Whether `tokens` or a pending prompt exceeds the longest prompt this engine generation has
+    /// answered.
+    pub fn prefill_cold_shape(&self, tokens: u64) -> bool {
+        self.prefill.lock().cold_shape(tokens)
+    }
+
+    /// Duration of this engine generation's current unanswered prefill run, or `None`.
+    pub fn prefill_unanswered_run(&self) -> Option<Duration> {
+        self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
+    pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().unanswered_run(now_ms)
+    }
+
+    /// Cumulative unanswered prefill time on this engine generation since its last answer.
+    pub fn prefill_unanswered_total(&self) -> Duration {
+        self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
+        self.prefill.lock().unanswered_total(now_ms)
     }
 
     /// Whether this engine generation has answered a behind-encode prefill.
@@ -1556,7 +1660,6 @@ impl WorkerRuntime {
             warmup_base_blocks: AtomicUsize::new(0),
             divert_until_ms: AtomicU64::new(0),
             activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
-            prefill: Mutex::new(PrefillBook::default()),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
@@ -2247,21 +2350,20 @@ impl WorkerRuntime {
     }
 
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
-        self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
+        self.activity.load().note_prefill_started(tokens, timed);
     }
 
     /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
     pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
-        self.prefill.lock().started(tokens, timed, now_ms);
+        self.activity
+            .load()
+            .note_prefill_started_at(tokens, timed, now_ms);
     }
 
     pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
-        self.note_prefill_ended_at(
-            tokens,
-            timed,
-            cached,
-            super::health::liveness::now_ms().max(1),
-        );
+        self.activity
+            .load()
+            .note_prefill_ended(tokens, timed, cached);
     }
 
     /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
@@ -2272,113 +2374,72 @@ impl WorkerRuntime {
         cached: Option<u64>,
         now_ms: u64,
     ) {
-        self.prefill.lock().ended(tokens, timed, cached, now_ms);
+        self.activity
+            .load()
+            .note_prefill_ended_at(tokens, timed, cached, now_ms);
     }
 
     pub fn prefill_rate_tps(&self) -> u64 {
-        self.prefill.lock().rate_tps
+        self.activity.load().prefill_rate_tps()
     }
 
     pub fn prefill_backlog(&self) -> Duration {
-        self.prefill.lock().eta(0)
+        self.activity.load().prefill_backlog()
     }
 
     pub fn prefill_eta(&self, tokens: u64) -> Duration {
-        self.prefill.lock().eta(tokens)
+        self.activity.load().prefill_eta(tokens)
     }
 
     pub fn prefill_answered_ago(&self) -> Option<Duration> {
-        self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_answered_ago()
     }
 
     /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().answered_ago(now_ms)
+        self.activity.load().prefill_answered_ago_at(now_ms)
     }
 
     /// Stamp now as the last time a decode worker showed output from KV this prefill worker handed
     /// off, apart from its answers.
     pub fn note_prefill_handoff(&self) {
-        self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
+        self.activity.load().note_prefill_handoff();
     }
 
     /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
     pub fn note_prefill_handoff_at(&self, now_ms: u64) {
-        self.prefill.lock().handed_off(now_ms);
+        self.activity.load().note_prefill_handoff_at(now_ms);
     }
 
     pub fn prefill_handed_off_ago(&self) -> Option<Duration> {
-        self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_handed_off_ago()
     }
 
     /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().handed_off_ago(now_ms)
+        self.activity.load().prefill_handed_off_ago_at(now_ms)
     }
 
     pub fn prefill_cold_shape(&self, tokens: u64) -> bool {
-        self.prefill.lock().cold_shape(tokens)
+        self.activity.load().prefill_cold_shape(tokens)
     }
 
     pub fn prefill_unanswered_run(&self) -> Option<Duration> {
-        self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_unanswered_run()
     }
 
     /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().unanswered_run(now_ms)
+        self.activity.load().prefill_unanswered_run_at(now_ms)
     }
 
     pub fn prefill_unanswered_total(&self) -> Duration {
-        self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_unanswered_total()
     }
 
     /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
-        self.prefill.lock().unanswered_total(now_ms)
-    }
-
-    /// Whether this worker's current engine generation has answered a behind-encode prefill.
-    #[inline]
-    pub fn encoded_cold_start_answered(&self) -> bool {
-        self.activity.load().encoded_cold_start_answered()
-    }
-
-    /// Record that a behind-encode prefill started on this worker's current engine generation.
-    pub fn note_encoded_cold_start_started(&self) {
-        self.activity.load().note_encoded_cold_start_started();
-    }
-
-    /// [`Self::note_encoded_cold_start_started`] at `now_ms` on the gateway clock.
-    pub fn note_encoded_cold_start_started_at(&self, now_ms: u64) {
-        self.activity
-            .load()
-            .note_encoded_cold_start_started_at(now_ms);
-    }
-
-    /// Record that a behind-encode prefill finished on this worker's current engine generation.
-    pub fn note_encoded_cold_start_ended(&self, answered: bool) {
-        self.activity.load().note_encoded_cold_start_ended(answered);
-    }
-
-    /// [`Self::note_encoded_cold_start_ended`] at `now_ms` on the gateway clock.
-    pub fn note_encoded_cold_start_ended_at(&self, answered: bool, now_ms: u64) {
-        self.activity
-            .load()
-            .note_encoded_cold_start_ended_at(answered, now_ms);
-    }
-
-    /// Unanswered behind-encode time before this worker's current engine generation answers an
-    /// encoded prefill, or `None` once warm.
-    pub fn encoded_cold_start_unanswered_total(&self) -> Option<Duration> {
-        self.activity.load().encoded_cold_start_unanswered_total()
-    }
-
-    /// [`Self::encoded_cold_start_unanswered_total`] as of `now_ms` on the gateway clock.
-    pub fn encoded_cold_start_unanswered_total_at(&self, now_ms: u64) -> Option<Duration> {
-        self.activity
-            .load()
-            .encoded_cold_start_unanswered_total_at(now_ms)
+        self.activity.load().prefill_unanswered_total_at(now_ms)
     }
 
     pub fn swap_waiting_reqs(&self, waiting: i64) -> i64 {
@@ -3455,56 +3516,57 @@ pub(crate) mod tests {
     #[test]
     fn encoded_cold_start_tracks_burst_and_banked_time_independently_of_plain_answers() {
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
-        assert!(!runtime.encoded_cold_start_answered());
+        let activity = runtime.engine_activity();
+        assert!(!activity.encoded_cold_start_answered());
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(1_000),
+            activity.encoded_cold_start_unanswered_total_at(1_000),
             Some(Duration::ZERO),
             "fresh worker starts cold"
         );
         // Plain text prefill answers leave the behind-encode cold-start clock untouched.
-        runtime.note_prefill_started_at(42, true, 1_000);
-        runtime.note_prefill_ended_at(42, true, Some(0), 2_000);
+        activity.note_prefill_started_at(42, true, 1_000);
+        activity.note_prefill_ended_at(42, true, Some(0), 2_000);
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(5_000),
+            activity.encoded_cold_start_unanswered_total_at(5_000),
             Some(Duration::ZERO),
             "plain text answers do not clear behind-encode cold start"
         );
         // Concurrent burst shares one open-run start and banks once the last request drops.
-        runtime.note_encoded_cold_start_started_at(5_000);
-        runtime.note_encoded_cold_start_started_at(8_000);
+        activity.note_encoded_cold_start_started_at(5_000);
+        activity.note_encoded_cold_start_started_at(8_000);
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(10_000),
+            activity.encoded_cold_start_unanswered_total_at(10_000),
             Some(Duration::from_secs(5)),
             "burst measures from the first dispatch"
         );
-        runtime.note_encoded_cold_start_ended_at(false, 12_000);
+        activity.note_encoded_cold_start_ended_at(false, 12_000);
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(15_000),
+            activity.encoded_cold_start_unanswered_total_at(15_000),
             Some(Duration::from_secs(10)),
             "still open while one request remains in flight"
         );
-        runtime.note_encoded_cold_start_ended_at(false, 15_000);
+        activity.note_encoded_cold_start_ended_at(false, 15_000);
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(30_000),
+            activity.encoded_cold_start_unanswered_total_at(30_000),
             Some(Duration::from_secs(10)),
             "banked after burst ends without answer; idle time adds nothing"
         );
-        runtime.note_encoded_cold_start_started_at(30_000);
+        activity.note_encoded_cold_start_started_at(30_000);
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(34_000),
+            activity.encoded_cold_start_unanswered_total_at(34_000),
             Some(Duration::from_secs(14)),
             "banked plus open run"
         );
-        runtime.note_encoded_cold_start_ended_at(true, 34_000);
-        assert!(runtime.encoded_cold_start_answered());
+        activity.note_encoded_cold_start_ended_at(true, 34_000);
+        assert!(activity.encoded_cold_start_answered());
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(40_000),
+            activity.encoded_cold_start_unanswered_total_at(40_000),
             None,
             "first encoded answer flips worker warm"
         );
-        runtime.note_encoded_cold_start_ended_at(false, 45_000);
+        activity.note_encoded_cold_start_ended_at(false, 45_000);
         assert_eq!(
-            runtime.encoded_cold_start_unanswered_total_at(50_000),
+            activity.encoded_cold_start_unanswered_total_at(50_000),
             None,
             "late drop after answer stays warm"
         );

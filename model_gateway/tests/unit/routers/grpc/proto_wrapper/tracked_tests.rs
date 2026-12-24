@@ -379,7 +379,7 @@ fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_o
     // Duplicate e1 and self-reference prefill are deduplicated to one cold encoder entry.
     let mut ticket =
         PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e1, &prefill], 35, 1_000).unwrap();
-    assert!(ticket.prefill_encoded.is_some(), "cold prefill tracked");
+    assert!(ticket.behind_encode, "cold prefill tracked");
     assert_eq!(ticket.cold_encoders.len(), 1, "e1 deduplicated once");
     assert_eq!(
         e1.engine_activity()
@@ -404,10 +404,7 @@ fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_o
 
     // Warm prefill + warm e1 book no cold-start tracking and allocate no encoder Vec.
     let warm = PrefillTicket::book_behind_encode_at(&prefill, [&e1], 35, 6_000).unwrap();
-    assert!(
-        warm.prefill_encoded.is_none(),
-        "warm prefill skips cold tracking"
-    );
+    assert!(!warm.behind_encode, "warm prefill skips cold tracking");
     assert_eq!(
         warm.cold_encoders.capacity(),
         0,
@@ -417,7 +414,7 @@ fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_o
 
     // Warm prefill + cold e2 tracks only e2 and banks unanswered time on drop.
     let cold_e2 = PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e2], 35, 10_000).unwrap();
-    assert!(cold_e2.prefill_encoded.is_none(), "prefill already warm");
+    assert!(!cold_e2.behind_encode, "prefill already warm");
     assert_eq!(cold_e2.cold_encoders.len(), 1, "only cold e2 tracked");
     drop(cold_e2);
     let e2_act = e2.engine_activity().unwrap();
@@ -458,6 +455,15 @@ async fn aborted_prefill_complete_does_not_warm_encoded_clocks() {
     assert!(
         !p_act.encoded_cold_start_answered(),
         "aborted Complete must not warm prefill encoded clock"
+    );
+    assert!(
+        prefill.prefill_answered_ago().is_none(),
+        "aborted Complete must not count as a successful plain prefill answer"
+    );
+    assert_eq!(
+        p_act.prefill_rate_tps(),
+        0,
+        "aborted Complete must not credit unprocessed tokens to prefill rate"
     );
     assert!(
         !e_act.encoded_cold_start_answered(),
