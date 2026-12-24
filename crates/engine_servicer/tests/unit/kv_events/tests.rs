@@ -207,6 +207,7 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .err()
         .expect("a down relay refuses");
@@ -222,6 +223,7 @@ async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_stre
         load_records_before_first_batch: false,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
     let mut open = relay
         .subscribe(request)
@@ -874,6 +876,7 @@ async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
         pending_live: None,
         rx: rx_none,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::from([(Some(0), 1), (Some(1), 1)]),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -913,6 +916,7 @@ async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
         pending_live: None,
         rx: rx_some,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::from([(Some(0), 1), (Some(1), 1)]),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -979,6 +983,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0],
         shared: Arc::clone(&relay.shared),
@@ -1122,6 +1127,7 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0],
         shared: Arc::clone(&relay.shared),
@@ -1328,6 +1334,7 @@ async fn slow_if_changed_read_crossing_max_gap_stamps_instead_of_suppressing() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0],
         shared: Arc::clone(&relay.shared),
@@ -1435,6 +1442,7 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -1592,6 +1600,7 @@ async fn coincident_trailing_refresh_and_tick_do_not_duplicate_rank_on_concurren
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -1708,6 +1717,7 @@ async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() 
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -1890,6 +1900,7 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -2022,6 +2033,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -2135,6 +2147,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         pending_live: None,
         rx: rx2,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -2236,6 +2249,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -2409,6 +2423,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -2605,6 +2620,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
         pending_live: None,
         rx: rx_snap,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -2750,6 +2766,7 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -3078,6 +3095,7 @@ impl Lab {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
     }
 
@@ -3090,6 +3108,7 @@ impl Lab {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
     }
 
@@ -4259,6 +4278,7 @@ impl RankLab {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
     }
 }
@@ -4691,6 +4711,7 @@ fn synthetic_batch(seq: u64, blocks: i64) -> common::KvEventBatch {
         dp_rank: Some(0),
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     }
 }
 
@@ -4751,6 +4772,7 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         });
         (stream, started.elapsed())
     });
@@ -4922,6 +4944,7 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
                     load_records_before_first_batch: false,
                     loads_only: false,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 });
                 (stream.expect("a snapshot"), started.elapsed())
             })
@@ -7223,6 +7246,7 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -7279,6 +7303,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -7310,6 +7335,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0, 1],
         shared: Arc::clone(&lab.relay.shared),
@@ -7362,6 +7388,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         pending_live: None,
         rx: rx_evt,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::new(),
         ranks: vec![0],
         shared: Arc::clone(&lab.relay.shared),
@@ -7456,6 +7483,7 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("single-rank stream");
     let first = read(&mut stream).await;
@@ -7520,6 +7548,7 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -7594,6 +7623,7 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
@@ -7749,6 +7779,7 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("mixed stream");
     let mut mixed_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
@@ -7953,6 +7984,7 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         pending_live: None,
         rx,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::from([(Some(0), 1), (Some(1), 1)]),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -8036,6 +8068,7 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         pending_live: None,
         rx: rx2,
         generation: 0,
+        incarnation: 0,
         sent: BTreeMap::from([(Some(0), 1), (Some(1), 1)]),
         ranks: vec![0, 1],
         shared: Arc::clone(&relay.shared),
@@ -8176,6 +8209,7 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -8254,6 +8288,7 @@ async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_hear
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("stream with pre-batch loads");
     let mut without_pre_batch = relay
@@ -8262,6 +8297,7 @@ async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_hear
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("stream without pre-batch loads");
 
@@ -8476,6 +8512,7 @@ async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
 
@@ -8492,6 +8529,7 @@ async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
         dp_rank: Some(0),
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     };
     let mut next_seq = 1_u64;
     for _ in 0..4 {
@@ -8553,6 +8591,7 @@ async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
 
@@ -8567,6 +8606,7 @@ async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_
         dp_rank: Some(0),
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     };
     emit_batch(&relay, &rank0_batch(1));
     emit_batch(&relay, &rank0_batch(2));
@@ -10251,6 +10291,7 @@ async fn late_load_source_install_rejects_duplicate_and_wakes_open_subscriber() 
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
     let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
     let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
@@ -10359,6 +10400,7 @@ async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age(
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("subscribe");
 
@@ -10377,4 +10419,502 @@ async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age(
     assert_eq!(measured.dp_rank, Some(2));
     assert_eq!(record_of(&measured).dp_rank_count, Some(3));
     assert_eq!(record_of(&measured).age_ms, 50);
+}
+
+#[tokio::test]
+async fn publisher_incarnation_gates_resume_and_resyncs_restarted_relay_past_old_cursor() {
+    let batch2 = golden::bytes(golden::BATCH2);
+
+    let mut life1 = start_lab(10, false).await;
+    let inc1 = life1.relay.incarnation();
+    assert_ne!(inc1, 0, "relay incarnation must be non-zero");
+    life1.prime().await;
+    for seq in 1..=3 {
+        life1.publish(seq, &batch2).await;
+    }
+    wait_relayed(&life1.relay, 4).await;
+
+    let mut initial = life1.subscribe(0).expect("initial subscribe");
+    for expected in 0..=3 {
+        let batch = read(&mut initial).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc1);
+    }
+
+    // Reconnect with matching (incarnation, cursor) resumes incrementally without clearing.
+    let mut resumed = life1
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 2,
+            publisher_incarnation: inc1,
+            ..Default::default()
+        })
+        .expect("matching incarnation resumes incrementally");
+    let replayed = read(&mut resumed).await;
+    assert_eq!(replayed.sequence_number, 3);
+    assert_eq!(replayed.publisher_incarnation, inc1);
+    assert!(replayed.snapshot.is_none());
+    assert_eq!(life1.relay.counts().out_of_range, 0);
+
+    // Restart a new relay in place whose new life already outpaced old cursor 3.
+    let mut life2 = start_lab(3, false).await;
+    let inc2 = life2.relay.incarnation();
+    assert_ne!(inc2, 0);
+    assert_ne!(
+        inc2, inc1,
+        "restarted relay must choose a fresh incarnation"
+    );
+    life2.prime().await;
+    for seq in 1..=8 {
+        life2.publish(seq, &batch2).await;
+    }
+    wait_relayed(&life2.relay, 9).await;
+
+    // Resuming with old incarnation is rejected even though cursor 6 sits inside life2's window.
+    let mismatch = refused(life2.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 6,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(mismatch.code(), tonic::Code::OutOfRange);
+    assert!(mismatch.message().contains("publisher incarnation"));
+    assert_eq!(life2.relay.counts().out_of_range, 1);
+
+    // Even cursor 0 with a stale incarnation (seq 0 already applied) is rejected.
+    let mismatch_zero = refused(life2.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(mismatch_zero.code(), tonic::Code::OutOfRange);
+
+    // Resubscribing from (0, 0) serves a full snapshot under the new incarnation.
+    let mut snap = life2.subscribe(0).expect("snapshot after resync");
+    let chunk = read(&mut snap).await;
+    assert!(chunk.snapshot.is_some());
+    assert_eq!(chunk.sequence_number, 8);
+    assert_eq!(chunk.publisher_incarnation, inc2);
+
+    // Legacy client (publisher_incarnation == 0) keeps existing cursor semantics.
+    let mut legacy = life2
+        .subscribe(6)
+        .expect("legacy cursor inside window resumes");
+    for expected in 7..=8 {
+        let batch = read(&mut legacy).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc2);
+    }
+
+    // In-process publisher restart rotates incarnation too.
+    let before_restart = life2.relay.incarnation();
+    life2.publish(0, &golden::bytes(golden::BATCH1)).await;
+    for seq in 1..=8 {
+        life2.publish(seq, &batch2).await;
+    }
+    wait_relayed(&life2.relay, 18).await;
+    let after_restart = life2.relay.incarnation();
+    assert_ne!(after_restart, 0);
+    assert_ne!(after_restart, before_restart);
+    let stale_after_in_process = refused(life2.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 6,
+        publisher_incarnation: before_restart,
+        ..Default::default()
+    }));
+    assert_eq!(stale_after_in_process.code(), tonic::Code::OutOfRange);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path() {
+    struct ToggleLoads {
+        available: AtomicBool,
+        running: AtomicU64,
+    }
+    impl LoadSource for ToggleLoads {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            if !self.available.load(Ordering::Relaxed) {
+                return None;
+            }
+            let running = u32::try_from(self.running.load(Ordering::Relaxed)).ok()?;
+            Some(common::EngineLoad {
+                running_requests: running,
+                max_total_num_tokens: Some(4_096),
+                ..Default::default()
+            })
+        }
+    }
+
+    let loads = Arc::new(ToggleLoads {
+        available: AtomicBool::new(true),
+        running: AtomicU64::new(3),
+    });
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_backoff: Duration::from_secs(2),
+    });
+    const INC: u64 = 0xDEAD_BEEF_CAFE_1234;
+    let (tx, rx) = broadcast::channel(32);
+    let t0 = tokio::time::Instant::now();
+    let (source, source_installed) = load_slot(Some(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let mut sub = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx,
+        generation: 0,
+        incarnation: INC,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: true,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_backoff: Duration::from_secs(2),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        subscribed_at: t0,
+        next_tick: Some(t0 + Duration::from_millis(100)),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
+        has_unstamped_buffered: false,
+    };
+    let send = |rank: i32, seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    let pre0 = next_batch(&mut sub).await;
+    let pre1 = next_batch(&mut sub).await;
+    for (rank, batch) in [(0, &pre0), (1, &pre1)] {
+        assert_eq!((batch.dp_rank, batch.sequence_number), (Some(rank), 0));
+        assert!(load_only_marker(batch));
+        assert!(batch.events.is_empty());
+        assert!(batch.snapshot.is_none());
+        assert_eq!(batch.publisher_incarnation, INC);
+    }
+
+    tokio::time::advance(Duration::from_millis(4)).await;
+    send(0, 1);
+    let skipped = next_batch(&mut sub).await;
+    assert_eq!((skipped.dp_rank, skipped.sequence_number), (Some(0), 1));
+    assert!(skipped.load.is_none());
+    assert_eq!(skipped.publisher_incarnation, INC);
+
+    tokio::time::advance(Duration::from_millis(8)).await;
+    send(0, 2);
+    let unchanged = next_batch(&mut sub).await;
+    assert_eq!((unchanged.dp_rank, unchanged.sequence_number), (Some(0), 2));
+    assert!(unchanged.load.is_none());
+    assert_eq!(unchanged.publisher_incarnation, INC);
+
+    loads.running.store(7, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    send(0, 3);
+    let stamped = next_batch(&mut sub).await;
+    assert_eq!((stamped.dp_rank, stamped.sequence_number), (Some(0), 3));
+    assert!(!load_only_marker(&stamped));
+    assert_eq!(record_of(&stamped).running_requests, 7);
+    assert_eq!(stamped.publisher_incarnation, INC);
+
+    tokio::time::advance(Duration::from_millis(3)).await;
+    send(0, 4);
+    let suppressed = next_batch(&mut sub).await;
+    assert!(suppressed.load.is_none());
+    assert_eq!(suppressed.publisher_incarnation, INC);
+
+    loads.running.store(9, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(22)).await;
+    send(1, 1);
+    let preempted_refresh = next_batch(&mut sub).await;
+    assert_eq!(
+        (preempted_refresh.dp_rank, preempted_refresh.sequence_number),
+        (Some(0), 4)
+    );
+    assert!(load_only_marker(&preempted_refresh));
+    assert!(preempted_refresh.events.is_empty());
+    assert_eq!(record_of(&preempted_refresh).running_requests, 9);
+    assert_eq!(preempted_refresh.publisher_incarnation, INC);
+
+    let rank1_stamped = next_batch(&mut sub).await;
+    assert_eq!(
+        (rank1_stamped.dp_rank, rank1_stamped.sequence_number),
+        (Some(1), 1)
+    );
+    assert!(!load_only_marker(&rank1_stamped));
+    assert_eq!(rank1_stamped.publisher_incarnation, INC);
+
+    tokio::time::advance(Duration::from_millis(3)).await;
+    send(0, 5);
+    let tail_suppressed = next_batch(&mut sub).await;
+    assert!(tail_suppressed.load.is_none());
+    assert_eq!(tail_suppressed.publisher_incarnation, INC);
+
+    loads.running.store(11, Ordering::Relaxed);
+    let tick_refresh = next_batch(&mut sub).await;
+    assert_eq!(
+        (tick_refresh.dp_rank, tick_refresh.sequence_number),
+        (Some(0), 5)
+    );
+    assert!(load_only_marker(&tick_refresh));
+    assert_eq!(record_of(&tick_refresh).running_requests, 11);
+    assert_eq!(tick_refresh.publisher_incarnation, INC);
+
+    loads.available.store(false, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(25)).await;
+    send(0, 6);
+    let no_sample = next_batch(&mut sub).await;
+    assert_eq!((no_sample.dp_rank, no_sample.sequence_number), (Some(0), 6));
+    assert!(no_sample.load.is_none());
+    assert_eq!(no_sample.publisher_incarnation, INC);
+
+    loads.available.store(true, Ordering::Relaxed);
+    let beat = next_batch(&mut sub).await;
+    assert!(load_only_marker(&beat));
+    assert_eq!(beat.publisher_incarnation, INC);
+    assert_eq!(
+        beat.sequence_number,
+        if beat.dp_rank == Some(0) { 6 } else { 1 }
+    );
+
+    let (tx_bare, rx_bare) = broadcast::channel(4);
+    let (bare_source, bare_installed) = load_slot(None);
+    let mut bare = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx: rx_bare,
+        generation: 0,
+        incarnation: INC,
+        sent: BTreeMap::new(),
+        ranks: vec![0],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: bare_source,
+        source_installed: bare_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_backoff: Duration::from_secs(2),
+        clocks: vec![RankClock::new()],
+        subscribed_at: tokio::time::Instant::now(),
+        next_tick: None,
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
+        has_unstamped_buffered: false,
+    };
+    let _ = tx_bare.send(Live::Batch(Arc::new(LiveBatch::new(
+        common::KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+        1,
+    ))));
+    let no_source = next_batch(&mut bare).await;
+    assert_eq!(no_source.sequence_number, 1);
+    assert!(no_source.load.is_none());
+    assert_eq!(no_source.publisher_incarnation, INC);
+}
+
+#[tokio::test]
+async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnation() {
+    let lab = rank_lab(
+        1,
+        16,
+        [
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    let snap_lab = rank_lab(
+        1,
+        2,
+        [
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    tokio::time::pause();
+
+    let loads = StubLoads::new(3, 1);
+    lab.relay
+        .set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>);
+    lab.relay.start();
+    let inc1 = lab.relay.incarnation();
+    assert_ne!(inc1, 0);
+    lab.relay.preload((0..=5).map(|seq| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(0),
+        ..Default::default()
+    }));
+
+    let mut initial = lab.subscribe(0).expect("initial history");
+    for expected in 0..=5 {
+        let batch = read(&mut initial).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc1);
+        assert_eq!(batch.load.is_some(), expected == 0);
+    }
+    let initial_refresh = read(&mut initial).await;
+    assert!(load_only_marker(&initial_refresh));
+    assert_eq!(initial_refresh.sequence_number, 5);
+    assert_eq!(initial_refresh.publisher_incarnation, inc1);
+
+    let mut resumed = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 2,
+            publisher_incarnation: inc1,
+            ..Default::default()
+        })
+        .expect("matching incarnation resumes");
+    for expected in 3..=5 {
+        let batch = read(&mut resumed).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc1);
+        assert_eq!(batch.load.is_some(), expected == 3);
+    }
+    let resumed_refresh = read(&mut resumed).await;
+    assert!(load_only_marker(&resumed_refresh));
+    assert_eq!(resumed_refresh.sequence_number, 5);
+    assert_eq!(resumed_refresh.publisher_incarnation, inc1);
+
+    let generation = lab.relay.shared.restart_rank(0, Some(0));
+    let _ = lab.relay.live.send(Live::Restart { generation });
+    let inc_after = lab.relay.incarnation();
+    assert_ne!(inc_after, inc1);
+    let restart_err = read_error(&mut initial).await;
+    assert_eq!(restart_err.code(), tonic::Code::DataLoss);
+    let stale = refused(lab.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 5,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(stale.code(), tonic::Code::OutOfRange);
+
+    lab.relay.preload((0..=2).map(|seq| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(0),
+        ..Default::default()
+    }));
+    let mut fresh = lab.subscribe(0).expect("fresh after restart");
+    for expected in 0..=2 {
+        let batch = read(&mut fresh).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc_after);
+        if expected == 0 {
+            assert_eq!(record_of(&batch).max_total_num_tokens, Some(4_096));
+        } else {
+            assert!(batch.load.is_none());
+        }
+    }
+
+    snap_lab.relay.set_load_source(StubLoads::new(6, 2));
+    snap_lab.relay.start();
+    let inc2 = snap_lab.relay.incarnation();
+    assert_ne!(inc2, 0);
+    assert_ne!(inc2, inc1);
+    assert_ne!(inc2, inc_after);
+    let total_blocks = i64::try_from(CHUNK_BLOCKS + 128).expect("block count fits i64");
+    let mid = total_blocks / 2;
+    let stored_batch = |seq: u64, range: RangeInclusive<i64>| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: seq,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: range
+                    .map(|block_hash| common::KvBlock {
+                        block_hash,
+                        block_size: 16,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    snap_lab.relay.preload([
+        stored_batch(0, 1..=1),
+        stored_batch(1, 2..=mid),
+        stored_batch(2, (mid + 1)..=total_blocks),
+        common::KvEventBatch {
+            sequence_number: 3,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+    ]);
+
+    let mut snap = snap_lab.subscribe(0).expect("multi-chunk snapshot");
+    let mut chunks = Vec::new();
+    loop {
+        let batch = read(&mut snap).await;
+        assert_eq!(batch.publisher_incarnation, inc2);
+        assert!(!load_only_marker(&batch));
+        let marker = batch.snapshot.expect("snapshot chunk");
+        let last = marker.index + 1 == marker.count;
+        chunks.push(batch);
+        if last {
+            break;
+        }
+    }
+    assert!(chunks.len() >= 2);
+    assert!(chunks[0].load.is_some());
+    assert!(chunks[1..].iter().all(|chunk| chunk.load.is_none()));
+    let chunk_count = u64::try_from(chunks.len()).expect("chunk count fits u64");
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let expected_seq = 3u64
+            .saturating_sub(chunk_count - 1)
+            .saturating_add(u64::try_from(idx).expect("idx fits u64"));
+        assert_eq!(chunk.sequence_number, expected_seq);
+        assert_eq!(chunk.publisher_incarnation, inc2);
+    }
+    let snap_refresh = read(&mut snap).await;
+    assert!(load_only_marker(&snap_refresh));
+    assert_eq!(snap_refresh.sequence_number, 3);
+    assert_eq!(snap_refresh.publisher_incarnation, inc2);
 }

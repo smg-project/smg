@@ -2329,3 +2329,11 @@ async fn untold_stays_bounded_by_live_workers_under_registry_churn_without_publi
         "departed workers must not accumulate in untold without load publishes"
     );
 }
+
+#[cfg(feature = "controller")]
+impl InProcess {
+    pub(crate) fn keeper_revisions(&self) -> (usize, usize) {
+        let state = self.keeper_dispatch.state.lock();
+        (state.revisions.len(), state.revisions.capacity())
+    }
+}

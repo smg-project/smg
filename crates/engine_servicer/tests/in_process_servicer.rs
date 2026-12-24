@@ -298,6 +298,7 @@ async fn kv_event_relay_from_sources_and_late_set_load_source_reaches_open_subsc
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
     let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
     let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
@@ -417,6 +418,7 @@ async fn load_sample_constructors_and_placeholder_default_preserve_queue_age() {
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
 
     let unbound_a = format!("ipc://{}", dir.path().join("placeholder-a.ipc").display());

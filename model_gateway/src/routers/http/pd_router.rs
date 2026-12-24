@@ -320,6 +320,7 @@ struct PDRequestContext<'a> {
     model_id: &'a str,
     headers: Option<HeaderMap>,
     caller: Option<&'a TenantRequestMeta>,
+    paid_admission: Option<Arc<str>>,
     samples: u32,
     /// Whether the attempt asked the decode's stream for its usage frame: the relay then keeps that
     /// frame from the client.
@@ -757,10 +758,10 @@ impl PDRouter {
         if let Some(refusal) = Self::unsupported_pool(caller) {
             return refusal;
         }
-        let (text, tokens) = if self.policies_need_request_text() {
-            body.routing_inputs()
-        } else {
-            (None, None)
+        let (text, tokens) = match header_utils::parse_routing_tokens_hint(headers) {
+            Some(tokens) => (None, Some(tokens)),
+            None if self.policies_need_request_text() => body.routing_inputs(),
+            None => (None, None),
         };
         let routing = RoutingDerivatives {
             tokens,
@@ -779,6 +780,7 @@ impl PDRouter {
             model_id: model.id(),
             headers: headers.cloned(),
             caller: Some(caller),
+            paid_admission: None,
             samples: body.samples_per_prompt(),
             keeps_frame: false,
         };
@@ -797,7 +799,7 @@ impl PDRouter {
         tenant_meta: Option<&TenantRequestMeta>,
         original_request: T,
         routing: RoutingDerivatives,
-        context: PDRequestContext<'_>,
+        mut context: PDRequestContext<'_>,
     ) -> Response {
         let start_time = Instant::now();
 
@@ -836,6 +838,7 @@ impl PDRouter {
         let ledger = AttemptLedger::default();
         let tried = parking_lot::Mutex::new(Vec::new());
         let sized = sized.as_ref();
+        context.paid_admission = context.caller.and_then(super::router::take_paid_admission);
 
         let response = if let Some(denied) = denial {
             denied
@@ -945,6 +948,10 @@ impl PDRouter {
         let (policies, caller) = (&self.policy_registry, context.caller);
         // Copied out: the selection may wait for admission.
         let tried_before = tried.lock().clone();
+        let paid_admission = context
+            .paid_admission
+            .as_ref()
+            .filter(|_| tried_before.is_empty());
         let selected = self
             .select_pd_pair_with_admission(
                 model_id,
@@ -963,6 +970,8 @@ impl PDRouter {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    paid_admission,
+                    paid_admission_kept: None,
                 },
                 sticky_key,
                 move || {
@@ -1206,6 +1215,7 @@ impl PDRouter {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -2624,7 +2634,7 @@ impl PDRouter {
     }
 
     fn count_tokens_needs_request_text(&self) -> bool {
-        self.policies_need_request_text() || self.policy_registry.single_needs_prompt_size()
+        self.policy_registry.prefill_single_needs_request_text()
     }
 
     fn count_tokens_routing_text(
@@ -3627,10 +3637,13 @@ impl RouterTrait for PDRouter {
         let model_id = canonical_model.as_deref().unwrap_or(model_id);
         // The request is never borrowed here: a borrowed local keeps its slot in the task across
         // the awaits that follow, a second copy per count.
+        let hinted = header_utils::parse_routing_tokens_hint(headers);
         let mut hold = placement::RequestHold::default();
         let (placed, body) = loop {
-            let (request_text, kept) =
-                Self::count_tokens_routing_text(body, self.count_tokens_needs_request_text());
+            let (request_text, kept) = Self::count_tokens_routing_text(
+                body,
+                hinted.is_none() && self.count_tokens_needs_request_text(),
+            );
             let selected = placement::select_single(
                 &self.worker_registry,
                 &self.policy_registry,
@@ -3639,7 +3652,7 @@ impl RouterTrait for PDRouter {
                 None,
                 PlacementInputs {
                     text: request_text.as_deref(),
-                    tokens: None,
+                    tokens: hinted.as_deref(),
                     headers,
                     rid_key: None,
                     rid: None,
@@ -3650,6 +3663,7 @@ impl RouterTrait for PDRouter {
                     hold: Some(&hold),
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 },
                 placement::stating(
                     &self.policy_registry,
@@ -6624,7 +6638,6 @@ mod tests {
                         "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{
                             "priority": 0,
@@ -7866,6 +7879,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pd_retry_before_dispatch_retains_handback_paid_admission() {
+        use axum::http::header::CONTENT_LENGTH;
+        use openai_protocol::model_card::ModelCard;
+        use smg_grand_central::document::PolicySpec;
+        use smg_worker::test_support::no_health_check;
+
+        use crate::{
+            app_context::testing::app_context_for_tests,
+            config::{RouterConfig, RoutingMode},
+            routers::{common::placement::hold::engine_under, http::router::take_handback},
+        };
+
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "tenants": { "*": { "max_priority": 100 } },
+            "profiles": { "default": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "batch": {
+                    "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }]
+                }
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" },
+                    "admission": "batch"
+                },
+                {
+                    "match": { "model": "*" },
+                    "profile": "default",
+                    "admission": "batch"
+                }
+            ]
+        }))
+        .expect("1-RPM shared single + pd-pair spec");
+
+        let mut router_config = RouterConfig::builder()
+            .mode(RoutingMode::Regular {
+                worker_urls: vec![],
+            })
+            .policy(PolicyConfig::RoundRobin)
+            .igw(true)
+            .worker_startup_timeout_secs(1)
+            .build_unchecked();
+        router_config.retry = RetryConfig {
+            max_retries: 1,
+            ..RetryConfig::default()
+        };
+        let registry = Arc::new(WorkerRegistry::new());
+        let external = BasicWorkerBuilder::new("http://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("a")])
+            .build();
+        external.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        registry.register_or_replace(Arc::new(external));
+
+        let ctx = app_context_for_tests(router_config, Arc::clone(&registry));
+        let http_router = Router::new(&ctx).await.expect("http router");
+        ctx.policy_registry
+            .set_engine(engine_under(&registry, &spec));
+        tokio::task::yield_now().await;
+
+        let pd_router = PDRouter {
+            worker_registry: Arc::clone(&registry),
+            policy_registry: Arc::clone(&ctx.policy_registry),
+            retry_config: RetryConfig {
+                max_retries: 2,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 1,
+                jitter_factor: 0.0,
+                ..RetryConfig::default()
+            },
+            ..create_test_pd_router()
+        };
+
+        let raw = r#"{"model":"pd-model","prompt":"hi","max_tokens":50}"#;
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, raw.len())
+            .body(Body::from(raw))
+            .expect("streamed completion request");
+        req.extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new("auth:pd-retry")));
+        let req = http_router
+            .route_streaming_request(req, "/v1/completions", false)
+            .await
+            .expect_err("external IGW placement hands back with paid admission");
+        let caller = req
+            .extensions()
+            .get::<TenantRequestMeta>()
+            .cloned()
+            .expect("caller");
+        assert!(take_handback(
+            &registry,
+            Some(&pd_router),
+            &caller,
+            "pd-model",
+            "/v1/completions",
+            false,
+        )
+        .is_none());
+
+        let (prefill_url, prefill_seen) = spawn_moriio_dp_prefill_stub(None).await;
+        let (decode_url, decode_seen) = spawn_moriio_dp_decode_stub().await;
+        let prefill = BasicWorkerBuilder::new(prefill_url)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("MoRIIOConnector")
+            .label("moriio_mode", "write")
+            .label("moriio_host", "10.0.0.1")
+            .label("dp_size", "2")
+            .models(vec![ModelCard::new("pd-model")])
+            .build();
+        let decode = BasicWorkerBuilder::new(decode_url)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("MoRIIOConnector")
+            .label("moriio_mode", "write")
+            .label("moriio_host", "10.0.0.2")
+            .label("dp_size", "4")
+            .models(vec![ModelCard::new("pd-model")])
+            .build();
+        for worker in [prefill, decode] {
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            registry.register_or_replace(Arc::new(worker));
+        }
+
+        let body: CompletionRequest = serde_json::from_str(raw).expect("completion request");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let response = {
+            let mut served =
+                std::pin::pin!(pd_router.route_completion(None, &caller, body.clone(), "pd-model"));
+            std::future::poll_fn(|cx| {
+                metrics::with_local_recorder(&recorder, || {
+                    std::future::Future::poll(served.as_mut(), cx)
+                })
+            })
+            .await
+        };
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "retry before dispatch must not double-charge into 429 (error_code={:?})",
+            error_code(&response)
+        );
+        assert_eq!(error_code(&response), Some("moriio_pair_misconfigured"));
+        assert!(taken_ranked(&prefill_seen).is_empty());
+        assert!(taken_ranked(&decode_seen).is_empty());
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "smg_pd_kv_transfer_failures_total 2"),
+            "expected two failed selection attempts before second request:\n{rendered}"
+        );
+
+        let second_caller = TenantRequestMeta::new(TenantKey::new("auth:pd-retry"));
+        let second = pd_router
+            .route_completion(None, &second_caller, body, "pd-model")
+            .await;
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error_code(&second), Some(placement::POLICY_RATE_LIMIT_CODE));
+    }
+
+    #[tokio::test]
     async fn vllm_pd_moriio_fails_a_handoff_from_another_dp_rank() {
         for decode_labels in [&[][..], &[CONCURRENT_WRITE][..]] {
             // The producer reports rank 0 whatever rank the request went to.
@@ -8796,6 +8981,7 @@ mod tests {
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
             caller: None,
+            paid_admission: None,
             samples: 1,
             keeps_frame: false,
         };
@@ -8876,6 +9062,7 @@ mod tests {
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
                     caller: None,
+                    paid_admission: None,
                     samples: 1,
                     keeps_frame: false,
                 };
@@ -8980,6 +9167,7 @@ mod tests {
                             model_id: UNKNOWN_MODEL_ID,
                             headers: None,
                             caller: None,
+                            paid_admission: None,
                             samples: 1,
                             keeps_frame: false,
                         },
@@ -9058,6 +9246,7 @@ mod tests {
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
                     caller: None,
+                    paid_admission: None,
                     samples: 1,
                     keeps_frame: false,
                 };
@@ -10166,6 +10355,7 @@ mod tests {
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
             caller: Some(caller),
+            paid_admission: None,
             samples: 1,
             keeps_frame: false,
         };

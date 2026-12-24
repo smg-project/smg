@@ -37,13 +37,13 @@ const TOP: i32 = 9;
 
 fn holding(own: bool) -> InProcess {
     if own {
-        return holds(admitting("enforce"));
+        return holds(admitting());
     }
     holds(PolicySpec::preset("round_robin").expect("a built-in preset"))
 }
 
 /// The tenant cap allows one priority above the last queue to pass unchanged.
-fn admitting(mode: &str) -> PolicySpec {
+fn admitting() -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.tenants.insert(
         "*".to_owned(),
@@ -55,7 +55,6 @@ fn admitting(mode: &str) -> PolicySpec {
     let written = json!({
         "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": mode,
             "retry_after_s": { "min": HINT, "max": HINT },
             "queues": [{ "priority": TOP, "size": 8, "timeout_ms": 1000 }],
         },
