@@ -6,7 +6,9 @@ use std::sync::Arc;
 use axum::response::Response;
 use serde_json::json;
 use smg_grpc_client::vllm_proto as vllm;
-use smg_worker::{health::liveness, identity::basic::Worker};
+use smg_worker::{
+    health::liveness, identity::basic::Worker, metrics::writers::Metrics as WorkerMetrics,
+};
 use uuid::Uuid;
 
 use crate::routers::{
@@ -94,6 +96,7 @@ impl PushEncodePlan {
             })?;
         let mut client = backend.as_ref().clone();
         let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
+        WorkerMetrics::record_worker_request(worker.as_ref());
         let mut stream = client
             .generate_with_cache_session(encoder, None, count)
             .await

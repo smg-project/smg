@@ -1833,6 +1833,7 @@ impl Stream for Generating {
                     token_id,
                     prompt_tokens,
                     cached_tokens,
+                    ..
                 }) => {
                     st.share.settle();
                     st.output_ids.push(token_id);
@@ -1876,6 +1877,7 @@ impl Stream for Generating {
                     prompt_tokens,
                     completion_tokens,
                     cached_tokens,
+                    ..
                 }) => {
                     st.share.settle();
                     let complete = Frame::Complete(Complete {
@@ -3071,6 +3073,7 @@ mod tests {
             token_id: id,
             prompt_tokens: 4,
             cached_tokens: 0,
+            scheduling: Vec::new(),
         }
     }
 
@@ -3080,6 +3083,7 @@ mod tests {
             prompt_tokens: 4,
             completion_tokens: tokens,
             cached_tokens: 0,
+            scheduling: Vec::new(),
         }
     }
 
@@ -3490,6 +3494,7 @@ mod tests {
                             token_id,
                             prompt_tokens: 1,
                             cached_tokens: 0,
+                            scheduling: Vec::new(),
                         })
                         .expect("the relay reads");
                 }
