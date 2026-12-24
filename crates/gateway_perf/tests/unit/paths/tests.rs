@@ -117,7 +117,55 @@ fn the_text_wire_gets_the_answer_as_one_piece_per_word() {
 }
 
 #[test]
-fn a_fleet_names_its_default_paths_and_refuses_the_ones_it_does_not_serve() {
+fn generate_paths_on_the_http_wire_script_one_output_id_per_piece() {
+    for (name, tokens, delay_ms) in [
+        ("generate_stream", 300, 0),
+        ("generate_stream_long", 2000, 0),
+        ("generate_stream_spaced", 300, 20),
+        ("generate_stream_spaced_long", 5000, 20),
+    ] {
+        let spec = path_named(name).unwrap();
+        let max_tokens = spec
+            .client
+            .windows(2)
+            .find_map(|w| (w[0] == "--max-tokens").then_some(w[1]))
+            .unwrap();
+        assert_eq!(max_tokens, tokens.to_string(), "{name}");
+        let http = answers(spec, 2, "http");
+        assert_eq!(http.len(), 2, "{name}");
+        let pieces = http[0]["output_text"].as_array().unwrap();
+        assert_eq!(pieces.len(), tokens, "{name}");
+        assert_eq!(pieces[0], json!("The"), "{name}");
+        assert_eq!(pieces[1], json!(" quick"), "{name}");
+        let joined: String = pieces.iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!(joined, spec.answer, "{name}");
+        let ids = http[0]["output_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), tokens, "{name}");
+        assert!(ids.iter().all(|id| id.as_u64().is_some()), "{name}");
+        assert_eq!(http[0]["chunk_tokens"], json!(1), "{name}");
+        assert_eq!(http[0]["finish_reason"], json!(spec.finish), "{name}");
+        assert_eq!(http[0]["delay_ms"], json!(delay_ms), "{name}");
+    }
+    for spec in &*PATHS {
+        assert_eq!(
+            answers(spec, 1, "grpc")[0].get("output_ids"),
+            None,
+            "grpc {}",
+            spec.name
+        );
+        if !spec.client.windows(2).any(|w| w == ["--mode", "generate"]) {
+            assert_eq!(
+                answers(spec, 1, "http")[0].get("output_ids"),
+                None,
+                "http {}",
+                spec.name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fleet_names_its_default_paths_and_refuses_unknown_ones() {
     let names = |paths: Vec<PathSpec>| paths.iter().map(|p| p.name).collect::<Vec<_>>();
     assert_eq!(
         names(fleet_paths(Fleet::Grpc, None).unwrap()),
@@ -135,40 +183,35 @@ fn a_fleet_names_its_default_paths_and_refuses_the_ones_it_does_not_serve() {
         names(fleet_paths(Fleet::Http, Some("chat,messages")).unwrap()),
         ["chat", "messages"]
     );
-    let err = fleet_paths(Fleet::Http, Some("chat,generate_stream_spaced_long"))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("generate_stream_spaced_long path is not served on the http fleet"),
-        "{err}"
+    assert_eq!(
+        names(
+            fleet_paths(
+                Fleet::Http,
+                Some("chat,generate_stream,generate_stream_spaced_long")
+            )
+            .unwrap()
+        ),
+        ["chat", "generate_stream", "generate_stream_spaced_long"]
     );
-    assert!(fleet_paths(Fleet::Http, Some("nosuch")).is_err());
+    for fleet in [Fleet::Grpc, Fleet::Http, Fleet::PrefillDecode] {
+        let err = fleet_paths(fleet, Some("nosuch")).unwrap_err().to_string();
+        assert!(err.contains("unknown path"), "{fleet:?}: {err}");
+    }
 }
 
 #[test]
-fn the_http_fleet_refuses_the_generate_paths_and_every_fleet_drives_the_same_defaults() {
-    for path in ["generate_stream", "generate_stream_spaced_long"] {
-        assert!(!Fleet::Http.serves(path), "{path}");
-        assert!(Fleet::PrefillDecode.serves(path), "{path}");
+fn every_fleet_serves_every_path_and_drives_the_same_defaults() {
+    let all: Vec<&str> = PATHS.iter().map(|p| p.name).collect();
+    let joined = all.join(",");
+    for fleet in [Fleet::Grpc, Fleet::Http, Fleet::PrefillDecode] {
+        let served: Vec<&str> = fleet_paths(fleet, Some(&joined))
+            .unwrap()
+            .iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(served, all, "{fleet:?}");
+        assert_eq!(fleet.default_paths(), DEFAULT_PATHS, "{fleet:?}");
     }
-    for path in [
-        "chat",
-        "stream",
-        "tools",
-        "json",
-        "completion_stream",
-        "stream_logprobs",
-        "messages",
-        "messages_stream",
-        "messages_stream_spaced",
-    ] {
-        assert!(Fleet::Http.serves(path), "{path}");
-    }
-    assert!(!Fleet::Http.serves("generate_stream_spaced"));
-    assert!(Fleet::Grpc.serves("messages") && Fleet::PrefillDecode.serves("messages_stream"));
-    assert_eq!(Fleet::Http.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::Grpc.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::PrefillDecode.default_paths(), DEFAULT_PATHS);
 }
 
 #[test]

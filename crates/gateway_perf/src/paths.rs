@@ -316,16 +316,6 @@ pub fn parse_paths(text: &str) -> Result<Vec<PathSpec>> {
 }
 
 impl Fleet {
-    /// Whether the fleet's mock engines answer a path in the shape it measures: the
-    /// HTTP wire answers `/generate` in the chat shape, so the generate paths read a
-    /// gRPC fleet only.
-    pub fn serves(self, path: &str) -> bool {
-        match self {
-            Self::Grpc | Self::PrefillDecode => true,
-            Self::Http => !path.starts_with("generate"),
-        }
-    }
-
     /// The paths a cell run drives when none are named: the same five on
     /// every fleet, the HTTP fleet included since the mock's HTTP wire serves
     /// the Messages route.
@@ -336,22 +326,14 @@ impl Fleet {
     }
 }
 
-/// The paths of a run on `fleet`: the named ones, or the fleet's default list, each
-/// one the fleet serves (the HTTP fleet refuses the generate paths by name and reason).
+/// The paths of a run on `fleet`: the named ones, or the fleet's default list.
 pub fn fleet_paths(fleet: Fleet, text: Option<&str>) -> Result<Vec<PathSpec>> {
-    let paths = parse_paths(text.unwrap_or_else(|| fleet.default_paths()))?;
-    if let Some(unserved) = paths.iter().find(|p| !fleet.serves(p.name)) {
-        bail!(
-            "the {} path is not served on the {} fleet (the mock engine's HTTP wire answers /generate in the chat shape); name --paths without it",
-            unserved.name,
-            fleet.as_str()
-        );
-    }
-    Ok(paths)
+    parse_paths(text.unwrap_or_else(|| fleet.default_paths()))
 }
 
 /// The `count` copies are served in order to the next requests of every worker (the mock worker's
-/// shared queue); on the http wire the text goes as one piece per word.
+/// shared queue); on the http wire the text goes as one piece per word, with one output id per
+/// piece for generate paths.
 pub fn answers(spec: &PathSpec, count: usize, wire: &str) -> Vec<Value> {
     let output_text = if wire == "http" {
         json!(pieces(&spec.answer))
@@ -364,6 +346,10 @@ pub fn answers(spec: &PathSpec, count: usize, wire: &str) -> Vec<Value> {
         "chunk_tokens": 1,
         "delay_ms": spec.frame_pause_ms,
     });
+    if wire == "http" && spec.client.windows(2).any(|w| w == ["--mode", "generate"]) {
+        let len = answer["output_text"].as_array().map_or(0, Vec::len);
+        answer["output_ids"] = json!((1000..1000 + len).collect::<Vec<_>>());
+    }
     if spec.client.contains(&"--logprobs") {
         answer["logprobs"] = if wire == "http" {
             let pieces = answer["output_text"].as_array().map_or(0, Vec::len);

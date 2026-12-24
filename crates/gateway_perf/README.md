@@ -97,12 +97,14 @@ at once. Their pause is engine time by design: a 300-frame answer takes about si
 they serve the cost cells (`cpu`, `alloc`, `mem`), and `live` on one of them needs
 `--slo-e2e-p99-ms` above about 6,000 to hold a step.
 
-`generate_stream_spaced_long` is the spaced generate path on a long answer: its text passes
-the gateway's 16 KiB frame bound about two thirds of the way through, so each of the last 1,700
-or so events fills a frame of its own with 20 ms between them, where `generate_stream_long`
-fills its frames from a burst (its events stay under 10 KiB; two or three make a frame) and the
-300-frame spaced path never reaches the bound. It
-reads what a whole-text-per-event stream loop's frame buffer does between full frames at an
+`generate_stream_spaced_long` is the spaced generate path on a long answer: on a gRPC fleet,
+its text passes the gateway's 16 KiB frame bound about two thirds of the way through, so each
+of the last 1,700 or so events fills a frame of its own with 20 ms between them, where
+`generate_stream_long` fills its frames from a burst (its events stay under 10 KiB; two or
+three make a frame) and the 300-frame spaced path never reaches the bound. On the HTTP fleet
+the gateway does not pack `/generate` frames; it relays each non-empty byte chunk from the
+worker's stream as it arrives (`ChunkMode::Plain` in `relay_streaming_body`). On a gRPC fleet
+it reads what a whole-text-per-event stream loop's frame buffer does between full frames at an
 engine's pace: the allocation calls, the KiB and the allocations of 16 KiB and above per
 request, and the RSS after the window, beside the instruction count. An answer takes about 100 s and about 600
 streams are open at once at 6/s; 10,000 requests at that rate are about 28 minutes of window
@@ -132,14 +134,13 @@ log level `warn`, as `grpc_stress/bed.sh` sets it up; 4 mock engines (`--workers
 
 ## The fleets
 
-Every path above runs on any fleet (`--fleet`, a bed flag of every mode), except on the HTTP
-fleet the generate paths (that wire answers `/generate` in the chat shape): the driver refuses
-them there, and each
-fleet has a default path list (`chat,stream,tools,json` on HTTP). A run is one fleet, named in its
+Every path above runs on any fleet (`--fleet`, a bed flag of every mode), and every fleet shares
+the same default path list (`chat,stream,tools,json,messages`). A run is one fleet, named in its
 setup line, and the ids of `results.json` are the same on every fleet, so a gate file reads a
 prefill-decode or an HTTP run as it reads a regular one. On the HTTP wire the scripted
 text goes as one piece per word, the units that wire streams by, so a streamed answer frames one
-token at a time there too, and a path that asks for logprobs scripts one value per piece.
+token at a time there too; a generate path scripts one `output_ids` entry per piece, and a path
+that asks for logprobs scripts one value per piece.
 
 | fleet | engines | the gateway path a cell reads |
 |---|---|---|
