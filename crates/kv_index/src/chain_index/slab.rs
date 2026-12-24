@@ -58,6 +58,54 @@ const _: () = assert!(MAX_WORDS * 64 <= u16::MAX as usize);
 const _: () = assert!(size_of::<Run>() == 32);
 const _: () = assert!(size_of::<RunWriter>() == 16);
 
+#[repr(C, align(64))]
+pub(super) struct RootRun {
+    pub(super) run: Run,
+    /// Holds the single child of a root that has no child table yet; cleared on promotion and
+    /// stays zero until the root empties.
+    pub(super) single_key: AtomicU64,
+    pub(super) single_val: AtomicU64,
+}
+
+impl RootRun {
+    #[inline]
+    pub(super) fn find_single(&self, key: u64) -> Option<(u32, u32)> {
+        (self.single_key.load(Ordering::Relaxed) == key).then(|| {
+            let entry = self.single_val.load(Ordering::Relaxed);
+            (entry as u32, (entry >> 32) as u32)
+        })
+    }
+}
+
+#[repr(C, align(64))]
+pub(super) struct RootWriter(pub(super) RunWriter);
+
+/// Dedicated root shard with reader and writer lines separated in one 128-byte padded slot.
+#[repr(C)]
+pub(super) struct RootSlot {
+    pub(super) run: RootRun,
+    pub(super) writer: RootWriter,
+}
+
+const _: () = assert!(size_of::<RootRun>() == 64);
+const _: () = assert!(size_of::<RootSlot>() == 128);
+const _: () = assert!(size_of::<CachePadded<RootSlot>>() == 128);
+
+impl RootSlot {
+    pub(super) fn new(parent: u32) -> Self {
+        let writer = RunWriter::blank();
+        writer.parent.store(parent, Ordering::Relaxed);
+        Self {
+            run: RootRun {
+                run: Run::blank(),
+                single_key: AtomicU64::new(0),
+                single_val: AtomicU64::new(0),
+            },
+            writer: RootWriter(writer),
+        }
+    }
+}
+
 impl RunWriter {
     pub(super) fn blank() -> Self {
         Self {
@@ -157,14 +205,24 @@ impl Run {
     pub(super) fn begin_update(&self) {
         // SeqCst against the inserters' `inflight` increment: either they see the odd version and
         // back off, or the writer sees their count and waits (see `wait_inflight`).
-        self.version.fetch_add(1, Ordering::SeqCst);
+        let v = self.version.load(Ordering::Relaxed);
+        let lo = v as u32;
+        let next = v
+            .wrapping_sub(u64::from(lo))
+            .wrapping_add(u64::from(lo.wrapping_add(1)));
+        self.version.store(next, Ordering::SeqCst);
         // A release fence ahead of every store of the step, so a reader that sees one of them fails
         // its version check; the increment alone orders nothing for that reader.
         fence(Ordering::Release);
     }
 
     pub(super) fn end_update(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        let v = self.version.load(Ordering::Relaxed);
+        let lo = v as u32;
+        let next = v
+            .wrapping_sub(u64::from(lo))
+            .wrapping_add(u64::from(lo.wrapping_add(1)));
+        self.version.store(next, Ordering::Release);
     }
 
     pub(super) fn reincarnate(
@@ -173,6 +231,7 @@ impl Run {
         start: usize,
         parent: u32,
         window: Window,
+        init: impl FnOnce(),
     ) {
         self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
         fence(Ordering::Release);
@@ -185,6 +244,7 @@ impl Run {
         self.children.store(window.children, Ordering::Relaxed);
         self.partials.store(window.partials, Ordering::Relaxed);
         writer.forwards.store(window.forwards, Ordering::Relaxed);
+        init();
         self.end_update();
     }
 }
@@ -279,11 +339,12 @@ const _: () = assert!(RUN_DIR.is_multiple_of(DIR_BLOCK));
 
 type DirBlock = Box<[OnceLock<RunChunk>]>;
 
+#[repr(C)]
 pub(super) struct RunSlab {
+    pub(super) free: SegQueue<u32>,
+    pub(super) next: CachePadded<AtomicU32>,
     pub(super) first: DirBlock,
     pub(super) dir: Box<[OnceLock<DirBlock>]>,
-    pub(super) next: AtomicU32,
-    pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
 }
@@ -291,10 +352,10 @@ pub(super) struct RunSlab {
 impl RunSlab {
     pub(super) fn new(words: usize) -> Self {
         Self {
+            free: SegQueue::new(),
+            next: CachePadded::new(AtomicU32::new(0)),
             first: (0..DIR_BLOCK).map(|_| OnceLock::new()).collect(),
             dir: (0..RUN_DIR / DIR_BLOCK).map(|_| OnceLock::new()).collect(),
-            next: AtomicU32::new(0),
-            free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
         }
@@ -390,12 +451,23 @@ impl RunSlab {
     }
 
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
+        self.alloc_with(start, parent, window, |_| {})
+    }
+
+    /// Allocates a slot; on reuse, `init_coverage` runs under the slot's lock inside `reincarnate`.
+    pub(super) fn alloc_with(
+        &self,
+        start: usize,
+        parent: u32,
+        window: Window,
+        init_coverage: impl FnOnce(Coverage<'_>),
+    ) -> Option<u32> {
         if let Some(id) = self.free.pop() {
-            let (run, writer) = self.run_and_writer(id);
+            let (run, writer, coverage) = self.run_writer_and_coverage(id);
             let mut meta = writer.meta.lock();
-            debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
+            debug_assert!(meta.dead && coverage_is_empty(coverage, self.words));
+            run.reincarnate(writer, start, parent, window, || init_coverage(coverage));
             meta.dead = false;
-            run.reincarnate(writer, start, parent, window);
             return Some(id);
         }
         let id = self
@@ -404,7 +476,7 @@ impl RunSlab {
                 ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
             })
             .ok()?;
-        let (run, writer) = self.run_and_writer(id);
+        let (run, writer, coverage) = self.run_writer_and_coverage(id);
         run.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
         run.block.store(window.block, Ordering::Relaxed);
@@ -414,6 +486,7 @@ impl RunSlab {
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
         writer.forwards.store(window.forwards, Ordering::Relaxed);
+        init_coverage(coverage);
         Some(id)
     }
 

@@ -1,8 +1,8 @@
 shows: A placed streamed request cancelled after eight events releases both the worker's in-flight count and the gateway's active count back to 0, letting a waiting request run at once.
 
 not_under:
-  - file: not-under-count-only.yaml
-    why: Under count-only `behind` is placed beside `stream` instead of waiting for `stream` to cancel.
+  - file: not-under-unqueued.yaml
+    why: Under a scheduler whose queue only holds priority -100, `behind` (band 0) is placed beside `stream` instead of waiting for `stream` to cancel.
 
 workers:
   # One decode pass every 250 ms: 40 tokens run ~10 seconds unless cancelled early.

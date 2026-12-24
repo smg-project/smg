@@ -222,7 +222,6 @@ impl Replica {
         for variable in AMBIENT {
             command.env_remove(variable);
         }
-        let alone = matches!(lease, Lease::Own);
         match lease {
             Lease::File(path) => {
                 command.arg("--lease-file").arg(path);
@@ -237,26 +236,16 @@ impl Replica {
         if let Some(address) = advertise {
             command.args(["--advertise-address", address]);
         }
-        // A spec source is required. Default to an empty store when alone. A shared lease
-        // rules out a store, so supply a file with one plain profile there.
-        let named = flags.iter().any(|flag| {
-            ["--spec-file", "--spec-store"]
-                .map(OsStr::new)
-                .contains(flag)
-        });
+        let named = flags.iter().any(|flag| *flag == OsStr::new("--spec-file"));
         let spec = if named {
             None
         } else {
             let dir =
                 tempfile::tempdir().map_err(|error| format!("{id}: a spec directory: {error}"))?;
-            if alone {
-                command.arg("--spec-store").arg(dir.path());
-            } else {
-                let file = dir.path().join("policy.yaml");
-                std::fs::write(&file, PLAIN_SPEC)
-                    .map_err(|error| format!("{id}: a spec file: {error}"))?;
-                command.arg("--spec-file").arg(file);
-            }
+            let file = dir.path().join("policy.yaml");
+            std::fs::write(&file, PLAIN_SPEC)
+                .map_err(|error| format!("{id}: a spec file: {error}"))?;
+            command.arg("--spec-file").arg(file);
             Some(dir)
         };
         command
@@ -311,7 +300,7 @@ impl Replica {
             replication: unbound(),
             admin: unbound(),
             client: None,
-            filed: spec.is_some() && !alone,
+            filed: spec.is_some(),
             _spec: spec,
         };
         let started = Instant::now();

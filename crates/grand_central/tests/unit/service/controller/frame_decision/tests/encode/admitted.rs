@@ -14,7 +14,7 @@ use crate::{
     tracking::lease::Lease,
 };
 
-/// Priority 0 counts in `passed`, `would hold` order.
+/// Priority 0 counts in `passed`, `held` order.
 fn judged(store: &MemoryStore) -> [u64; 2] {
     let mut judged = [0; 2];
     store.deciding(|world| {
@@ -22,7 +22,11 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
         let admitted = admitted.expect("an admission that is on");
         admitted.counts(|count| {
             if count.band == Some(0) {
-                judged[usize::from(count.result == AdmissionResult::WouldHold)] = count.count;
+                match count.result {
+                    AdmissionResult::Passed => judged[0] = count.count,
+                    AdmissionResult::Held => judged[1] = count.count,
+                    _ => {}
+                }
             }
         });
     });
@@ -69,7 +73,6 @@ fn holding_document(capacity: u32) -> PolicySpec {
                     }}]
                 }},
                 "scheduler": {{
-                  "mode": "enforce",
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
                     "priority": 0, "size": 2, "timeout_ms": 60000
@@ -343,7 +346,6 @@ fn granting_document() -> PolicySpec {
             "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 2,
             "queues": [

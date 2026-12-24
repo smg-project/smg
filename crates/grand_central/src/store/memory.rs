@@ -12,15 +12,11 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
 use crate::engine::view::fingerprint;
-#[cfg(feature = "controller")]
-use crate::engine::{
-    explain::shadow::{ShadowCount, ShadowsRead},
-    sticky_sessions::SessionVerdict,
-    CacheIndexes,
-};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -28,7 +24,7 @@ use crate::{
         view::{Session, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS},
     },
     store::{
-        applied::EngineFaults,
+        applied::{Applied, EngineFaults},
         health::VetoWrite,
         journal::{Journal, Position},
         leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
@@ -40,6 +36,17 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
+};
+#[cfg(feature = "controller")]
+use crate::{
+    engine::{
+        explain::shadow::{ShadowCount, ShadowsRead},
+        framework::admission::Admitted,
+        in_process::RevisionChange,
+        sticky_sessions::SessionVerdict,
+        CacheIndexes,
+    },
+    stages::Lifecycle,
 };
 
 mod blocks;
@@ -55,6 +62,16 @@ use blocks::{Blocks, Minted};
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
 pub use turn::{AtWork, Hand, LookOutcome};
+
+pub(crate) enum RestoredSpec {
+    None,
+    #[cfg(feature = "controller")]
+    Unchanged(u64),
+    #[cfg(feature = "controller")]
+    Apply(Box<AppliedSpec>),
+}
+
+type LaidSnapshot = (Vec<WorkerId>, Option<Arc<Applied>>);
 
 /// The store's counts one scrape reports.
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,6 +96,8 @@ pub struct MemoryStore {
     journal: Option<Arc<dyn Journal>>,
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
+    #[cfg(feature = "controller")]
+    generations: Arc<watch::Sender<u64>>,
 }
 
 /// The replicated rows at one position of the log, cut from a host's worker objects by their holder
@@ -147,6 +166,8 @@ impl MemoryStore {
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            generations: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -178,30 +199,53 @@ impl MemoryStore {
     /// `false`, with nothing changed, where the journal refuses the position
     /// ([`Journal::restart`]).
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
-        self.restored(cut, Vec::new(), Door::Bare)
+        self.restored(cut, Vec::new(), Door::Bare, RestoredSpec::None, || {})
+            .unwrap_or(false)
     }
 
-    #[cfg(feature = "worker-host")]
-    pub(crate) fn restore_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
-        self.restored(cut, dropped, Door::Handed)
+    /// `after` runs while every lease turn, `restoring_leases`, and the holder turn are held, so it
+    /// must take no lease turn, holder turn, or notifying store write. A caller passing
+    /// `RestoredSpec::Apply` calls `announce_generation` after reconciling and draining keepers.
+    #[cfg(any(all(test, feature = "worker-host"), feature = "controller"))]
+    pub(crate) fn restore_handed(
+        &self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        spec: RestoredSpec,
+        after: impl FnOnce(),
+    ) -> Result<bool, StaleGeneration> {
+        self.restored(cut, dropped, Door::Handed, spec, after)
     }
 
-    fn restored(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
+    fn restored(
+        &self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        door: Door,
+        spec: RestoredSpec,
+        after: impl FnOnce(),
+    ) -> Result<bool, StaleGeneration> {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is notified after them.
         let _released = self.releasing();
         let _restoring = self.restoring_leases();
         let mut turns = self.every_turn();
         let term = cut.at.term;
-        let Some(ended) = self.lay_snapshot(cut, false, dropped, door) else {
-            return false;
+        let Some((ended, before)) = self.lay_snapshot(cut, false, dropped, door, spec)? else {
+            return Ok(false);
         };
         self.rise(&mut turns, term);
+        after();
         self.empty(turns);
+        drop(before);
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
         self.leader_followed(term);
-        true
+        #[cfg(feature = "controller")]
+        if matches!(door, Door::Bare) {
+            self.drain_keepers();
+        }
+        Ok(true)
     }
 
     /// `false`, with the store as it was, if the journal refuses the snapshot's position.
@@ -216,20 +260,33 @@ impl MemoryStore {
 
     fn watched(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
         let _released = self.releasing();
-        let Some(ended) = self.lay_snapshot(cut, true, dropped, door) else {
+        let Ok(Some((ended, _))) = self.lay_snapshot(cut, true, dropped, door, RestoredSpec::None)
+        else {
             return false;
         };
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        if matches!(door, Door::Bare) {
+            self.drain_keepers();
+        }
         true
     }
 
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "controller builds validate and publish the snapshot generation"
+        )
+    )]
     fn lay_snapshot(
         &self,
         cut: StoreCheckpoint,
         keep_local: bool,
         mut dropped: Vec<WorkerRow>,
         door: Door,
-    ) -> Option<Vec<WorkerId>> {
+        spec: RestoredSpec,
+    ) -> Result<Option<LaidSnapshot>, StaleGeneration> {
         let mut workers = self.workers.lock();
         let mut previous;
         let mut handed: FxHashMap<WorkerId, &WorkerRow> = FxHashMap::default();
@@ -237,9 +294,21 @@ impl MemoryStore {
         {
             let mut health = self.health.lock();
             let mut loads = self.loads.lock();
+            #[cfg(feature = "controller")]
+            {
+                let standing = self.world.load().spec().generation();
+                let offered = match &spec {
+                    RestoredSpec::Unchanged(g) if standing > *g => Some(*g),
+                    RestoredSpec::Apply(n) if n.generation() <= standing => Some(n.generation()),
+                    _ => None,
+                };
+                if let Some(offered) = offered {
+                    return Err(StaleGeneration { standing, offered });
+                }
+            }
             if let Some(journal) = &self.journal {
                 if !journal.restart(cut.at) {
-                    return None;
+                    return Ok(None);
                 }
             }
             // Checked before the lay replaces the index it is checked against.
@@ -317,9 +386,50 @@ impl MemoryStore {
         for (old, new) in follows {
             self.pins_follow(old, new);
         }
-        self.swap_world(&workers);
+        #[cfg(feature = "controller")]
+        let (before, journaled) = match spec {
+            RestoredSpec::Apply(next) => {
+                let generation = next.generation();
+                let mut loads = self.loads.lock();
+                drop(loads.writer.lay(workers.rows.keys().copied()));
+                let (world, before) = loads.writer.apply(*next)?;
+                #[cfg(test)]
+                seam::turned();
+                loads.writer.replaced(self.world.swap(world));
+                (before, Some(generation))
+            }
+            RestoredSpec::None | RestoredSpec::Unchanged(_) => {
+                self.swap_world(&workers);
+                (None, None)
+            }
+        };
+        #[cfg(not(feature = "controller"))]
+        let before = {
+            let RestoredSpec::None = spec;
+            self.swap_world(&workers);
+            None
+        };
+        #[cfg(feature = "controller")]
+        {
+            let revs = if self.world.load().spec().engine().keeps_loads() {
+                workers
+                    .rows
+                    .iter()
+                    .map(|(&id, row)| (id, row.revision()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Self::tell_members(&workers, |list| {
+                self.tell_engine_revised(list, RevisionChange::Snapshot(revs));
+            });
+            if let (Some(generation), Some(journal)) = (journaled, &self.journal) {
+                journal.generation(None, generation);
+            }
+        }
+        #[cfg(not(feature = "controller"))]
         Self::tell_members(&workers, |list| self.tell_engine(list));
-        Some(ended)
+        Ok(Some((ended, before)))
     }
 
     /// A change that does not fit writes nothing and notifies the journal of nothing, so the caller
@@ -552,24 +662,49 @@ impl MemoryStore {
         match change {
             MembershipChange::Registered { .. } => {
                 #[cfg(feature = "controller")]
-                self.show_members(|writer| writer.join(change.id()));
+                {
+                    let id = change.id();
+                    self.show_members(|writer| writer.join(id));
+                    let rev = workers.rows.get(&id).map_or(0, Row::revision);
+                    self.tell_membership_revised(change, RevisionChange::Set(id, rev));
+                }
+                #[cfg(not(feature = "controller"))]
                 self.tell_membership(change);
             }
             MembershipChange::Replaced { old, new } => {
                 #[cfg(feature = "controller")]
-                self.show_members(|writer| writer.replace(old, new, now));
+                {
+                    self.show_members(|writer| writer.replace(old, new, now));
+                    let rev = workers.rows.get(&new).map_or(0, Row::revision);
+                    self.tell_membership_revised(change, RevisionChange::Replace { old, new, rev });
+                    self.tell_left_revised(new, &off, RevisionChange::None);
+                }
                 #[cfg(not(feature = "controller"))]
-                self.show_members(|writer| writer.leave(old, now));
-                self.tell_membership(change);
-                self.tell_left(new, &off);
+                {
+                    self.show_members(|writer| writer.leave(old, now));
+                    self.tell_membership(change);
+                    self.tell_left(new, &off);
+                }
             }
-            MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. } => {
-                self.tell_left(change.id(), &off);
-                self.tell_membership(change);
+            MembershipChange::Relabelled { id } | MembershipChange::Resized { id } => {
+                #[cfg(feature = "controller")]
+                {
+                    let rev = workers.rows.get(&id).map_or(0, Row::revision);
+                    self.tell_left_revised(id, &off, RevisionChange::Set(id, rev));
+                    self.tell_membership_revised(change, RevisionChange::Set(id, rev));
+                }
+                #[cfg(not(feature = "controller"))]
+                {
+                    self.tell_left(id, &off);
+                    self.tell_membership(change);
+                }
             }
             MembershipChange::StatusChanged { .. } => {}
             MembershipChange::Removed { id } => {
                 self.show_members(|writer| writer.leave(id, now));
+                #[cfg(feature = "controller")]
+                self.tell_membership_revised(change, RevisionChange::Remove(id));
+                #[cfg(not(feature = "controller"))]
                 self.tell_membership(change);
                 if let Some(facts) = gone {
                     ended = workers.file_gone(facts, id, now, self.pins_absence());
@@ -581,6 +716,10 @@ impl MemoryStore {
         }
         drop(workers);
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        if matches!(door, Door::Bare) {
+            self.drain_keepers();
+        }
         true
     }
 
@@ -603,18 +742,32 @@ impl MemoryStore {
     /// A number not above the current one is refused with [`StaleGeneration`]; takes the workers
     /// lock, then the load lock.
     pub fn apply(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        self.apply_at(None, spec, || true).map(drop)
+        self.apply_at(None, spec, || true, true).map(drop)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn apply_deferred(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
+        self.apply_at(None, spec, || true, false).map(drop)
     }
 
     /// `admit` is asked under both publication locks, after the last wait and before publication;
     /// where it refuses, nothing is published and the answer is `false`.
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn apply_admitted(
         &self,
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, StaleGeneration> {
-        self.apply_at(None, spec, admit)
+        self.apply_at(None, spec, admit, true)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn apply_admitted_deferred(
+        &self,
+        spec: AppliedSpec,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, StaleGeneration> {
+        self.apply_at(None, spec, admit, false)
     }
 
     /// A leader's generation from the replication stream: [`MemoryStore::apply`] with `at`, the
@@ -624,7 +777,16 @@ impl MemoryStore {
         at: Position,
         spec: AppliedSpec,
     ) -> Result<(), StaleGeneration> {
-        self.apply_at(Some(at), spec, || true).map(drop)
+        self.apply_at(Some(at), spec, || true, true).map(drop)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn follow_generation_deferred(
+        &self,
+        at: Position,
+        spec: AppliedSpec,
+    ) -> Result<(), StaleGeneration> {
+        self.apply_at(Some(at), spec, || true, false).map(drop)
     }
 
     /// Records a leader's generation event at `at` in the journal without applying it; the store's
@@ -642,11 +804,28 @@ impl MemoryStore {
         self.world.load().front().affinity().set_indexes(indexes);
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn generations(&self) -> watch::Receiver<u64> {
+        self.generations.subscribe()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drain_keepers(&self) {
+        self.world.load().applied().drain_keepers();
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn announce_generation(&self, generation: u64) {
+        self.generations
+            .send_if_modified(|cur| (generation > *cur).then(|| *cur = generation).is_some());
+    }
+
     fn apply_at(
         &self,
         at: Option<Position>,
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
+        drain: bool,
     ) -> Result<bool, StaleGeneration> {
         let generation = spec.generation();
         let before = {
@@ -674,7 +853,30 @@ impl MemoryStore {
             seam::turned();
             writer.replaced(self.world.swap(world));
             drop(loads);
+            #[cfg(test)]
+            seam::swapped();
             let shown = self.world.load();
+            #[cfg(feature = "controller")]
+            {
+                let revs = if shown.spec().engine().keeps_loads() {
+                    workers
+                        .rows
+                        .iter()
+                        .map(|(&id, row)| (id, row.revision()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Self::tell_members(&workers, |list| {
+                    shown.applied().tell_built_new_controller(
+                        list,
+                        revs,
+                        generation,
+                        Arc::clone(&self.generations),
+                    );
+                });
+            }
+            #[cfg(not(feature = "controller"))]
             Self::tell_members(&workers, |list| shown.applied().tell_built_new(list));
             if let Some(journal) = &self.journal {
                 journal.generation(at, generation);
@@ -682,6 +884,12 @@ impl MemoryStore {
             before
         };
         drop(before);
+        #[cfg(feature = "controller")]
+        if drain {
+            self.drain_keepers();
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = drain;
         Ok(true)
     }
 
@@ -729,19 +937,41 @@ impl MemoryStore {
         tell(&Membership::Snapshot(&members));
     }
 
+    #[cfg(not(feature = "controller"))]
     fn tell_engine(&self, word: &Membership<'_>) {
         self.world.load().applied().on_membership(word);
     }
 
+    #[cfg(feature = "controller")]
+    fn tell_engine_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
+        self.world.load().applied().on_membership_revised(word, rev);
+    }
+
+    #[cfg(not(feature = "controller"))]
     fn tell_membership(&self, change: MembershipChange) {
         if let Some(change) = change.as_lifecycle() {
             self.tell_engine(&change);
         }
     }
 
+    #[cfg(feature = "controller")]
+    fn tell_membership_revised(&self, change: MembershipChange, rev: RevisionChange) {
+        if let Some(change) = change.as_lifecycle() {
+            self.tell_engine_revised(&change, rev);
+        }
+    }
+
+    #[cfg(not(feature = "controller"))]
     fn tell_left(&self, id: WorkerId, models: &[String]) {
         if !models.is_empty() {
             self.tell_engine(&Membership::Left { id, models });
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn tell_left_revised(&self, id: WorkerId, models: &[String], rev: RevisionChange) {
+        if !models.is_empty() {
+            self.tell_engine_revised(&Membership::Left { id, models }, rev);
         }
     }
 
@@ -1303,6 +1533,8 @@ impl MemoryStore {
         vetoing
     }
 
+    /// `leads` is asked under the membership lock, after any wait for it, so nothing is journaled
+    /// behind a fence that closed meanwhile.
     pub(crate) fn follow_objects(
         &self,
         change: MembershipChange,
@@ -1310,6 +1542,7 @@ impl MemoryStore {
         seen: Option<u64>,
         before: Option<&mut WorkerRow>,
         term: Option<u64>,
+        leads: &dyn Fn() -> bool,
     ) -> bool {
         let workers = self.writing_under(term);
         let table = |id: WorkerId| workers.rows.get(&id);
@@ -1321,7 +1554,7 @@ impl MemoryStore {
             | MembershipChange::Removed { id } => table(id),
             MembershipChange::StatusChanged { .. } => return false,
         };
-        if over.map(Row::revision) != seen {
+        if over.map(Row::revision) != seen || !leads() {
             return false;
         }
         if let (Some(row), Some(over)) = (&mut row, over) {
@@ -2244,6 +2477,7 @@ impl Leases {
         key: &Key,
         dispatch: Dispatch,
         at: Instant,
+        store: Option<(&MemoryStore, &mut turn::OneLoad)>,
     ) -> Option<Sides> {
         let found = self.remembered.get(key, at)?.sides;
         if self.records.contains_key(key) {
@@ -2254,15 +2488,20 @@ impl Leases {
             self.remembered.forget(key);
             return None;
         }
-        let side = match found.decode {
-            Some(_) if found.record.state.is_issued() => Side::Prefill,
-            Some(_) => Side::Decode,
-            None => dispatch.side,
+        let matches = match found.decode {
+            Some(decode) => match dispatch.side {
+                Side::Prefill => found.record.state.is_issued(),
+                Side::Decode => decode.state.is_issued() || decode.state.is_chosen(),
+                Side::Single | Side::Encode => false,
+            },
+            None => true,
         };
-        if dispatch.side != side {
+        if !matches {
             return None;
         }
-        found.target_of(side, dispatch.target_index)?;
+        found.target_of(dispatch.side, dispatch.target_index)?;
+        #[cfg(feature = "controller")]
+        let offer = self.remembered.take_offer(key);
         let kept = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;
@@ -2272,13 +2511,26 @@ impl Leases {
         }
         let pair = found.decode.map(|side| {
             #[cfg(feature = "controller")]
-            let side = side.replayed(dispatch.side, dispatch.target_index);
+            let side = side.replayed(dispatch.side, dispatch.target_index, record.issued_at, at);
             (side, counts.of_side(&side))
         });
         let booked = counts.of(record.target);
         let said = kept.said();
         self.file_as(*key, record, booked, pair, kept.keyed, said);
         self.dispatched(counts, key, dispatch, at)?;
+        #[cfg(feature = "controller")]
+        if let (Some(offer), Some((store, one))) = (offer, store) {
+            let ended = found.decode.and_then(|decode| match dispatch.side {
+                // The prefill holds no part on the listing until its own dispatch, if one comes.
+                Side::Decode => Some(Side::Prefill),
+                _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
+            });
+            store.offer_admitted(one.world(store), &found.record, |on| {
+                on.restore_offer(found.record.lease.id.0, offer, ended);
+            });
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = store;
         Some(left_whole(found))
     }
 
@@ -2321,7 +2573,12 @@ impl Leases {
             decode.side.state = LeaseState::ISSUED;
             #[cfg(feature = "controller")]
             {
-                decode.side = decode.side.replayed(dispatch.side, dispatch.target_index);
+                decode.side = decode.side.replayed(
+                    dispatch.side,
+                    dispatch.target_index,
+                    held.record.issued_at,
+                    at,
+                );
             }
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);
@@ -2852,6 +3109,8 @@ impl MemoryStore {
             let Some(found) = leases.end_due(now, &mut steps) else {
                 break;
             };
+            #[cfg(feature = "controller")]
+            self.remember_offer(&mut leases, one.world(self), &found);
             self.tell_abandoned(at, one.world(self), &found);
         }
         Ok(record.lease)
@@ -2873,16 +3132,49 @@ impl MemoryStore {
         true
     }
 
+    #[cfg(feature = "controller")]
+    #[cold]
+    fn offer_admitted(&self, world: &StoreSnapshot, rec: &LeaseRecord, f: impl FnOnce(&Admitted)) {
+        if !rec.picked.booked() || self.notifier.get().is_none() {
+            return;
+        }
+        let fresh = (!world.front().still_in_force()).then(|| self.world.load());
+        let world = fresh.as_deref().map_or(world, Arc::as_ref);
+        if world.front().still_in_force() && world.spec().generation() == rec.lease.generation {
+            if let Some(on) = world.spec().engine().admitted().filter(|a| a.puts_out()) {
+                f(on);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn remember_offer(&self, leases: &mut Leases, world: &StoreSnapshot, found: &Sides) {
+        let id = found.record.lease.id;
+        let key = (found.record.gateway, id);
+        if !leases.records.contains_key(&key) && leases.remembered.contains(&key) {
+            self.offer_admitted(world, &found.record, |on| {
+                if let Some(offer) = on.kept_offer(id.0) {
+                    leases.remembered.keep_offer(key, offer);
+                }
+            });
+        }
+    }
+
     fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
         let abandoned = |side| Said::Released(side, ReleaseReason::Abandoned);
         if found.decode.is_none() {
             let (record, decode) = (left(found.record), None);
             return self.tell(at, world, &Sides { record, decode }, abandoned(None));
         }
-        for side in [Side::Prefill, Side::Decode] {
-            if waits(found, side) {
-                self.tell(at, world, found, abandoned(Some(side)));
-            }
+        // Advance prefill before telling decode so decode sees prefill ended
+        // and drops the pair's preemption offer instead of leaving it behind.
+        let mut told = *found;
+        if waits(&told, Side::Prefill) {
+            self.tell(at, world, &told, abandoned(Some(Side::Prefill)));
+            told.record = left(told.record);
+        }
+        if waits(&told, Side::Decode) {
+            self.tell(at, world, &told, abandoned(Some(Side::Decode)));
         }
     }
 }
@@ -2997,6 +3289,8 @@ impl MemoryStore {
             }
             let (mut steps, mut one) = (usize::MAX, turn::OneLoad::default());
             while let Some(found) = leases.end_due(now, &mut steps) {
+                #[cfg(feature = "controller")]
+                self.remember_offer(&mut leases, one.world(self), &found);
                 self.tell_abandoned(at, one.world(self), &found);
                 ended.push(left_whole(found));
             }
@@ -3116,12 +3410,12 @@ impl MemoryStore {
                     _ => found.record.state,
                 };
                 if named == LeaseState::Released(ReleaseReason::Abandoned) {
-                    leases.filed_again(counts, &key, dispatch, at);
+                    leases.filed_again(counts, &key, dispatch, at, None);
                 }
                 placed(found)
             }
             None => leases
-                .filed_again(counts, &key, dispatch, at)
+                .filed_again(counts, &key, dispatch, at, None)
                 .is_some_and(placed),
         }
     }
@@ -3270,9 +3564,18 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
+            let own_side = if page.decode.is_some() {
+                Side::Prefill
+            } else {
+                Side::Single
+            };
+            let own = own.filter(|_| sent_own && takes_dispatch(&found, own_side));
+            let decode = decode.filter(|_| sent_decode && takes_dispatch(&found, Side::Decode));
+            if own.is_none() && decode.is_none() {
+                return Listed::Refused;
+            }
             leases.remembered.hold(key, found, keyed, said, now);
-            let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
-            return Listed::Sent(owed);
+            return Listed::Sent([own, decode]);
         }
         if known.is_none() && leases.remembered.keep(key, found, true, UNSAID, now) {
             leases.next_due.ask();

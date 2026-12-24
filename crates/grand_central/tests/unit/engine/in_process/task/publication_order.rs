@@ -25,7 +25,6 @@ fn limited(mut document: PolicySpec, limits: Value) -> PolicySpec {
     let admission = json!({
         "load_limits": limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -57,7 +56,9 @@ fn join(own: Loaded<'_, '_>, list: &PublishedList, loads: Option<&Arc<LoadSnapsh
         ..RequestFacts::default()
     };
     let now = Instant::now().into_std();
-    assert!(own.holding_limits(&facts, &[members], loads, now).is_some());
+    assert!(own
+        .holding_limits(&facts, (&[members], None), loads, now)
+        .is_some());
 }
 
 fn capacity(engine: &InProcess) -> Vec<(u32, f64)> {

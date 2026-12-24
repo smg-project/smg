@@ -93,6 +93,12 @@ pub(crate) fn loopback() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
 }
 
+/// Share one shutdown future type across tests so `Controller::serve` compiles once
+/// for all of their one-shot channels. Dropping the sender also requests shutdown.
+pub(crate) async fn controller_shutdown(stopped: oneshot::Receiver<()>) {
+    let _ = stopped.await;
+}
+
 pub(crate) fn controller_config() -> Config {
     let listener = |name: &str, scope| Listener::of(name.to_owned(), loopback(), vec![scope], None);
     let mut config = Config::of(
@@ -222,9 +228,7 @@ async fn a_gateway_under_a_controller_serves_a_request_on_a_worker_the_controlle
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -328,6 +332,25 @@ async fn a_start_under_an_address_the_validator_refuses_ends_in_its_words() {
 }
 
 #[tokio::test]
+async fn a_start_that_skipped_validation_still_refuses_zmq_beside_a_controller() {
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("controller:30100".to_owned()),
+        connection_mode: ConnectionMode::Zmq,
+        ..RouterConfig::default()
+    };
+    let refused = AppContext::from_config(config, 60, None, None)
+        .await
+        .expect_err("ZMQ under a controller is refused before building clients");
+    assert!(
+        refused.starts_with("Grand Central: ")
+            && refused.contains("ZMQ")
+            && refused.contains("connection_mode = zmq"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn a_start_that_skipped_validation_still_checks_the_controller_answer_wait() {
     for grand_central in [false, true] {
         let config = RouterConfig {
@@ -390,9 +413,7 @@ async fn a_served_controller_takes_the_longest_name_the_gateway_makes() {
         .expect("the gateway scope is mounted");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -829,9 +850,7 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -995,9 +1014,7 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         .expect("the control scope is mounted");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1081,9 +1098,7 @@ async fn a_gateway_that_leaves_its_controller_ends_its_session_there() {
         .expect("the control scope is mounted");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1137,9 +1152,7 @@ async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1387,9 +1400,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1645,9 +1656,7 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1709,9 +1718,7 @@ async fn a_gateway_tells_how_long_it_has_had_no_controller_and_how_old_its_list_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1913,9 +1920,7 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
     let mut readiness = first.readiness();
     let (store, holder) = (first.store(), first.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = first.serve(async {
-        let _ = stopped.await;
-    });
+    let served = first.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1968,9 +1973,7 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
         let mut readiness = second.readiness();
         let (store, holder) = (second.store(), second.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let served = second.serve(async {
-            let _ = stopped.await;
-        });
+        let served = second.serve(controller_shutdown(stopped));
         let under_it = async {
             let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
             assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
@@ -2015,9 +2018,7 @@ async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_an
     let mut readiness = first.readiness();
     let (store, holder) = (first.store(), first.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = first.serve(async {
-        let _ = stopped.await;
-    });
+    let served = first.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2052,9 +2053,7 @@ async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_an
         let mut readiness = second.readiness();
         let (store, holder) = (second.store(), second.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let served = second.serve(async {
-            let _ = stopped.await;
-        });
+        let served = second.serve(controller_shutdown(stopped));
         let under_it = async {
             let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
             assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
@@ -2170,9 +2169,7 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
     let mut readiness = first.readiness();
     let (store, holder) = (first.store(), first.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = first.serve(async {
-        let _ = stopped.await;
-    });
+    let served = first.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2194,9 +2191,7 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
         let mut readiness = second.readiness();
         let (store, holder) = (second.store(), second.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let served = second.serve(async {
-            let _ = stopped.await;
-        });
+        let served = second.serve(controller_shutdown(stopped));
         let under_it = async {
             let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
             assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
@@ -2280,9 +2275,7 @@ async fn a_request_that_names_an_alias_finds_its_followed_worker() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2343,9 +2336,7 @@ async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2791,9 +2782,7 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2914,9 +2903,7 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3052,9 +3039,7 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3176,9 +3161,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3304,9 +3287,7 @@ async fn a_held_request_leaves_the_front_door_a_place_for_a_higher_band() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3400,9 +3381,7 @@ impl Apart {
                     bound.send(parts).is_ok(),
                     "the case waits for the controller"
                 );
-                let served = controller.serve(async {
-                    let _ = stopped.await;
-                });
+                let served = controller.serve(controller_shutdown(stopped));
                 served.await.expect("the controller stops clean");
             });
         });
@@ -3532,7 +3511,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":4,"metrics":[{"name":"load.queued"},{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -3557,9 +3536,7 @@ async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3606,9 +3583,7 @@ async fn a_controllers_shed_is_the_requests_answer() {
         .expect("the gateway scope is mounted");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3672,9 +3647,7 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3832,9 +3805,7 @@ async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request()
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3932,9 +3903,7 @@ async fn a_routing_key_has_one_worker_under_a_controller_and_in_the_gateways_own
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4197,9 +4166,7 @@ async fn a_followed_worker_whose_row_states_http2_is_dialed_so_under_the_switch_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4263,9 +4230,7 @@ async fn a_followed_uppercase_https_row_skips_http2_prior_knowledge_and_patch_pr
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let run = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4368,9 +4333,7 @@ async fn a_followed_worker_that_never_answers_ends_its_request_in_504() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4415,9 +4378,7 @@ async fn followed_breaker(settings: RouterConfig) -> (WorkerBreaker, Option<u32>
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4533,9 +4494,7 @@ async fn an_asked_request_states_its_caller(answered: bool) {
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
     let mut stop = Some(stop);
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4694,9 +4653,7 @@ async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() 
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4806,9 +4763,7 @@ async fn a_gateway_says_no_veto_of_the_one_worker_of_its_model() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -4877,9 +4832,7 @@ async fn a_gateway_holds_no_object_of_another_gateways_worker_and_says_no_veto_o
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5180,9 +5133,7 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5215,9 +5166,7 @@ async fn a_refusal_of_a_limit_its_controller_counts_says_the_amount_with_no_room
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5245,9 +5194,7 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

@@ -1168,7 +1168,8 @@ fn stale_generation_teller_does_not_invalidate_reloaded_completion_credit() {
             "bindings": [{ "profile": "p", "admission": "batch" }]
         }))
         .expect("valid spec");
-        AppliedSpec::validate(&spec).expect("valid")
+        let catalog = StageRegistry::builtin().holding_requests();
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid")
     };
 
     let store = Arc::new(MemoryStore::new());

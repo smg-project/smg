@@ -39,6 +39,7 @@ mod decode_calls;
 mod encodes;
 mod ends;
 mod frames;
+mod half_snapshot;
 mod held_lists;
 mod pairs;
 mod placed_by_host;
@@ -228,6 +229,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 
@@ -1129,10 +1131,11 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
         }),
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
-    assert!(host.ask(&naming).await.unavailable().is_none());
-    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
+    let sent = host.frame(&mut peer, &naming);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
     peer.end_session().await;
-    assert!(host.ask(&naming).await.unavailable().is_none());
+    let ended = host.ask(&naming).await;
+    assert!(matches!(ended.unavailable(), Some(Unavailable::Ended)));
     let no_header: [(&str, &str); 0] = [];
     let unnamed = PlaceRequest {
         headers: &no_header,
@@ -1432,6 +1435,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 
