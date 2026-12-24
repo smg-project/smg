@@ -1757,17 +1757,13 @@ async fn execute_parallel_pd(
     // The prefill side's silence is bounded from its dispatch: a call that
     // returns no stream, or a stream with nothing on it, within the bound
     // fails the attempt instead of holding the request (and the decode room
-    // the admission gate claimed for it) until its own timeout. A side whose
-    // embeddings come from an encode worker has the encoder's forward and
-    // the transfer in front of its first response as well.
+    // the admission gate claimed for it) until its own timeout. The side's
+    // first response waits on its worker's rendezvous with the decode side
+    // (and, when its embeddings come from an encode worker, on the
+    // encoder's forward and the transfer as well).
     let prefill_worker = workers.prefill_worker();
-    let bound = prefill_worker.and_then(|worker| {
-        if prefill_request.awaits_encode() {
-            PrefillBound::behind_encode(worker, sides.prompt_tokens, prefill_start)
-        } else {
-            PrefillBound::at(worker, sides.prompt_tokens, prefill_start)
-        }
-    });
+    let bound = prefill_worker
+        .and_then(|worker| PrefillBound::at_rendezvous(worker, sides.prompt_tokens, prefill_start));
     // Each side owns its client handle (a cheap channel clone, the same one
     // batched dispatch takes per sub-request) so the side still in flight when
     // its partner fails can be moved off the request path.
@@ -2449,18 +2445,19 @@ impl PrefillBound {
         Self::on(worker, prompt_tokens, bound, dispatched)
     }
 
-    /// [`Self::at`] for a side whose embeddings come from an encode worker:
-    /// a worker that has answered nothing gets what is left of the
-    /// cold-shape grace, its first prompt being the encoder's first as well
-    /// (see [`liveness::prefill_side_bound_behind_encode`]). A stalled
-    /// decode partner is read once the side's bound has passed, as under
-    /// the cold-shape grace: at the grace while it is in force.
-    pub(crate) fn behind_encode(
+    /// [`Self::at`] for a side whose first response waits on its worker's
+    /// rendezvous with a partner (the parallel dispatch shape): a worker
+    /// that has answered nothing gets what is left of the cold-shape grace,
+    /// its first rendezvous being one no warm-up ran (see
+    /// [`liveness::prefill_side_bound_at_rendezvous`]). A stalled decode
+    /// partner is read once the side's bound has passed, as under the
+    /// cold-shape grace: at the grace while it is in force.
+    pub(crate) fn at_rendezvous(
         worker: &Arc<dyn Worker>,
         prompt_tokens: u64,
         dispatched: Instant,
     ) -> Option<Self> {
-        let bound = liveness::prefill_side_bound_behind_encode(worker, prompt_tokens)?;
+        let bound = liveness::prefill_side_bound_at_rendezvous(worker, prompt_tokens)?;
         Self::on(worker, prompt_tokens, bound, dispatched)
     }
 
@@ -4882,30 +4879,52 @@ pub(crate) mod tests {
         .await
     }
 
-    /// The first media request of a fresh EPD deployment: the prefill's first response waits on the
-    /// encoder's forward and the transfer. A plain side's bound (no encode rooms) gives it up at
-    /// the threshold while the encoder still runs.
+    /// A fresh prefill worker's first request on the parallel dispatch shape waits on its decode
+    /// partner setting up the KV rendezvous (warm-up uses a fake transfer): the parallel shape gets
+    /// the cold-shape grace instead of a plain side's 3 s threshold.
     #[tokio::test(start_paused = true)]
-    async fn a_first_prefill_dispatch_under_a_plain_bound_is_given_up_on_while_the_encoder_runs() {
+    async fn a_first_prefill_dispatch_waits_out_its_workers_first_rendezvous() {
         let workers = tokenspeed_pair();
         let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let rendezvous = Duration::from_secs(16);
         let started = tokio::time::Instant::now();
-        let plain = PrefillBound::at(&prefill, 95, Instant::now()).expect("the rule is on");
+        let plain = PrefillBound::at(&prefill, 7_852, Instant::now()).expect("the rule is on");
         assert_eq!(
             plain.bound,
             Duration::from_secs(3),
             "a plain side on a worker that has answered nothing: the threshold"
         );
-        let answer = answers_after(Duration::from_millis(3_500));
-        let status = failure(first_media_prompt(&prefill, plain, answer).await);
-        assert!(
-            is_prefill_silence(&status),
-            "given up on at the threshold while the encoder runs: {status:?}"
+        let bound =
+            PrefillBound::at_rendezvous(&prefill, 7_852, Instant::now()).expect("the rule is on");
+        assert_eq!(
+            bound.bound,
+            Duration::from_secs(120),
+            "at a rendezvous on a worker that has answered nothing: the cold-shape grace"
         );
+        let status = failure(
+            dispatch_prefill_within(
+                PrefillWait {
+                    bound: Some(bound),
+                    encode: None,
+                },
+                answers_after(rendezvous),
+                Some(Arc::clone(&prefill)),
+                Some(Arc::clone(workers.decode_worker().expect("a pair"))),
+                metrics_labels::CONNECTION_GRPC,
+                "chatcmpl-first-rendezvous".to_string(),
+                7_852,
+            )
+            .await,
+        );
+        assert!(
+            !is_prefill_silence(&status),
+            "the side's answer passed through: {status:?}"
+        );
+        assert_eq!(status.message(), "late side");
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= Duration::from_secs(3) && elapsed < Duration::from_millis(3_500),
-            "at the threshold, before the answer: {elapsed:?}"
+            elapsed >= rendezvous && elapsed < Duration::from_secs(17),
+            "the answer's own time, not a verdict: {elapsed:?}"
         );
     }
 
@@ -4917,7 +4936,7 @@ pub(crate) mod tests {
         let encoder_forward = Duration::from_millis(3_500);
         let started = tokio::time::Instant::now();
         let behind =
-            PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
+            PrefillBound::at_rendezvous(&prefill, 95, Instant::now()).expect("the rule is on");
         assert_eq!(
             behind.bound,
             Duration::from_secs(120),
@@ -4949,7 +4968,7 @@ pub(crate) mod tests {
         let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
         let started = tokio::time::Instant::now();
         let behind =
-            PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
+            PrefillBound::at_rendezvous(&prefill, 95, Instant::now()).expect("the rule is on");
         let status = failure(first_media_prompt(&prefill, behind, never_answers()).await);
         assert!(is_prefill_silence(&status), "{status:?}");
         assert!(
@@ -4977,7 +4996,7 @@ pub(crate) mod tests {
             .unwrap()
             .note_prefill_ended_at(95, true, None, t0 + 120_000);
         let spent =
-            PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
+            PrefillBound::at_rendezvous(&prefill, 95, Instant::now()).expect("the rule is on");
         assert_eq!(
             spent.bound,
             Duration::from_secs(3),

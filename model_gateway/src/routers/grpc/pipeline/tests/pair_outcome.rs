@@ -918,20 +918,30 @@ async fn a_fan_outs_prefill_failure_behind_every_last_message_is_told_to_no_load
 }
 
 /// A prefill whose call answers and whose stream then says nothing is
-/// given up on at its silence bound, three seconds for a worker that has
-/// answered nothing yet. The verdict is a timeout of the prefill, told
-/// through its load in both shapes. The decode is told nothing: sent one
-/// behind the other it never went out, and sent beside its prefill it is
-/// dropped.
+/// given up on at its silence bound (three seconds once past any fresh
+/// parallel rendezvous; sequential workers have no partner waiting ahead of
+/// their first answer and take three seconds from the start). The verdict
+/// is a timeout of the prefill, told through its load in both shapes. The
+/// decode is told nothing: sent one behind the other it never went out,
+/// and sent beside its prefill it is dropped.
 #[tokio::test]
 async fn a_prefill_that_falls_silent_is_told_its_timeout_through_its_load() {
-    let silent_stream = || GatedScheduler {
+    let silent_stream = |answer_first| GatedScheduler {
         frame_gap: Some(NEVER),
+        answer_first,
         ..Default::default()
     };
     let one = |shape: Shape, decode_end: &'static str| async move {
+        let warm_first = shape == Shape::Parallel;
         let (pipeline, components, heard, _workers) =
-            hearing(shape, silent_stream(), GatedScheduler::default()).await;
+            hearing(shape, silent_stream(warm_first), GatedScheduler::default()).await;
+        if warm_first {
+            let warmup = complete(&pipeline, &components, completion_request(false), None).await;
+            assert_eq!(warmup.status(), http::StatusCode::OK, "{shape:?}");
+            read(warmup).await;
+            assert_eq!(ends_at(&heard, 2).await, BOTH_GOOD, "{shape:?}");
+            heard.lock().expect("the stage heard").clear();
+        }
 
         // A late poll voids a silence round for up to another bound, so do not race `CASE_CAP`.
         let response = pipeline

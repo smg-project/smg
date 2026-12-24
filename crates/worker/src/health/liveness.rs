@@ -97,7 +97,11 @@
 //!   rate), caps how long a disaggregated prefill side may stay silent
 //!   ([`prefill_side_bound`]): a side is not part of any pile, so its
 //!   request is what fails, over to another prefill worker when one is
-//!   available. A side past its bound is
+//!   available. On the parallel dispatch shape a side's first response
+//!   waits on its worker's rendezvous with a partner, so a worker that has
+//!   answered nothing gives its sides what is left of the cold-shape grace
+//!   instead ([`prefill_side_bound_at_rendezvous`]): no warm-up runs that
+//!   first rendezvous. A side past its bound is
 //!   given up on only while its worker has answered nothing within the
 //!   bound ([`prefill_side_reprieve`]): a worker that keeps answering other
 //!   sides is backed up (on the parallel dispatch shape a side's first
@@ -212,37 +216,47 @@ fn prefill_side_bound_with(
     side_bound_with(worker, prompt_tokens, wedge, 2)
 }
 
-/// [`prefill_side_bound`] for a side whose prompt's embeddings come from an
-/// encode worker (an encode-prefill-decode dispatch on the rendezvous
-/// handoff): its first response waits on the encode worker's forward and
-/// the embedding transfer before the prefill worker's own forward, work the
-/// worker's books never see (the encode call is acknowledged once the
-/// request is on the encoder's wire; the embeddings travel worker to
-/// worker). A worker that has answered nothing takes the cold-shape grace
-/// here, where [`prefill_side_bound`] judges it at the threshold: its first
-/// prompt is the encoder's first as well, and an encoder meeting its first
-/// shape builds its kernels in the same silence the grace exists for (a
-/// fresh three-role deployment answered its first image and its first video
-/// request with the silence verdict at the 3 s threshold, and both in about
-/// a second once warm). The grace is what is left of it against the time
-/// the worker's prompts have gone unanswered
-/// ([`WorkerRuntime::prefill_unanswered_total`]), as a side on a cold shape gets
-/// what is left of the grace since its dispatch
-/// ([`prefill_side_reprieve`]): the sides of a cold burst share one deadline
+/// [`prefill_side_bound`] for a side whose first response waits on its
+/// worker's rendezvous with a partner: every side of the parallel dispatch
+/// shape, where the prefill answers once the decode side has met it. A
+/// worker that has answered nothing takes the cold-shape grace here, where
+/// [`prefill_side_bound`] judges it at the threshold: its first rendezvous
+/// is work the worker's books never see, and no warm-up runs it.
+///
+/// - The decode side's engine meets the worker's bootstrap server and sets
+///   up its KV transfer connection. An engine's warm-up hands its requests
+///   to a fake transfer and meets nobody. A fresh pair of SGLang engines on
+///   NIXL took 16 s for its first rendezvous, and under a second for every
+///   request after it.
+/// - A side whose embeddings come from an encode worker (the rendezvous
+///   handoff) waits on the encoder's forward and the embedding transfer as
+///   well. The encode call is acknowledged once the request is on the
+///   encoder's wire, and the embeddings travel worker to worker. An encoder
+///   meeting its first shape builds its kernels in the same silence: a fresh
+///   three-role deployment answered its first image and its first video
+///   request with the silence verdict at the 3 s threshold, and both in
+///   about a second once warm.
+///
+/// The grace is what is left of it against the time the worker's prompts
+/// have gone unanswered ([`WorkerRuntime::prefill_unanswered_total`]), as a
+/// side on a cold shape gets what is left of the grace since its dispatch
+/// ([`prefill_side_reprieve`]). The sides of a cold burst share one deadline
 /// about the grace after the run began, and a worker given up on without an
-/// answer is back at the threshold until it answers, so a real freeze met
-/// there costs the grace once. A worker that has answered is judged as a
-/// plain side is, the cold-shape grace for a longer prompt included.
-pub fn prefill_side_bound_behind_encode(
+/// answer is back at the threshold until it answers, so an engine frozen
+/// from its first request costs the grace once. A worker that has answered
+/// is judged as a plain side is, the cold-shape grace for a longer prompt
+/// included: a later rendezvous with a new partner waits while the worker
+/// keeps answering its other sides.
+pub fn prefill_side_bound_at_rendezvous(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
 ) -> Option<Duration> {
     let (_, wedge, _) = thresholds();
-    prefill_side_bound_behind_encode_with(worker, prompt_tokens, wedge)
+    prefill_side_bound_at_rendezvous_with(worker, prompt_tokens, wedge)
 }
 
-/// [`prefill_side_bound_behind_encode`] at the given wedge threshold.
-fn prefill_side_bound_behind_encode_with(
+/// [`prefill_side_bound_at_rendezvous`] at the given wedge threshold.
+fn prefill_side_bound_at_rendezvous_with(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
     wedge: Duration,
@@ -4377,34 +4391,39 @@ mod tests {
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
     }
 
-    /// The prefill side of a request whose embeddings come from an encode
-    /// worker has the encoder's forward and the transfer in front of its
-    /// first response, work the worker's books never see; on a worker that
-    /// has answered nothing its prompt is the encoder's first shape as well
-    /// (the first image prompt of a fresh deployment, 95 tokens), so the
-    /// side gets the grace a plain side is refused, once: a worker that has
-    /// answered is judged as a plain side is, the cold-shape grace for a
-    /// longer prompt (the first video prompt, 1,162 tokens) included.
+    /// A prefill side on the parallel dispatch shape has its worker's
+    /// rendezvous with a partner in front of its first response, work the
+    /// worker's books never see: the decode engine meeting the worker's
+    /// bootstrap server (an 8k-token prompt on a fresh pair of SGLang
+    /// engines, whose first rendezvous took 16 s), or an encoder's forward
+    /// and transfer, whose first shape is the worker's first prompt as well
+    /// (the first image prompt of a fresh deployment, 95 tokens). On a
+    /// worker that has answered nothing the side gets the grace a plain side
+    /// is refused, once: a worker that has answered is judged as a plain
+    /// side is, the cold-shape grace for a longer prompt (the first video
+    /// prompt, 1,162 tokens) included.
     #[test]
-    fn a_prefill_side_behind_an_encode_worker_gets_the_grace_until_its_worker_has_answered() {
+    fn a_prefill_side_at_a_rendezvous_gets_the_grace_until_its_worker_has_answered() {
         let w = worker();
+        for prompt_tokens in [95, 7_852] {
+            assert_eq!(
+                prefill_side_bound_with(&w, prompt_tokens, DEFAULT_WEDGE),
+                Some(DEFAULT_WEDGE),
+                "a plain side on a worker that has answered nothing: the threshold ({prompt_tokens} tokens)"
+            );
+            assert_eq!(
+                prefill_side_bound_at_rendezvous_with(&w, prompt_tokens, DEFAULT_WEDGE),
+                Some(COLD_SHAPE_GRACE),
+                "at a rendezvous: the grace ({prompt_tokens} tokens)"
+            );
+        }
         assert_eq!(
-            prefill_side_bound_with(&w, 95, DEFAULT_WEDGE),
-            Some(DEFAULT_WEDGE),
-            "a plain side on a worker that has answered nothing: the threshold"
-        );
-        assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
-            Some(COLD_SHAPE_GRACE),
-            "behind an encode worker: the grace"
-        );
-        assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 95, Duration::from_secs(600)),
+            prefill_side_bound_at_rendezvous_with(&w, 95, Duration::from_secs(600)),
             Some(Duration::from_secs(600)),
             "a longer configured threshold stands"
         );
         assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 95, Duration::ZERO),
+            prefill_side_bound_at_rendezvous_with(&w, 95, Duration::ZERO),
             None,
             "a zero threshold turns the bound off"
         );
@@ -4418,7 +4437,7 @@ mod tests {
             .unwrap()
             .note_prefill_ended_at(95, false, None, t0 + 100_000);
         assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
+            prefill_side_bound_at_rendezvous_with(&w, 95, DEFAULT_WEDGE),
             Some(Duration::from_secs(20)),
             "what is left of the grace after a run that went 100 s unanswered"
         );
@@ -4429,7 +4448,7 @@ mod tests {
             .unwrap()
             .note_prefill_ended_at(95, false, None, t0 + 120_000);
         assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
+            prefill_side_bound_at_rendezvous_with(&w, 95, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
             "given up on without an answer for the whole grace: the threshold until the worker answers"
         );
@@ -4438,18 +4457,18 @@ mod tests {
             .unwrap()
             .note_prefill_ended(95, true, Some(0));
         assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
+            prefill_side_bound_at_rendezvous_with(&w, 95, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
             "the worker has answered: the threshold, as a plain side"
         );
         assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 1_162, DEFAULT_WEDGE),
+            prefill_side_bound_at_rendezvous_with(&w, 1_162, DEFAULT_WEDGE),
             Some(COLD_SHAPE_GRACE),
             "a prompt longer than any answered: the cold-shape grace"
         );
         for prompt_tokens in [95, 1_162, 32_768, 100_000_000] {
             assert_eq!(
-                prefill_side_bound_behind_encode_with(&w, prompt_tokens, DEFAULT_WEDGE),
+                prefill_side_bound_at_rendezvous_with(&w, prompt_tokens, DEFAULT_WEDGE),
                 prefill_side_bound_with(&w, prompt_tokens, DEFAULT_WEDGE),
                 "a worker that has answered is judged as a plain side is ({prompt_tokens} tokens)"
             );
@@ -4458,7 +4477,7 @@ mod tests {
             .unwrap()
             .note_prefill_started(8 * 32_768, true);
         assert_eq!(
-            prefill_side_bound_behind_encode_with(&w, 32_768, DEFAULT_WEDGE),
+            prefill_side_bound_at_rendezvous_with(&w, 32_768, DEFAULT_WEDGE),
             prefill_side_bound_with(&w, 32_768, DEFAULT_WEDGE),
             "behind a backlog too"
         );

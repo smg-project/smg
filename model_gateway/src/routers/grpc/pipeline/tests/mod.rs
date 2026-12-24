@@ -136,6 +136,8 @@ struct GatedScheduler {
     gate_after_first: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
+    /// Skip `frame_gap` on the first generated call (`place == 0`) so a parallel prefill can warm up.
+    answer_first: bool,
     /// Each call's frames state that this many of its prompt's tokens came
     /// from the engine's cache.
     cached: u32,
@@ -327,7 +329,11 @@ impl TokenSpeedScheduler for GatedScheduler {
         let (tx, rx) = mpsc::channel(8);
         let probe = (!self.gate_rpc).then(|| self.probe.clone()).flatten();
         let released = Arc::clone(&self.released);
-        let frame_gap = self.frame_gap;
+        let frame_gap = if self.answer_first && place == 0 {
+            None
+        } else {
+            self.frame_gap
+        };
         let fail_late = self.fail_late == Some(place);
         let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;

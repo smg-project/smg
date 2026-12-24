@@ -16,6 +16,10 @@
 //!
 //! Headers sent with the first message (Python servicers) can block dispatch. Eager headers
 //! (Rust servicers) move the wait to the first response.
+//!
+//! A parallel prefill that has answered nothing yet waits on its first rendezvous with a
+//! decode partner, which no warm-up runs, so its sides get the cold-shape grace. The parallel
+//! cases that judge a silence warm the prefill worker first.
 
 use std::{
     sync::{
@@ -68,6 +72,9 @@ const LONG_PROMPT_TOKENS: usize = 20_000;
 const HANDOFF: Duration = Duration::from_millis(2_500);
 /// First prefill answer after the burst starts, past `BOUND` and one step after handoff.
 const LATE_ANSWER: Duration = Duration::from_secs(4);
+/// A fresh parallel prefill's first answer, past `BOUND` and past a short prompt's backlog
+/// allowance: its first rendezvous with the decode side.
+const FIRST_RENDEZVOUS: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy)]
 enum Behaviour {
@@ -756,10 +763,13 @@ fn a_sequential_prefill_whose_stream_stays_empty_is_given_up_on_within_the_bound
     );
 }
 
+/// The prefill answers its first call, which takes it past its first rendezvous, then returns
+/// no stream.
 #[test]
 fn a_parallel_prefill_that_returns_no_stream_is_given_up_on_within_the_bound() {
     let rendered = render_after(|| async {
-        let prefill_port = start_mock_grpc_worker(FOREVER).await;
+        let (prefill_port, _) =
+            start_queued_grpc_worker(ParallelShape::AnswerFirstThenHoldHeaders).await;
         let decode_port = start_mock_grpc_worker(Duration::ZERO).await;
         let (router, workers) = build_pd_router_with(
             &[
@@ -773,6 +783,8 @@ fn a_parallel_prefill_that_returns_no_stream_is_given_up_on_within_the_bound() {
             },
         )
         .await;
+        let (status, body, _) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(status, http::StatusCode::OK, "the warm-up answers: {body}");
         for _ in 0..2 {
             let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
             assert_given_up_on(status, &body, elapsed);
@@ -824,6 +836,47 @@ fn a_parallel_prefill_whose_calls_queue_behind_the_decode_side_is_not_given_up_o
             workers[0].circuit_breaker_state(),
             CircuitState::Closed,
             "a backed-up prefill is not a failing one"
+        );
+    });
+    assert_eq!(
+        worker_errors(&rendered, "prefill", "timeout"),
+        0.0,
+        "no call was given up on:\n{rendered}"
+    );
+}
+
+/// A fresh parallel prefill whose first rendezvous with the decode side outlasts the bound and
+/// a short prompt's backlog allowance: the sides of a worker that has answered nothing get the
+/// cold-shape grace, so the request is answered, not given up on.
+#[test]
+fn a_fresh_parallel_prefill_whose_first_rendezvous_outlasts_the_bound_is_not_given_up_on() {
+    let rendered = render_after(|| async {
+        let (prefill_port, prefill) = start_cold_queued_grpc_worker(FIRST_RENDEZVOUS).await;
+        let decode_port = start_mock_grpc_worker(Duration::ZERO).await;
+        let (router, workers) = build_pd_router_with(
+            &[
+                (prefill_port, WorkerType::Prefill),
+                (decode_port, WorkerType::Decode),
+            ],
+            RuntimeType::TokenSpeed,
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(status, http::StatusCode::OK, "{body} ({elapsed:?})");
+        assert!(body.contains("data: [DONE]"), "{body}");
+        assert!(
+            elapsed >= FIRST_RENDEZVOUS && elapsed < FIRST_RENDEZVOUS + SLACK,
+            "answered at the end of its first rendezvous: {elapsed:?}"
+        );
+        assert_eq!(prefill.calls(), 1, "dispatched once");
+        assert_eq!(
+            workers[0].circuit_breaker_state(),
+            CircuitState::Closed,
+            "a prefill at its first rendezvous is not a failing one"
         );
     });
     assert_eq!(
