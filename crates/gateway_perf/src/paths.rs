@@ -331,10 +331,10 @@ pub fn fleet_paths(fleet: Fleet, text: Option<&str>) -> Result<Vec<PathSpec>> {
     parse_paths(text.unwrap_or_else(|| fleet.default_paths()))
 }
 
-/// The `count` copies are served in order to the next requests of every worker (the mock worker's
-/// shared queue); on the http wire the text goes as one piece per word, with one output id per
-/// piece for generate paths.
-pub fn answers(spec: &PathSpec, count: usize, wire: &str) -> Vec<Value> {
+/// One scripted answer for `spec` on `wire`, served to every request of the cell via the mock
+/// worker's shared queue; on the http wire the text goes as one piece per word, with one output
+/// id per piece for generate paths.
+pub fn answer(spec: &PathSpec, wire: &str) -> Value {
     let output_text = if wire == "http" {
         json!(pieces(&spec.answer))
     } else {
@@ -360,7 +360,7 @@ pub fn answers(spec: &PathSpec, count: usize, wire: &str) -> Vec<Value> {
             json!("sampled")
         };
     }
-    (0..count).map(|_| answer.clone()).collect()
+    answer
 }
 
 fn pieces(text: &str) -> Vec<String> {

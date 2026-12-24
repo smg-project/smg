@@ -104,7 +104,7 @@ of the last 1,700 or so events fills a frame of its own with 20 ms between them,
 three make a frame) and the 300-frame spaced path never reaches the bound. On the HTTP fleet
 the gateway does not pack `/generate` frames; it relays each non-empty byte chunk from the
 worker's stream as it arrives (`ChunkMode::Plain` in `relay_streaming_body`). On a gRPC fleet
-it reads what a whole-text-per-event stream loop's frame buffer does between full frames at an
+the path reads what a whole-text-per-event stream loop's frame buffer does between full frames at an
 engine's pace: the allocation calls, the KiB and the allocations of 16 KiB and above per
 request, and the RSS after the window, beside the instruction count. An answer takes about 100 s and about 600
 streams are open at once at 6/s; 10,000 requests at that rate are about 28 minutes of window

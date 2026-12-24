@@ -10,6 +10,7 @@ use super::*;
 pub(crate) struct FakeServer {
     pub url: String,
     pub seen: Arc<Mutex<Vec<String>>>,
+    pub bodies: Arc<Mutex<Vec<String>>>,
 }
 
 pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> FakeServer {
@@ -17,6 +18,8 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_in = Arc::clone(&seen);
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let bodies_in = Arc::clone(&bodies);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
@@ -50,7 +53,23 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
                 parts.next().unwrap_or_default(),
                 parts.next().unwrap_or_default()
             );
+            let req_body = find(&raw, b"\r\n\r\n")
+                .map(|split| {
+                    let req_head = String::from_utf8_lossy(&raw[..split]);
+                    let length: usize = req_head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    let end = (split + 4 + length).min(raw.len());
+                    String::from_utf8_lossy(&raw[split + 4..end]).into_owned()
+                })
+                .unwrap_or_default();
             seen_in.lock().unwrap().push(key.clone());
+            bodies_in.lock().unwrap().push(req_body);
             let (status, body) = answers
                 .get(&key)
                 .cloned()
@@ -74,6 +93,7 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
     FakeServer {
         url: format!("http://127.0.0.1:{port}"),
         seen,
+        bodies,
     }
 }
 
