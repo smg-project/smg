@@ -1084,7 +1084,8 @@ impl std::fmt::Display for SseReadError {
 
 struct SseReader {
     lines: LineSplitter,
-    data_lines: Vec<String>,
+    frame: String,
+    frame_lines: usize,
     data_bytes: usize,
     failed: Option<SseReadError>,
 }
@@ -1093,7 +1094,8 @@ impl Default for SseReader {
     fn default() -> Self {
         Self {
             lines: LineSplitter::new(Some(MAX_SSE_EVENT_BYTES)),
-            data_lines: Vec::new(),
+            frame: String::new(),
+            frame_lines: 0,
             data_bytes: 0,
             failed: None,
         }
@@ -1101,6 +1103,12 @@ impl Default for SseReader {
 }
 
 impl SseReader {
+    fn clear_frame(&mut self) {
+        self.frame.clear();
+        self.frame_lines = 0;
+        self.data_bytes = 0;
+    }
+
     fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) -> Result<(), SseReadError> {
         if let Some(err) = self.failed {
             return Err(err);
@@ -1113,14 +1121,17 @@ impl SseReader {
                 let data = rest.trim();
                 let next = self.data_bytes.saturating_add(data.len()).saturating_add(1);
                 if next > MAX_SSE_EVENT_BYTES {
-                    self.data_lines.clear();
-                    self.data_bytes = 0;
+                    self.clear_frame();
                     return Err(SseReadError::EventTooLong {
                         limit: MAX_SSE_EVENT_BYTES,
                     });
                 }
+                if self.frame_lines > 0 {
+                    self.frame.push('\n');
+                }
+                self.frame.push_str(data);
+                self.frame_lines += 1;
                 self.data_bytes = next;
-                self.data_lines.push(data.to_string());
             }
             Ok(())
         });
@@ -1130,8 +1141,7 @@ impl SseReader {
             Err(SplitError::LineTooLong { limit }) => {
                 let err = SseReadError::LineTooLong { limit };
                 self.failed = Some(err);
-                self.data_lines.clear();
-                self.data_bytes = 0;
+                self.clear_frame();
                 Err(err)
             }
             Err(SplitError::Callback(err)) => {
@@ -1150,24 +1160,19 @@ impl SseReader {
     }
 
     fn flush_frame(&mut self, on_value: &mut impl FnMut(Value)) {
-        if self.data_lines.is_empty() {
+        if self.frame_lines == 0 {
             return;
         }
-        if self.data_lines.len() == 1 {
-            if let Some(v) = parse_sse_json(&self.data_lines[0]) {
-                on_value(v);
-            }
-        } else if let Some(v) = parse_sse_json(&self.data_lines.join("\n")) {
+        if let Some(v) = parse_sse_json(&self.frame) {
             on_value(v);
-        } else {
-            for line in &self.data_lines {
+        } else if self.frame_lines > 1 {
+            for line in self.frame.split('\n') {
                 if let Some(v) = parse_sse_json(line) {
                     on_value(v);
                 }
             }
         }
-        self.data_lines.clear();
-        self.data_bytes = 0;
+        self.clear_frame();
     }
 }
 
@@ -3018,6 +3023,8 @@ mod tests {
                 assert_eq!(exact_empty.feed(block.as_bytes(), |_| panic!()), Ok(()));
                 assert_eq!(over_empty.feed(block.as_bytes(), |_| panic!()), Ok(()));
             }
+            assert_eq!(exact_empty.frame.len(), MAX_SSE_EVENT_BYTES - 1);
+            assert!(exact_empty.frame.capacity() <= MAX_SSE_EVENT_BYTES);
             assert_eq!(
                 exact_empty.feed_vec(format!("{eol}data: {{\"ok\":3}}{eol}{eol}").as_bytes()),
                 vec![json!({"ok": 3})]
@@ -3053,8 +3060,13 @@ mod tests {
             assert_eq!(reader.feed(&chunk, |_| emitted += 1), Err(want_err));
         }
         assert_eq!(
-            (emitted, reader.data_lines.len(), reader.data_bytes),
-            (0, 0, 0)
+            (
+                emitted,
+                reader.frame.len(),
+                reader.frame_lines,
+                reader.data_bytes
+            ),
+            (0, 0, 0, 0)
         );
     }
 
@@ -3217,10 +3229,41 @@ mod tests {
         assert_eq!(parsed[&0].u32s, [Some(32), Some(5), Some(16)]);
     }
 
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut req = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
+            let n = sock.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..pos]);
+                    content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| val.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    header_end = Some(pos + 4);
+                }
+            }
+        }
+        Ok(req)
+    }
+
     /// A one-shot HTTP/1.1 listener that drains the request (headers + body)
     /// and writes raw response bytes before closing the socket.
     async fn serve_raw_http(response: Vec<u8>) -> (String, JoinSet<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -3230,34 +3273,8 @@ mod tests {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let mut req = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut header_end = None;
-            let mut content_len = 0usize;
-            while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
-                let Ok(n) = sock.read(&mut chunk).await else {
-                    return;
-                };
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&chunk[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let end = pos + 4;
-                        let head = String::from_utf8_lossy(&req[..pos]);
-                        content_len = head
-                            .lines()
-                            .find_map(|line| {
-                                let (name, val) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| val.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        header_end = Some(end);
-                    }
-                }
+            if read_http_request(&mut sock).await.is_err() {
+                return;
             }
             let _ = sock.write_all(&response).await;
             let _ = sock.shutdown().await;
@@ -3432,9 +3449,10 @@ mod tests {
 
     #[tokio::test]
     async fn run_one_enforces_sse_limits_stops_reading_and_serves_next_row() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         const TAIL_BYTES: usize = 64 * 1024 * 1024;
+        const TEST_TIMEOUT: Duration = Duration::from_secs(30);
         let tok = |id: &str, t: &str| {
             format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{t}\"}},\"finish_reason\":null}}]}}\n\n")
         };
@@ -3504,28 +3522,7 @@ mod tests {
                 (Vec::with_capacity(plans.len()), vec![b'z'; 64 * 1024]);
             for (prefix, tail_total) in plans {
                 let (mut sock, _) = listener.accept().await.expect("accept");
-                let (mut req, mut buf, mut head_end, mut clen) = (Vec::new(), [0u8; 4096], None, 0);
-                while head_end.is_none() || req.len() < head_end.unwrap() + clen {
-                    let n = sock.read(&mut buf).await.expect("read req");
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                    if head_end.is_none() {
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            clen = String::from_utf8_lossy(&req[..pos])
-                                .lines()
-                                .find_map(|l| {
-                                    let (k, v) = l.split_once(':')?;
-                                    k.eq_ignore_ascii_case("content-length")
-                                        .then(|| v.trim().parse::<usize>().ok())
-                                        .flatten()
-                                })
-                                .unwrap_or(0);
-                            head_end = Some(pos + 4);
-                        }
-                    }
-                }
+                read_http_request(&mut sock).await.expect("read req");
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     prefix.len() + tail_total
@@ -3577,17 +3574,16 @@ mod tests {
             })
         };
 
-        let rows = [
-            run_row(0).await,
-            run_row(1).await,
-            run_row(2).await,
-            run_row(3).await,
-        ];
-        let outcomes = server
-            .join_next()
-            .await
-            .expect("server outcome")
-            .expect("server task");
+        let rows = tokio::time::timeout(TEST_TIMEOUT, async {
+            [
+                run_row(0).await,
+                run_row(1).await,
+                run_row(2).await,
+                run_row(3).await,
+            ]
+        })
+        .await
+        .expect("replay requests timed out");
         fn summary(r: &ReqResult) -> (&str, &str, &str, u32, u32, bool, u32, u32, bool) {
             (
                 r.status.as_str(),
@@ -3632,6 +3628,11 @@ mod tests {
         for (got, expected) in rows.iter().zip(want) {
             assert_eq!(summary(got), expected);
         }
+        let outcomes = tokio::time::timeout(TEST_TIMEOUT, server.join_next())
+            .await
+            .expect("server timed out")
+            .expect("server outcome")
+            .expect("server task");
         assert!(
             outcomes[0].1 && outcomes[0].0 < TAIL_BYTES,
             "line overflow: {:?}",
