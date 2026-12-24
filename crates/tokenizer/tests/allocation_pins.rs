@@ -2907,7 +2907,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
     );
     assert_eq!(
-        d_calls, 28,
+        d_calls, 27,
         "20-turn tool XTML render made {d_calls} allocs"
     );
 }

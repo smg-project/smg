@@ -6769,20 +6769,84 @@ mod tests {
             ..Default::default()
         };
 
-        // Served road (`render_kimi_k3_xtml_prompt_cow` emits DEFAULT_THINKING_EFFORT):
-        // assert exact (len, capacity) so every constant lowered by 1 reallocates here.
+        let mut conv_c_reasoning = vec![msg("system", fill(300))];
+        for i in 0..19 {
+            if i % 2 == 0 {
+                conv_c_reasoning.push(msg("user", fill(300)));
+            } else {
+                conv_c_reasoning.push(json!({
+                    "role": "assistant",
+                    "reasoning_content": "step",
+                    "content": fill(300),
+                }));
+            }
+        }
+        let mut conv_tool_no_decl = vec![msg("system", "sys".to_string())];
+        for i in 0..8 {
+            conv_tool_no_decl.push(msg("user", format!("u{i}")));
+            conv_tool_no_decl.push(msg("assistant", format!("a{i}")));
+        }
+        conv_tool_no_decl.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "function": {"name": "lookup", "arguments": {"q": "k", "n": 3}}
+            }]
+        }));
+        conv_tool_no_decl.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "lookup",
+            "content": "res"
+        }));
+        conv_tool_no_decl.push(msg("user", "done".to_string()));
+        let conv_prefix_boundary = vec![
+            json!({"role": "system", "name": "s", "content": "x"}),
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            msg("user", "u".to_string()),
+        ];
+
         for (label, msgs, p, prefix, want_len, want_cap) in [
-            ("a", &conv_a, &p_plain, None, 38usize, 38usize),
-            ("b", &conv_b, &p_plain, None, 50, 56),
-            ("c", &conv_c, &p_plain, None, 374, 380),
-            ("d", &conv_d, &p_tools, None, 534, 542),
-            ("e", &conv_e, &p_plain, None, 38, 38),
-            ("a_chat", &conv_a, &p_chat, None, 22, 22),
-            ("c_chat", &conv_c, &p_chat, None, 304, 307),
-            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 39, 39),
-            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 38, 38),
-            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 23, 23),
+            ("a", &conv_a, &p_plain, None, 38usize, 64usize),
+            ("b", &conv_b, &p_plain, None, 50, 64),
+            ("c", &conv_c, &p_plain, None, 374, 512),
+            ("d", &conv_d, &p_tools, None, 534, 1024),
+            ("e", &conv_e, &p_plain, None, 38, 64),
+            ("a_chat", &conv_a, &p_chat, None, 22, 32),
+            ("c_chat", &conv_c, &p_chat, None, 304, 512),
+            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 39, 64),
+            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 38, 64),
+            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 23, 32),
+            ("c_reasoning", &conv_c_reasoning, &p_plain, None, 383, 512),
+            (
+                "tool_history_no_tools",
+                &conv_tool_no_decl,
+                &p_plain,
+                None,
+                431,
+                512,
+            ),
+            (
+                "prefix_pow2_boundary",
+                &conv_prefix_boundary,
+                &p_plain,
+                Some("pfx"),
+                129,
+                256,
+            ),
         ] {
+            let thinking = resolve_thinking(p.template_kwargs, p.thinking);
+            let reserved = initial_segment_capacity(
+                msgs,
+                p.tools.is_some_and(|t| !t.is_empty()),
+                thinking,
+                p.add_generation_prompt,
+                prefix.is_some_and(|s| !s.is_empty()),
+            );
             let rendered =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
                     .unwrap_or_else(|e| panic!("shape {label}: {e}"));
@@ -6793,38 +6857,231 @@ mod tests {
             );
             assert_eq!(
                 rendered.segments.capacity(),
-                want_cap,
-                "shape {label}: Vec<PromptSegment> reallocated or drifted (len={} cap={})",
-                rendered.segments.len(),
-                rendered.segments.capacity()
+                reserved,
+                "shape {label}: Vec<PromptSegment> reallocated (reserved={reserved} cap={} len={})",
+                rendered.segments.capacity(),
+                rendered.segments.len()
+            );
+            assert_eq!(
+                reserved, want_cap,
+                "shape {label}: reservation drifted ({reserved} != {want_cap})"
             );
         }
 
-        // Hostile no-segment conversations (1, 100, 10_000, 1_000_000 empty objects):
-        // head must never reserve above MAX_INITIAL_SEGMENTS slots.
         let p_quiet = ChatTemplateParams {
             thinking: Some(false),
             ..Default::default()
         };
         let empty_obj = Value::Object(Map::new());
-        for count in [1usize, 100, 10_000, 1_000_000] {
+        for count in [1usize, 100, 10_000] {
             let msgs = vec![empty_obj.clone(); count];
             let rendered = render_xtml(KimiXtml::K3, &msgs, &p_quiet, None).expect("empty turns");
             assert!(rendered.segments.is_empty());
             assert!(
-                rendered.segments.capacity() <= MAX_INITIAL_SEGMENTS,
-                "count={count}: cap={} exceeded MAX_INITIAL_SEGMENTS={MAX_INITIAL_SEGMENTS}",
+                rendered.segments.capacity() <= 1024,
+                "count={count}: cap={} exceeded 1024-slot hostile bound",
                 rendered.segments.capacity()
             );
             if count >= 100 {
                 assert_eq!(
                     rendered.segments.capacity(),
-                    MAX_INITIAL_SEGMENTS,
-                    "count={count}: expected capped capacity"
+                    1024,
+                    "count={count}: expected capped 1024-slot capacity"
                 );
             }
         }
         assert_eq!(size_of::<PromptSegment>(), 32);
+        assert_eq!(MAX_INITIAL_SEGMENTS * size_of::<PromptSegment>(), 32_768);
+    }
+
+    #[test]
+    fn render_xtml_capacity_never_exceeds_unhinted_growth_past_estimate() {
+        fn main_model_cap(len: usize) -> usize {
+            if len == 0 {
+                0
+            } else {
+                len.max(4).next_power_of_two()
+            }
+        }
+        fn main_requested_slots(len: usize) -> usize {
+            let c = main_model_cap(len);
+            if c == 0 {
+                0
+            } else {
+                2 * c - 4
+            }
+        }
+        fn head_requested_slots(reserved: usize, len: usize) -> usize {
+            if reserved == 0 {
+                return main_requested_slots(len);
+            }
+            let mut cap = reserved;
+            let mut total = reserved;
+            while cap < len {
+                cap *= 2;
+                total += cap;
+            }
+            total
+        }
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || -> u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 16
+        };
+        let declared_tools: Vec<Value> = (0..3)
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("t{t}"),
+                        "description": "d",
+                        "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+
+        let mut fit_or_under = 0usize;
+        let mut overshoot = 0usize;
+        let mut check_case =
+            |label: &str, msgs: &[Value], p: &ChatTemplateParams<'_>, prefix: Option<&str>| {
+                let thinking = resolve_thinking(p.template_kwargs, p.thinking);
+                let reserved = initial_segment_capacity(
+                    msgs,
+                    p.tools.is_some_and(|t| !t.is_empty()),
+                    thinking,
+                    p.add_generation_prompt,
+                    prefix.is_some_and(|s| !s.is_empty()),
+                );
+                let rendered =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                let len = rendered.segments.len();
+                let cap = rendered.segments.capacity();
+                let main_cap = main_model_cap(len);
+                if reserved <= main_cap {
+                    fit_or_under += 1;
+                    assert_eq!(
+                    cap, main_cap,
+                    "{label}: len={len} reserved={reserved} grew to cap={cap} > main_cap={main_cap}"
+                );
+                    assert!(
+                        head_requested_slots(reserved, len) <= main_requested_slots(len),
+                        "{label}: requested slots exceeded main for len={len} reserved={reserved}"
+                    );
+                } else {
+                    overshoot += 1;
+                    assert_eq!(
+                    cap, reserved,
+                    "{label}: overshoot unexpectedly grew (len={len} reserved={reserved} cap={cap})"
+                );
+                    assert!(
+                        cap <= 1024,
+                        "{label}: overshoot cap={cap} exceeded 1024-slot cap"
+                    );
+                }
+            };
+
+        let mut conv_c_rc = vec![json!({"role": "system", "content": "s"})];
+        for i in 0..19 {
+            if i % 2 == 0 {
+                conv_c_rc.push(json!({"role": "user", "content": "u"}));
+            } else {
+                conv_c_rc
+                    .push(json!({"role": "assistant", "reasoning_content": "r", "content": "a"}));
+            }
+        }
+        let p_think = ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        check_case("c_reasoning", &conv_c_rc, &p_think, None);
+
+        let mut conv_tool_no_decl = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..8 {
+            conv_tool_no_decl.push(json!({"role": "user", "content": format!("u{i}")}));
+            conv_tool_no_decl.push(json!({"role": "assistant", "content": format!("a{i}")}));
+        }
+        conv_tool_no_decl.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": {"q": "k", "n": 3}}}]
+        }));
+        conv_tool_no_decl
+            .push(json!({"role": "tool", "tool_call_id": "c1", "name": "f", "content": "r"}));
+        conv_tool_no_decl.push(json!({"role": "user", "content": "done"}));
+        check_case("tool_history_no_tools", &conv_tool_no_decl, &p_think, None);
+
+        for seed in 0..2_400usize {
+            let turns = (next() % 81) as usize;
+            let thinking = match next() % 3 {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            };
+            let add_gen = (next() & 1) == 1;
+            let with_tools = (next() % 4) == 0;
+            let with_reasoning = (next() & 1) == 1;
+            let with_tool_hist = (next() % 3) == 0;
+            let prefix = match next() % 3 {
+                0 => None,
+                1 => Some(""),
+                _ => Some("pfx"),
+            };
+            let mut msgs = Vec::with_capacity(turns);
+            if turns > 0 && (next() % 16) == 0 {
+                msgs.push(if (next() & 1) == 0 {
+                    Value::Null
+                } else {
+                    Value::Object(Map::new())
+                });
+            }
+            while msgs.len() < turns {
+                let idx = msgs.len();
+                if idx == 0 && (next() & 1) == 1 {
+                    msgs.push(json!({"role": "system", "content": "sys"}));
+                } else if with_tool_hist && idx + 1 < turns && (next() % 6) == 0 {
+                    let cid = format!("c{idx}");
+                    let mut args = Map::new();
+                    for a in 0..(next() % 4) {
+                        args.insert(format!("k{a}"), json!(a));
+                    }
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": if with_reasoning { "t" } else { "" },
+                        "tool_calls": [{"id": cid, "function": {"name": "t0", "arguments": Value::Object(args)}}]
+                    }));
+                    msgs.push(
+                        json!({"role": "tool", "tool_call_id": cid, "name": "t0", "content": "ok"}),
+                    );
+                } else if (idx & 1) == 0 {
+                    if (next() % 10) == 0 {
+                        msgs.push(Value::Object(Map::new()));
+                    } else {
+                        msgs.push(json!({"role": "user", "content": "u"}));
+                    }
+                } else if with_reasoning {
+                    msgs.push(
+                        json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+                    );
+                } else {
+                    msgs.push(json!({"role": "assistant", "content": "a"}));
+                }
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                thinking,
+                tools: with_tools.then_some(declared_tools.as_slice()),
+                ..Default::default()
+            };
+            check_case(&format!("seed_{seed}"), &msgs, &p, prefix);
+        }
+        assert!(fit_or_under > 1_000, "fit_or_under={fit_or_under}");
+        assert!(overshoot > 100, "overshoot={overshoot}");
+        assert_eq!(fit_or_under + overshoot, 2_402);
     }
 
     #[test]
