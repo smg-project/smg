@@ -5528,15 +5528,14 @@ mod avx2 {
                 return;
             }
             let mut dirty_sc = BandScratch::default();
-            dirty_sc.bytes(4096).fill(0xcd);
             let mut saw_bilinear_paired = false;
             let mut saw_nonwhole = false;
+            let mut dirty_reuses = 0usize;
             for filter in [PilResizeFilter::Bicubic, PilResizeFilter::Bilinear] {
                 for quant in [KernelQuantization::TorchUint8, KernelQuantization::Pillow] {
                     for &(in_w, out_w) in &[(240usize, 128usize), (360, 100), (480, 100)] {
                         let k = FixedKernel::new(in_w, out_w, filter, quant);
                         let s = SplitTaps::of_width::<3>(&k);
-                        dirty_sc.bytes.fill(0xcd);
                         let label = format!("filter={filter:?} quant={quant:?}");
                         let (_, _, g24_c3, _, _, _, _) = check_with_kernel::<3>(
                             (in_w, out_w),
@@ -5546,6 +5545,36 @@ mod avx2 {
                             in_w,
                             Some(&mut dirty_sc),
                         );
+                        let c3_len = dirty_sc.bytes.len();
+                        assert!(c3_len > 0, "C=3 case did not size scratch: {label}");
+                        dirty_sc.bytes.fill(0xcd);
+                        assert!(
+                            dirty_sc.bytes.iter().all(|&b| b == 0xcd),
+                            "C=3 scratch was not poisoned"
+                        );
+                        let (_, _, g24_c3_dirty, _, _, _, _) = check_with_kernel::<3>(
+                            (in_w, out_w),
+                            (3, 0, 3),
+                            &k,
+                            &label,
+                            in_w,
+                            Some(&mut dirty_sc),
+                        );
+                        assert_eq!(
+                            dirty_sc.bytes.len(),
+                            c3_len,
+                            "C=3 dirty repeat resized scratch: {label}"
+                        );
+                        if s.whole {
+                            let half = c3_len / 2;
+                            assert!(
+                                dirty_sc.bytes[half - 16..half].iter().all(|&b| b == 0)
+                                    && dirty_sc.bytes[c3_len - 16..].iter().all(|&b| b == 0),
+                                "C=3 h_whole_band left poisoned bytes in tail padding: {label}"
+                            );
+                        }
+                        assert_eq!(g24_c3_dirty, g24_c3);
+                        dirty_reuses += 1;
                         if matches!(filter, PilResizeFilter::Bilinear) && g24_c3 > 0 {
                             saw_bilinear_paired = true;
                         }
@@ -5553,7 +5582,6 @@ mod avx2 {
                             saw_nonwhole = true;
                             assert_eq!(g24_c3, 0, "non-whole split must not call paired G24");
                         }
-                        dirty_sc.bytes.fill(0xcd);
                         let (_, g1_c1, g24_c1, _, _, _, _) = check_with_kernel::<1>(
                             (in_w, out_w),
                             (3, 0, 3),
@@ -5562,10 +5590,48 @@ mod avx2 {
                             in_w + 5,
                             Some(&mut dirty_sc),
                         );
+                        let c1_len = dirty_sc.bytes.len();
+                        assert!(c1_len > 0, "C=1 case did not size scratch: {label}");
+                        dirty_sc.bytes.fill(0xcd);
+                        assert!(
+                            dirty_sc.bytes.iter().all(|&b| b == 0xcd),
+                            "C=1 scratch was not poisoned"
+                        );
+                        let (_, g1_c1_dirty, g24_c1_dirty, _, _, _, _) = check_with_kernel::<1>(
+                            (in_w, out_w),
+                            (3, 0, 3),
+                            &k,
+                            &label,
+                            in_w + 5,
+                            Some(&mut dirty_sc),
+                        );
+                        assert_eq!(
+                            dirty_sc.bytes.len(),
+                            c1_len,
+                            "C=1 dirty repeat resized scratch: {label}"
+                        );
+                        if SplitTaps::of_width::<1>(&k).whole {
+                            let half = c1_len / 2;
+                            assert!(
+                                dirty_sc.bytes[half - 16..half].iter().all(|&b| b == 0)
+                                    && dirty_sc.bytes[c1_len - 16..].iter().all(|&b| b == 0),
+                                "C=1 h_whole_band left poisoned bytes in tail padding: {label}"
+                            );
+                        }
                         assert_eq!((g1_c1, g24_c1), (0, 0), "C=1 must never call paired paths");
+                        assert_eq!(
+                            (g1_c1_dirty, g24_c1_dirty),
+                            (0, 0),
+                            "C=1 dirty repeat must never call paired paths"
+                        );
+                        dirty_reuses += 1;
                     }
                 }
             }
+            assert_eq!(
+                dirty_reuses, 24,
+                "every case must run against dirty scratch"
+            );
             assert!(
                 saw_bilinear_paired,
                 "Bilinear whole-tap never hit paired G24"
@@ -5575,9 +5641,7 @@ mod avx2 {
 
         #[test]
         fn paired_g24_dirty_pooled_resize_reuses_buffer_and_matches_portable() {
-            if !std::arch::is_x86_feature_detected!("avx2") {
-                return;
-            }
+            let runs_avx2_rows = WidthPass::runs_avx2_rows();
             static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
             // 960x320 -> 320x320 (307,200 B >= 256 KiB, G = 3 whole-tap bicubic).
             let (in_w, in_h, out_w, out_h) = (960usize, 320usize, 320usize, 320usize);
@@ -5619,10 +5683,12 @@ mod avx2 {
                     addr,
                     "pooled output did not reuse dirty buffer"
                 );
-                assert!(
-                    PAIRED_G24_CALLS.with(std::cell::Cell::get) > 0,
-                    "pooled resize did not run paired G24 path"
-                );
+                if runs_avx2_rows {
+                    assert!(
+                        PAIRED_G24_CALLS.with(std::cell::Cell::get) > 0,
+                        "pooled resize did not run paired G24 path"
+                    );
+                }
                 assert_eq!(
                     got, want,
                     "dirty pooled resize diverged from portable width pass"
@@ -5655,10 +5721,12 @@ mod avx2 {
                     out_addr,
                     "2D banded pooled output not reused"
                 );
-                assert!(
-                    PAIRED_G24_CALLS.with(std::cell::Cell::get) > 0,
-                    "2D banded resize did not run paired G24 path"
-                );
+                if runs_avx2_rows {
+                    assert!(
+                        PAIRED_G24_CALLS.with(std::cell::Cell::get) > 0,
+                        "2D banded resize did not run paired G24 path"
+                    );
+                }
                 assert_eq!(
                     pooled, fresh,
                     "2D banded dirty pooled resize diverged from fresh"
