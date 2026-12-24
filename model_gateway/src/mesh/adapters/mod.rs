@@ -1,5 +1,6 @@
 //! CRDT- and stream-namespace adapters that bridge `MeshKV` to gateway-local state.
 
+pub(crate) mod placement;
 pub mod pool_scope;
 pub mod tree_sync;
 pub mod worker_sync;

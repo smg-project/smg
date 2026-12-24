@@ -1,0 +1,221 @@
+use super::*;
+
+fn probe(tokens: &[u32]) -> Probe {
+    Probe::new("m", WorkerRole::Single, 16, tokens, 0).unwrap()
+}
+
+fn pack(p: &Probe, url: &str) -> Wire {
+    Wire {
+        tip: p.tip,
+        worker: id(blake3::hash(url.as_bytes())),
+        sent_ms: now_ms(),
+    }
+}
+
+fn get(d: &Directory, tokens: &[u32]) -> Option<Hit> {
+    d.lookup(&probe(tokens), tokens, 0, 0.6, ["a", "b", "c"].into_iter())
+}
+
+#[test]
+fn placement_digest_is_always_the_existing_little_endian_delta_hash() {
+    let input: Vec<u32> = (0..215_297u32)
+        .map(|t| t.wrapping_mul(0xBC34_00FF))
+        .collect();
+    for size in [
+        256, 272, 496, 512, 528, 32_752, 32_768, 32_784, 212_576, 215_296,
+    ] {
+        let prompt = &input[..size];
+        let p = probe(prompt);
+        assert_eq!(p.node_hash(), kv_index::hash_token_path(prompt));
+        let bytes: Vec<_> = prompt.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(p.tip.digest, blake3::hash(&bytes).as_bytes()[..16]);
+    }
+    assert!(Probe::new("m", WorkerRole::Single, 16, &input[..240], 0).is_none());
+    assert!(Probe::new("m", WorkerRole::Single, 16, &input[..256], 16).is_none());
+}
+
+#[test]
+fn placement_round_trip_rejects_bad_wire_skew_future_delay_and_duplicate() {
+    let d = Directory::new();
+    let input = vec![3; 4096];
+    let p = probe(&input);
+    let msg = pack(&p, "grpc://not-on-the-wire");
+    let mut blob = bincode::serialize(&msg).unwrap();
+    assert_eq!(blob.len(), 73);
+    assert!(!blob.windows(7).any(|s| s == b"grpc://"));
+    for end in 0..blob.len() {
+        assert!(d.receive(&blob[..end]).is_none());
+    }
+    blob.push(0);
+    assert!(d.receive(&blob).is_none());
+    blob.pop();
+    for i in 0..5 {
+        let mut bad = msg;
+        match i {
+            0 => bad.sent_ms -= MAX_TRANSIT_MS + 1,
+            1 => bad.sent_ms += MAX_TRANSIT_MS * 10,
+            2 => bad.tip.len += 1,
+            3 => bad.tip.scope.page = 0,
+            _ => bad.tip.scope.role = 3,
+        }
+        assert!(d.receive(&bincode::serialize(&bad).unwrap()).is_none());
+    }
+    assert_eq!(d.receive(&blob), Some((p.node_hash(), 4096)));
+    assert_eq!(d.receive(&blob), None);
+    let h = d
+        .lookup(&p, &input, 0, 0.6, ["grpc://not-on-the-wire"].into_iter())
+        .unwrap();
+    assert_eq!(h.origin(Some("grpc://not-on-the-wire")), "peer");
+    assert_eq!(h.units, 4096);
+    assert!(get(&d, &input).is_none(), "no fabricated URL");
+}
+
+#[test]
+fn placement_crosses_band_but_never_trusts_the_band_alone() {
+    let d = Directory::new();
+    let mut tokens = vec![55; 32_784];
+    d.record(&probe(&tokens[..32_752]), "a", None);
+    assert_eq!(get(&d, &tokens).unwrap().units, 32_752);
+    tokens[32_751] += 1;
+    assert!(get(&d, &tokens).is_none());
+    tokens[32_751] -= 1;
+    tokens[32_752] += 1;
+    assert_eq!(get(&d, &tokens).unwrap().units, 32_752);
+    assert!(get(&d, &tokens[..32_736]).is_none());
+}
+
+#[test]
+fn placement_scope_includes_model_role_page_and_the_full_marked_prefix() {
+    let d = Directory::new();
+    let mut tokens = vec![101; 4096];
+    let p = Probe::new("m", WorkerRole::Prefill, 16, &tokens, 16).unwrap();
+    d.record(&p, "b", None);
+    for (model, role, page) in [
+        ("m", WorkerRole::Single, 16),
+        ("m", WorkerRole::Decode, 16),
+        ("m2", WorkerRole::Prefill, 16),
+        ("m", WorkerRole::Prefill, 32),
+    ] {
+        let q = Probe::new(model, role, page, &tokens, 16).unwrap();
+        assert!(d.lookup(&q, &tokens, 16, 0.6, ["b"].into_iter()).is_none());
+    }
+    let hit = d.lookup(&p, &tokens, 16, 0.6, ["b"].into_iter()).unwrap();
+    assert_eq!(hit.units, 4080);
+    tokens[1] += 1;
+    let other = Probe::new("m", WorkerRole::Prefill, 16, &tokens, 16).unwrap();
+    assert!(d
+        .lookup(&other, &tokens, 16, 0.6, ["b"].into_iter())
+        .is_none());
+}
+
+#[test]
+fn placement_strict_threshold_excludes_marker_and_includes_partial_input_page() {
+    let d = Directory::new();
+    let input = vec![23; 1617];
+    let p = Probe::new("m", WorkerRole::Single, 16, &input[..976], 16).unwrap();
+    let q = Probe::new("m", WorkerRole::Single, 16, &input[..1616], 16).unwrap();
+    d.record(&p, "a", None);
+    for len in [1616, 1617] {
+        assert!(d
+            .lookup(&q, &input[..len], 16, 0.6, ["a"].into_iter())
+            .is_none());
+    }
+    let r = Probe::new("m", WorkerRole::Single, 16, &input[..1600], 16).unwrap();
+    assert_eq!(
+        d.lookup(&r, &input[..1615], 16, 0.6, ["a"].into_iter())
+            .unwrap()
+            .units,
+        960
+    );
+}
+
+#[test]
+fn placement_multiple_holders_and_deepest_eligible_verified_tip() {
+    let d = Directory::new();
+    let mut tokens = vec![5; 4080];
+    d.record(&probe(&tokens[..2800]), "a", None);
+    d.record(&probe(&tokens[..3888]), "c", None);
+    let wire = bincode::serialize(&pack(&probe(&tokens[..3888]), "b")).unwrap();
+    assert!(d.receive(&wire).is_some());
+    let h = get(&d, &tokens).unwrap();
+    assert_eq!(h.units, 3888);
+    assert_eq!(h.holders, [TenantId::from("b"), TenantId::from("c")]);
+    assert_eq!(h.origin(Some("b")), "peer");
+    assert_eq!(h.origin(Some("c")), "local");
+    let h = d
+        .lookup(&probe(&tokens), &tokens, 0, 0.6, ["a"].into_iter())
+        .unwrap();
+    assert_eq!(h.units, 2800);
+    tokens[3001] += 1;
+    assert_eq!(get(&d, &tokens).unwrap().units, 2800);
+    tokens[2799] += 1;
+    assert!(get(&d, &tokens).is_none());
+}
+
+#[test]
+fn placement_expiry_duplicate_and_removal_do_not_resurrect() {
+    let d = Directory::new();
+    let tokens = vec![1; 2048];
+    let p = probe(&tokens);
+    let msg = pack(&p, "a");
+    let wire = bincode::serialize(&msg).unwrap();
+    assert!(d.store(msg, false, Instant::now() - TTL));
+    assert!(d.receive(&wire).is_none());
+    assert!(get(&d, &tokens).is_none());
+    d.record(&p, "a", None);
+    assert!(get(&d, &tokens).is_some());
+    d.forget(Some("m2"), "a");
+    assert!(get(&d, &tokens).is_some());
+    d.forget(Some("m"), "a");
+    assert!(get(&d, &tokens).is_none());
+    assert!(d.receive(&wire).is_none());
+    d.record(&p, "b", None);
+    assert!(get(&d, &tokens).is_some());
+    d.forget(None, "b");
+    assert!(get(&d, &tokens).is_none());
+}
+
+#[test]
+fn placement_bounded_under_shared_head_churn_and_reads_never_promote() {
+    let d = Directory::new();
+    assert_eq!(d.rows.len() * WAYS, 16_384);
+    let bytes = size_of_val(&*d.rows) + size_of_val(&*d.removed);
+    assert!(bytes <= 2 * 1024 * 1024, "{bytes}");
+    let mut tokens = vec![1; 2032];
+    let now = Instant::now();
+    for i in 0..=WAYS {
+        tokens[1024] = i as u32;
+        assert!(d.store(
+            pack(&probe(&tokens), "b"),
+            true,
+            now - Duration::from_secs((WAYS - i) as u64)
+        ));
+        if i == WAYS - 1 {
+            tokens[1024] = 0;
+            assert!(get(&d, &tokens).is_some());
+        }
+    }
+    for i in 0..=WAYS {
+        tokens[1024] = i as u32;
+        assert_eq!(get(&d, &tokens).is_some(), i != 0);
+    }
+    tokens[1024] = 123456;
+    assert!(get(&d, &tokens).is_none());
+}
+
+#[test]
+fn placement_hot_record_is_coalesced_and_busy_bucket_is_best_effort() {
+    let d = Directory::new();
+    let tokens = vec![7; 4096];
+    let p = probe(&tokens);
+    let now = Instant::now();
+    let wire = pack(&p, "a");
+    assert!(d.store(wire, true, now));
+    for i in 1..100 {
+        assert!(!d.store(wire, true, now + Duration::from_millis(i * 10)));
+    }
+    assert!(d.store(wire, true, now + REPUBLISH));
+    let _guard = d.rows[p.tip.band as usize % ROWS].lock();
+    assert!(!d.store(wire, true, now));
+    assert!(get(&d, &tokens).is_none());
+}

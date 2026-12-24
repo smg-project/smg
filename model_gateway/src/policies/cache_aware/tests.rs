@@ -8,6 +8,7 @@ use tracing_test::traced_test;
 use super::*;
 use crate::{
     config::{PolicyConfig, PowerOfTwoLoadMetric},
+    mesh::adapters::PeerList,
     policies::{
         test_support::{make_worker, make_workers},
         PolicyRegistry, PowerOfTwoPolicy,
@@ -7338,5 +7339,270 @@ async fn a_mixed_script_prompt_is_tagged_and_observed_in_bytes() {
              le=\"{edge}\"}} {count}"
         );
         assert!(lines.contains(&bucket), "{bucket} in {lines:?}");
+    }
+}
+
+// Two policies can share a directory while their trees start empty and no deltas travel.
+fn isolated_token_adapter() -> Arc<TreeSyncAdapter> {
+    use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
+
+    #[derive(Debug)]
+    struct Empty;
+    impl PeerList for Empty {
+        fn alive_peers(&self) -> Vec<String> {
+            vec![]
+        }
+    }
+    let mesh = MeshKV::new("test".into());
+    let ns = |prefix, routing| {
+        mesh.configure_stream_prefix(
+            prefix,
+            StreamConfig {
+                max_buffer_bytes: 4096,
+                routing,
+            },
+        )
+    };
+    TreeSyncAdapter::new(
+        ns("td:", StreamRouting::Broadcast),
+        ns("tree:req:", StreamRouting::Targeted),
+        ns("tree:page:", StreamRouting::Targeted),
+        Arc::new(CacheAwarePolicy::with_config(test_config())),
+        Arc::new(Empty),
+        "test".into(),
+    )
+}
+
+fn history_policy(adapter: Arc<TreeSyncAdapter>) -> CacheAwarePolicy {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        cache_threshold: 0.6,
+        ..test_config()
+    });
+    policy.set_mesh_tree_sync(Some(adapter));
+    policy
+}
+
+#[test]
+fn placement_regression_append_after_leaf_eviction() {
+    let policy = history_policy(isolated_token_adapter());
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    policy.init_workers(&workers);
+    let prompt: Vec<u32> = (0..215_297).collect();
+    let model = normalize_model_key(workers[0].model_id());
+    let path = kv_index::hash_token_path(&prompt[..212_576]);
+    // The full branch actually belonged to w1; under ordinary fallback
+    // expected wait deliberately prefers w2. A lucky tie cannot pass.
+    route_tokens(&policy, &workers[..1], &prompt[..212_590]);
+    policy.evict_cache(120_000);
+    assert!(!policy.apply_known_remote_insert(model, TreeKind::Token, path, workers[0].url()));
+    update_expected_wait_loads(&policy, &workers, &[50_000, 0]);
+    assert_eq!(route_tokens(&policy, &workers, &prompt), 0);
+}
+
+#[test]
+fn placement_regression_other_empty_tree_before_first_delta() {
+    // Both queues favor w2 on a miss. Only the larger one exceeds the 4096-token prefix.
+    for (queue, expected) in [(1_000, 1), (50_000, 0)] {
+        let adapter = isolated_token_adapter();
+        let first = history_policy(adapter.clone());
+        let second = history_policy(adapter);
+        let original = make_workers(&["http://w1:8000"]);
+        let workers = make_workers(&["http://w2:8000", "http://w1:8000"]);
+        let tokens = vec![3; 4096];
+        route_tokens(&first, &original, &tokens);
+        second.init_workers(&workers);
+        update_expected_wait_loads(&second, &workers, &[0, queue]);
+        assert_eq!(
+            route_tokens(&second, &workers, &tokens),
+            expected,
+            "queue {queue}"
+        );
+        assert_only_final_worker_credited(&second, &workers, expected, 4096);
+    }
+}
+
+#[test]
+fn placement_regression_disabled_hints_keep_ordinary_mesh_deltas() {
+    let mut adapter = isolated_token_adapter();
+    Arc::get_mut(&mut adapter).unwrap().hints = None;
+    let first = history_policy(adapter.clone());
+    let second = history_policy(adapter.clone());
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let tokens = vec![3; 4096];
+    route_tokens(&first, &workers[..1], &tokens);
+    let model = normalize_model_key(workers[0].model_id());
+    assert_eq!(adapter.pending_delta_count_for_test(model), 1);
+    let path = kv_index::hash_token_path(&tokens);
+    assert!(first.apply_known_remote_insert(model, TreeKind::Token, path, workers[0].url()));
+    second.init_workers(&workers);
+    update_expected_wait_loads(&second, &workers, &[1_000, 0]);
+    assert_eq!(route_tokens(&second, &workers, &tokens), 1);
+}
+
+#[test]
+fn placement_regression_edit_at_17984_or_last_aligned_id_is_not_append() {
+    for pos in [17_984, 212_575, 212_576] {
+        let policy = history_policy(isolated_token_adapter());
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let mut tokens = vec![44; 215_297];
+        route_tokens(&policy, &workers[..1], &tokens[..212_590]);
+        policy.evict_cache(120_000);
+        update_expected_wait_loads(&policy, &workers, &[50_000, 0]);
+        tokens[pos] += 1;
+        let expected = usize::from(pos < 212_576);
+        assert_eq!(
+            route_tokens(&policy, &workers, &tokens),
+            expected,
+            "id {pos}"
+        );
+    }
+}
+
+#[test]
+fn placement_regression_no_transfer_across_salts() {
+    for salt in [Some("same"), Some("other"), None] {
+        let adapter = isolated_token_adapter();
+        let first = history_policy(adapter.clone());
+        let second = history_policy(adapter);
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let input = vec![9; 32_768];
+        route_namespaced(&first, &workers[..1], &input, salted("same"));
+        second.init_workers(&workers);
+        update_expected_wait_loads(&second, &workers, &[1_000, 0]);
+        let selected = route_namespaced(&second, &workers, &input, salt.and_then(salted));
+        assert_eq!(selected, usize::from(salt != Some("same")));
+    }
+}
+
+#[test]
+fn placement_regression_removed_or_ineligible_holder_is_not_a_candidate() {
+    for mode in 0..5 {
+        let adapter = isolated_token_adapter();
+        let first = history_policy(adapter.clone());
+        let second = history_policy(adapter);
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let tokens = vec![1; 8192];
+        route_tokens(&first, &workers[..1], &tokens);
+        second.init_workers(&workers);
+        match mode {
+            0 => second.remove_worker_by_url(workers[0].url()),
+            1 => second.remove_workers_from_model(
+                workers[0].model_id(),
+                &HashSet::from([workers[0].url().to_owned()]),
+            ),
+            2 => {
+                workers[0].set_overloaded(true);
+            }
+            3 => second.clear_worker_cache(workers[0].url()),
+            _ => second.set_mesh_tree_sync(None),
+        }
+        update_expected_wait_loads(&second, &workers, &[1_000, 0]);
+        assert_eq!(route_tokens(&second, &workers, &tokens), 1, "mode {mode}");
+    }
+}
+
+#[test]
+fn placement_regression_spill_credits_only_final_worker() {
+    let adapter = isolated_token_adapter();
+    let first = history_policy(adapter.clone());
+    let second = history_policy(adapter);
+    let tokens = vec![2; 4096];
+    route_tokens(&first, &make_workers(&["http://w1:8000"]), &tokens);
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    second.init_workers(&workers);
+    for _ in 0..100 {
+        workers[0].increment_load();
+    }
+    update_expected_wait_loads_counting_held(&second, &workers, &[50_000, 0]);
+    assert_eq!(route_tokens(&second, &workers, &tokens), 1);
+    assert_only_final_worker_credited(&second, &workers, 1, 4096);
+}
+
+#[test]
+fn placement_regression_kv_pressure_overrides_a_verified_digest() {
+    let adapter = isolated_token_adapter();
+    let first = history_policy(adapter.clone());
+    let second = CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..kv_only_config(0.3, 0.95)
+    });
+    second.set_mesh_tree_sync(Some(adapter));
+    let tokens = vec![2; 4096];
+    route_tokens(&first, &make_workers(&["http://w1:8000"]), &tokens);
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    second.init_workers(&workers);
+    workers[0].increment_load();
+    let _tx = inject_kv(&second, &workers, &[0.9, 0.1]);
+    assert!(imbalanced(&second, &workers));
+    assert_eq!(route_tokens(&second, &workers, &tokens), 1);
+}
+
+#[test]
+fn placement_regression_routable_tree_outranks_conflicting_dispatch() {
+    let adapter = isolated_token_adapter();
+    let first = history_policy(adapter.clone());
+    let second = history_policy(adapter);
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let tokens = vec![2; 4096];
+    route_tokens(&first, &workers[..1], &tokens);
+    seed_token_tenants(&second, &workers, &tokens[..4000], &["http://w2:8000"]);
+    update_expected_wait_loads(&second, &workers, &[0, 1_000]);
+    assert_eq!(route_tokens(&second, &workers, &tokens), 1);
+}
+
+#[test]
+fn placement_regression_shared_template_cold_prompts_are_not_pinned() {
+    let policy = history_policy(isolated_token_adapter());
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    policy.init_workers(&workers);
+    let mut prompt = vec![0; 4000];
+    // Same 2048-id band, a different last user message every time.
+    for i in 0..256 {
+        prompt[2048] = i;
+        let wanted = (i % 2) as usize;
+        let mut queues = [1_000_000; 2];
+        queues[wanted] = 0;
+        update_expected_wait_loads(&policy, &workers, &queues);
+        assert_eq!(route_tokens(&policy, &workers, &prompt), wanted);
+    }
+}
+
+#[test]
+fn placement_regression_hint_does_not_inflate_tree_histogram() {
+    let adapter = isolated_token_adapter();
+    let first = history_policy(adapter.clone());
+    let second = history_policy(adapter);
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let tokens = vec![3; 4096];
+    route_tokens(&first, &workers[..1], &tokens);
+    second.init_workers(&workers);
+    update_expected_wait_loads(&second, &workers, &[1_000, 0]);
+    let recorder = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full(String::from("smg_cache_aware_match_ratio")),
+            CACHE_AWARE_MATCH_RATIO_BUCKETS,
+        )
+        .unwrap()
+        .build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        assert_eq!(route_tokens(&second, &workers, &tokens), 0);
+        assert_eq!(route_tokens(&second, &workers, &tokens), 0);
+    });
+    let rendered = handle.render();
+    for series in [
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"hint_match\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"tree_match\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 2",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 2",
+    ] {
+        assert!(
+            rendered.lines().any(|l| l == series),
+            "{series}: {rendered}"
+        );
     }
 }

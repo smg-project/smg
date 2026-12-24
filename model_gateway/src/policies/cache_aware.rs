@@ -45,7 +45,10 @@ use super::{
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    mesh::adapters::{
+        placement,
+        tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    },
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
 };
@@ -711,6 +714,14 @@ impl CacheAwarePolicy {
     }
 
     pub(crate) fn clear_worker_cache(&self, url: &str) {
+        if let Some(hints) = self
+            .mesh_tree_sync
+            .read()
+            .as_ref()
+            .and_then(|a| a.hints.as_ref())
+        {
+            hints.forget(None, url);
+        }
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
@@ -726,6 +737,16 @@ impl CacheAwarePolicy {
 
     pub(crate) fn remove_workers_from_model(&self, model_id: &str, worker_urls: &HashSet<String>) {
         let model_id = normalize_model_key(model_id);
+        if let Some(hints) = self
+            .mesh_tree_sync
+            .read()
+            .as_ref()
+            .and_then(|a| a.hints.as_ref())
+        {
+            for url in worker_urls {
+                hints.forget(Some(model_id), url);
+            }
+        }
         let tenants: Vec<TenantId> = worker_urls
             .iter()
             .map(|worker_url| TenantId::from(worker_url.as_str()))
@@ -2799,6 +2820,10 @@ impl CacheAwarePolicy {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "trace tree and placement separately"
+    )]
     fn log_tree_decision(
         &self,
         selected_url: Option<&str>,
@@ -2807,15 +2832,21 @@ impl CacheAwarePolicy {
         input_units: usize,
         matched_tenants: &[TenantId],
         model_id: &str,
+        hint: Option<&placement::Hit>,
     ) -> bool {
-        // The branch mirrors the selection's f32 arithmetic; the histogram divides in f64 so exact
-        // deciles stay in their bucket.
+        let tree_matched_units = matched_units;
+        let (matched_units, matched_tenants) = hint
+            .map_or((matched_units, matched_tenants), |hit| {
+                (hit.units, hit.holders.as_slice())
+            });
+        let hint_origin = hint.map(|hit| hit.origin(selected_url));
+        // Keep the histogram on raw tree coverage, using f64 for exact decile boundaries.
         let (matched_ratio, histogram_ratio) = if input_units == 0 {
             (0.0, 0.0)
         } else {
             (
                 matched_units as f32 / input_units as f32,
-                matched_units as f64 / input_units as f64,
+                tree_matched_units as f64 / input_units as f64,
             )
         };
         let holds = selected_url
@@ -2823,22 +2854,28 @@ impl CacheAwarePolicy {
         let branch = match selected_url {
             None => "first_healthy_fallback",
             Some(_) if matched_ratio <= self.config.cache_threshold => "expected_wait_fallback",
+            Some(_) if holds && hint.is_some() => "hint_match",
             Some(_) if holds => "tree_match",
             Some(_) => "spill",
         };
         let selection = self.selection.name();
         Metrics::record_worker_cache_aware_policy_branch(selection, branch);
         Metrics::record_cache_aware_match_ratio(selection, histogram_ratio);
-        let credited_units = if branch == "tree_match" {
+        let credited_units = if matches!(branch, "tree_match" | "hint_match") {
             matched_units
         } else {
             0
         };
         if cache_trace::enabled() {
-            cache_trace::prediction(serde_json::json!({
+            let mut prediction = serde_json::json!({
                 "source": "approximate_tree", "branch": branch,
                 "matched_units": matched_units, "input_units": input_units, "credited_units": credited_units,
-            }));
+            });
+            if let Some(origin) = hint_origin {
+                prediction["hint_origin"] = origin.into();
+                prediction["tree_matched_units"] = tree_matched_units.into();
+            }
+            cache_trace::prediction(prediction);
         }
         debug!(
             index = "tree",
@@ -2854,6 +2891,8 @@ impl CacheAwarePolicy {
             matched_units,
             input_units,
             credited_units,
+            hint_origin,
+            tree_matched_units = hint.map(|_| tree_matched_units),
             "Cache-aware selection"
         );
         holds
@@ -3065,8 +3104,29 @@ impl CacheAwarePolicy {
         // The hash is of the page-aligned prefix, the path the tree stores, so it matches the hash
         // a repair page's entry names it by.
         let aligned = tree.aligned_len(keyed.len());
-        let path_hash = (self.mesh_attached() && aligned > 0)
-            .then(|| kv_index::hash_token_path(&keyed[..aligned]));
+        let publish = self.mesh_attached() && aligned > 0;
+        let adapter = if publish {
+            self.mesh_tree_sync.read().clone()
+        } else {
+            None
+        };
+        let directory = adapter.as_ref().and_then(|a| a.hints.as_ref());
+        let probe = directory.and_then(|_| {
+            placement::Probe::new(
+                model_id,
+                info.role,
+                tree.page_size(),
+                &keyed[..aligned],
+                marker_len,
+            )
+        });
+        let path_hash = publish.then(|| {
+            probe.as_ref().map_or_else(
+                || kv_index::hash_token_path(&keyed[..aligned]),
+                placement::Probe::node_hash,
+            )
+        });
+        let mut hint = None;
 
         let mut selected_idx: Option<usize> = None;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
@@ -3078,12 +3138,28 @@ impl CacheAwarePolicy {
                 matched as f32 / input as f32
             };
             let request = self.tree_request(tokens.len(), spill.summary_avg_load());
-            selected_idx = if match_rate > self.config.cache_threshold {
+            if match_rate <= self.config.cache_threshold {
+                if let (Some(directory), Some(probe)) = (directory, probe.as_ref()) {
+                    hint = directory.lookup(
+                        probe,
+                        keyed,
+                        marker_len,
+                        self.config.cache_threshold,
+                        healthy_indices.iter().map(|&i| workers[i].url()),
+                    );
+                }
+            }
+            selected_idx = if match_rate > self.config.cache_threshold || hint.is_some() {
+                let (tenants, units) = hint
+                    .as_ref()
+                    .map_or((result.matched_tenants.as_slice(), matched), |h| {
+                        (h.holders.as_slice(), h.units)
+                    });
                 self.select_matched_candidate(
                     workers,
                     healthy_indices,
-                    &result.matched_tenants,
-                    matched,
+                    tenants,
+                    units,
                     &request,
                     PrefixUnit::Tokens,
                     spill,
@@ -3111,19 +3187,24 @@ impl CacheAwarePolicy {
             result.input_token_count.saturating_sub(marker_len),
             &result.matched_tenants,
             model_id,
+            hint.as_ref(),
         );
         self.note_tree_pick(
             workers,
             selected_idx,
-            matched_tokens,
-            &result.matched_tenants,
+            hint.as_ref().map_or(matched_tokens, |h| h.units),
+            hint.as_ref()
+                .map_or(&result.matched_tenants, |h| &h.holders),
             holds,
             info,
         );
 
         let idx = selected_idx?;
-        if let Some(node_hash) = path_hash {
-            self.sync_local_insert(
+        if let (Some(node_hash), Some(adapter)) = (path_hash, adapter) {
+            if let Some(probe) = &probe {
+                adapter.record_dispatch(probe, workers[idx].url());
+            }
+            adapter.on_local_insert(
                 model_id,
                 TreeDelta {
                     tree_kind: TreeKind::Token,
@@ -3210,6 +3291,7 @@ impl CacheAwarePolicy {
             input_bytes,
             &result.matched_tenants,
             model_id,
+            None,
         );
         self.note_tree_pick(
             workers,

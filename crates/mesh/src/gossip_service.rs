@@ -2,7 +2,7 @@ use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use futures::Stream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{
     transport::{
         server::{Router, TcpIncoming},
@@ -28,6 +28,7 @@ use super::{
         GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
     },
     transport::{
+        hints::wait_for_round,
         limits::MAX_MESSAGE_SIZE,
         peer_stream::{handle_frame, next_frame, send_round, Frame, RoundOutcome, SenderState},
         sync_stream::build_heartbeat,
@@ -284,8 +285,7 @@ impl Gossip for GossipService {
         const CHANNEL_CAPACITY: usize = 128;
         let (tx, rx) = mpsc::channel::<Result<StreamMessage, Status>>(CHANNEL_CAPACITY);
 
-        let learned_peer: Arc<parking_lot::RwLock<Option<String>>> =
-            Arc::new(parking_lot::RwLock::new(None));
+        let mut identify = None;
 
         let acked: Arc<parking_lot::RwLock<CrdtWatermark>> =
             Arc::new(parking_lot::RwLock::new(CrdtWatermark::new()));
@@ -293,7 +293,8 @@ impl Gossip for GossipService {
         let sender_handle = if let Some(stream_batch_handle) = self.current_stream_batch.clone() {
             let tx_sender = tx.clone();
             let self_name_sender = self_name.clone();
-            let learned_peer_sender = learned_peer.clone();
+            let (peer_tx, mut learned_peer) = oneshot::channel();
+            identify = Some(peer_tx);
             let acked_sender = acked.clone();
             #[expect(
                 clippy::disallowed_methods,
@@ -303,28 +304,42 @@ impl Gossip for GossipService {
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 let mut sequence_counter: u64 = 0;
                 let mut sender = SenderState::default();
+                let mut peer: Option<String> = None;
+                let mut hints = None;
+                let mut next_sequence = || {
+                    sequence_counter += 1;
+                    sequence_counter
+                };
 
                 loop {
-                    interval.tick().await;
-
-                    // Nothing reads this channel once tonic dropped `rx`: exit here, since a peer
-                    // that never identifies never reaches try_send to learn the channel is closed.
-                    if tx_sender.is_closed() {
-                        return;
+                    tokio::select! {
+                        biased;
+                        // This arm runs at most once. Before identification
+                        // ticks still send CRDT ops, just as on a quiet stream.
+                        learned = &mut learned_peer, if peer.is_none() => {
+                            let Ok((id, subscription)) = learned else { return };
+                            peer = Some(id);
+                            hints = subscription;
+                            continue;
+                        }
+                        open = wait_for_round(
+                            &mut interval,
+                            &mut hints,
+                            &tx_sender,
+                            &self_name_sender,
+                            &mut next_sequence,
+                            Ok,
+                        ) => if !open { return; }
                     }
 
                     let stream_batch = stream_batch_handle.read().clone();
-                    let peer = learned_peer_sender.read().clone();
                     let outcome = send_round(
                         &mut sender,
                         &stream_batch,
                         peer.as_deref(),
                         &acked_sender,
                         &self_name_sender,
-                        &mut || {
-                            sequence_counter += 1;
-                            sequence_counter
-                        },
+                        &mut next_sequence,
                         &tx_sender,
                     );
                     if outcome == RoundOutcome::Closed {
@@ -336,7 +351,6 @@ impl Gossip for GossipService {
             None
         };
 
-        let learned_peer_inbound = learned_peer.clone();
         let acked_inbound = acked.clone();
         #[expect(
             clippy::disallowed_methods,
@@ -356,7 +370,12 @@ impl Gossip for GossipService {
                         peer_id = msg.peer_id.clone();
                         peer_arc = Arc::from(peer_id.as_str());
                         counted = Some(peer_connection_opened(&peer_id));
-                        *learned_peer_inbound.write() = Some(peer_id.clone());
+                        if let Some(notify) = identify.take() {
+                            let hints = mesh_kv
+                                .as_deref()
+                                .and_then(|kv| kv.subscribe_hints(&peer_id));
+                            let _ = notify.send((peer_id.clone(), hints));
+                        }
                     }
                 } else if msg.peer_id != peer_id {
                     log::warn!(

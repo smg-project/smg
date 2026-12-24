@@ -15,6 +15,7 @@ use smg_mesh::{
 use tracing::debug;
 
 use super::adapters::{
+    placement,
     tree_sync::{
         PeerList, RepairEntry, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
         REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
@@ -95,6 +96,15 @@ impl MeshAdapters {
         );
         worker.start();
         tree.start();
+        if tree.hints.is_some() {
+            tree.attach_hints(mesh_kv.configure_stream_prefix(
+                placement::PREFIX,
+                StreamConfig {
+                    max_buffer_bytes: 0, // No targeted FIFO: bounded live ring only.
+                    routing: StreamRouting::Broadcast,
+                },
+            ));
+        }
         // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
         // delta races the subscription setup and is dropped.
         policy_registry.set_mesh_tree_sync(Some(tree.clone()));
