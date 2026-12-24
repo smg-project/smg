@@ -176,3 +176,181 @@ fn the_engines_lookup_keeps_the_deepest_holders_its_mask_names() {
         assert!(lookup(&[], 16, 0).is_empty(), "{name}");
     }
 }
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+fn assert_zero_alloc(f: impl FnOnce()) {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+    assert_eq!(bytes_allocated_during(f), 0);
+}
+
+#[cfg(not(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+)))]
+fn assert_zero_alloc(f: impl FnOnce()) {
+    f();
+}
+
+#[test]
+fn score_into_and_cap_scores_by_groups_match_allocating_paths_and_zero_alloc() {
+    use std::collections::{BTreeMap, HashSet};
+
+    use kv_index::GroupKind;
+
+    let blocks_a = chain(&[
+        &[1, 2, 3, 4],
+        &[5, 6, 7, 8],
+        &[9, 10, 11, 12],
+        &[13, 14, 15, 16],
+        &[17, 18, 19, 20],
+        &[21, 22, 23, 24],
+    ]);
+    let req_a: Vec<ContentHash> = blocks_a.iter().map(|b| b.content_hash).collect();
+    let pairs_a: Vec<_> = blocks_a
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+    let seqs_a: Vec<_> = blocks_a.iter().map(|b| b.seq_hash).collect();
+
+    let blocks_b = chain(&[&[31, 32, 33, 34], &[35, 36, 37, 38], &[39, 40, 41, 42]]);
+    let req_b: Vec<ContentHash> = blocks_b.iter().map(|b| b.content_hash).collect();
+    let pairs_b: Vec<_> = blocks_b
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+    let seqs_b: Vec<_> = blocks_b.iter().map(|b| b.seq_hash).collect();
+
+    for index in backends() {
+        let name = index.name();
+        let ids: Vec<u32> = (0..6)
+            .map(|i| index.intern_worker(&format!("grpc://sc-{i}")).unwrap())
+            .collect();
+        for (&id, depth) in ids.iter().zip([1usize, 6, 4, 5, 3, 2]) {
+            let mut held = WorkerBlocks::default();
+            index
+                .apply_stored(id, &blocks_a[..depth], None, &mut held)
+                .unwrap();
+        }
+        // Check score_into against find_matches for both early_exit settings, empty, and hits.
+        for early in [false, true] {
+            let want: BTreeMap<u32, u32> = index
+                .find_matches(&req_a, early)
+                .scores
+                .into_iter()
+                .collect();
+            let mut raw = Vec::new();
+            index.score_into(&req_a, early, |w, s| raw.push((w, s)));
+            let mut seen = HashSet::new();
+            let got: BTreeMap<u32, u32> = raw
+                .iter()
+                .map(|&(w, s)| {
+                    assert!(seen.insert(w), "{name}: duplicate worker {w}");
+                    (w, s)
+                })
+                .collect();
+            assert_eq!(got, want, "{name}: early={early}");
+        }
+        let mut empty_out = Vec::new();
+        index.score_into(&[], false, |w, s| empty_out.push((w, s)));
+        assert!(empty_out.is_empty(), "{name}: empty request");
+
+        // Pre-populated `caps` clears even when `groups().is_empty()`.
+        let mut scores = vec![(ids[0], 1), (ids[1], 6)];
+        let mut prefixes = Vec::new();
+        let mut caps = vec![GroupCap {
+            worker: 99,
+            uncapped: 5,
+            capped: 1,
+            group: 1,
+        }];
+        index.cap_scores_by_groups(&req_a, 4, &mut scores, &mut prefixes, &mut caps);
+        assert!(caps.is_empty(), "{name}: caps cleared when no groups");
+        assert_eq!(scores, vec![(ids[0], 1), (ids[1], 6)], "{name}");
+
+        // Configure mixed groups: uncapped (ids[0]), partially capped (ids[1], ids[2]),
+        // capped to zero (ids[3]), ungrouped (ids[4], ids[5]).
+        let v0 = index.groups().get_or_create(ids[0]);
+        v0.learn(1, Some(GroupKind::SlidingWindow { window: 8 }), 4);
+        v0.main_stored(None, &pairs_a[..1]);
+        v0.group_stored(1, &seqs_a[..1]);
+
+        let v1 = index.groups().get_or_create(ids[1]);
+        v1.learn(1, Some(GroupKind::SlidingWindow { window: 8 }), 4);
+        v1.main_stored(None, &pairs_a[..6]);
+        v1.group_stored(1, &seqs_a[..3]);
+
+        let v2 = index.groups().get_or_create(ids[2]);
+        v2.learn(2, Some(GroupKind::State), 4);
+        v2.main_stored(None, &pairs_a[..4]);
+        v2.group_stored(2, &[seqs_a[1]]);
+
+        let v3 = index.groups().get_or_create(ids[3]);
+        v3.learn(1, Some(GroupKind::SlidingWindow { window: 8 }), 4);
+        v3.main_stored(None, &pairs_a[..5]);
+        v3.group_stored(1, &seqs_a[..1]);
+        v3.group_removed(1, &seqs_a[..1]);
+
+        let mut want_overlap = index.find_matches(&req_a, false);
+        let mut want_caps = index.cap_by_groups(&req_a, 4, &mut want_overlap);
+        want_caps.sort_unstable_by_key(|c| c.worker);
+        let want_scores: BTreeMap<u32, u32> = want_overlap.scores.into_iter().collect();
+
+        // Feed ascending, peak, then descending depths into cap_scores_by_groups.
+        scores.clear();
+        index.score_into(&req_a, false, |w, s| scores.push((w, s)));
+        scores.sort_unstable_by_key(|&(w, _)| w);
+        index.cap_scores_by_groups(&req_a, 4, &mut scores, &mut prefixes, &mut caps);
+        caps.sort_unstable_by_key(|c| c.worker);
+        let got_scores: BTreeMap<u32, u32> = scores.iter().copied().collect();
+        assert_eq!(got_scores, want_scores, "{name}: capped scores");
+        assert_eq!(caps, want_caps, "{name}: group caps");
+        assert!(!got_scores.contains_key(&ids[3]), "{name}: zero cap drops");
+        assert_eq!(
+            caps.iter().find(|c| c.worker == ids[2]).map(|c| c.group),
+            Some(2),
+            "{name}: preserves capping group id"
+        );
+        assert!(
+            !caps.iter().any(|c| c.worker == ids[0]),
+            "{name}: uncapped grouped worker emits no GroupCap"
+        );
+
+        // Second call on a different prompt with reused dirty `prefixes` and `caps`.
+        let mut held_b = WorkerBlocks::default();
+        index
+            .apply_stored(ids[1], &blocks_b, None, &mut held_b)
+            .unwrap();
+        v1.main_stored(None, &pairs_b);
+        v1.group_stored(1, &seqs_b[..2]);
+        let mut want_b = index.find_matches(&req_b, false);
+        let want_caps_b = index.cap_by_groups(&req_b, 4, &mut want_b);
+        let want_scores_b: BTreeMap<u32, u32> = want_b.scores.into_iter().collect();
+        scores.clear();
+        index.score_into(&req_b, false, |w, s| scores.push((w, s)));
+        // Include a synthetic depth > req_b.len() to exercise clamping without panic.
+        let mut clamped = vec![(ids[1], 10)];
+        index.cap_scores_by_groups(&req_b, 4, &mut clamped, &mut prefixes, &mut caps);
+        assert_eq!(clamped, vec![(ids[1], 2)], "{name}: clamps depth > len");
+        index.cap_scores_by_groups(&req_b, 4, &mut scores, &mut prefixes, &mut caps);
+        let got_scores_b: BTreeMap<u32, u32> = scores.iter().copied().collect();
+        assert_eq!(got_scores_b, want_scores_b, "{name}: second prompt scores");
+        assert_eq!(caps, want_caps_b, "{name}: second prompt caps");
+
+        if matches!(index, KvIndex::Chain(_)) {
+            scores.clear();
+            index.score_into(&req_a, false, |w, s| scores.push((w, s)));
+            index.cap_scores_by_groups(&req_a, 4, &mut scores, &mut prefixes, &mut caps);
+            assert_zero_alloc(|| {
+                scores.clear();
+                index.score_into(&req_a, false, |w, s| scores.push((w, s)));
+                index.cap_scores_by_groups(&req_a, 4, &mut scores, &mut prefixes, &mut caps);
+                std::hint::black_box((scores.len(), caps.len()));
+            });
+        }
+    }
+}
