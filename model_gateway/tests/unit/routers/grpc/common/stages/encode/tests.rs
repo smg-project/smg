@@ -1113,6 +1113,52 @@ mod prepared_input_plan {
     }
 
     #[test]
+    fn prepared_job_encoders_exclude_selected_encoders_that_received_no_parts() {
+        let registry = WorkerRegistry::new();
+        let ready = |role: &str, endpoint: &str| {
+            let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                cap.receive_endpoint = endpoint.into();
+            });
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::Ready);
+            worker
+        };
+        let a = ready("encoder-a", "10.0.0.9:5000");
+        let b = ready("encoder-b", "10.0.0.10:5000");
+        let c = ready("encoder-c", "10.0.0.11:5000");
+        let encode_assignments = [&a, &b, &c]
+            .into_iter()
+            .enumerate()
+            .map(|(item_index, worker)| EncodeWorkerAssignment {
+                item_index,
+                worker: Arc::clone(worker),
+            })
+            .collect();
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(encode_assignments),
+            prefill: ready("prefill", "10.0.0.9:5000"),
+            decode: ready("decode", "10.0.0.9:5000").into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let mut request = base_gen_request();
+        let job = prepared_over(&[
+            (IMAGE, "https://example.test/img.png", None),
+            (VIDEO, "https://example.test/v1.mp4", None),
+            (VIDEO, "https://example.test/v2.mp4", None),
+        ])
+        .job(&mut request, &workers)
+        .unwrap();
+
+        let dispatched = job.encoders();
+        assert_eq!(
+            dispatched.iter().map(|w| w.url()).collect::<Vec<_>>(),
+            vec![a.url(), b.url()],
+            "unused encoder c received no part and must not be tracked as cold/warmed"
+        );
+    }
+
+    #[test]
     fn build_writes_the_control_and_the_encode_parts_to_the_byte() {
         const A: &str = "https://example.test/a.png";
         const C: &str = "https://example.test/c.png";
