@@ -26,6 +26,7 @@
 )]
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs,
     io::Write,
@@ -926,10 +927,47 @@ fn decision_summary(ok: &[&ReqResult], decisions: usize) -> Value {
     })
 }
 
+/// Replaces `,` with `;`, CR/LF with a space and `"` with `'` so plain CSV rows never shift or split.
+fn csv_cell<'a>(raw: &'a str, altered: &mut usize) -> Cow<'a, str> {
+    if !raw
+        .bytes()
+        .any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'))
+    {
+        return Cow::Borrowed(raw);
+    }
+    *altered += 1;
+    Cow::Owned(
+        raw.chars()
+            .map(|c| match c {
+                ',' => ';',
+                '"' => '\'',
+                '\r' | '\n' => ' ',
+                c => c,
+            })
+            .collect(),
+    )
+}
+
+/// Escapes `|` as `\|` and replaces CR/LF with a space for Markdown table cells.
+fn md_cell<'a>(raw: &'a str, altered: &mut usize) -> Cow<'a, str> {
+    if !raw.bytes().any(|b| matches!(b, b'|' | b'\r' | b'\n')) {
+        return Cow::Borrowed(raw);
+    }
+    *altered += 1;
+    Cow::Owned(raw.replace('|', r"\|").replace(['\r', '\n'], " "))
+}
+
+fn warn_sanitized(file: &str, altered: usize) {
+    if altered > 0 {
+        let noun = if altered == 1 { "cell" } else { "cells" };
+        eprintln!("{file}: sanitized {altered} text {noun} to keep columns aligned");
+    }
+}
+
 /// The per-request decision table (`t4.md`): `implied overlap` is the
 /// gateway's stated credit when its log carries one, `-` otherwise (then
 /// `agree` compares the branch's claim of an overlap with the engine).
-fn decision_table(results: &[ReqResult], rows: usize) -> String {
+fn decision_table(results: &[ReqResult], rows: usize) -> (String, usize) {
     let mut out = String::from(
         "| phase | idx | worker | branch | prompt_tokens | engine cached_tokens | implied overlap | agree |
 |---|---|---|---|---|---|---|---|
@@ -939,13 +977,15 @@ fn decision_table(results: &[ReqResult], rows: usize) -> String {
         .iter()
         .filter(|r| r.status == "ok" && !r.branch.is_empty())
         .collect();
+    let mut altered = 0usize;
     for r in joined.iter().take(rows) {
+        let worker = r.worker.rsplit(':').next().unwrap_or(&r.worker);
         out.push_str(&format!(
             "| replay | {} | {} | {} | {} | {} | {} | {} |
 ",
             r.row,
-            r.worker.rsplit(':').next().unwrap_or(&r.worker),
-            r.branch,
+            md_cell(worker, &mut altered),
+            md_cell(&r.branch, &mut altered),
             r.prompt_tokens,
             r.cached_tokens,
             r.credit_tokens
@@ -962,7 +1002,7 @@ agreement: {agree}/{} (gateway credit vs engine truth; {} rows shown)
         joined.len(),
         joined.len().min(rows)
     ));
-    out
+    (out, altered)
 }
 
 fn find_double_newline(buf: &[u8]) -> Option<usize> {
@@ -1040,14 +1080,14 @@ const FLEET_CSV_HEADER: &str =
 /// one row per worker per tick, seconds since `start`) until `stop` turns
 /// true. The header is written before the first poll, so the file exists
 /// with a header even when the admin API never answers; a failed poll is
-/// skipped, not fatal. Returns the number of rows written.
+/// skipped, not fatal. Returns `(rows, altered_cells)`.
 async fn sample_fleet(
     client: reqwest::Client,
     admin: String,
     path: PathBuf,
     start: Instant,
     mut stop: watch::Receiver<bool>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -1058,7 +1098,7 @@ async fn sample_fleet(
     let url = format!("{}/admin/fleet", admin.trim_end_matches('/'));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut rows = 0usize;
+    let (mut rows, mut altered) = (0usize, 0usize);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -1081,7 +1121,7 @@ async fn sample_fleet(
         for w in &snapshot.workers {
             chunk.push_str(&format!(
                 "{t_s:.1},{},{},{},{},{:.4},{},{},{}\n",
-                w.worker,
+                csv_cell(&w.worker, &mut altered),
                 w.num_running_reqs,
                 w.num_waiting_reqs,
                 w.num_waiting_uncached_tokens,
@@ -1095,11 +1135,12 @@ async fn sample_fleet(
         file.write_all(chunk.as_bytes())?;
     }
     file.flush()?;
-    Ok(rows)
+    Ok((rows, altered))
 }
 
-fn requests_csv(results: &[ReqResult]) -> String {
+fn requests_csv(results: &[ReqResult]) -> (String, usize) {
     let mut csv = String::from("row,trace_ts_ms,trace_input_length,sent_at_ms,status,request_id,worker,prompt_tokens,completion_tokens,cached_tokens,oracle_tokens,queued_ms,ttft_ms,latency_ms,itl_mean_ms,itl_p99_ms,tokens_seen,reasoning_tokens,invisible_tokens,gateway_request_id,branch,credit_tokens,agree,trace_row\n");
+    let mut altered = 0usize;
     for r in results {
         csv.push_str(&format!(
             "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{}\n",
@@ -1107,9 +1148,9 @@ fn requests_csv(results: &[ReqResult]) -> String {
             r.trace_ts_ms,
             r.trace_input_length,
             r.sent_at_ms,
-            r.status.replace(',', ";"),
-            r.request_id,
-            r.worker,
+            csv_cell(&r.status, &mut altered),
+            csv_cell(&r.request_id, &mut altered),
+            csv_cell(&r.worker, &mut altered),
             r.prompt_tokens,
             r.completion_tokens,
             r.cached_tokens,
@@ -1122,14 +1163,14 @@ fn requests_csv(results: &[ReqResult]) -> String {
             r.tokens_seen,
             r.reasoning_tokens,
             r.invisible_tokens,
-            r.gateway_request_id,
-            r.branch,
+            csv_cell(&r.gateway_request_id, &mut altered),
+            csv_cell(&r.branch, &mut altered),
             r.credit_tokens.map(|v| v.to_string()).unwrap_or_default(),
             r.agree.map(|v| v.to_string()).unwrap_or_default(),
             r.trace_row,
         ));
     }
-    csv
+    (csv, altered)
 }
 
 #[tokio::main]
@@ -1165,7 +1206,7 @@ async fn main() -> Result<()> {
     let mut set: JoinSet<ReqResult> = JoinSet::new();
     let start = Instant::now();
     let (stop_fleet, fleet_stop_rx) = watch::channel(false);
-    let mut fleet_set: JoinSet<Result<usize>> = JoinSet::new();
+    let mut fleet_set: JoinSet<Result<(usize, usize)>> = JoinSet::new();
     if let Some(admin) = &args.admin {
         fleet_set.spawn(sample_fleet(
             client.clone(),
@@ -1228,7 +1269,10 @@ async fn main() -> Result<()> {
     if !fleet_set.is_empty() {
         let _ = stop_fleet.send(true);
         match fleet_set.join_next().await {
-            Some(Ok(Ok(rows))) => eprintln!("fleet series: {rows} rows in fleet.csv"),
+            Some(Ok(Ok((rows, altered)))) => {
+                eprintln!("fleet series: {rows} rows in fleet.csv");
+                warn_sanitized("fleet.csv", altered);
+            }
             Some(Ok(Err(e))) => eprintln!("fleet series not written: {e}"),
             Some(Err(e)) => eprintln!("fleet series task failed: {e}"),
             None => {}
@@ -1380,11 +1424,12 @@ async fn main() -> Result<()> {
         args.out.join("summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
-    fs::write(args.out.join("requests.csv"), requests_csv(&results))?;
-    fs::write(
-        args.out.join("t4.md"),
-        decision_table(&results, args.t4_rows),
-    )?;
+    let (csv, altered_csv) = requests_csv(&results);
+    fs::write(args.out.join("requests.csv"), csv)?;
+    warn_sanitized("requests.csv", altered_csv);
+    let (table, altered_t4) = decision_table(&results, args.t4_rows);
+    fs::write(args.out.join("t4.md"), table)?;
+    warn_sanitized("t4.md", altered_t4);
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -1446,7 +1491,7 @@ mod tests {
         let path = dir.join("fleet.csv");
         let (stop, rx) = watch::channel(false);
         let client = http_client_builder().no_proxy().build().expect("client");
-        let mut sampler: JoinSet<Result<usize>> = JoinSet::new();
+        let mut sampler: JoinSet<Result<(usize, usize)>> = JoinSet::new();
         sampler.spawn(sample_fleet(
             client,
             admin,
@@ -1456,12 +1501,13 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(2600)).await;
         let _ = stop.send(true);
-        let rows = sampler
+        let (rows, altered) = sampler
             .join_next()
             .await
             .expect("a task")
             .expect("join")
             .expect("sampler");
+        assert_eq!(altered, 0);
         let text = fs::read_to_string(&path).expect("fleet.csv");
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some(FLEET_CSV_HEADER));
@@ -1482,6 +1528,49 @@ mod tests {
                 "one tick per second: {t:?}"
             );
         }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_series_sanitizes_worker_names() {
+        let (admin, _server) = serve_json(
+            r#"{"workers":[{"worker":"w,1\"a\r\nb","num_running_reqs":2,"num_waiting_reqs":1,"num_waiting_uncached_tokens":300,"token_usage":0.25,"num_cached_blocks":40,"num_preemptions":0,"num_kv_batches":9}]}"#,
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("replay-fleet-san-{}", std::process::id()));
+        let path = dir.join("fleet.csv");
+        let _ = fs::remove_file(&path);
+        let (stop, rx) = watch::channel(false);
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let mut sampler: JoinSet<Result<(usize, usize)>> = JoinSet::new();
+        sampler.spawn(sample_fleet(
+            client,
+            admin,
+            path.clone(),
+            Instant::now(),
+            rx,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && !fs::read_to_string(&path).is_ok_and(|t| t.lines().count() >= 2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = stop.send(true);
+        let (rows, altered) = sampler.join_next().await.unwrap().unwrap().unwrap();
+        assert!(rows >= 1);
+        let text = fs::read_to_string(&path).expect("fleet.csv");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(FLEET_CSV_HEADER));
+        let data: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+        assert_eq!(data.len(), rows);
+        for row in &data {
+            assert_eq!(row.len(), FLEET_CSV_HEADER.split(',').count(), "{row:?}");
+            assert_eq!(row[1], "w;1'a  b");
+            assert_eq!(&row[2..], &["2", "1", "300", "0.2500", "40", "0", "9"]);
+        }
+        assert_eq!(altered, rows);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
     }
@@ -1832,13 +1921,39 @@ mod tests {
             agree: Some(true),
             ..Default::default()
         };
-        let table = decision_table(std::slice::from_ref(&r), 10);
+        let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
+        assert_eq!(altered, 0);
         assert!(table.starts_with("| phase | idx | worker | branch | prompt_tokens | engine cached_tokens | implied overlap | agree |"));
         assert!(table.contains("| replay | 3 | 19500 | event_hit | 640 | 512 | - | true |"));
         assert!(table.contains("agreement: 1/1"));
         r.credit_tokens = Some(512);
-        let table = decision_table(std::slice::from_ref(&r), 10);
+        let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
+        assert_eq!(altered, 0);
         assert!(table.contains("| 640 | 512 | 512 | true |"));
+    }
+
+    #[test]
+    fn decision_table_escapes_pipes_and_line_breaks() {
+        let r = ReqResult {
+            row: 3,
+            status: "ok".to_string(),
+            worker: "grpc:w|1\r\nx".to_string(),
+            branch: "hit|a\nb\rc".to_string(),
+            prompt_tokens: 640,
+            cached_tokens: 512,
+            agree: Some(true),
+            ..Default::default()
+        };
+        let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 5, "table:\n{table}");
+        let pipes = |s: &str| s.replace(r"\|", "").matches('|').count();
+        assert_eq!(pipes(lines[2]), pipes(lines[0]));
+        assert_eq!(
+            lines[2],
+            r"| replay | 3 | w\|1  x | hit\|a b c | 640 | 512 | - | true |"
+        );
+        assert_eq!(altered, 2);
     }
 
     #[test]
@@ -1886,7 +2001,8 @@ mod tests {
             completion_tokens: 32,
             ..Default::default()
         };
-        let csv = requests_csv(&[row]);
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 0);
         let mut lines = csv.lines();
         let header = lines.next().expect("header");
         let data = lines.next().expect("data");
@@ -1894,6 +2010,106 @@ mod tests {
         assert!(data.starts_with("0,61285,3584,"), "{data}");
         assert!(data.ends_with(",,1724"), "{data}");
         assert_eq!(header.split(',').count(), data.split(',').count());
+    }
+
+    #[test]
+    fn csv_and_md_cells_replace_delimiter_characters() {
+        let mut n = 0;
+        assert_eq!(csv_cell("grpc:19500", &mut n), "grpc:19500");
+        assert_eq!(n, 0);
+        assert_eq!(csv_cell("a,b", &mut n), "a;b");
+        assert_eq!(csv_cell("a\"b", &mut n), "a'b");
+        assert_eq!(csv_cell("a\rb", &mut n), "a b");
+        assert_eq!(csv_cell("a\nb", &mut n), "a b");
+        assert_eq!(csv_cell("a\r\nb", &mut n), "a  b");
+        assert_eq!(n, 5);
+
+        let mut m = 0;
+        assert_eq!(md_cell("event_hit", &mut m), "event_hit");
+        assert_eq!(m, 0);
+        assert_eq!(md_cell("a|b", &mut m), r"a\|b");
+        assert_eq!(md_cell("a\rb", &mut m), "a b");
+        assert_eq!(md_cell("a\nb", &mut m), "a b");
+        assert_eq!(m, 3);
+    }
+
+    #[test]
+    fn requests_csv_sanitizes_text_cells_and_keeps_clean_rows_exact() {
+        let dirty = ReqResult {
+            row: 7,
+            trace_row: 1724,
+            trace_ts_ms: 61_285,
+            trace_input_length: 3_584,
+            sent_at_ms: 12.5,
+            status: "err,1\"a\r\nb".to_string(),
+            request_id: "id,2\"c\r\nd".to_string(),
+            worker: "w,3\"e\r\nf".to_string(),
+            prompt_tokens: 3_584,
+            completion_tokens: 32,
+            cached_tokens: 1_024,
+            ttft_ms: Some(15.2),
+            latency_ms: 88.4,
+            itl_mean_ms: Some(2.35),
+            gateway_request_id: "gw,4\"g\r\nh".to_string(),
+            branch: "br,5\"i\r\nj".to_string(),
+            ..Default::default()
+        };
+        let (csv, altered) = requests_csv(&[dirty]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2, "csv:\n{csv}");
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols.len(), lines[0].split(',').count());
+        assert_eq!(
+            [cols[4], cols[5], cols[6], cols[19], cols[20]],
+            [
+                "err;1'a  b",
+                "id;2'c  d",
+                "w;3'e  f",
+                "gw;4'g  h",
+                "br;5'i  j"
+            ]
+        );
+        assert_eq!(altered, 5);
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv")
+            .expect("sanitized csv parses");
+        let row = &parsed[&7];
+        assert_eq!(
+            (
+                row.trace_row,
+                row.trace_ts_ms,
+                row.trace_input_length,
+                row.ok
+            ),
+            (Some(1724), Some(61_285), Some(3_584), Some(false))
+        );
+        assert_eq!(row.u32s, [Some(3_584), Some(32), Some(1_024)]);
+        assert_eq!(row.f64s, [Some(15.2), Some(88.4), Some(2.35)]);
+
+        let clean = ReqResult {
+            row: 1,
+            trace_row: 99,
+            trace_ts_ms: 500,
+            trace_input_length: 128,
+            sent_at_ms: 3.5,
+            status: "ok".to_string(),
+            request_id: "req-1".to_string(),
+            worker: "grpc:19500".to_string(),
+            prompt_tokens: 128,
+            completion_tokens: 16,
+            cached_tokens: 64,
+            ttft_ms: Some(10.0),
+            latency_ms: 42.5,
+            itl_mean_ms: Some(2.1),
+            gateway_request_id: "gw-1".to_string(),
+            branch: "event_hit".to_string(),
+            ..Default::default()
+        };
+        let (clean_csv, clean_altered) = requests_csv(&[clean]);
+        assert_eq!(clean_altered, 0);
+        assert_eq!(
+            clean_csv.lines().nth(1),
+            Some("1,500,128,3.5,ok,req-1,grpc:19500,128,16,64,,,10.0,42.5,2.10,,0,0,0,gw-1,event_hit,,,99")
+        );
     }
 
     #[tokio::test]

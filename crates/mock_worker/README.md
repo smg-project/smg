@@ -1367,7 +1367,11 @@ tier (the gateway's index sees the workers' own caches), while the table's
 carries `engine_truth_per_worker`, each engine's own account of the prompt,
 cached and oracle tokens it served, and `fleet.csv` samples every worker's
 load, cached blocks, preemptions and KV batches once a second for the whole
-run.
+run. Both CSV files (`requests.csv` and `fleet.csv`) are plain comma-separated
+rows without quoting: in a text cell, `,` is written as `;`, `\r` and `\n` as
+a space, and `"` as `'` (with a count printed once per file on stderr when any
+cell was altered); in `t4.md`, `|` is written as `\|` and line breaks as a
+space.
 
 The mock fleet it is meant for is `mock-worker --engine realistic --admin-port`
 (the [Realistic engine](#realistic-engine) above; note the caveat that its timing

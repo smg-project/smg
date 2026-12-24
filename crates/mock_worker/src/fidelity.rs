@@ -860,6 +860,14 @@ mod tests {
     }
 
     #[test]
+    fn row_with_extra_comma_is_refused_with_file_and_line() {
+        let csv = format!("{H},worker\n0,ok,100,10,50,10.0,100.0,5.0,w,1\n");
+        let err = parse_requests_csv(&csv, "extra/requests.csv").expect_err("extra comma");
+        assert!(err.contains("extra/requests.csv:2"), "{err}");
+        assert!(err.contains("expected 9 columns, got 10"), "{err}");
+    }
+
+    #[test]
     fn malformed_input_names_file_and_line() {
         let cases = [
             (
