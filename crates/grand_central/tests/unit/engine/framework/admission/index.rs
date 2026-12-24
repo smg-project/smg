@@ -1245,7 +1245,11 @@ fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
             id: p_id,
             ..Target::default()
         };
-        assert!(admitted.record(Key::Seed(1), &limits_a, part, FIRST, &picked));
+        assert!(
+            admitted
+                .record(Key::Seed(1), &limits_a, part, FIRST, &picked)
+                .0
+        );
         assert_eq!(since_a.load.on.read().0, 1);
 
         drop(pub_a1);

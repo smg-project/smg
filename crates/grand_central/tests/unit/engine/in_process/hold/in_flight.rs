@@ -37,7 +37,7 @@ use crate::{
             single::tests::lending,
             tickets::{
                 tests::{at_the_left_cleanup_unbook, at_the_seek_deferred},
-                Rooms, Waited,
+                Rooms, Waited, Wake as TicketWake,
             },
         },
         records::worker_id,
@@ -7657,7 +7657,7 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     assert!(room.has_waiters());
     engine
         .tickets
-        .wake_one((&room, MODEL), &*doc, Instant::now());
+        .wake_one((&room, MODEL), TicketWake::Full, &*doc, Instant::now());
     assert!(
         !room.has_waiters(),
         "wake_one must clear a stale WAITS flag when the order is empty"
@@ -7675,7 +7675,7 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     assert!(room.has_waiters());
     engine
         .tickets
-        .wake_one((&room, MODEL), &*doc, Instant::now());
+        .wake_one((&room, MODEL), TicketWake::Full, &*doc, Instant::now());
     assert!(
         !room.has_waiters(),
         "wake_one must clear a stale WAITS flag when file.tickets is empty"

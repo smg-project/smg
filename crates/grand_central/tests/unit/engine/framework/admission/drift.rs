@@ -336,7 +336,11 @@ impl Bed {
         self.keys += 1;
         let key = Key::Seed(self.keys);
         let load_limits = &self.load_limits;
-        assert!(self.admitted.record(key, load_limits, part, pools, &target));
+        assert!(
+            self.admitted
+                .record(key, load_limits, part, pools, &target)
+                .0
+        );
         load_limits.unbook(pools);
         let listed = self.admitted.list_placed(
             load_limits,

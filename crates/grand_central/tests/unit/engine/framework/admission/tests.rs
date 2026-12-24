@@ -321,6 +321,7 @@ impl Room {
         let load_limits = &self.load_limits;
         self.admitted
             .record(Key::Seed(seed), load_limits, part, FIRST, &target)
+            .0
     }
 
     fn send(&self, tally: &DispatchCredit, worker: usize, tokens: u32, at: Instant) {
@@ -1245,6 +1246,15 @@ fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
+pub(crate) fn at_the_set_step_once(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    between(move || {
+        if let Some(step) = step.take() {
+            step();
+        }
+    });
+}
+
 pub(crate) fn on_set_step(step: impl FnMut() + 'static) {
     between(step);
 }
@@ -1447,7 +1457,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[0], 0))
         .expect("the worker is a member of its pool");
-    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    let free = || room.load_limits.pools[0].free[0].total();
     assert_eq!(
         (member.load.over.load(Relaxed), free()),
         (0, 1),
@@ -1491,7 +1501,7 @@ fn a_request_that_finds_its_pool_emptied_has_no_room() {
     room.admitted.swept(&room.clock, start);
     assert_eq!(member.load.over.load(Relaxed), super::NOT_READY);
     assert!(!room.overloaded(0));
-    assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 0);
+    assert_eq!(room.load_limits.pools[0].free[0].total(), 0);
     assert_eq!(room.first(), (0.0, 0.0, 0), "nobody is counted");
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
@@ -1573,7 +1583,7 @@ fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 5), (1, 10)], start), start);
     assert_eq!(room.first(), (15.0, 20.0, 2));
-    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    let free = || room.load_limits.pools[0].free[0].total();
     let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
     assert_eq!((free(), out()), (1, 0), "one worker has room");
     assert!(room.load_limits.open());
@@ -2029,7 +2039,7 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         ..Target::default()
     };
     let key = Key::Seed(7);
-    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked).0);
     staff(&rooms[1]);
     assert_eq!(
         loads(),
@@ -2042,7 +2052,7 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
-    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked).0);
     assert!(admitted.sent_booked((0, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);
@@ -3524,7 +3534,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
 
         // 1. Booked send under pinned admission must also credit wide admission live.
         let key_pin = Key::Seed(11);
-        assert!(admitted.record(key_pin, &lim_pin, part, FIRST, &target));
+        assert!(admitted.record(key_pin, &lim_pin, part, FIRST, &target).0);
         dispatch(1);
         assert!(admitted.sent_booked((0, key_pin), FIRST, (id, 2), (part, None)));
         assert_eq!(member_pin.load.sent.requests.load(Relaxed), 1);
@@ -3536,7 +3546,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
 
         // 2. Booked send under wide admission must also credit pinned admission live.
         let key_wide = Key::Seed(12);
-        assert!(admitted.record(key_wide, &lim_wide, part, FIRST, &target));
+        assert!(admitted.record(key_wide, &lim_wide, part, FIRST, &target).0);
         dispatch(2);
         assert!(admitted.sent_booked((0, key_wide), FIRST, (id, 2), (part, None)));
         assert_eq!(member_wide.load.sent.requests.load(Relaxed), 2);
@@ -3590,7 +3600,11 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
             ..Target::default()
         };
         let key_wide3 = Key::Seed(13);
-        assert!(admitted.record(key_wide3, &lim_wide, part, FIRST, &target3));
+        assert!(
+            admitted
+                .record(key_wide3, &lim_wide, part, FIRST, &target3)
+                .0
+        );
         assert!(admitted.sent_booked((0, key_wide3), FIRST, (id, 3), (part, None)));
         assert_eq!(
             member_pin3.load.sent.requests.load(Relaxed),
@@ -3970,7 +3984,7 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
         ..Target::default()
     };
     let key = Key::Seed(99);
-    assert!(admitted.record(key, &lim_wide, part, FIRST, &target63));
+    assert!(admitted.record(key, &lim_wide, part, FIRST, &target63).0);
     assert!(admitted.sent_booked((0, key), FIRST, (id, 63), (part, None)));
     assert_eq!(
         member_pin63.load.sent.requests.load(Relaxed),
@@ -5080,8 +5094,21 @@ fn concurrent_pick_between_sent_add_and_refreshed_room_still_notifies_sized_wait
     );
 
     let _ = room.admitted.takes_owed();
+    let reopened = Arc::new(std::sync::Mutex::new(None));
+    let reopened_hook = Arc::clone(&reopened);
     at_the_room_step(move || {
-        assert!(room.pick(3, 0, tok(50)));
+        let (kept, put) = room.admitted.record(
+            Key::Seed(3),
+            &room.load_limits,
+            tok(50),
+            FIRST,
+            &Target {
+                id: room.ids[0],
+                ..Target::default()
+            },
+        );
+        assert!(kept);
+        *reopened_hook.lock().unwrap() = Some(put);
     });
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(1)),
@@ -5097,9 +5124,111 @@ fn concurrent_pick_between_sent_add_and_refreshed_room_still_notifies_sized_wait
         Some(false),
         "room rises from 200 to 450 and accepts 300-token prompt"
     );
+    let put = reopened
+        .lock()
+        .unwrap()
+        .expect("concurrent pick ran at room step");
     assert!(
-        room.admitted.takes_owed(),
-        "concurrent pick observing room increase from 200 to 450 must still owe a sized-waiter wake"
+        put.woke,
+        "concurrent pick observing room increase from 200 to 450 must return Reopened.woke"
+    );
+    assert_eq!(put.first(), Some((room.ids[0], 0)));
+    assert!(
+        !room.admitted.takes_owed(),
+        "quiet concurrent pick must not leak shared owes when room increases"
+    );
+}
+
+#[test]
+fn quiet_pick_publish_request_room_load_panic_does_not_leak_shared_owes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let t0 = Instant::now();
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        measure::sizing(COUNT_ONLY),
+        |_| {
+            let mut sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 3.0, None);
+            sends.reopen = 100;
+            let mut req = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+            req.request_terms = super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![sends, req]
+        },
+        1,
+    )));
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+    let zero = Part::default();
+    assert!(room.pick(1, 0, zero));
+    assert!(room.pick(2, 0, zero));
+    assert!(room.pick(3, 0, zero));
+    let _ = room.admitted.takes_owed();
+
+    // Let `in_flight_past_near` succeed on call 1, then panic inside `publish_request_room`.
+    let load_calls = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&load_calls);
+    let armed_hook = Arc::clone(&armed);
+    let _load_hook = load_panics::on_worker_load(move |_| {
+        if armed_hook.load(SeqCst) != 0 && calls_hook.fetch_add(1, SeqCst) >= 1 {
+            std::panic::panic_any("load panic during publish_request_room");
+        }
+    });
+
+    let saw = Arc::new(std::sync::Mutex::new(None));
+    let saw_inner = Arc::clone(&saw);
+    let armed_inner = Arc::clone(&armed);
+    let calls_inner = Arc::clone(&load_calls);
+    at_the_room_step(move || {
+        at_the_room_step(move || {
+            calls_inner.store(0, SeqCst);
+            armed_inner.store(1, SeqCst);
+            let target = Target {
+                id: room.ids[0],
+                ..Target::default()
+            };
+            let (kept, put) =
+                room.admitted
+                    .record(Key::Seed(4), &room.load_limits, zero, FIRST, &target);
+            assert!(kept);
+            let leaked_owes = room.admitted.takes_owed();
+            *saw_inner.lock().unwrap() = Some((put, leaked_owes));
+        });
+        let _ = room.admitted.unbook_quiet(Key::Seed(2), FIRST);
+    });
+    let _ = room.admitted.unbook_quiet(Key::Seed(1), FIRST);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    let (put, leaked_owes) = saw
+        .lock()
+        .unwrap()
+        .expect("quiet pick ran inside publish_request_room panic window");
+    assert!(
+        member.load.load_panicked.load(SeqCst),
+        "publish_request_room load panic must latch load_panicked"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & super::over_bit(0, 0),
+        0,
+        "stabilize must clear the stale send-count mark"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & super::over_bit(1, 0),
+        0,
+        "stabilize must close the finite candidate.in_flight rule on load panic"
+    );
+    assert!(
+        !put.woke,
+        "enforced pool must not spuriously wake when load panic closes the finite request rule"
+    );
+    assert!(
+        !leaked_owes,
+        "quiet pick load-panic stabilize must not leak shared owes"
     );
 }
 

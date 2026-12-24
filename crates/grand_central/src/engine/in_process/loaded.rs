@@ -224,7 +224,12 @@ impl InProcess {
         // `pool_members_with_fixed_facts` must ask once per worker in list order.
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
-        let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
+        // As a constant, a list's missing facts fold out of each worker's row at compile time.
+        let no_facts = |_: &Arc<dyn Worker>| FixedFacts::default();
+        let mut members = match lent.facts {
+            Some(_) => self.pool_members_with_fixed_facts(spec, lent.workers, facts_of),
+            None => self.pool_members_with_fixed_facts(spec, lent.workers, no_facts),
+        };
         if let Some(live) = live.filter(|_| spec.engine().admitted().is_some()) {
             members.live = OnceLock::from(Arc::clone(live.get_or_init(|| Arc::new(()))));
         }

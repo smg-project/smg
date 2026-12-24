@@ -393,9 +393,11 @@ impl Paired {
         };
         let pools = FIRST | DECODES;
         let limits = &room.load_limits;
-        assert!(room
-            .admitted
-            .record(Key::Seed(1), limits, pair, pools, &target));
+        assert!(
+            room.admitted
+                .record(Key::Seed(1), limits, pair, pools, &target)
+                .0
+        );
         let listed =
             room.admitted
                 .list_placed(limits, (pair, pools, -50), &target, Carried::default());

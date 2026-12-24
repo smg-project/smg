@@ -2,6 +2,7 @@
 //! part on the picked workers before any turn is given back.
 
 use std::{
+    cell::Cell,
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
@@ -24,8 +25,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, FreeSlot, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part,
+    Senders, Since, WorkerLoad, BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -161,10 +162,15 @@ impl LoadLimits {
     /// The turn is counted before it is judged, so two tickets woken together never take the one
     /// worker with room; a failed turn sets the latch from the counts as they stand, never blind.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
+        self.book_with(part, pools, None)
+    }
+
+    pub(crate) fn book_with(&self, part: impl Booked, pools: u8, v: Option<&Verified>) -> bool {
         let level = part.level();
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
-        let mut stands = true;
+        let (mut stands, mut raw) = (true, true);
+        let mut out0 = 0i64;
         for (pool, room) in self.pools.iter().enumerate() {
             let bit = 1 << pool;
             if enforced & bit == 0 {
@@ -178,8 +184,15 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            stands &= !unbooking && i64::from(free) > i64::from(out);
+            let (avail, full) = self.available_free(pool, level, v);
+            if pool == 0 {
+                out0 = i64::from(out);
+            }
+            raw &= !unbooking && full > i64::from(out);
+            stands &= !unbooking && avail > i64::from(out);
+        }
+        if raw && !stands {
+            stands = self.withheld_or_retry(level, enforced, (on & 1 != 0).then_some(out0), v);
         }
         if stands && self.before_count() {
             stands = self.first.take(self.number);
@@ -202,22 +215,100 @@ impl LoadLimits {
 
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
+        self.candidate_with(part, None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn candidate_with(&self, part: impl Booked, v: Option<&Verified>) -> bool {
         if self.waiting_for_count() {
             return false;
         }
         let level = part.level();
         let enforced = self.enforced_queue_pools();
-        self.pools.iter().enumerate().all(|(pool, room)| {
+        let (mut stands, mut raw) = (true, true);
+        for (pool, room) in self.pools.iter().enumerate() {
             if enforced & (1 << pool) == 0 {
-                return true;
+                continue;
             }
-            let out = room.turns_out.load(SeqCst);
+            let out = i64::from(room.turns_out.load(SeqCst));
             if self.unbooking_closed() {
                 return false;
             }
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            i64::from(free) > i64::from(out)
-        })
+            let (avail, full) = self.available_free(pool, level, v);
+            raw &= full > out;
+            stands &= avail > out;
+        }
+        if raw && !stands {
+            stands = self.withheld_or_retry(level, enforced, None, v);
+        }
+        stands
+    }
+
+    #[inline(always)]
+    fn withheld_or_retry(
+        &self,
+        level: usize,
+        enforced: u8,
+        out0: Option<i64>,
+        v: Option<&Verified>,
+    ) -> bool {
+        self.note_withheld(v);
+        if v.is_some() || enforced & 1 == 0 || self.unobservable_partial() {
+            return false;
+        }
+        let out = out0.unwrap_or_else(|| i64::from(self.pools[0].turns_out.load(SeqCst)));
+        let (avail, full) = self.available_free(0, level, None);
+        if !self.unbooking_closed() && avail > out {
+            return true;
+        }
+        if full > out && avail <= out {
+            self.note_withheld(None);
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn note_withheld(&self, v: Option<&Verified>) {
+        if let Some(v) = v {
+            v.withheld.set(true);
+        } else if self.has_waiters() {
+            let _ = self.set_unobservable_withheld(true);
+        }
+    }
+
+    #[inline(always)]
+    fn available_free(&self, pool: usize, level: usize, v: Option<&Verified>) -> (i64, i64) {
+        let slot = self.pools[pool].free.get(level);
+        let read = || slot.map_or((0, 0), FreeSlot::read);
+        if pool != 0 {
+            let (obs, unobs) = read();
+            let free = obs + unobs;
+            return (free, free);
+        }
+        if v.is_none() {
+            let g0 = self.unobservable_partial.load(SeqCst);
+            #[cfg(test)]
+            tests::run_the_partial_read_step();
+            if g0 & 1 == 0 {
+                let (obs, unobs) = read();
+                let free = obs + unobs;
+                if self.unobservable_partial.load(SeqCst) == g0 {
+                    return (free, free);
+                }
+            }
+        }
+        let (obs, unobs) = read();
+        let free = obs + unobs;
+        if unobs <= 0 {
+            return (free, free);
+        }
+        let v_free = v.and_then(|v| v.member.as_ref()).map_or(0, |(s, checked)| {
+            let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+            let open = w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
+            i64::from(open && s.unobservable)
+        });
+        let obs = if v_free != 0 { obs.min(read().0) } else { obs };
+        ((obs + v_free).max(v_free).min(free), free)
     }
 
     /// Ends a turn on the pools of `pools`: the request's placing call
@@ -432,6 +523,76 @@ impl LoadLimits {
         }
     }
 
+    fn takes_verified(&self, v: &Verified, level: usize, part: Part) -> bool {
+        let Some((s, checked)) = v.member.as_ref() else {
+            return false;
+        };
+        let q = self.queue_rules;
+        if !has_room(*checked & q, level) {
+            return false;
+        }
+        let counted = self.counted(0, part);
+        let mut turn = s.load.restating.load(SeqCst);
+        loop {
+            let w = s.load.over.load(SeqCst);
+            if w & RETIRED != 0 || !has_room(w & q, level) {
+                return false;
+            }
+            if turn & 1 != 0 {
+                if s.load.leave_verified_to_restate(turn) {
+                    return false;
+                }
+                turn = s.load.restating.load(SeqCst);
+                continue;
+            }
+            let panicked_before = s.load.load_panicked.load(SeqCst);
+            let in_f = s.unobservable.then(|| {
+                if panicked_before {
+                    i64::MAX
+                } else {
+                    s.last_unobservable_in_flight.load(SeqCst)
+                }
+            });
+            let takes = self.readings(&s.load).all(|(rule, stated)| {
+                if rule.pool != 0 {
+                    return true;
+                }
+                let counts_request = rule.reads_request() && !self.counts_nothing(rule);
+                if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
+                    return false;
+                }
+                if !rule.reads_sends() {
+                    return true;
+                }
+                let (held, cap) = stated.read();
+                let (held, added) = match in_f {
+                    Some(in_f) => rule.live_cached(&s.load, turn, held, stated, in_f),
+                    None => rule.live(&s.load, turn, held, stated),
+                };
+                let marks = rule.marks(&self.hold.entries, level, cap);
+                if counts_request
+                    && rule.request_terms.load_of(part.tokens, part.output)
+                        >= self.room_of(marks.0, held, added)
+                {
+                    return false;
+                }
+                let asked = rule.added(counted);
+                if fits(asked, cap, 0.0) {
+                    fits(held.0 + added + asked, marks.0, 0.0)
+                } else {
+                    self.is_back(marks, held, added, 0.0)
+                }
+            });
+            #[cfg(test)]
+            tests::run_the_verified_read_step();
+            let next = s.load.restating.load(SeqCst);
+            if next == turn && (panicked_before || !s.load.load_panicked.load(SeqCst)) {
+                return takes;
+            }
+            turn = next;
+        }
+    }
+
     pub(super) fn counted(&self, pool: usize, part: Part) -> (i64, i64, i64) {
         let left = if pool == 0 && self.sized() {
             i64::from(Left(part).whole().uncached)
@@ -500,6 +661,70 @@ impl LoadLimits {
         Some((most / mark, measure))
     }
 
+    fn room_on_verified(
+        &self,
+        level: usize,
+        at: usize,
+        rule: &LoadLimitRule,
+        v: &Verified,
+    ) -> Option<(f64, Measure)> {
+        if rule.pool != 0 {
+            return self.room_on(level, at, rule);
+        }
+        let (s, checked) = self.pools.first()?.sizing.as_ref().and(v.member.as_ref())?;
+        let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+        if w & RETIRED != 0 || !has_room(*checked & q, level) || !has_room(w & q, level) {
+            return None;
+        }
+        let (turn, stated) = (s.load.restating.load(SeqCst), s.load.stated.get(at)?);
+        let in_f = s.unobservable.then(|| {
+            if s.load.load_panicked.load(SeqCst) {
+                i64::MAX
+            } else {
+                s.last_unobservable_in_flight.load(SeqCst)
+            }
+        });
+        let (held, cap) = stated.read();
+        if cap.is_infinite() {
+            return None;
+        }
+        let mark = self.hold.entries.ceiling_of(level, cap);
+        let request_room = if rule.reads_request() {
+            stated.room(level)
+        } else {
+            f64::INFINITY
+        };
+        let room = if rule.reads_sends() {
+            let ((used, _), added) = match in_f {
+                Some(in_f) => rule.live_cached(&s.load, turn, held, stated, in_f),
+                None => rule.live(&s.load, turn, held, stated),
+            };
+            let load = used + added;
+            if reaches(load, mark, 0.0) {
+                (mark - load).min(0.0)
+            } else {
+                mark - load
+            }
+        } else {
+            if request_room == f64::INFINITY {
+                return None;
+            }
+            f64::INFINITY
+        };
+        let most = room.min(request_room);
+        let m = Measure {
+            room,
+            request_room,
+            whole: cap,
+            request: rule.terms.sent_requests + rule.terms.in_flight,
+            token: rule.terms.sent_tokens,
+            uncached: rule.uncached,
+            request_terms: rule.request_terms,
+            pool: 1,
+        };
+        Some((most / mark, m))
+    }
+
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
         if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
@@ -517,12 +742,64 @@ impl LoadLimits {
     }
 
     #[inline(never)]
+    pub(crate) fn measure_with(&self, level: usize, v: &Verified) -> Measure {
+        let zero = Under {
+            part: Part::default(),
+            level,
+        };
+        if !self.candidate_with(zero, Some(v)) {
+            return Measure::FULL;
+        }
+        if self.pools.first().is_some_and(|p| p.sizing.is_some()) {
+            let open = v.member.as_ref().is_some_and(|(s, checked)| {
+                let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+                w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level)
+            });
+            if !open {
+                v.withheld.set(true);
+                return Measure::FULL;
+            }
+            if self.pools[0].free.get(level).map_or(0, FreeSlot::total) > 1 {
+                v.withheld.set(true);
+            }
+        }
+        let enforced = self.enforced_queue_pools();
+        let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
+            enforced & (1 << rule.pool) != 0
+                && !self.counts_nothing(rule)
+                && (rule.reads_sends() || rule.reads_request())
+        });
+        rules
+            .filter_map(|(at, rule)| self.room_on_verified(level, at, rule, v))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(Measure::NONE, |(_, m)| m)
+    }
+
+    #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
+        self.fits_with(part, pools, None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn fits_with(&self, part: impl Booked, pools: u8, v: Option<&Verified>) -> bool {
         let on = pools & self.enforced_queue_pools();
-        self.candidate(part)
-            && (0..self.pools.len())
-                .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+        if !self.candidate_with(part, v) {
+            return false;
+        }
+        let (level, whole) = (part.level(), part.whole());
+        (0..self.pools.len())
+            .filter(|pool| on & (1 << pool) != 0)
+            .all(|pool| match v.filter(|_| pool == 0) {
+                Some(v) if self.pools[0].sizing.is_some() => {
+                    let ok = self.takes_verified(v, level, whole);
+                    if !ok {
+                        v.withheld.set(true);
+                    }
+                    ok
+                }
+                Some(_) => true,
+                None => self.taken_on(pool, (level, whole), true),
+            })
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
@@ -579,6 +856,48 @@ impl<B: Booked> Booked for Under<B> {
 
 const SHARDS: usize = 16;
 
+/// Pool-0 key and wake flag from a quiet pick (pool 1 has no unobservable members).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reopened {
+    id: WorkerId,
+    rank: u16,
+    has_first: bool,
+    pub(crate) woke: bool,
+}
+
+impl Reopened {
+    #[inline(always)]
+    pub(crate) const fn from_first((id, rank): (WorkerId, u16)) -> Self {
+        Self {
+            id,
+            rank,
+            has_first: true,
+            woke: true,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn first(self) -> Option<(WorkerId, u16)> {
+        self.has_first.then_some((self.id, self.rank))
+    }
+}
+
+/// Pool-0 member resolved for a keyed wake (revalidated when unobservable); excludes other
+/// unobservable members and restricts sized checks to this member.
+/// `withheld` turns true when that exclusion holds back a grant the raw counts would allow.
+#[derive(Default)]
+pub(crate) struct Verified {
+    pub(super) member: Option<(Arc<Since>, u64)>,
+    pub(crate) withheld: Cell<bool>,
+}
+
+impl Verified {
+    #[inline(always)]
+    pub(crate) fn has_member(&self) -> bool {
+        self.member.is_some()
+    }
+}
+
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still
 /// stands, and whether its decodes' part stands on to the decode's send
@@ -615,13 +934,20 @@ impl Booking {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         named: (WorkerId, u16),
-    ) {
+    ) -> Reopened {
         let Some(member) = member_among(senders, load_limits, pool, named) else {
-            return;
+            return Reopened::default();
         };
-        member.picked(self.part, self.left_in(pool));
+        let woke = member.picked::<false>(self.part, self.left_in(pool));
+        let ((id, rank), has_first) = (member.key(), pool == 0);
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
+        }
+        Reopened {
+            id,
+            rank,
+            has_first,
+            woke,
         }
     }
 
@@ -638,18 +964,25 @@ impl Booking {
     }
 
     fn ends(&mut self, pools: u8) {
+        let _ = self.ends_with(pools, true);
+    }
+
+    fn ends_with(&mut self, pools: u8, owe: bool) -> bool {
         let (ending, release_first_in_flight) = self.take_pools(pools);
+        let mut reopened = false;
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
-                    member.unpicked(
+                    reopened |= member.unpicked(
                         self.part,
                         self.left_in(pool),
                         pool == 0 && release_first_in_flight,
+                        owe,
                     );
                 }
             }
         }
+        reopened
     }
 
     fn take_ending(&mut self, pools: u8) -> Ending {
@@ -738,7 +1071,7 @@ impl Booking {
             0
         };
         if memberships == 0 {
-            member.unpicked(self.part, left, release_in_flight);
+            let _ = member.unpicked(self.part, left, release_in_flight, true);
             return false;
         }
         member.went((self.part, left), (part, member.left_of(part, held)));
@@ -761,11 +1094,22 @@ struct Ending {
 
 impl Ending {
     fn unpick(self) {
+        let _ = self.unpick_with(true);
+    }
+
+    fn unpick_with(self, owe: bool) -> bool {
+        let mut reopened = false;
         for (pool, entry) in self.on.into_iter().enumerate() {
             if let Some((member, left)) = entry {
-                member.unpicked(self.part, left, pool == 0 && self.release_first_in_flight);
+                reopened |= member.unpicked(
+                    self.part,
+                    left,
+                    pool == 0 && self.release_first_in_flight,
+                    owe,
+                );
             }
         }
+        reopened
     }
 }
 
@@ -851,15 +1195,16 @@ struct Standing {
 
 impl Standing {
     /// Keeps under `key` the booking that `made` makes
-    /// ([`Admitted::record`]): the answer is whether it is kept. A key
-    /// that keeps one already makes none.
+    /// ([`Admitted::record`]): returns `(kept, reopened)` without setting
+    /// shared `owes`. A key that keeps one already makes none.
     #[inline(always)]
-    fn record(&mut self, key: Key, made: impl FnOnce() -> Booking) -> bool {
+    fn record(&mut self, key: Key, made: impl FnOnce() -> (Booking, Reopened)) -> (bool, Reopened) {
         match self.booked.entry(key) {
-            Entry::Occupied(_) => false,
+            Entry::Occupied(_) => (false, Reopened::default()),
             Entry::Vacant(free) => {
-                free.insert(made());
-                true
+                let (booking, reopened) = made();
+                free.insert(booking);
+                (true, reopened)
             }
         }
     }
@@ -1072,10 +1417,11 @@ impl Admitted {
     /// A request's placing call picked its workers: its `part` goes on
     /// the workers that `picked` names in `pools` of `load_limits`, and
     /// stands there under `key`, so that the words of its request's lease
-    /// end it ([`Self::unbook`], [`Self::sent_booked`]). The answer is
-    /// whether it is kept: no, where a booking stands under the key
-    /// already, as under a host that states one seed for two requests.
-    /// Nothing is put on a worker then.
+    /// end it ([`Bookings::unbook`], [`Self::sent_booked`]). The answer is
+    /// whether it is kept (no where the key keeps one already, and nothing
+    /// is put on a worker then) and the quiet [`Reopened`] state (pool-0 key
+    /// and wake flag, no shared `owes`): the caller wakes `load_limits`.
+    #[inline]
     pub(crate) fn record(
         &self,
         key: Key,
@@ -1083,7 +1429,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> bool {
+    ) -> (bool, Reopened) {
         if self.reads_in_flight {
             return self.record_deferred(key, load_limits, part, pools, picked);
         }
@@ -1101,7 +1447,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> bool {
+    ) -> (bool, Reopened) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
         let mut standing = self.bookings.of(key).lock();
@@ -1115,7 +1461,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> Booking {
+    ) -> (Booking, Reopened) {
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
@@ -1130,14 +1476,15 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
+        let mut reopened = Reopened::default();
         if pools & FIRST_POOL != 0 {
-            booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
+            reopened = booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
             let decode = (pair.decode_id, pair.decode_dp_rank);
-            booking.put(&senders, load_limits, 1, decode);
+            reopened.woke |= booking.put(&senders, load_limits, 1, decode).woke;
         }
-        booking
+        (booking, reopened)
     }
 
     pub(super) fn members_of(
@@ -1211,8 +1558,15 @@ impl Admitted {
     /// it again, and a key that keeps no booking ends nothing: a lease of
     /// another document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
         self.bookings().unbook(key, pools);
+    }
+
+    /// Ends the booking under `key` on `pools` for a pick that takes no word, without setting
+    /// shared `owes`; returns whether any pool reopened.
+    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> bool {
+        self.bookings().end_with(key, pools, false)
     }
 
     #[cfg(feature = "controller")]
@@ -1242,19 +1596,23 @@ impl Bookings {
     /// reads it takes it out. Read by one find and removed by a second,
     /// the end of a booking hashed its key and probed the map twice.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
+        let _ = self.end_with(key, pools, true);
+    }
+
+    fn end_with(&self, key: Key, pools: u8, owe: bool) -> bool {
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
-            return;
+            return false;
         };
         let booking = record.get_mut();
         if booking.pools & !pools == 0 {
             let mut booking = record.remove();
             drop(kept);
-            booking.ends(pools);
+            booking.ends_with(pools, owe)
         } else {
             let ending = booking.take_ending(pools);
             drop(kept);
-            ending.unpick();
+            ending.unpick_with(owe)
         }
     }
 
@@ -1372,13 +1730,15 @@ impl Admitted {
         }
     }
 
-    /// Returns `(booked, charged_stored)`.
+    /// Returns `(booked, charged_stored, reopened)`; sets no shared `owes`, so the caller wakes
+    /// `load_limits`.
+    #[inline]
     pub(crate) fn record_charged(
         &self,
         key: Key,
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Reopened) {
         if self.reads_in_flight {
             return self.record_charged_deferred(key, (load_limits, part, pools, picked), charged);
         }
@@ -1392,7 +1752,7 @@ impl Admitted {
         key: Key,
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Reopened) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
         self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
@@ -1404,9 +1764,9 @@ impl Admitted {
         key: Key,
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Reopened) {
         let mut kept = self.bookings.of(key).lock();
-        let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
+        let (booked, reopened) = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
             match kept.charged.entry(key) {
                 Entry::Occupied(_) => false,
@@ -1418,7 +1778,7 @@ impl Admitted {
         } else {
             false
         };
-        (booked, stored)
+        (booked, stored, reopened)
     }
 
     pub(crate) fn stands_chosen(&self, key: Key) {

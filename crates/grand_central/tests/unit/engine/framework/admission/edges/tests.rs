@@ -62,7 +62,7 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
 
 fn counted(load_limits: &LoadLimits, pool: usize, counts: bool) {
     let word = |counts: bool| if counts { 0 } else { UNCOUNTED };
-    load_limits.moved(pool, word(!counts), word(counts));
+    load_limits.moved(pool, false, word(!counts), word(counts));
     load_limits.latched();
 }
 
@@ -102,10 +102,10 @@ fn a_worker_over_its_mark_tells_nothing() {
     let (_, load_limits) = admitted();
     let mut said = [Said::default()];
     counted(&load_limits, 0, true);
-    load_limits.moved(0, 0, over_bit(0, 0));
+    load_limits.moved(0, false, 0, over_bit(0, 0));
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), []);
-    load_limits.moved(0, over_bit(0, 0), 0);
+    load_limits.moved(0, false, over_bit(0, 0), 0);
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), []);
 }

@@ -62,7 +62,7 @@ impl Room for LoadLimits {
     }
 
     fn unbooking_closed(&self) -> bool {
-        Self::unbooking_closed(self)
+        Self::unbooking_closed(self) || Self::unobservable_partial(self)
     }
 
     fn unstaffed(&self) -> bool {
@@ -121,5 +121,9 @@ impl Room for LoadLimits {
     fn owing(&self) -> Option<&LoadLimits> {
         let list = self.put_out_list()?;
         list.take_owed().then_some(self)
+    }
+
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        Some(self)
     }
 }

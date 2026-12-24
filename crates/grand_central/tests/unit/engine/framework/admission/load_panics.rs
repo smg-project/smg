@@ -3161,16 +3161,20 @@ fn pick_record_and_record_charged_load_panic_drops_payload_after_booking_shard_u
         };
         let other_key = Key::Lease(1);
         let pick_key = Key::Seed(1);
-        assert!(room.admitted.record(
-            other_key,
-            &room.load_limits,
-            Part {
-                tokens: 1,
-                ..Part::default()
-            },
-            FIRST,
-            &target,
-        ));
+        assert!(
+            room.admitted
+                .record(
+                    other_key,
+                    &room.load_limits,
+                    Part {
+                        tokens: 1,
+                        ..Part::default()
+                    },
+                    FIRST,
+                    &target,
+                )
+                .0
+        );
         assert_eq!(member.load.on.read().1, 1);
 
         let guards: Vec<_> = (0..3)
@@ -3205,13 +3209,16 @@ fn pick_record_and_record_charged_load_panic_drops_payload_after_booking_shard_u
                     )
                     .0
             } else {
-                room_bg.admitted.record(
-                    pick_key,
-                    &room_bg.load_limits,
-                    Part::default(),
-                    FIRST,
-                    &target,
-                )
+                room_bg
+                    .admitted
+                    .record(
+                        pick_key,
+                        &room_bg.load_limits,
+                        Part::default(),
+                        FIRST,
+                        &target,
+                    )
+                    .0
             };
             let _ = done_tx.send(booked);
         });
@@ -3330,13 +3337,17 @@ fn crossed_pass_end_liveness_check_does_not_upgrade_or_drop_last_worker_arc() {
         id: room.ids[0],
         ..Target::default()
     };
-    assert!(room.admitted.record(
-        Key::Lease(1),
-        &room.load_limits,
-        Part::default(),
-        FIRST,
-        &target,
-    ));
+    assert!(
+        room.admitted
+            .record(
+                Key::Lease(1),
+                &room.load_limits,
+                Part::default(),
+                FIRST,
+                &target,
+            )
+            .0
+    );
     let member = room
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[0], 0))
@@ -4170,13 +4181,15 @@ fn record_and_record_charged_defer_load_panic_payload_past_booking_shard_lock() 
                     )
                     .0
             } else {
-                room.admitted.record(
-                    Key::Seed(17),
-                    &room.load_limits,
-                    Part::default(),
-                    FIRST,
-                    &target,
-                )
+                room.admitted
+                    .record(
+                        Key::Seed(17),
+                        &room.load_limits,
+                        Part::default(),
+                        FIRST,
+                        &target,
+                    )
+                    .0
             };
             let _ = done_tx.send(booked);
         });

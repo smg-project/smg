@@ -136,7 +136,7 @@ impl Held {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
+        let reopened = self.restate(key, now, (true, url_faulted), None, payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -391,17 +391,17 @@ impl LoadLimits {
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Returns whether an enforced queue pool gained free room past its turns out.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+    pub(super) fn moved(&self, pool: usize, unobservable: bool, was: u64, is: u64) -> bool {
         let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
-            let free = room.free.iter().enumerate();
-            for (level, free) in free.take(self.hold.entries.levels()) {
+            for level in 0..self.hold.entries.levels() {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                    let prev =
+                        self.add_free(pool, unobservable, level, i32::from(has) - i32::from(had));
+                    if has && prev <= i64::from(room.turns_out.load(SeqCst)) {
                         gained = true;
                     }
                 }
@@ -421,8 +421,8 @@ impl LoadLimits {
         }
     }
 
-    fn add_free(&self, pool: usize, level: usize, by: i32) {
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
+    fn add_free(&self, pool: usize, unobservable: bool, level: usize, by: i32) -> i64 {
+        self.pools[pool].free[level].add(pool == 0 && unobservable, by)
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -453,16 +453,18 @@ impl LoadLimits {
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
+    unobs: bool,
     deltas: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(load_limits: &'a LoadLimits, pool: usize, unobs: bool) -> Self {
         Self {
             load_limits,
             pool,
+            unobs,
             deltas: [0; BandEntries::LEVELS],
             any: false,
         }
@@ -506,7 +508,7 @@ impl<'a> PendingFree<'a> {
                     *deferred -= cancel;
                     let rem = delta + cancel;
                     if rem != 0 {
-                        self.load_limits.add_free(self.pool, level, rem);
+                        self.load_limits.add_free(self.pool, self.unobs, level, rem);
                         decreased = true;
                     }
                 } else if delta > 0 {
@@ -537,7 +539,8 @@ impl<'a> PendingFree<'a> {
         {
             let amount = std::mem::replace(delta, 0);
             if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
+                self.load_limits
+                    .add_free(self.pool, self.unobs, level, amount);
                 if amount > 0 {
                     restored = true;
                 }
@@ -562,6 +565,7 @@ struct RecheckStep {
     cleared: u64,
     added: u64,
     deferred: bool,
+    resized: bool,
     /// True when a finite rule read full, or when deferred to a restate that owes any wake itself.
     reads_full: bool,
 }
@@ -581,21 +585,26 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn picked(&self, part: Part, left: i64) {
+    pub(super) const fn key(&self) -> (WorkerId, u16) {
+        (self.worker.0, self.worker.1)
+    }
+
+    #[inline(always)]
+    pub(super) fn picked<const OWE: bool>(&self, part: Part, left: i64) -> bool {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            self.judged_unobservable(part, left);
+            self.judged_unobservable::<OWE>(part, left)
         } else {
-            self.judged();
+            self.judged_with::<OWE>(true)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_unobservable<const OWE: bool>(&self, part: Part, left: i64) -> bool {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
@@ -616,8 +625,9 @@ impl Since {
             left,
             armed: true,
         };
-        self.judged();
+        let reopened = self.judged_with::<OWE>(true);
         rollback.armed = false;
+        reopened
     }
 
     #[inline(always)]
@@ -648,7 +658,7 @@ impl Since {
         if self.load.over.load(SeqCst) & OVER_MASK != 0 {
             self.rejudged();
         } else {
-            let _ = self.publish_request_room();
+            let _ = self.publish_request_room::<true>();
         }
     }
 
@@ -671,12 +681,12 @@ impl Since {
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
     }
 
-    pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+    pub(super) fn unpicked(&self, part: Part, left: i64, release: bool, owe: bool) -> bool {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
-        self.rejudged();
+        self.stabilize(true, owe)
     }
 
     /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
@@ -712,19 +722,19 @@ impl Since {
     /// clear when not reading full); unenforced pools wake on any net clear.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
-        self.judged_with(true)
+        self.judged_with::<true>(true)
     }
 
     #[inline(always)]
-    fn judged_with(&self, publish: bool) -> bool {
+    fn judged_with<const OWE: bool>(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false, OWE);
             }
         }
         if publish && self.load_limits.reads_request() {
-            return self.publish_request_room();
+            return self.publish_request_room::<OWE>();
         }
         self.mark_sizing_dirty();
         false
@@ -743,19 +753,65 @@ impl Since {
         up
     }
 
+    fn clamp_rooms(&self, rooms: &Rooms) {
+        for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
+            if let (true, Some(dst)) = (rule.pool == self.pool, st.room.as_deref()) {
+                dst.iter().zip(src).for_each(|(s, &v)| {
+                    let cur = f64::from_bits(s.load(Relaxed));
+                    if v < cur {
+                        s.store(v.to_bits(), Release);
+                    }
+                });
+            }
+        }
+    }
+
+    fn read_request_rooms(
+        &self,
+        turn: u32,
+        over: u64,
+        deferred: &mut DeferredPanics,
+    ) -> (Rooms, bool) {
+        let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
+        let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+        let mut reads_full = false;
+        for (at, ((rule, stated), row)) in limits.readings(&self.load).zip(&mut rooms).enumerate() {
+            let (held, cap) = stated.read();
+            let skip = rule.pool != self.pool
+                || stated.room.is_none()
+                || cap.is_infinite()
+                || over & uncounted_bit(at) != 0;
+            if skip || limits.counts_nothing(rule) {
+                continue;
+            }
+            let live = if rule.reads_sends() {
+                rule.live_with(&self.load, turn, held, stated, Some(deferred))
+            } else {
+                (held, 0.0)
+            };
+            if live.1 == f64::INFINITY {
+                reads_full = true;
+            }
+            for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
+                *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
+            }
+        }
+        (rooms, reads_full)
+    }
+
     pub(super) fn invalidate_rooms(&self) {
         self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn publish_request_room(&self) -> bool {
+    pub(super) fn publish_request_room<const OWE: bool>(&self) -> bool {
         if !self.load_limits.reads_request() {
             return false;
         }
         let mut deferred = DeferredPanics::default();
         let guard = self.load.judging.lock();
-        let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
+        let limits = &*self.load_limits;
         loop {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
@@ -768,44 +824,66 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let over = self.load.over.load(SeqCst);
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
-            let mut reads_full = false;
-            for (at, ((rule, stated), row)) in
-                limits.readings(&self.load).zip(&mut rooms).enumerate()
-            {
-                let (held, cap) = stated.read();
-                let skip = rule.pool != self.pool
-                    || stated.room.is_none()
-                    || cap.is_infinite()
-                    || over & uncounted_bit(at) != 0;
-                if skip || limits.counts_nothing(rule) {
-                    continue;
-                }
-                let live = if rule.reads_sends() {
-                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred))
-                } else {
-                    (held, 0.0)
-                };
-                if live.1 == f64::INFINITY {
-                    reads_full = true;
-                }
-                for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
-                    *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
-                }
-            }
+            let (rooms, reads_full) = self.read_request_rooms(turn, over, &mut deferred);
             if self.load.restating.load(SeqCst) != turn {
                 continue;
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
                 drop(guard);
-                return self.stabilize(false);
+                return self.stabilize(false, OWE);
+            }
+            if over & (NOT_READY | RETIRED) != 0 {
+                if self.unobservable {
+                    self.clamp_rooms(&rooms);
+                } else {
+                    let _ = self.store_rooms(&rooms);
+                }
+                self.mark_sizing_dirty();
+                return false;
             }
             let raised = self.store_rooms(&rooms);
             self.mark_sizing_dirty();
-            return raised
-                && !reads_full
-                && over & (NOT_READY | RETIRED) == 0
-                && limits.resized(self.pool);
+            return raised && !reads_full && limits.resized(self.pool, OWE);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clamp_request_room(&self) {
+        if !self.load_limits.reads_request() {
+            return;
+        }
+        let mut deferred = DeferredPanics::default();
+        let mut newly_panicked = false;
+        {
+            let _guard = self.load.judging.lock();
+            loop {
+                let turn = self.load.restating.load(SeqCst);
+                if turn & 1 != 0 {
+                    if self.load.leave_to_restate(turn) {
+                        self.invalidate_rooms();
+                        self.mark_sizing_dirty();
+                        return;
+                    }
+                    continue;
+                }
+                let panicked_before = self.load.load_panicked.load(SeqCst);
+                let over = self.load.over.load(SeqCst);
+                let (rooms, _) = self.read_request_rooms(turn, over, &mut deferred);
+                if self.load.restating.load(SeqCst) != turn {
+                    continue;
+                }
+                if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                    newly_panicked = true;
+                    continue;
+                }
+                self.clamp_rooms(&rooms);
+                self.mark_sizing_dirty();
+                break;
+            }
+        }
+        if newly_panicked {
+            self.crossed();
         }
     }
 
@@ -881,7 +959,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                load_limits.moved(self.pool, self.unobservable, was, was | marks);
                 true
             }
         };
@@ -901,7 +979,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, true)
     }
 
     /// Rechecks an unobservable `candidate.in_flight` member (no `WorkerRuntime`
@@ -910,19 +988,32 @@ impl Since {
     /// value, avoiding per-request wake passes under a steady backlog.
     #[cold]
     #[inline(never)]
-    pub(super) fn recheck_unobservable(&self) -> bool {
+    pub(super) fn recheck_unobservable(&self, owe: bool, reduce_only: bool) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        if reduce_only {
+            self.crossed();
+            let after = self.load.in_flight();
+            if after > prev {
+                self.last_unobservable_in_flight.store(after, SeqCst);
+                self.mark_sizing_dirty();
+                self.crossed();
+            } else if after == i64::MAX {
+                self.crossed();
+            }
+            self.clamp_request_room();
+            return false;
+        }
+        let cleared = self.stabilize(false, owe);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, owe);
         }
         if cleared {
             return true;
         }
         if after < prev {
-            return self.load_limits.resized(self.pool);
+            return self.load_limits.resized(self.pool, owe);
         }
         false
     }
@@ -932,20 +1023,22 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool, owe: bool) -> bool {
         #[cfg(test)]
         super::tests::run_the_wait_step(
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
         );
         let mut deferred = DeferredPanics::default();
         let _judging = self.load.judging.lock();
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        let mut pending = PendingFree::new(&self.load_limits, self.pool, self.unobservable);
         let mut net_cleared = 0u64;
+        let mut resized = false;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         let reads_full = loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
+            let step = self.rejudged_step(notify, owe, &mut pending, &mut deferred);
             notify = false;
+            resized |= step.resized;
             if step.deferred {
                 break step.reads_full;
             }
@@ -968,21 +1061,25 @@ impl Since {
         let enforced = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
         if flushed || (net_cleared != 0 && !enforced) {
             self.load_limits.latched();
-            self.load_limits.owe();
+            if owe {
+                self.load_limits.owe();
+            }
             return true;
         }
         // A net clear that reopened no level can still let a smaller sized ticket fit.
-        net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool)
+        resized || (net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool, owe))
     }
 
     fn rejudged_step(
         &self,
-        notify_resized: bool,
+        notify: bool,
+        owe: bool,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
+        let mut room_raised = false;
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
@@ -998,6 +1095,7 @@ impl Since {
                         cleared: 0,
                         added: 0,
                         deferred: true,
+                        resized: false,
                         reads_full: true,
                     };
                 }
@@ -1051,13 +1149,19 @@ impl Since {
                 // A restate began or load_panicked latched inside the reads: judge again.
                 continue;
             }
-            if load_limits.reads_request()
-                && self.store_rooms(&rooms)
-                && was & (NOT_READY | RETIRED) == 0
-            {
-                self.mark_sizing_dirty();
-                if !reads_full {
-                    let _ = load_limits.resized(self.pool);
+            if load_limits.reads_request() {
+                if was & (NOT_READY | RETIRED) != 0 {
+                    if self.unobservable {
+                        self.clamp_rooms(&rooms);
+                    } else {
+                        let _ = self.store_rooms(&rooms);
+                    }
+                    self.mark_sizing_dirty();
+                } else if self.store_rooms(&rooms) {
+                    self.mark_sizing_dirty();
+                    if !reads_full {
+                        room_raised |= load_limits.resized(self.pool, owe) && !owe;
+                    }
                 }
             }
             if next == was {
@@ -1068,13 +1172,13 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized && !reads_full {
-                    let _ = load_limits.resized(self.pool);
-                }
+                let resized = room_raised
+                    || (notify && !reads_full && load_limits.resized(self.pool, owe) && !owe);
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
                     deferred: false,
+                    resized,
                     reads_full,
                 };
             }
@@ -1101,6 +1205,7 @@ impl Since {
                         cleared,
                         added,
                         deferred: false,
+                        resized: room_raised,
                         reads_full,
                     };
                 }
@@ -1123,10 +1228,12 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
-                        gained = self.load_limits.moved(self.pool, was, next);
+                        gained = self
+                            .load_limits
+                            .moved(self.pool, self.unobservable, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged_with(false);
+                            self.judged_with::<true>(false);
                         }
                     }
                     if was != read {
@@ -1172,7 +1279,8 @@ impl Since {
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        self.load_limits
+            .moved(self.pool, self.unobservable, was, was | UNCOUNTED);
     }
 }
 
