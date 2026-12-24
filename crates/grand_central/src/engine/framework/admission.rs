@@ -23,7 +23,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{
+        LoadObserverGuard, ReadinessObserverGuard, WorkerLoadObserver, WorkerReadinessObserver,
+    },
 };
 
 use super::{
@@ -35,8 +37,7 @@ use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
@@ -1121,6 +1122,7 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    readiness_gen: AtomicU64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1658,15 +1660,32 @@ impl WorkerLoadObserver for InFlightMemberObserver {
 }
 
 #[derive(Debug)]
+struct ReadinessMemberObserver {
+    since: Weak<Since>,
+    worker: Weak<dyn Worker>,
+}
+
+impl WorkerReadinessObserver for ReadinessMemberObserver {
+    fn on_readiness_changed(&self) {
+        let (Some(since), Some(worker)) = (self.since.upgrade(), self.worker.upgrade()) else {
+            return;
+        };
+        since.sync_readiness(&*worker);
+    }
+}
+
+#[derive(Debug)]
 struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
     parts: Vec<Option<(f64, f64, f64, f64)>>,
     last_in_flight: i64,
+    ready_gen: u64,
     warned: u8,
     unobservable: bool,
     _observer: Option<LoadObserverGuard>,
+    _readiness_observer: Option<ReadinessObserverGuard>,
 }
 
 impl Drop for Member {
@@ -1797,7 +1816,7 @@ pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayload
 
 fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
     caught(
-        || object_stated(worker).0.routable_ignoring_overload(),
+        || worker.routing_state().eligible_ignoring_overload(),
         payloads,
     )
 }
@@ -1994,8 +2013,8 @@ impl Held {
         (wake_sized, mut url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
+        let ready = self.read_ready(payloads)?;
         let worker = &self.worker;
-        let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -2025,6 +2044,7 @@ impl Held {
             let load_limits = &*member.load_limits;
             let entries = &load_limits.hold.entries;
             let load = &since.load;
+            let ready_gen = member.ready_gen;
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
@@ -2063,7 +2083,7 @@ impl Held {
                 if rule.pool != pool {
                     continue;
                 }
-                if at < prev_parts.len() {
+                if at < prev_parts.len() && was & NOT_READY == 0 {
                     prev_parts[at] = part.map(|(u, c, _, _)| (u, c));
                 }
                 let idle_missing = rule.reads_sends() && !load_limits.counts_nothing(rule);
@@ -2225,10 +2245,10 @@ impl Held {
                     freed_sized_room = true;
                 }
             }
-            if !ready {
+            let (mut cleared, mut gained) = since.restated(was, is, ready_gen);
+            if load.over.load(SeqCst) & NOT_READY != 0 {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is);
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2243,7 +2263,10 @@ impl Held {
                 record_panicked(&mut member.last_in_flight);
                 let late_cleared = since.stabilize(false);
                 let over = load.over.load(SeqCst);
-                cleared = late_cleared || (cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
+                cleared = late_cleared
+                    || (cleared
+                        && over & (NOT_READY | RETIRED) == 0
+                        && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
                 let queue_rules = load_limits.queue_rules;
                 gained = gained
                     && (0..entries.levels()).any(|level| {
@@ -2287,6 +2310,9 @@ impl Held {
     #[cold]
     fn mark_not_ready(&mut self) {
         for m in &mut self.of {
+            if m.since.readiness_gen.load(SeqCst) != m.ready_gen {
+                continue;
+            }
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
@@ -2295,12 +2321,31 @@ impl Held {
         }
     }
 
+    fn read_ready(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        // Retry once when `worker_ready` itself republishes a timed-out breaker via the observer.
+        let mut ready = false;
+        for attempt in 0..2 {
+            for m in &mut self.of {
+                m.ready_gen = m.since.readiness_gen.load(SeqCst);
+            }
+            ready = worker_ready(&*self.worker, payloads)?;
+            let moved = self
+                .of
+                .iter()
+                .any(|m| m.since.readiness_gen.load(SeqCst) != m.ready_gen);
+            if !moved || attempt == 1 {
+                break;
+            }
+        }
+        Some(ready)
+    }
+
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
         let ready = worker_ready(&*self.worker, payloads)?;
         Some(
             self.of
                 .iter()
-                .any(|m| (m.since.load.over.load(Relaxed) & NOT_READY == 0) != ready),
+                .any(|m| (m.since.load.over.load(SeqCst) & NOT_READY == 0) != ready),
         )
     }
 
@@ -2373,7 +2418,7 @@ impl Held {
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             #[cfg(test)]
             tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let runtime = self.worker.runtime_state();
             let unobservable = reads_if && runtime.is_none();
             let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
             let (since, resumed_key) = match resumed {
@@ -2406,17 +2451,31 @@ impl Held {
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
+                        readiness_gen: AtomicU64::new(0),
                     });
                     (since, None)
                 }
             };
-            let observer = runtime.map(|runtime| {
-                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
-                    since: Arc::downgrade(&since),
-                    wake: wake.cloned(),
-                });
-                runtime.register_load_observer(obs)
-            });
+            let observer = match runtime.as_ref() {
+                Some(runtime) if reads_if => {
+                    let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+                        since: Arc::downgrade(&since),
+                        wake: wake.cloned(),
+                    });
+                    Some(runtime.register_load_observer(obs))
+                }
+                _ => None,
+            };
+            let readiness_observer = match runtime {
+                Some(runtime) => {
+                    let obs: Arc<dyn WorkerReadinessObserver> = Arc::new(ReadinessMemberObserver {
+                        since: Arc::downgrade(&since),
+                        worker: Arc::downgrade(&self.worker),
+                    });
+                    Some(runtime.register_readiness_observer(obs))
+                }
+                None => None,
+            };
             if resumed_key.is_some() {
                 since.reactivate();
             }
@@ -2433,9 +2492,11 @@ impl Held {
                 since,
                 parts: load_limits.no_parts(),
                 last_in_flight: 0,
+                ready_gen: 0,
                 warned: 0,
                 unobservable,
                 _observer: observer,
+                _readiness_observer: readiness_observer,
             });
             return Some(resumed_key);
         }
@@ -2465,8 +2526,10 @@ impl Held {
     ) {
         let needs_report = rule.reads_report();
         for member in self.of.iter().filter(|member| {
+            let over = member.since.load.over.load(SeqCst);
             member.since.stands_in(limits, rule.pool)
-                && (!needs_report || member.since.load.over.load(Relaxed) & UNREPORTED == 0)
+                && over & NOT_READY == 0
+                && (!needs_report || over & UNREPORTED == 0)
         }) {
             if let Some(Some((used, cap, _, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {

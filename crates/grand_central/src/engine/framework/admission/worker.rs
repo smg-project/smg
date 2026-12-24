@@ -561,6 +561,7 @@ impl Drop for PendingFree<'_> {
 struct RecheckStep {
     cleared: u64,
     added: u64,
+    ready: bool,
     deferred: bool,
     /// True when a finite rule read full, or when deferred to a restate that owes any wake itself.
     reads_full: bool,
@@ -921,10 +922,43 @@ impl Since {
         if cleared {
             return true;
         }
-        if after < prev {
+        if after < prev && self.load.over.load(SeqCst) & (NOT_READY | RETIRED) == 0 {
             return self.load_limits.resized(self.pool);
         }
         false
+    }
+
+    /// Lock-free, close-only readiness sync outside `Admitted::kept`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_readiness(&self, worker: &dyn Worker) {
+        self.readiness_gen.fetch_add(1, SeqCst);
+        if self.load.over.load(SeqCst) & RETIRED != 0 {
+            return;
+        }
+        if worker.routing_state().eligible_ignoring_overload() {
+            return;
+        }
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = was | NOT_READY;
+            if next == was {
+                return;
+            }
+            match self
+                .load
+                .over
+                .compare_exchange_weak(was, next, SeqCst, SeqCst)
+            {
+                Ok(_) => {
+                    self.load_limits.moved(self.pool, was, next);
+                    self.mark_sizing_dirty();
+                    self.load_limits.close(self.pool);
+                    return;
+                }
+                Err(now) => was = now,
+            }
+        }
     }
 
     /// Reconciles overload marks on this member until both clearing CAS
@@ -949,7 +983,8 @@ impl Since {
             if step.deferred {
                 break step.reads_full;
             }
-            net_cleared = (net_cleared | step.cleared) & !step.added;
+            let cleared_ready = if step.ready { step.cleared } else { 0 };
+            net_cleared = (net_cleared | cleared_ready) & !step.added;
             let mut recrossed = 0u64;
             let mut recheck_panicked = false;
             if step.cleared != 0
@@ -997,6 +1032,7 @@ impl Since {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
+                        ready: false,
                         deferred: true,
                         reads_full: true,
                     };
@@ -1068,12 +1104,13 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized && !reads_full {
+                if notify_resized && !reads_full && was & (NOT_READY | RETIRED) == 0 {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
+                    ready: false,
                     deferred: false,
                     reads_full,
                 };
@@ -1100,6 +1137,7 @@ impl Since {
                     return RecheckStep {
                         cleared,
                         added,
+                        ready: next & (NOT_READY | RETIRED) == 0,
                         deferred: false,
                         reads_full,
                     };
@@ -1111,22 +1149,43 @@ impl Since {
 
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
-    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
-    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
-        let mut was = read;
+    /// overload mark on a ready worker and whether it freed queue room past the
+    /// turns out (`LoadLimits::moved`).
+    pub(super) fn restated(&self, read: u64, is: u64, ready_gen: u64) -> (bool, bool) {
+        let mut was = self.load.over.load(SeqCst);
         loop {
+            let stale_ready = self.readiness_gen.load(SeqCst) != ready_gen;
             let moved = was ^ read;
-            let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
+            let mut next = ((is & !moved) | (was & moved)) | (was & RETIRED);
+            if stale_ready {
+                next = (next & !NOT_READY) | (was & NOT_READY);
+            }
+            #[cfg(test)]
+            super::tests::run_the_restate_cas_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut final_word = next;
+                    let raced = was & !next & NOT_READY != 0
+                        && self.readiness_gen.load(SeqCst) != ready_gen;
+                    if raced {
+                        let before = self.load.over.fetch_or(NOT_READY, SeqCst);
+                        if before & NOT_READY == 0 {
+                            final_word = next | NOT_READY;
+                        }
+                    }
+                    self.load_limits.moved_over(was, final_word);
+                    let live_ready = !raced && final_word & (NOT_READY | RETIRED) == 0;
+                    let mut cleared =
+                        live_ready && was & !final_word & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
-                    if was != next {
-                        gained = self.load_limits.moved(self.pool, was, next);
-                        if cleared {
-                            // A send may have seen a mark that the restate just cleared.
-                            self.judged_with(false);
+                    if was != final_word {
+                        let moved_gained = self.load_limits.moved(self.pool, was, final_word);
+                        if live_ready {
+                            gained = moved_gained;
+                            if cleared {
+                                // A send may have seen a mark that the restate just cleared.
+                                self.judged_with(false);
+                            }
                         }
                     }
                     if was != read {
@@ -1142,6 +1201,7 @@ impl Since {
 
     pub(super) fn reactivate(&self) {
         let _judging = self.load.judging.lock();
+        self.readiness_gen.fetch_add(1, SeqCst);
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
