@@ -174,7 +174,7 @@ fn time_scale_kept(time_scale: u32) -> bool {
     i32::try_from(time_scale).is_ok_and(|time_scale| time_scale > 0)
 }
 
-fn sole_non_video_handler(trak: &[u8]) -> bool {
+fn sole_audio_handler(trak: &[u8]) -> bool {
     let Some(trak) = boxes(trak) else {
         return false;
     };
@@ -190,7 +190,7 @@ fn sole_non_video_handler(trak: &[u8]) -> bool {
     let Some(Some(hdlr)) = sole_child(&mdia, *b"hdlr") else {
         return false;
     };
-    hdlr.get(8..12).is_some_and(|handler| handler != b"vide")
+    hdlr.get(8..12) == Some(b"soun")
 }
 
 fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
@@ -245,14 +245,15 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if sample_count != count {
             return None;
         }
-        let chosen_unambiguous = !trak.iter().any(|(kind, _)| kind == b"trak")
+        let single_h264_track = is_h264
+            && !trak.iter().any(|(kind, _)| kind == b"trak")
             && sole_child(&trak, *b"mdia").is_some_and(|m| m.is_some())
-            && sole_child(&mdia, *b"hdlr").is_some_and(|h| h.is_some());
-        let other_tracks_non_video = top
-            .iter()
-            .enumerate()
-            .filter(|&(i, (kind, _))| i != index && kind == b"trak")
-            .all(|(_, (_, other))| sole_non_video_handler(other));
+            && sole_child(&mdia, *b"hdlr").is_some_and(|h| h.is_some())
+            && top
+                .iter()
+                .enumerate()
+                .filter(|&(i, (kind, _))| i != index && kind == b"trak")
+                .all(|(_, (_, other))| sole_audio_handler(other));
         let num = u64::from(timescale).checked_mul(count)?;
         let g = gcd(num, duration_ts);
         return Some(ContainerVideoInfo {
@@ -264,7 +265,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
             frame_count: count,
             movie_duration_ts,
             movie_timescale,
-            single_h264_track: is_h264 && chosen_unambiguous && other_tracks_non_video,
+            single_h264_track,
         });
     }
     None
