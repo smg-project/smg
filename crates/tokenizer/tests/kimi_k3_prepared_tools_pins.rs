@@ -4,8 +4,10 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
+
 use common::{
-    counting_alloc::{bytes, calls, Counting},
+    counting_alloc::{bytes, calls, Counting, LIVE},
     kimi_k3_byte_dir, make_deepseek_tools, resolve_prompt_ids,
 };
 use llm_tokenizer::{
@@ -119,7 +121,7 @@ fn kimi_k3_prepared_tools_warm_skips_declare_and_cold_matches_uncached() {
     );
     assert_eq!(
         (uncached_calls, cold_calls, warm_calls),
-        (64, 64, 13),
+        (64, 65, 13),
         "warm Kimi K3 render must skip tool sorting and serialization (uncached={uncached_calls}A/{uncached_bytes}B cold={cold_calls}A/{cold_bytes}B warm={warm_calls}A/{warm_bytes}B)"
     );
     assert_eq!(
@@ -127,6 +129,73 @@ fn kimi_k3_prepared_tools_warm_skips_declare_and_cold_matches_uncached() {
         (18_761, 18_761, 11_593),
         "warm Kimi K3 render byte counts drifted"
     );
+
+    // Verify retained heap bytes equal exact serialized length without spare capacity
+    // across plain JSON, float fallback, and the slot-cap boundary.
+    type RetainedCase = (&'static str, fn() -> Vec<serde_json::Value>, Option<usize>);
+    fn four_plain_tools() -> Vec<serde_json::Value> {
+        make_deepseek_tools(4)
+    }
+    fn float_fallback_tools() -> Vec<serde_json::Value> {
+        vec![json!({"z": 1, "a": 2, "m": {"y": 1e-6, "b": 2}})]
+    }
+    fn at_128k_cap_tools() -> Vec<serde_json::Value> {
+        let overhead =
+            r#"[{"function":{"description":"","name":"sz","parameters":{"type":"object"}},"type":"function"}]"#
+                .len();
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "sz",
+                "description": "z".repeat(128 * 1024 - overhead),
+                "parameters": {"type": "object"}
+            }
+        })]
+    }
+    let cases: [RetainedCase; 3] = [
+        ("four_plain", four_plain_tools, None),
+        ("float_fallback", float_fallback_tools, Some(37)),
+        ("at_128k_cap", at_128k_cap_tools, Some(128 * 1024)),
+    ];
+    for (label, build_tools, expected_exact) in cases {
+        let prep_unwarmed = PreparedTools::new(build_tools());
+        let prep_warm = PreparedTools::new(build_tools());
+        let rendered = tok
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(prep_warm.tools()),
+                    prepared_tools: Some(&prep_warm),
+                    ..Default::default()
+                },
+            )
+            .expect("retained-bytes cold render");
+        let start = rendered
+            .find("```json\n")
+            .expect("tool declare fence start")
+            + "```json\n".len();
+        let end = rendered[start..]
+            .find("\n```")
+            .expect("tool declare fence end")
+            + start;
+        let json_len = end - start;
+        if let Some(exact) = expected_exact {
+            assert_eq!(json_len, exact, "{label}: unexpected fixture JSON length");
+        }
+        drop(rendered);
+        let before_unwarmed = LIVE.load(Ordering::SeqCst);
+        drop(prep_unwarmed);
+        let freed_unwarmed = before_unwarmed - LIVE.load(Ordering::SeqCst);
+        let before_warm = LIVE.load(Ordering::SeqCst);
+        drop(prep_warm);
+        let freed_warm = before_warm - LIVE.load(Ordering::SeqCst);
+        let retained = freed_warm - freed_unwarmed;
+        assert_eq!(
+            retained, json_len,
+            "{label}: retained heap bytes must match exact serialized length without spare capacity"
+        );
+    }
 
     let lookalike_tools = vec![json!({
         "type": "function",

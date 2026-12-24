@@ -41,7 +41,10 @@ use serde_json::{
 };
 
 use crate::{
-    encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
+    encoders::{kimi_k3_xtml::render_tool_declare_json, marks, render_request_tools_schemas},
+    native::AddedTokens,
+    python_chat::PythonChatRenderer,
+    traits::SpecialTokens,
 };
 
 mod emit_split;
@@ -1208,12 +1211,9 @@ impl PreparedTools {
     ) -> (&OnceLock<Option<Box<str>>>, NativeToolsBuilder) {
         match format {
             NativeToolsFormat::DeepseekSchemas => (&self.deepseek_schemas, |slice| {
-                Ok(crate::encoders::render_request_tools_schemas(slice))
+                Ok(render_request_tools_schemas(slice))
             }),
-            NativeToolsFormat::KimiK3Declare => (
-                &self.kimi_k3_declare,
-                crate::encoders::kimi_k3_xtml::render_tool_declare_json,
-            ),
+            NativeToolsFormat::KimiK3Declare => (&self.kimi_k3_declare, render_tool_declare_json),
         }
     }
 
