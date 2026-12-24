@@ -17299,6 +17299,188 @@ mod tests {
     }
 
     #[test]
+    fn torch_aa_vert_4_matches_scalar_and_dispatches_by_count() {
+        let vert_scalar_ref = |rows: &[f32],
+                               row: usize,
+                               first: usize,
+                               kept: usize,
+                               weights: &[f32],
+                               count: usize|
+         -> Vec<f32> {
+            let mut out = vec![0.0_f32; row];
+            if count == 0 {
+                return out;
+            }
+            let r0 = &rows[(first % kept) * row..][..row];
+            for (d, &v) in out.iter_mut().zip(r0) {
+                *d = weights[0] * v;
+            }
+            let plain_end = 1 + torch_aa_plain_until(count);
+            for t in 1..plain_end {
+                let rt = &rows[((first + t) % kept) * row..][..row];
+                for (d, &v) in out.iter_mut().zip(rt) {
+                    *d += weights[t] * v;
+                }
+            }
+            for t in plain_end..count {
+                let rt = &rows[((first + t) % kept) * row..][..row];
+                for (d, &v) in out.iter_mut().zip(rt) {
+                    *d = weights[t].mul_add(v, *d);
+                }
+            }
+            out
+        };
+        let to_bits = |s: &[f32]| -> Vec<u32> { s.iter().map(|v| v.to_bits()).collect() };
+        let expect_vert_4 = torch_aa_test::vert_4_available();
+
+        // Direct parity on 4-tap kernel across aligned/odd widths, wraparound, poisoned dst,
+        // and FMA-vs-plain sensitivity (moving split from 1 to 2 must change bits).
+        let kept = 8usize;
+        let weights = [0.193_71_f32, 0.317_19_f32, 0.289_43_f32, 0.199_67_f32];
+        let mut split_diff_found = false;
+        for &row in &[3usize, 6, 30, 32, 33, 63, 64, 67, 96, 105] {
+            let rows: Vec<f32> = (0..kept * row)
+                .map(|i| ((i.wrapping_mul(73).wrapping_add(19) % 256) as f32) * 1.137_19 - 87.31)
+                .collect();
+            for &first in &[0usize, 1, kept - 1, kept - 2] {
+                let want = vert_scalar_ref(&rows, row, first, kept, &weights, 4);
+                let mut got = vec![f32::from_bits(0x7fc0_dead); row];
+                let ran = torch_aa_vert_4(&mut got, &rows, row, first, kept, &weights);
+                assert_eq!(ran, expect_vert_4, "vert_4 dispatch mismatch");
+                if ran {
+                    assert_eq!(
+                        to_bits(&got),
+                        to_bits(&want),
+                        "vert_4 parity row={row} first={first}"
+                    );
+                }
+                let mut shifted = vec![0.0_f32; row];
+                let r0 = &rows[(first % kept) * row..][..row];
+                let r1 = &rows[((first + 1) % kept) * row..][..row];
+                let r2 = &rows[((first + 2) % kept) * row..][..row];
+                let r3 = &rows[((first + 3) % kept) * row..][..row];
+                for i in 0..row {
+                    let v = weights[0] * r0[i] + weights[1] * r1[i];
+                    shifted[i] = weights[3].mul_add(r3[i], weights[2].mul_add(r2[i], v));
+                }
+                if to_bits(&shifted) != to_bits(&want) {
+                    split_diff_found = true;
+                }
+            }
+        }
+        assert!(
+            split_diff_found,
+            "4-tap test inputs must distinguish moving the plain/FMA split by one tap"
+        );
+
+        let resize_scalar_ref =
+            |data: &[u8], in_w: usize, in_h: usize, out_w: usize, out_h: usize| {
+                let (xb, xw) = torch_aa_weights(in_w, out_w, TorchAaFilter::Bicubic);
+                let (yb, yw) = torch_aa_weights(in_h, out_h, TorchAaFilter::Bicubic);
+                let mut mid = vec![0.0_f32; in_h * out_w * 3];
+                for y in 0..in_h {
+                    for x in 0..out_w {
+                        let (start, count) = xb[x];
+                        let plain = 1 + torch_aa_plain_until(count);
+                        for c in 0..3 {
+                            let mut acc = if count > 0 {
+                                xw[x][0] * f32::from(data[(y * in_w + start) * 3 + c])
+                            } else {
+                                0.0
+                            };
+                            for t in 1..plain.min(count) {
+                                acc += xw[x][t] * f32::from(data[(y * in_w + start + t) * 3 + c]);
+                            }
+                            for t in plain..count {
+                                acc = xw[x][t]
+                                    .mul_add(f32::from(data[(y * in_w + start + t) * 3 + c]), acc);
+                            }
+                            mid[(y * out_w + x) * 3 + c] = acc;
+                        }
+                    }
+                }
+                let mut out = vec![0.0_f32; out_h * out_w * 3];
+                let row = out_w * 3;
+                for oy in 0..out_h {
+                    let (start, count) = yb[oy];
+                    let r = vert_scalar_ref(&mid, row, start, in_h, &yw[oy], count);
+                    out[oy * row..(oy + 1) * row].copy_from_slice(&r);
+                }
+                out
+            };
+
+        // 1. 360p -> 384 (counts {2:2, 3:2, 4:380}) at odd width 23 (row = 69).
+        let (iw, ih, ow, oh) = (41usize, 360usize, 23usize, 384usize);
+        let img360: Vec<u8> = (0..iw * ih * 3)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) % 256) as u8)
+            .collect();
+        let _ = torch_aa_test::take_vert_taps();
+        let got360 =
+            resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, ow as u32, oh as u32)
+                .unwrap();
+        let (c4, gen) = torch_aa_test::take_vert_taps();
+        let want_360 = if expect_vert_4 { (380, 4) } else { (0, 384) };
+        assert_eq!((c4, gen), want_360, "360p 4-tap dispatch");
+        assert_eq!(
+            to_bits(&got360),
+            to_bits(&resize_scalar_ref(&img360, iw, ih, ow, oh)),
+            "360p odd-width bit parity"
+        );
+
+        // 2. 1080p -> 384 (counts {7:2, 10:2, 11:284, 12:96}) stays 100% on generic road.
+        let (iw2, ih2, ow2, oh2) = (37usize, 1080usize, 23usize, 384usize);
+        let img1080: Vec<u8> = (0..iw2 * ih2 * 3)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) % 256) as u8)
+            .collect();
+        let _ = torch_aa_test::take_vert_taps();
+        let got1080 =
+            resize_bicubic_torch_aa_f32(&img1080, iw2 as u32, ih2 as u32, ow2 as u32, oh2 as u32)
+                .unwrap();
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            (0, 384),
+            "1080p 11/12 taps must stay on generic road"
+        );
+        assert_eq!(
+            to_bits(&got1080),
+            to_bits(&resize_scalar_ref(&img1080, iw2, ih2, ow2, oh2)),
+            "1080p bit parity"
+        );
+
+        // 3. Neighbour count 5 (e.g. 60 -> 48 hits counts {3, 4, 5}) dispatches only count == 4.
+        let (iw3, ih3, ow3, oh3) = (19usize, 60usize, 11usize, 48usize);
+        let img_n: Vec<u8> = (0..iw3 * ih3 * 3)
+            .map(|i| ((i.wrapping_mul(29).wrapping_add(3)) % 256) as u8)
+            .collect();
+        let (yb3, _) = torch_aa_weights(ih3, oh3, TorchAaFilter::Bicubic);
+        let n4 = yb3.iter().filter(|&&(_, c)| c == 4).count();
+        let n5 = yb3.iter().filter(|&&(_, c)| c == 5).count();
+        assert!(
+            n4 > 0 && n5 > 0,
+            "expected both 4- and 5-tap rows: {n4}/{n5}"
+        );
+        let _ = torch_aa_test::take_vert_taps();
+        let got_n =
+            resize_bicubic_torch_aa_f32(&img_n, iw3 as u32, ih3 as u32, ow3 as u32, oh3 as u32)
+                .unwrap();
+        let want_n = if expect_vert_4 {
+            (n4, oh3 - n4)
+        } else {
+            (0, oh3)
+        };
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_n,
+            "count 5 neighbour must stay on generic road"
+        );
+        assert_eq!(
+            to_bits(&got_n),
+            to_bits(&resize_scalar_ref(&img_n, iw3, ih3, ow3, oh3)),
+            "count 4/5 neighbour bit parity"
+        );
+    }
+
+    #[test]
     fn resize_bilinear_torch_aa_normalized_carries_the_reference_bits() {
         use sha2::{Digest, Sha256};
 
