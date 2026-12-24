@@ -7117,12 +7117,15 @@ async fn restarting_a_shared_loads_rank_on_events_carrier_restarts_shared_events
     let rank0 = engine.rank_worker(base, 0, 2);
     let rank1 = engine.rank_worker(base, 1, 2);
 
-    collector
-        .on_worker_added(&rank0, SubscriptionKind::Events)
-        .await;
-    collector
-        .on_worker_added(&rank1, SubscriptionKind::Loads)
-        .await;
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&rank0, SubscriptionKind::Events),
+            (&rank1, SubscriptionKind::Loads),
+        ],
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
         .await
         .expect("initial shared events stream connects");
@@ -7270,11 +7273,12 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
     assert_eq!(solo.stall_reason(), None);
     assert!(solo_monitor.load_snapshot().get(solo.url()).is_none());
     assert!(!solo_monitor.has_receipt(solo.url(), 0));
+    solo_rt.set_last_contact_for_test(1);
     liveness::sweep_with(
         &solo,
         Duration::from_secs(60),
         Duration::ZERO,
-        Duration::ZERO,
+        Duration::from_secs(15),
     );
     assert_eq!(
         solo.stall_reason(),
@@ -7287,7 +7291,7 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
     let shared_base = "grpc://restart-skip-shared.invalid:9023";
     let shared_engine = ScriptedEngine::new(Script::Sequence(vec![
         Script::StreamOpen(vec![Ok(stalled_batch(0, 4)), Ok(stalled_batch(1, 5))]),
-        Script::StreamOpen(vec![Ok(load_of(1, 9))]),
+        Script::Open,
     ]));
     let shared_host = Arc::new(ModeOpenHost(AtomicU8::new(0)));
     let shared_registry = Arc::new(WorkerRegistry::new());
@@ -7310,12 +7314,15 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
     let rt0 = rank0.runtime_state().expect("rt0");
     let rt1 = rank1.runtime_state().expect("rt1");
 
-    shared_collector
-        .on_worker_added(&rank0, SubscriptionKind::Events)
-        .await;
-    shared_collector
-        .on_worker_added(&rank1, SubscriptionKind::Loads)
-        .await;
+    seed_shared_slot(
+        &shared_collector,
+        shared_base,
+        &[
+            (&rank0, SubscriptionKind::Events),
+            (&rank1, SubscriptionKind::Loads),
+        ],
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !(rt0.pushes_load_records()
             && rt0.engine_stalled()
@@ -7373,7 +7380,7 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
     let lo_base = "grpc://restart-loadsonly.invalid:9024";
     let lo_engine = ScriptedEngine::new(Script::Sequence(vec![
         Script::StreamOpen(vec![Ok(stalled_batch(0, 6))]),
-        Script::StreamOpen(vec![Ok(load_of(0, 7))]),
+        Script::Open,
     ]));
     let lo_host = Arc::new(ModeOpenHost(AtomicU8::new(0)));
     let lo_registry = Arc::new(WorkerRegistry::new());
@@ -7396,7 +7403,10 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
         .on_worker_added(&lo, SubscriptionKind::Events)
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !lo_rt.pushes_load_records() {
+        while !(lo_rt.pushes_load_records()
+            && lo_rt.engine_stalled()
+            && lo_monitor.has_receipt(lo.url(), 0))
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

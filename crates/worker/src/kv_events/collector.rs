@@ -1695,13 +1695,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if refused.is_some() && wants.is_some() {
                     Self::begin_removal(&mut handles, start, key);
                 } else {
-                    for w in before.all() {
-                        if !refused_worker
-                            .is_some_and(|r| std::ptr::addr_eq(Arc::as_ptr(w), Arc::as_ptr(r)))
-                        {
-                            liveness::retire_engine_stall(w, "load stream disabled");
-                        }
-                    }
+                    liveness::retire_stream_stalls(before.all());
                 }
             }
             Some(Slot::Removing(held)) if held.id == id => {
