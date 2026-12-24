@@ -39,6 +39,7 @@ _MIN_AUTO_MOONCAKE_POOL_FREE_BYTES = 256 * 1024 * 1024
 _STAGING_POOL_WARN_INTERVAL_SECONDS = 60.0
 _STAGING_POOL_POLL_INTERVAL_SECONDS = 0.005
 _STAGING_POOL_MAX_QUERY_RETRIES = 3
+_STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS = 0.05
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
 _ROUTES = {
     "scheduler_receive_meta_data": "metadata",
@@ -1245,10 +1246,10 @@ class MooncakeStagingPool:
     def in_flight_bytes(self):
         """Return aligned bytes currently leased from the staging slab."""
         with self._lock:
-            query_errors, parked = self._drain_deferred_locked()
+            query_errors, parked, pinned = self._drain_deferred_locked()
             total = self._total_inflight
             teardown_base = self._check_teardown_locked()
-        self._log_drain_events(query_errors, parked)
+        self._log_drain_events(query_errors, parked, pinned)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1258,10 +1259,10 @@ class MooncakeStagingPool:
     def in_flight_slots(self):
         """Return the number of currently leased staging slots."""
         with self._lock:
-            query_errors, parked = self._drain_deferred_locked()
+            query_errors, parked, pinned = self._drain_deferred_locked()
             count = len(self._inflight)
             teardown_base = self._check_teardown_locked()
-        self._log_drain_events(query_errors, parked)
+        self._log_drain_events(query_errors, parked, pinned)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1286,7 +1287,7 @@ class MooncakeStagingPool:
         result = None
         teardown_base = None
         with self._lock:
-            query_errors, parked = self._drain_deferred_locked()
+            query_errors, parked, pinned = self._drain_deferred_locked()
             if self._closing or self._buffer is None:
                 teardown_base = self._check_teardown_locked()
             else:
@@ -1307,10 +1308,11 @@ class MooncakeStagingPool:
                             break
                     if result is not None or not self._deferred_releases:
                         break
-                    more_errors, more_parked = self._drain_deferred_locked()
+                    more_errors, more_parked, more_pinned = self._drain_deferred_locked()
                     query_errors.extend(more_errors)
                     parked.extend(more_parked)
-        self._log_drain_events(query_errors, parked)
+                    pinned.extend(more_pinned)
+        self._log_drain_events(query_errors, parked, pinned)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1338,9 +1340,17 @@ class MooncakeStagingPool:
         seg = self._inflight.pop(slot_id, None)
         if seg is None:
             return
+        self._pinned_failed_slots.discard(slot_id)
         off, aligned = seg
         self._total_inflight -= aligned
         self._coalesce_free_locked(off, aligned)
+
+    def pin_unconfirmed(self, slot_id):
+        """Keep a slot whose device copy cannot be confirmed out of the free list and shutdown waits."""
+        with self._lock:
+            if slot_id in self._inflight:
+                self._pinned_failed_slots.add(slot_id)
+        self._drain_deferred_nonblocking()
 
     def _drain_deferred_locked(self):
         """Drain GC-deferred slot releases whose device copies have completed."""
@@ -1349,9 +1359,11 @@ class MooncakeStagingPool:
         still_pending = []
         query_errors = []
         newly_parked = []
+        permanently_pinned = []
+        now = time.monotonic()
         next_idx = 0
         try:
-            for idx, (slot_id, event, fail_count) in enumerate(pending):
+            for idx, (slot_id, event, fail_count, first_fail_time) in enumerate(pending):
                 if slot_id not in self._inflight:
                     next_idx = idx + 1
                     continue
@@ -1360,14 +1372,20 @@ class MooncakeStagingPool:
                     self._release_slot_locked(slot_id)
                 elif err is not None:
                     next_fails = fail_count + 1
-                    if next_fails == 1:
+                    if first_fail_time is None:
+                        first_fail_time = now
+                    if fail_count == 0:
                         query_errors.append((slot_id, err))
-                    if next_fails >= _STAGING_POOL_MAX_QUERY_RETRIES:
+                    if next_fails >= _STAGING_POOL_MAX_QUERY_RETRIES and (
+                        self._closing
+                        or (now - first_fail_time) >= _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS
+                    ):
                         self._pinned_failed_slots.add(slot_id)
+                        permanently_pinned.append((slot_id, next_fails, err))
                     else:
-                        still_pending.append((slot_id, event, next_fails))
+                        still_pending.append((slot_id, event, next_fails, first_fail_time))
                 else:
-                    still_pending.append((slot_id, event, 0))
+                    still_pending.append((slot_id, event, fail_count, first_fail_time))
                 next_idx = idx + 1
             while True:
                 try:
@@ -1386,18 +1404,19 @@ class MooncakeStagingPool:
                     query_errors.append((slot_id, err))
                     if _STAGING_POOL_MAX_QUERY_RETRIES <= 1:
                         self._pinned_failed_slots.add(slot_id)
+                        permanently_pinned.append((slot_id, 1, err))
                     else:
-                        still_pending.append((slot_id, event, 1))
+                        still_pending.append((slot_id, event, 1, now))
                 else:
-                    still_pending.append((slot_id, event, 0))
+                    still_pending.append((slot_id, event, 0, None))
                     newly_parked.append(slot_id)
         finally:
             if next_idx < len(pending):
                 still_pending.extend(pending[next_idx:])
             self._pending_event_releases = still_pending
-        return query_errors, newly_parked
+        return query_errors, newly_parked, permanently_pinned
 
-    def _log_drain_events(self, query_errors, newly_parked):
+    def _log_drain_events(self, query_errors, newly_parked, permanently_pinned):
         """Log parked unconfirmed orphans and ``event.query()`` faults outside ``self._lock``."""
         for slot_id in newly_parked:
             logger.warning(
@@ -1412,6 +1431,15 @@ class MooncakeStagingPool:
                 "keeping slot pinned while retrying: %s",
                 slot_id,
                 self.device,
+                err,
+            )
+        for slot_id, fail_count, err in permanently_pinned:
+            logger.warning(
+                "Mooncake staging slot %d on %s permanently pinned after %d event.query() "
+                "failure(s); slab will stay registered until process exit: %s",
+                slot_id,
+                self.device,
+                fail_count,
                 err,
             )
 
@@ -1430,12 +1458,13 @@ class MooncakeStagingPool:
             teardown_base = None
             query_errors = []
             parked = []
+            pinned = []
             try:
-                query_errors, parked = self._drain_deferred_locked()
+                query_errors, parked, pinned = self._drain_deferred_locked()
                 teardown_base = self._check_teardown_locked()
             finally:
                 self._lock.release()
-            self._log_drain_events(query_errors, parked)
+            self._log_drain_events(query_errors, parked, pinned)
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
 
@@ -1461,9 +1490,9 @@ class MooncakeStagingPool:
         """Return a leased slot to the free list (idempotent) and finish deferred teardown."""
         with self._lock:
             self._release_slot_locked(slot_id)
-            query_errors, parked = self._drain_deferred_locked()
+            query_errors, parked, pinned = self._drain_deferred_locked()
             teardown_base = self._check_teardown_locked()
-        self._log_drain_events(query_errors, parked)
+        self._log_drain_events(query_errors, parked, pinned)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1497,9 +1526,9 @@ class MooncakeStagingPool:
         """Stop accepting allocations and deregister once all in-flight slots drain (non-blocking)."""
         with self._lock:
             self._closing = True
-            query_errors, parked = self._drain_deferred_locked()
+            query_errors, parked, pinned = self._drain_deferred_locked()
             teardown_base = self._check_teardown_locked()
-        self._log_drain_events(query_errors, parked)
+        self._log_drain_events(query_errors, parked, pinned)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1511,17 +1540,24 @@ class MooncakeStagingPool:
         while True:
             with self._lock:
                 self._closing = True
-                query_errors, parked = self._drain_deferred_locked()
+                query_errors, parked, pinned = self._drain_deferred_locked()
                 teardown_base = self._check_teardown_locked()
                 active_reclaimable = set(self._inflight) - self._pinned_failed_slots
+                pinned_remaining = len(self._pinned_failed_slots & set(self._inflight))
                 done = self._deregistered or (
                     not active_reclaimable and not self._deferred_releases
                 )
-            self._log_drain_events(query_errors, parked)
+            self._log_drain_events(query_errors, parked, pinned)
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
             self._drain_deferred_nonblocking()
             if done:
+                if teardown_base is None and pinned_remaining:
+                    logger.warning(
+                        "Mooncake encoder staging pool closing with %d permanently pinned "
+                        "slot(s); slab will stay registered until process exit",
+                        pinned_remaining,
+                    )
                 break
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -1656,6 +1692,7 @@ def _install_mooncake_staging_pool(encoder):
                     if safe_to_release:
                         pool.release(slot_id)
                     else:
+                        pool.pin_unconfirmed(slot_id)
                         logger.warning(
                             "Mooncake staging slot %d quarantined after unconfirmed device copy",
                             slot_id,

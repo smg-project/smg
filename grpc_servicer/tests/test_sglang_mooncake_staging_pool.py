@@ -583,7 +583,8 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     assert active_stream.synced and not pending_copies
     assert pool3.in_flight_slots == 0
 
-    # 4b. Both event.record and stream.synchronize fail -> slot is quarantined from reuse.
+    # 4b. Both event.record and stream.synchronize fail -> slot is quarantined from reuse and
+    #     marked permanently pinned so aclose() returns immediately without burning the budget.
     active_stream = _FailingStream(fail_sync=True)
     src_f2 = _AsyncByteTensor(bytearray(b"Q" * 256), 0, 256, dev, dtype="f32")
     mm_f2 = SimpleNamespace(req_id="f2", embedding=src_f2, _mr_ptr=None)
@@ -591,6 +592,32 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
         enc3._register_shared_mr(mm_f2, src_f2)
     assert pool3.in_flight_slots == 1, "unconfirmed slot must stay quarantined"
     pending_copies.clear()
+
+    # Dedicated pool confirms rollback quarantine does not stall aclose(timeout=0.3).
+    engine_rb_close = _FakeMooncakeEngine()
+    enc_rb_close = _make_fake_encoder(engine_rb_close, device="cuda:0")
+    enc_rb_close._stage_embedding_batch = lambda batch: batch
+    pool_rb_close = epd_encoder._install_mooncake_staging_pool(enc_rb_close)
+    assert pool_rb_close is not None
+    src_rb_c = _AsyncByteTensor(bytearray(b"K" * 256), 0, 256, dev, dtype="f32")
+    mm_rb_c = SimpleNamespace(req_id="rb-close", embedding=src_rb_c, _mr_ptr=None)
+    with pytest.raises(RuntimeError, match="injected event.record failure"):
+        enc_rb_close._register_shared_mr(mm_rb_c, src_rb_c)
+    pending_copies.clear()
+
+    async def _run_rb_aclose():
+        start = asyncio.get_running_loop().time()
+        await pool_rb_close.aclose(timeout=0.3)
+        return asyncio.get_running_loop().time() - start
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        rb_elapsed = asyncio.run(_run_rb_aclose())
+    assert rb_elapsed < 0.08, (
+        f"aclose() waited on permanently quarantined rollback slot ({rb_elapsed:.3f}s)"
+    )
+    assert engine_rb_close.deregister_calls == []
+    assert "permanently pinned" in caplog.text
 
     # 4c. Separate publication-only and deregistration-only sync failures each keep their
     #     unconfirmed slot quarantined across GC (including unvisited rollback siblings), while
@@ -812,18 +839,22 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
             holder_lg.clear()
             gc.collect()
             await asyncio.sleep(0.015)
+            assert engine_late_gc.deregister_calls == [], (
+                "slab must not deregister before late-GC'd copy completes"
+            )
             late_gc_ready["done"] = True
 
         dropper = asyncio.create_task(_drop_and_finish())
         try:
             await pool_late_gc.aclose(timeout=0.5)
+            assert late_gc_ready["done"] is True
+            assert engine_late_gc.deregister_calls == [pool_late_gc.base], (
+                "aclose() must deregister late-GC'd slot within budget without reading pool stats"
+            )
         finally:
             await dropper
 
     asyncio.run(_run_late_gc_during_aclose())
-    assert engine_late_gc.deregister_calls == [pool_late_gc.base], (
-        "aclose() must deregister late-GC'd slot within budget without reading pool stats"
-    )
 
     # Transient event.query() failure logs once and recovers when a subsequent query returns True.
     engine_qtrans = _FakeMooncakeEngine()
@@ -856,8 +887,93 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     assert trans_calls["count"] == 2
     assert len([r for r in caplog.records if "event.query() failed" in r.message]) == 1
 
-    # Persistent event.query() failures log once with slot, device, and exception context, stop
-    # polling after bounded retries, and keep the slot pinned.
+    # Rapid back-to-back transient query errors within the retry window do not prematurely pin,
+    # alternating query errors + pending False do not reset fail_count or re-log the warning,
+    # and steady-state failures past the retry window permanently pin without requiring aclose().
+    real_monotonic = epd_encoder.time.monotonic
+    fake_now = [1000.0]
+    monkeypatch.setattr(epd_encoder.time, "monotonic", lambda: fake_now[0])
+    try:
+        engine_qalt = _FakeMooncakeEngine()
+        enc_qalt = _make_fake_encoder(engine_qalt, device="cuda:0")
+        enc_qalt._stage_embedding_batch = lambda batch: batch
+        pool_qalt = epd_encoder._install_mooncake_staging_pool(enc_qalt)
+        assert pool_qalt is not None
+        alt_seq = iter(
+            [
+                RuntimeError("intermittent fault 1"),
+                False,
+                RuntimeError("intermittent fault 2"),
+                False,
+                RuntimeError("intermittent fault 3"),
+                RuntimeError("intermittent fault 4"),
+                True,
+            ]
+        )
+
+        class _AlternatingQueryEvent(_DelayedEvent):
+            def query(self):
+                item = next(alt_seq)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        cuda_mod2.Event = _AlternatingQueryEvent
+        src_qa = _AsyncByteTensor(bytearray(b"M" * 256), 0, 256, dev, dtype="f32")
+        mm_qa = SimpleNamespace(req_id="query-alt", embedding=src_qa, _mr_ptr=None)
+        enc_qalt._register_shared_mr(mm_qa, src_qa)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            del mm_qa
+            gc.collect()  # poll 1: fault 1 at t=1000.0
+            for _ in range(5):  # polls 2..6: False, fault 2, False, fault 3, fault 4 (< 50 ms)
+                fake_now[0] += 0.002
+                assert pool_qalt.in_flight_slots == 1
+            fake_now[0] += 0.002
+            assert pool_qalt.in_flight_slots == 0, "rapid burst within retry window must recover"
+        assert len([r for r in caplog.records if "event.query() failed" in r.message]) == 1
+        pool_qalt.close()
+        assert engine_qalt.deregister_calls == [pool_qalt.base]
+
+        # Steady-state expiry (not closing): once elapsed >= retry window and >= max retries,
+        # slot pins permanently, logs once, and stops polling.
+        engine_qexp = _FakeMooncakeEngine()
+        enc_qexp = _make_fake_encoder(engine_qexp, device="cuda:0")
+        enc_qexp._stage_embedding_batch = lambda batch: batch
+        pool_qexp = epd_encoder._install_mooncake_staging_pool(enc_qexp)
+        assert pool_qexp is not None
+        exp_calls = {"count": 0}
+
+        class _SteadyFailingEvent(_DelayedEvent):
+            def query(self):
+                exp_calls["count"] += 1
+                raise RuntimeError("steady query fault")
+
+        cuda_mod2.Event = _SteadyFailingEvent
+        src_qx = _AsyncByteTensor(bytearray(b"X" * 256), 0, 256, dev, dtype="f32")
+        mm_qx = SimpleNamespace(req_id="query-exp", embedding=src_qx, _mr_ptr=None)
+        enc_qexp._register_shared_mr(mm_qx, src_qx)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            del mm_qx
+            gc.collect()  # fail 1 at t=1000.012
+            fake_now[0] += 0.005
+            assert pool_qexp.in_flight_slots == 1  # fail 2 (< 50 ms)
+            fake_now[0] += epd_encoder._STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS + 0.01
+            assert pool_qexp.in_flight_slots == 1  # fail 3 (>= 50 ms -> permanently pinned)
+            for _ in range(3):
+                fake_now[0] += 0.01
+                assert pool_qexp.in_flight_slots == 1
+        assert exp_calls["count"] == epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES
+        assert len([r for r in caplog.records if "event.query() failed" in r.message]) == 1
+        assert len([r for r in caplog.records if "permanently pinned after" in r.message]) == 1
+        pool_qexp.close()
+        assert engine_qexp.deregister_calls == []
+    finally:
+        monkeypatch.setattr(epd_encoder.time, "monotonic", real_monotonic)
+
+    # Persistent event.query() failures log once on first failure and once when permanently
+    # pinned after bounded retries during close/expiry, then stop polling.
     engine_qerr = _FakeMooncakeEngine()
     enc_qerr = _make_fake_encoder(engine_qerr, device="cuda:0")
     enc_qerr._stage_embedding_batch = lambda batch: batch
@@ -878,9 +994,9 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     with caplog.at_level(logging.WARNING):
         del mm_qe
         gc.collect()
-        for _ in range(6):
-            assert pool_qerr.in_flight_slots == 1
         asyncio.run(pool_qerr.aclose(timeout=0.05))
+        for _ in range(3):
+            assert pool_qerr.in_flight_slots == 1
     assert query_calls["count"] == epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES, (
         "persistent query failures must stop polling after bounded retries"
     )
@@ -888,6 +1004,7 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     assert len(qerr_logs) == 1
     assert "slot 0" in qerr_logs[0] and str(pool_qerr.device) in qerr_logs[0]
     assert "injected device query fault" in qerr_logs[0]
+    assert any("permanently pinned after" in r.message for r in caplog.records)
     assert engine_qerr.deregister_calls == []
 
     # Deregistration-only failure on [a, b]: a's sync raises and interrupts the rollback loop
