@@ -50,7 +50,11 @@ impl<G: Generation> KvFeed<G> {
     }
 
     pub(crate) async fn reconcile_signals_for_test(&self, told: &mut HashSet<String>) {
-        self.reconcile_signals(told).await;
+        let mut tasks = JoinSet::new();
+        self.reconcile_signals(told, &mut tasks);
+        while let Some(res) = tasks.join_next().await {
+            super::reaped(res);
+        }
     }
 
     pub(crate) async fn reconcile_for_test(

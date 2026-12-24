@@ -1,8 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock, Weak},
 };
 
+use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::Worker,
     kv_events::{KvEventCollector, PushedLoadSink, SubscriptionKind},
@@ -16,6 +17,8 @@ use tokio::{
 };
 
 use super::{kv_tables::indexed_under, KvHost, Objects};
+
+const RECONCILE_CONCURRENCY: usize = 32;
 
 /// A host's cache-event collector and the worker objects it follows.
 pub struct KvFeed<G: Generation> {
@@ -72,7 +75,7 @@ impl<G: Generation> KvFeed<G> {
                 }
             };
             let Some(event) = event else {
-                self.reconcile_signals(&mut told).await;
+                self.reconcile_signals(&mut told, &mut removals);
                 continue;
             };
             match event {
@@ -118,23 +121,52 @@ impl<G: Generation> KvFeed<G> {
         *told = present;
     }
 
-    async fn reconcile_signals(&self, told: &mut HashSet<String>) {
-        let reset = self.objects.take_signals_reset();
-        let mut workers = self.registry.get_all_with_ids();
-        workers.retain(|(_, worker)| *worker.connection_mode() == ConnectionMode::Grpc);
-        workers.sort_by_key(|(_, worker)| worker.dp_rank());
-        for (id, worker) in workers {
-            let desired = self.stream_of(&id, &worker);
-            if desired == Some(SubscriptionKind::Events) && reset.contains(&id) {
-                self.collector
-                    .restart_worker_stream(&worker, SubscriptionKind::Events)
-                    .await;
-            } else {
-                self.collector.reconcile_worker(&worker, |_| desired).await;
+    fn reconcile_signals(&self, told: &mut HashSet<String>, tasks: &mut JoinSet<()>) {
+        let reset = Arc::new(self.objects.take_signals_reset());
+        let mut by_engine: HashMap<String, Vec<_>> = HashMap::new();
+        for (id, worker) in self.registry.get_all_with_ids() {
+            if *worker.connection_mode() != ConnectionMode::Grpc {
+                continue;
             }
-            if desired.is_some() {
+            if self.stream_of(&id, &worker).is_some() {
                 told.insert(worker.url().to_owned());
             }
+            by_engine
+                .entry(worker.base_url().to_owned())
+                .or_default()
+                .push((id, worker));
+        }
+        let mut engines: Vec<_> = by_engine.into_values().collect();
+        for ranks in &mut engines {
+            ranks.sort_by_key(|(_, worker)| worker.dp_rank());
+        }
+        let workers = RECONCILE_CONCURRENCY.min(engines.len());
+        let queue = Arc::new(Mutex::new(engines));
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let reset = Arc::clone(&reset);
+            let collector = Arc::clone(&self.collector);
+            let objects = Arc::clone(&self.objects);
+            let loads = self.loads.get().cloned();
+            tasks.spawn(async move {
+                loop {
+                    let Some(ranks) = queue.lock().pop() else {
+                        break;
+                    };
+                    for (id, worker) in ranks {
+                        let desired = |w: &Arc<dyn Worker>| {
+                            Self::stream_of_in(&objects, loads.as_ref(), &id, w)
+                        };
+                        if reset.contains(&id) && desired(&worker) == Some(SubscriptionKind::Events)
+                        {
+                            collector
+                                .restart_worker_stream(&worker, SubscriptionKind::Events)
+                                .await;
+                        }
+                        collector.reconcile_worker(&worker, desired).await;
+                    }
+                }
+            });
         }
     }
 
@@ -152,19 +184,26 @@ impl<G: Generation> KvFeed<G> {
         id: &WorkerId,
         worker: &Arc<dyn Worker>,
     ) -> Option<SubscriptionKind> {
+        Self::stream_of_in(&self.objects, self.loads.get(), id, worker)
+    }
+
+    fn stream_of_in(
+        objects: &Objects<G>,
+        loads: Option<&Weak<WorkerMonitor<G>>>,
+        id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<SubscriptionKind> {
         if *worker.connection_mode() != ConnectionMode::Grpc {
             return None;
         }
         let indexed = worker.dp_rank().is_none_or(|rank| rank == 0)
-            && self
-                .objects
+            && objects
                 .row_of(id)
                 .is_some_and(|row| indexed_under(&row).is_some());
         if indexed {
             return Some(SubscriptionKind::Events);
         }
-        self.loads
-            .get()
+        loads
             .and_then(Weak::upgrade)
             .is_some_and(|monitor| monitor.loads_wanted(std::slice::from_ref(worker)))
             .then_some(SubscriptionKind::Loads)

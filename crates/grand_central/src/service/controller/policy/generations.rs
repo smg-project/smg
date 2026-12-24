@@ -194,7 +194,8 @@ impl Generations {
         let warm_store = Arc::clone(&store);
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
         let warm_holder = Arc::clone(&holder);
-        let warm: Preparing = Box::new(move |needs, commit| {
+        let warm_fence = fence.clone();
+        let warm: Preparing = Box::new(move |needs, leading, commit| {
             if needs.ring {
                 warm_holder.warm_rings();
                 #[cfg(test)]
@@ -206,8 +207,19 @@ impl Generations {
                         warm_holder.warm_rings();
                     }
                     let published = commit()?;
-                    let moved = if published {
-                        warm_holder.restate_event_signals_locked(&warm_store)
+                    let moved = if published && leading {
+                        match lead_under(warm_fence.as_deref()) {
+                            Some(Leading::Alone) => {
+                                warm_holder
+                                    .restate_event_signals_locked(&warm_store, None, &|| true)
+                            }
+                            Some(Leading::Term(term)) => warm_holder.restate_event_signals_locked(
+                                &warm_store,
+                                Some(term),
+                                &|| lead_under(warm_fence.as_deref()) == Some(Leading::Term(term)),
+                            ),
+                            None => 0,
+                        }
                     } else {
                         0
                     };

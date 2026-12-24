@@ -85,6 +85,7 @@ use crate::{
 use crate::{
     document::spec::ViewLists,
     engine::{view::WireModes, Engine},
+    store::MembershipChange,
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
@@ -792,30 +793,15 @@ impl<G: Generation> Objects<G> {
         std::mem::take(&mut *self.signals_reset.lock())
     }
 
-    #[cfg(feature = "controller")]
-    fn set_event_signal(&self, held: &mut Held, id: WorkerId, oid: ObjectId, on: bool) -> bool {
-        let Some(mut laid) = held.rows.get(&oid).cloned() else {
-            return false;
-        };
-        if laid.object.status() == ObjectStatus::Draining {
-            return false;
-        }
-        Arc::make_mut(&mut laid.remainder).signals.events = on;
-        let dialed = self.dials_row(laid.remainder.reachable_from);
-        if let Some(entry) = held.objects.get_mut(&id) {
-            entry.1 = laid.clone();
-        }
-        if let Some(tables) = held.tables.as_ref().filter(|_| dialed) {
-            tables.member(&laid.remainder.row(laid.object.as_ref()));
-        }
-        held.rows.insert(oid, laid);
-        true
-    }
-
     /// Reconciles discovery gRPC workers' cache-event signals and KV-index lanes in place under
-    /// the active spec. Caller holds `self.turn`.
+    /// the active spec, journaling each moved row as `Relabelled`. Caller holds `self.turn`.
     #[cfg(feature = "controller")]
-    pub(crate) fn restate_event_signals_locked(&self, store: &MemoryStore) -> usize {
+    pub(crate) fn restate_event_signals_locked(
+        &self,
+        store: &MemoryStore,
+        term: Option<u64>,
+        leads: &dyn Fn() -> bool,
+    ) -> usize {
         let world = store.snapshot();
         let engine = world.spec().engine();
         let mut changes = Vec::new();
@@ -836,16 +822,43 @@ impl<G: Generation> Objects<G> {
         });
         let mut moved = 0;
         let mut reset = Vec::new();
-        let mut held = self.held.write();
         for (row_id, oid, rank, wanted) in changes {
-            if self.set_event_signal(&mut held, row_id, oid.clone(), wanted) {
-                if !wanted && rank == 0 {
-                    reset.push(oid);
-                }
-                moved += 1;
+            let Some((mut before, mut next)) = ({
+                let held = self.held.read();
+                held.rows
+                    .get(&oid)
+                    .filter(|laid| laid.object.status() != ObjectStatus::Draining)
+                    .map(|laid| {
+                        (
+                            laid.remainder.row_before(laid.object.as_ref()),
+                            laid.remainder.row(laid.object.as_ref()),
+                        )
+                    })
+            }) else {
+                continue;
+            };
+            if next.facts.signals.events == wanted {
+                continue;
             }
+            next.facts.signals.events = wanted;
+            next.revision += 1;
+            let change = MembershipChange::Relabelled { id: row_id };
+            if !store.follow_objects(
+                change,
+                Some(next.clone()),
+                Some(before.revision),
+                Some(&mut before),
+                term,
+                leads,
+            ) {
+                continue;
+            }
+            self.restate(&next);
+            if !wanted && rank == 0 {
+                reset.push(oid);
+            }
+            moved += 1;
         }
-        drop(held);
         if !reset.is_empty() {
             let mut pending = self.signals_reset.lock();
             if self.signals_changed.receiver_count() > 0 {

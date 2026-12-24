@@ -31,24 +31,25 @@ use tracing::{
     Dispatch,
 };
 
-use super::{
-    super::Generations, election, followed, ring_warm::on_outside_warm, sent, yaml, LEAST_LOAD,
-};
+use super::{super::Generations, election, ring_warm::on_outside_warm, sent, yaml, LEAST_LOAD};
 use crate::{
     document::{
         operator::{test_support::Logged, ApplyOutcome},
         spec::PolicySpec,
     },
     engine::view::{Role, WireModes, WorkerId},
-    service::controller::{
-        replication::{election::LeasePlace, standby::Lag, tests::journaled_from},
-        workers::membership::MembershipCalls,
-        Controller,
+    service::{
+        controller::{
+            replication::{election::LeasePlace, standby::Lag, tests::journaled_from},
+            workers::membership::MembershipCalls,
+            Controller,
+        },
+        replication::{Event as LogEvent, Log},
     },
     stages::registry::StageRegistry,
     store::{
-        memory::seam, GatewayId, MemoryStore, Position, Reachability, Registrant, Signals,
-        StoreCheckpoint, WorkerFacts, WorkerRow,
+        memory::seam, GatewayId, Journal, MembershipChange, MemoryStore, Position, Reachability,
+        Registrant, Signals, WorkerFacts, WorkerRow, WorkerStatus,
     },
     worker_host::{KvFeed, KvHost, KvTables, Members, Objects, DISCOVERY},
 };
@@ -143,6 +144,7 @@ impl Lines {
 
 struct Replica {
     store: Arc<MemoryStore>,
+    log: Arc<Log>,
     tables: Arc<KvTables>,
     objects: Arc<Objects<Members>>,
     door: Arc<MembershipCalls>,
@@ -171,7 +173,7 @@ impl Replica {
         );
         let door = Arc::new(MembershipCalls::based(
             Arc::clone(&store),
-            log,
+            Arc::clone(&log),
             0,
             Arc::clone(&objects),
         ));
@@ -186,6 +188,7 @@ impl Replica {
         );
         Self {
             store,
+            log,
             tables,
             objects,
             door,
@@ -760,8 +763,8 @@ async fn reconcile_signals_records_url_so_lag_stops_removed_worker() {
     let r = Replica::new();
     let url = "grpc://127.0.0.1:49041";
     let id = r.lay_grpc(url, Role::Single);
-    let rev = r.row(url).revision;
     yaml(&r.generations, cache_aware_yaml()).expect("apply cache_aware");
+    let rev = r.row(url).revision;
 
     let feed = KvFeed::new(Arc::clone(&r.objects));
     let mut told = HashSet::new();
@@ -788,29 +791,74 @@ async fn reconcile_signals_records_url_so_lag_stops_removed_worker() {
 }
 
 #[tokio::test]
-async fn standby_following_generation_and_snapshot_restore_restate_event_signals_in_place() {
+async fn standby_following_generation_and_relabel_entries_updates_standby() {
     let leader = Replica::new();
     let url = "grpc://127.0.0.1:49051";
-    leader.lay_grpc(url, Role::Single);
+    let leader_id = leader.lay_grpc(url, Role::Single);
+    let place_before = leader.log.head();
     yaml(&leader.generations, cache_aware_yaml()).expect("leader applies cache_aware");
     let event = sent(&leader.generations);
 
-    // Part A: standby follows replicated Event::Generation.
-    let standby = Replica::new();
-    let standby_id = standby.lay_grpc(url, Role::Single);
-    let before = standby.objects.registry().get_by_url(url).expect("worker");
+    let mut entries = Vec::new();
+    leader
+        .log
+        .read(place_before, usize::MAX, &mut entries)
+        .expect("read leader log");
+    let relabel = entries
+        .iter()
+        .find_map(|entry| match &entry.event {
+            LogEvent::Member {
+                epoch,
+                change: change @ MembershipChange::Relabelled { id },
+                row: Some(row),
+                ..
+            } if *id == leader_id => Some((entry.at, *epoch, *change, (**row).clone())),
+            _ => None,
+        })
+        .expect("leader logged Relabelled for signal change");
+    assert!(relabel.3.facts.signals.events);
+
+    // Part A: standby follows replicated Event::Generation without inventing local entries,
+    // then applies the leader's replicated Relabelled entry.
+    let standby = Replica::standby();
+    let standby_row = leader.objects.checkpoint(&leader.store);
+    let mut initial = standby_row.clone();
+    initial.at = place_before;
+    initial.epoch = relabel.1 - 1;
+    initial.rows[0].facts.signals.events = false;
+    initial.rows[0].revision -= 1;
+    assert!(standby.objects.restore_from(&standby.store, initial));
     let feed = KvFeed::new(Arc::clone(&standby.objects));
     let (stop, stopped) = watch::channel(false);
     let both = async {
         tokio::join!(biased; feed.run(stopped), async {
             assert_eq!(feed.collector().slot_ids(url).await, (None, None));
-            followed(&standby.generations, &event).expect("standby follows generation");
+            let gen_at = entries
+                .iter()
+                .find(|entry| matches!(entry.event, LogEvent::Generation { .. }))
+                .expect("generation entry")
+                .at;
+            let guard = standby.log.adopt(gen_at).expect("adopt generation");
+            standby
+                .generations
+                .following(&event)
+                .expect("following")
+                .land(Some(gen_at))
+                .expect("standby lands generation");
+            assert!(guard.landed());
+            assert!(
+                !standby.asks(url),
+                "standby waits for leader's Relabelled entry instead of mutating locally"
+            );
+
+            let (at, epoch, change, row) = relabel;
+            let guard = standby.log.adopt(at).expect("adopt relabel");
+            assert!(standby
+                .objects
+                .follow_at(&standby.store, at, epoch, change, Some(row)));
+            assert!(guard.landed());
             assert!(standby.asks(url));
-            assert!(standby.tables.lane_metrics().contains_key(&standby_id));
-            assert!(Arc::ptr_eq(
-                &standby.objects.registry().get_by_url(url).expect("worker"),
-                &before
-            ));
+            assert!(standby.tables.lane_metrics().contains_key(&leader_id));
             timeout(WAIT, async {
                 loop {
                     if feed.collector().slot_ids(url).await.0.is_some() {
@@ -828,15 +876,9 @@ async fn standby_following_generation_and_snapshot_restore_restate_event_signals
         .await
         .expect("standby generation follow");
 
-    // Part B: standby restores snapshot with stale signals.events = false alongside cache_aware.
+    // Part B: leader's snapshot already carries the restated signal and revision.
     let restored = Replica::standby();
-    let mut stale_row = leader.row(url);
-    stale_row.facts.signals.events = false;
-    let cut = StoreCheckpoint {
-        at: Position { term: TERM, seq: 5 },
-        epoch: 1,
-        rows: vec![stale_row],
-    };
+    let cut = leader.objects.checkpoint(&leader.store);
     let mut following = restored
         .generations
         .following_snapshot(&event)
@@ -848,10 +890,8 @@ async fn standby_following_generation_and_snapshot_restore_restate_event_signals
         })
         .expect("restore succeeds");
     assert!(landed);
-    assert!(
-        restored.asks(url),
-        "restore_from_with must restate stale discovery signals under the restored spec"
-    );
+    assert!(restored.asks(url));
+    assert_eq!(restored.row(url).revision, leader.row(url).revision);
     assert!(restored
         .tables
         .lane_metrics()
@@ -948,4 +988,268 @@ async fn slow_removal_does_not_block_unrelated_signal_reconcile() {
     timeout(WAIT * 3, both)
         .await
         .expect("slow removal isolation");
+}
+
+#[test]
+fn restate_releases_held_write_lock_between_rows_so_readers_proceed() {
+    use std::sync::atomic::AtomicUsize;
+
+    use parking_lot::Mutex as SyncMutex;
+
+    struct Interposed {
+        inner: Arc<Log>,
+        relabels: AtomicUsize,
+        on_second_relabel: SyncMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Journal for Interposed {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            if matches!(change, MembershipChange::Relabelled { .. })
+                && self.relabels.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                if let Some(hook) = self.on_second_relabel.lock().take() {
+                    hook();
+                }
+            }
+            self.inner.member(at, term, epoch, change, row, left)
+        }
+
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.inner
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.inner.generation(at, generation);
+        }
+
+        fn term_rose(&self, term: u64) {
+            self.inner.term_rose(term);
+        }
+
+        fn term_followed(&self, at: Position) {
+            self.inner.term_followed(at);
+        }
+
+        fn head(&self) -> Position {
+            self.inner.head()
+        }
+
+        fn followed(&self) -> Option<u64> {
+            self.inner.followed()
+        }
+
+        fn led(&self) -> Option<u64> {
+            self.inner.led()
+        }
+
+        fn released(&self) {
+            self.inner.released();
+        }
+
+        fn restart(&self, at: Position) -> bool {
+            Journal::restart(self.inner.as_ref(), at)
+        }
+    }
+
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
+    let journal = Arc::new(Interposed {
+        inner: Arc::clone(&log),
+        relabels: AtomicUsize::new(0),
+        on_second_relabel: SyncMutex::new(None),
+    });
+    let store = Arc::new(MemoryStore::journaled(
+        Arc::clone(&journal) as Arc<dyn Journal>
+    ));
+    MemoryStore::set_term(store.as_ref(), TERM);
+    let tables = Arc::new(KvTables::default());
+    let objects =
+        Arc::new(Objects::new(Arc::new(WorkerRegistry::new())).with_kv_tables(Arc::clone(&tables)));
+    let generations = Generations::stating(
+        Arc::clone(&store),
+        catalog(),
+        Arc::clone(&objects),
+        None,
+        Lag::new(Duration::ZERO).1,
+        None,
+    );
+    let url_a = "grpc://10.90.7.1:9000";
+    let url_b = "grpc://10.90.7.2:9000";
+    for url in [url_a, url_b] {
+        objects
+            .upsert(
+                &store,
+                WorkerFacts {
+                    key: url.to_owned(),
+                    engine: url.to_owned(),
+                    models: vec![MODEL.to_owned()],
+                    wire_modes: WireModes::GRPC,
+                    ..WorkerFacts::default()
+                },
+                discovery(url),
+            )
+            .expect("worker");
+    }
+    let oid_a = objects.registry().get_id_by_url(url_a).expect("oid a");
+    let oid_b = objects.registry().get_id_by_url(url_b).expect("oid b");
+    let reader_objects = Arc::clone(&objects);
+    let observed = Arc::new(SyncMutex::new(None));
+    let observed_hook = Arc::clone(&observed);
+    *journal.on_second_relabel.lock() = Some(Box::new(move || {
+        let (tx, rx) = mpsc::channel();
+        let o = Arc::clone(&reader_objects);
+        let (a, b) = (oid_a.clone(), oid_b.clone());
+        let handle = thread::spawn(move || {
+            let a_on = o.row_of(&a).expect("row a").facts.signals.events;
+            let b_on = o.row_of(&b).expect("row b").facts.signals.events;
+            let _ = tx.send((a_on, b_on));
+        });
+        let pair = rx
+            .recv_timeout(WAIT)
+            .expect("held.read() must succeed between rows of restate_event_signals_locked");
+        handle.join().expect("reader joins");
+        *observed_hook.lock() = Some(pair);
+    }));
+
+    yaml(&generations, cache_aware_yaml()).expect("apply cache_aware");
+    let (a_on, b_on) = observed.lock().expect("hook ran between rows");
+    assert_ne!(
+        a_on, b_on,
+        "reader between row 1 and row 2 must see one row restated and the other still pending"
+    );
+}
+
+#[tokio::test]
+async fn blocked_events_to_loads_teardown_does_not_stall_other_engines_or_registry_events() {
+    let r = Replica::new();
+    let url_a = "grpc://127.0.0.1:49071";
+    let url_b = "grpc://127.0.0.1:49072";
+    let url_c = "grpc://127.0.0.1:49073";
+    let row_a = r.lay_grpc(url_a, Role::Prefill);
+    let row_b = r.lay_grpc(url_b, Role::Decode);
+    yaml(&r.generations, pd_pair_yaml("cache_aware", "least_load")).expect("gen 1");
+
+    let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(r.objects.registry()),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    feed.set_loads_wanted(&monitor);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let slot_a = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_a).await {
+                        if host.sink().has_feed(row_a) {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A opens events stream and sink feed");
+            let slot_b = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_b).await {
+                        break id;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine B opens loads stream");
+
+            // Block engine A's Events -> Loads teardown on sink removal permits.
+            let permits = SINK_REMOVAL_PERMITS
+                .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+                .await
+                .expect("removal permits");
+            yaml(&r.generations, pd_pair_yaml("least_load", "cache_aware")).expect("gen 2");
+
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url_a).await == (None, Some(slot_a)) {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A parked switching Events -> Loads while still registered");
+
+            // Engine B's concurrent Loads -> Events switch must complete while A is blocked.
+            timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_b).await {
+                        if id != slot_b && host.sink().has_feed(row_b) {
+                            break;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine B switches Loads -> Events while engine A teardown is blocked");
+
+            // A new registry event (Registered) must also be processed while A is blocked.
+            r.lay_grpc(url_c, Role::Decode);
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url_c).await.0.is_some() {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("registry Registered event processed while engine A teardown is blocked");
+
+            assert_eq!(
+                feed.collector().slot_ids(url_a).await,
+                (None, Some(slot_a)),
+                "engine A is still parked until permits release"
+            );
+            drop(permits);
+            timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_a).await {
+                        if id != slot_a {
+                            break;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A finishes switching to Loads after permits release");
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT * 3, both)
+        .await
+        .expect("concurrent signal reconciliation test finishes");
 }

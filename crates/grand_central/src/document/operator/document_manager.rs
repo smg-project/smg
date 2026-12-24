@@ -122,7 +122,7 @@ pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
 type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
 #[cfg(feature = "controller")]
 pub(crate) type Preparing =
-    Box<dyn Fn(Needs, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
+    Box<dyn Fn(Needs, bool, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
 
 /// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
 /// ignore it.
@@ -559,7 +559,7 @@ impl DocumentManager {
             return Ok(ApplyOutcome::Unchanged(standing));
         };
         let generation = next.generation();
-        if !self.enter(next, hold(generation), publish, on_standing)? {
+        if !self.enter(next, hold(generation), publish, on_standing, true)? {
             return Ok(ApplyOutcome::Waits(standing));
         }
         drop(applying);
@@ -574,7 +574,10 @@ impl DocumentManager {
         kept: Held,
         publish: impl FnOnce(&MemoryStore, AppliedSpec) -> Result<bool, StaleGeneration>,
         on_standing: impl FnOnce(u64, Digest),
+        leading: bool,
     ) -> Result<bool, StaleGeneration> {
+        #[cfg(not(feature = "controller"))]
+        let _ = leading;
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
         #[cfg(feature = "controller")]
@@ -595,7 +598,7 @@ impl DocumentManager {
         let mut commit = || run.take().map_or(Ok(false), |run| run());
         #[cfg(feature = "controller")]
         let published = match &self.preparing {
-            Some(preparing) if generation > standing => preparing(needs, &mut commit)?,
+            Some(preparing) if generation > standing => preparing(needs, leading, &mut commit)?,
             _ => commit()?,
         };
         #[cfg(not(feature = "controller"))]
@@ -884,7 +887,7 @@ impl DocumentManager {
             audit,
         };
         match next {
-            Some(next) => drop(self.enter(next, kept, publish_local, |_, _| {})?),
+            Some(next) => drop(self.enter(next, kept, publish_local, |_, _| {}, true)?),
             None => {
                 let standing = self.generation();
                 if standing != generation {
@@ -1099,7 +1102,7 @@ impl DocumentManager {
             applied,
             audit,
         };
-        if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}) {
+        if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}, true) {
             // Try removal before unlocking because a restart may run a leftover file.
             return Err(match dir.forget() {
                 Ok(()) => stale.into(),
@@ -1320,7 +1323,9 @@ impl FollowerTurn<'_> {
             };
             applied.map(|()| true)
         };
-        self.door.enter(next, kept, publish, on_standing).map(drop)
+        self.door
+            .enter(next, kept, publish, on_standing, false)
+            .map(drop)
     }
 
     pub(crate) fn restore_handed(

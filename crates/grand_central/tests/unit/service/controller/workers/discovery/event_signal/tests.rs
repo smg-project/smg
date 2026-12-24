@@ -1203,7 +1203,7 @@ async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
 }
 
 #[tokio::test]
-async fn generations_reload_at_512_workers_updates_signals_in_place_with_zero_membership_epochs() {
+async fn generations_reload_at_512_workers_restates_signals_in_place_without_replacing_objects() {
     use crate::{
         document::spec::PolicySpec,
         service::controller::{
@@ -1222,6 +1222,7 @@ async fn generations_reload_at_512_workers_updates_signals_in_place_with_zero_me
         bed.lay(url, WireModes::GRPC, discovery(url));
     }
     let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
+    let rev_before: Vec<u64> = urls.iter().map(|url| bed.row(url).revision).collect();
     let lag = Lag::new(Duration::ZERO).1;
     let generations = Generations::stating(
         Arc::clone(&bed.store),
@@ -1253,8 +1254,9 @@ async fn generations_reload_at_512_workers_updates_signals_in_place_with_zero_me
         .expect("apply cache_aware");
     let first_pass = bed.signals.pass().await;
 
-    assert_eq!(bed.store.epoch() - epoch_before, 0);
-    assert_eq!(bed.log.head().seq - seq_before, 1);
+    let rows = u64::try_from(FLEET).expect("fleet count");
+    assert_eq!(bed.store.epoch() - epoch_before, rows);
+    assert_eq!(bed.log.head().seq - seq_before, rows + 1);
     #[cfg(feature = "test-util")]
     assert_eq!(bed.objects.registry().fleet_builds() - builds_before, 1);
     let replaced = urls
@@ -1263,7 +1265,10 @@ async fn generations_reload_at_512_workers_updates_signals_in_place_with_zero_me
         .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
         .count();
     assert_eq!(replaced, 0);
-    assert!(urls.iter().all(|url| bed.asks(url)));
+    assert!(urls
+        .iter()
+        .zip(&rev_before)
+        .all(|(url, rev)| bed.asks(url) && bed.row(url).revision == rev + 1));
     assert_eq!(tables.lane_metrics().len(), FLEET);
     assert_eq!(first_pass, Ok(moved(0)));
     assert_eq!(bed.turns(), 0);
@@ -1274,9 +1279,12 @@ async fn generations_reload_at_512_workers_updates_signals_in_place_with_zero_me
         .apply(least_load, Format::Yaml)
         .expect("apply least_load");
 
-    assert_eq!(bed.store.epoch() - epoch_off, 0);
-    assert_eq!(bed.log.head().seq - seq_off, 1);
-    assert!(urls.iter().all(|url| !bed.asks(url)));
+    assert_eq!(bed.store.epoch() - epoch_off, rows);
+    assert_eq!(bed.log.head().seq - seq_off, rows + 1);
+    assert!(urls
+        .iter()
+        .zip(&rev_before)
+        .all(|(url, rev)| !bed.asks(url) && bed.row(url).revision == rev + 2));
     assert_eq!(tables.lane_metrics().len(), 0);
     assert_eq!(bed.signals.pass().await, Ok(moved(0)));
     assert_eq!(bed.turns(), 0);
