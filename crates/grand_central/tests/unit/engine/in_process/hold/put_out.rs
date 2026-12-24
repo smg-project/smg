@@ -3809,3 +3809,705 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
     assert!(put_out(&wait).is_some());
     drop((fill, fill_a, listed, wait));
 }
+
+#[tokio::test]
+async fn burst_of_arrivals_preempts_each_victim_as_handed_room_promotes_next_head() {
+    let engine = engine_of_two(8);
+    let members = PublishedList::new(pool(3));
+    let mut victims = [0, 1, 2].map(|at| {
+        let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+        let mut placed = placed.expect("room");
+        placed.sent(Side::Single);
+        (Some(placed), wait.expect("listed"))
+    });
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected held ticket, got {other:?}"),
+    };
+    let h1 = waits(engine.place(&ask()));
+    let h2 = waits(engine.place(&ask()));
+    let h3 = waits(engine.place(&ask()));
+
+    assert!(
+        put_out(&victims[2].1).is_some(),
+        "first arrival puts out newest victim"
+    );
+    assert!(
+        put_out(&victims[1].1).is_none(),
+        "second arrival waits behind first"
+    );
+    assert!(
+        put_out(&victims[0].1).is_none(),
+        "third arrival waits behind second"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+
+    victims[2].0.take();
+    assert_eq!(
+        engine.turn(h1).await,
+        Turn::Now,
+        "first arrival receives victim 2's room"
+    );
+    assert!(
+        put_out(&victims[1].1).is_some(),
+        "promoted second arrival puts out next victim once victim 2's room is handed"
+    );
+    assert!(
+        put_out(&victims[0].1).is_none(),
+        "third arrival still waits behind second"
+    );
+    assert_eq!(counted_out(engine), Some(2));
+    let mut p1 = engine
+        .place(&request(
+            -5,
+            0,
+            Some(h1),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("first turn places");
+    p1.sent(Side::Single);
+
+    victims[1].0.take();
+    assert_eq!(
+        engine.turn(h2).await,
+        Turn::Now,
+        "second arrival receives victim 1's room"
+    );
+    assert!(
+        put_out(&victims[0].1).is_some(),
+        "promoted third arrival puts out final victim once victim 1's room is handed"
+    );
+    assert_eq!(counted_out(engine), Some(3));
+    let mut p2 = engine
+        .place(&request(
+            -5,
+            0,
+            Some(h2),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("second turn places");
+    p2.sent(Side::Single);
+
+    victims[0].0.take();
+    assert_eq!(
+        engine.turn(h3).await,
+        Turn::Now,
+        "third arrival receives victim 0's room"
+    );
+    let p3 = engine
+        .place(&request(
+            -5,
+            0,
+            Some(h3),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("third turn places");
+    drop((p1, p2, p3, victims));
+}
+
+#[tokio::test]
+async fn owed_victim_room_handed_on_sweep_promotes_next_head_to_preempt() {
+    let engine = engine_of_two(8);
+    let members = PublishedList::new(pool(2));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("first arrival must wait");
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        panic!("second arrival must wait");
+    };
+    assert!(put_out(&w1).is_some(), "first arrival puts out victim 1");
+    assert!(put_out(&w0).is_none(), "second arrival waits behind first");
+
+    members.workers()[1].set_status(WorkerStatus::NotReady);
+    drop((v1, w1));
+    assert!(
+        room_is_owed(engine),
+        "unready worker leaves victim 1's room owed"
+    );
+    assert!(
+        put_out(&w0).is_none(),
+        "second arrival cannot look before owed room is handed"
+    );
+
+    members.workers()[1].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+    assert!(
+        !room_is_owed(engine),
+        "sweep hands the owed victim room to h1"
+    );
+    assert_eq!(engine.turn(h1).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_some(),
+        "handing the owed room in wake_all must promote h2 to put out victim 0"
+    );
+    assert_eq!(counted_out(engine), Some(2));
+    drop((v0, w0));
+    assert_eq!(engine.turn(h2).await, Turn::Now);
+}
+
+#[tokio::test]
+async fn unobservable_refresh_hand_owed_promotes_next_head_to_preempt() {
+    use crate::engine::{
+        framework::admission::{LoadLimits, TicketEnd},
+        in_process::document::AtEntry,
+    };
+
+    struct AlwaysRefresh(AtEntry);
+
+    impl Rooms for AlwaysRefresh {
+        type Room<'a>
+            = Arc<LoadLimits>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<Self::Room<'a>> {
+            (*self.0).room(admission, model, pools)
+        }
+        fn needs_unobservable_refresh(&self, _: &Self::Room<'_>) -> bool {
+            true
+        }
+        fn refresh_unobservable(&self, room: &Self::Room<'_>) {
+            (*self.0).refresh_unobservable(room);
+        }
+        fn refresh_unobservable_limits(&self, room: &LoadLimits) {
+            (*self.0).refresh_unobservable_limits(room);
+        }
+        fn number(&self) -> u64 {
+            (*self.0).number()
+        }
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            (*self.0).unheld(admission, band, end, waited);
+        }
+    }
+
+    let engine = engine_of_two(8);
+    let members = PublishedList::new(pool(2));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("first arrival must wait");
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        panic!("second arrival must wait");
+    };
+    assert!(put_out(&w1).is_some());
+
+    members.workers()[1].set_status(WorkerStatus::NotReady);
+    drop((v1, w1));
+    assert!(room_is_owed(engine));
+
+    members.workers()[1].set_status(WorkerStatus::Ready);
+    let now = Instant::now();
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let _ = admitted.swept(&engine.clock, now);
+    engine.tickets.reported(&AlwaysRefresh(doc), now);
+
+    assert!(!room_is_owed(engine));
+    assert_eq!(engine.turn(h1).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_some(),
+        "post-refresh hand_owed_of in wake_all must promote h2 to put out victim 0"
+    );
+    assert_eq!(counted_out(engine), Some(2));
+    drop((v0, w0));
+    assert_eq!(engine.turn(h2).await, Turn::Now);
+}
+
+#[tokio::test]
+async fn filed_back_handing_owed_room_promotes_next_head_to_preempt() {
+    let engine = engine_of_two(8);
+    let members = PublishedList::new(pool(2));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("first arrival must wait");
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        panic!("second arrival must wait");
+    };
+    assert!(put_out(&w1).is_some());
+
+    members.workers()[1].set_status(WorkerStatus::NotReady);
+    drop((v1, w1));
+    assert!(room_is_owed(engine));
+
+    members.workers()[1].set_status(WorkerStatus::Ready);
+    let now = Instant::now();
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let _ = admitted.swept(&engine.clock, now);
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("load limits");
+    let back = PutBack {
+        room: &room,
+        lent: Some(&room),
+        model: MODEL,
+        band: -100,
+        part: Part::default(),
+        pools: FIRST,
+        carried: Carried::default(),
+    };
+    let Back::Filed { id, .. } = engine.tickets.put_back(&back, &*doc, now) else {
+        panic!("put_back must file");
+    };
+
+    assert!(!room_is_owed(engine));
+    assert_eq!(engine.turn(h1).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_some(),
+        "filed_back handing an owed room must promote h2 to put out victim 0"
+    );
+    assert_eq!(counted_out(engine), Some(2));
+    drop((v0, w0));
+    assert_eq!(engine.turn(h2).await, Turn::Now);
+    assert!(engine.tickets.give_up(id, &*doc, now));
+}
+
+#[tokio::test]
+async fn higher_band_taking_handed_room_arms_unseen_lower_head_but_not_already_claimed() {
+    let queues = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, one_per_worker(), 8),
+        queues.clone(),
+    ));
+    let members = PublishedList::new(pool(2));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let Err(Unplaced::Held(hi)) =
+        engine.place(&request(-1, 0, None, WorkerLists::Single(members.lent())))
+    else {
+        panic!("hi must wait");
+    };
+    let Err(Unplaced::Held(lo)) =
+        engine.place(&request(-5, 0, None, WorkerLists::Single(members.lent())))
+    else {
+        panic!("lo must wait");
+    };
+    assert!(put_out(&w1).is_some(), "higher band puts out victim 1");
+    assert!(
+        put_out(&w0).is_none(),
+        "unseen lower band waits behind higher band"
+    );
+
+    drop((v1, w1));
+    assert_eq!(engine.turn(hi).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_some(),
+        "unseen lower band promoted by handed room must put out victim 0"
+    );
+    drop((v0, w0));
+    assert_eq!(engine.turn(lo).await, Turn::Now);
+
+    // Already-claimed lower band jumped by a higher band must not look a second time.
+    let engine2 = hosted(&queued(
+        holding(stock("round_robin"), 1, one_per_worker(), 8),
+        queues,
+    ));
+    let members2 = PublishedList::new(pool(3));
+    let mut vs = [0, 1, 2].map(|at| {
+        let (p, w) = engine2.preemptible(|| single_on(engine2, &members2, at, -100, None));
+        let mut p = p.expect("room");
+        p.sent(Side::Single);
+        (Some(p), w.expect("listed"))
+    });
+    let Err(Unplaced::Held(lo2)) =
+        engine2.place(&request(-5, 0, None, WorkerLists::Single(members2.lent())))
+    else {
+        panic!("lo2 must wait");
+    };
+    assert!(
+        put_out(&vs[2].1).is_some(),
+        "lo2 spends its one look on victim 2"
+    );
+    let Err(Unplaced::Held(hi2)) =
+        engine2.place(&request(-1, 0, None, WorkerLists::Single(members2.lent())))
+    else {
+        panic!("hi2 must wait");
+    };
+    assert!(
+        put_out(&vs[1].1).is_some(),
+        "hi2 jumps ahead and puts out victim 1"
+    );
+    assert!(put_out(&vs[0].1).is_none());
+
+    vs[2].0.take();
+    assert_eq!(
+        engine2.turn(hi2).await,
+        Turn::Now,
+        "hi2 takes victim 2's handed room"
+    );
+    assert!(
+        put_out(&vs[0].1).is_none(),
+        "restored lo2 already spent its one look and must not evict victim 0"
+    );
+    assert_eq!(counted_out(engine2), Some(2));
+    vs[1].0.take();
+    assert_eq!(
+        engine2.turn(lo2).await,
+        Turn::Now,
+        "lo2 receives victim 1's room"
+    );
+    drop(vs);
+}
+
+#[tokio::test]
+async fn head_taking_unrelated_room_leaves_promoted_waiter_unarmed_for_pending_victim() {
+    let engine = engine_of_two(8);
+    let members = PublishedList::new(pool(3));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let mut other = single_on(engine, &members, 2, -5, None).expect("room on w2");
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+    other.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("h1 must wait");
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        panic!("h2 must wait");
+    };
+    assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
+    assert!(put_out(&w0).is_none());
+
+    drop(other);
+    assert_eq!(engine.turn(h1).await, Turn::Now, "h1 takes unrelated w2");
+    assert!(
+        put_out(&w0).is_none(),
+        "promoted h2 must not put out a second victim while victim 1's room is still on its way"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+
+    drop((v1, w1));
+    assert_eq!(
+        engine.turn(h2).await,
+        Turn::Now,
+        "h2 inherits victim 1's handed room"
+    );
+    assert!(put_out(&w0).is_none(), "victim 0 kept running");
+    drop((v0, w0));
+}
+
+#[tokio::test]
+async fn canceling_or_expiring_head_leaves_promoted_waiter_unarmed_for_pending_victim() {
+    for timeout in [false, true] {
+        let engine = engine_of_two(8);
+        let members = PublishedList::new(pool(2));
+        let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+        let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+        let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+        let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+        v0.sent(Side::Single);
+        v1.sent(Side::Single);
+
+        let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+            panic!("h1 must wait");
+        };
+        let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+            panic!("h2 must wait");
+        };
+        assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
+        assert!(put_out(&w0).is_none());
+
+        let doc = engine.in_force();
+        if timeout {
+            let expired = Instant::now() + DISPATCH_TTL + Duration::from_secs(2);
+            let _ = engine.tickets.give_up(h1.id, &*doc, expired);
+            engine.sweep(Instant::now());
+        } else {
+            assert!(engine.tickets.give_up(h1.id, &*doc, Instant::now()));
+        }
+        assert!(
+            put_out(&w0).is_none(),
+            "timeout={timeout}: promoted h2 must not put out a second victim while victim 1 is ending"
+        );
+        assert_eq!(counted_out(engine), Some(1));
+
+        drop((v1, w1));
+        assert_eq!(
+            engine.turn(h2).await,
+            Turn::Now,
+            "h2 inherits victim 1's handed room"
+        );
+        assert!(put_out(&w0).is_none());
+        drop((v0, w0));
+    }
+}
+
+#[tokio::test]
+async fn ineligible_promoted_tickets_are_never_armed_by_handed_room() {
+    use crate::engine::in_process::tickets::{Admitted, Asked as TicketAsked};
+
+    let queues = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 1000 },
+        { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+    ]);
+
+    // (a) Band without can_preempt behind a preempting head.
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, one_per_worker(), 8),
+        queues,
+    ));
+    let members = PublishedList::new(pool(2));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let Err(Unplaced::Held(h1)) =
+        engine.place(&request(-1, 0, None, WorkerLists::Single(members.lent())))
+    else {
+        panic!("h1 must wait");
+    };
+    let Err(Unplaced::Held(_no_right)) =
+        engine.place(&request(-5, 0, None, WorkerLists::Single(members.lent())))
+    else {
+        panic!("no_right must wait");
+    };
+    assert!(put_out(&w1).is_some());
+    drop((v1, w1));
+    assert_eq!(engine.turn(h1).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_none(),
+        "band without can_preempt must never preempt"
+    );
+    drop((v0, w0));
+
+    // (b) Put-back ticket in a lower can_preempt band promoted behind h1 by handed room.
+    let two_preempt = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+    ]);
+    let engine_b = hosted(&queued(
+        holding(stock("round_robin"), 1, one_per_worker(), 8),
+        two_preempt.clone(),
+    ));
+    let members_b = PublishedList::new(pool(2));
+    let (v0, w0) = engine_b.preemptible(|| single_on(engine_b, &members_b, 0, -100, None));
+    let (v1, w1) = engine_b.preemptible(|| single_on(engine_b, &members_b, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let Err(Unplaced::Held(h1)) =
+        engine_b.place(&request(-1, 0, None, WorkerLists::Single(members_b.lent())))
+    else {
+        panic!("h1 must wait");
+    };
+    let doc_b = engine_b.in_force();
+    let room_b = Rooms::room(&*doc_b, "batch", MODEL, FIRST).expect("load limits");
+    let back = PutBack {
+        room: &room_b,
+        lent: Some(&room_b),
+        model: MODEL,
+        band: -5,
+        part: Part::default(),
+        pools: FIRST,
+        carried: Carried::default(),
+    };
+    assert!(matches!(
+        engine_b.tickets.put_back(&back, &*doc_b, Instant::now()),
+        Back::Filed { .. }
+    ));
+    assert!(put_out(&w1).is_some());
+    drop((v1, w1));
+    assert_eq!(engine_b.turn(h1).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_none(),
+        "put-back ticket must never preempt when promoted"
+    );
+    drop((v0, w0));
+
+    // (c) Retained stated ticket (asked.ticket.is_some()) promoted behind h1 by handed room.
+    let engine_c = hosted(&queued(
+        holding(stock("round_robin"), 1, one_per_worker(), 8),
+        two_preempt,
+    ));
+    let members_c = PublishedList::new(pool(2));
+    let (v0, w0) = engine_c.preemptible(|| single_on(engine_c, &members_c, 0, -100, None));
+    let (v1, w1) = engine_c.preemptible(|| single_on(engine_c, &members_c, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let doc_c = engine_c.in_force();
+    let room_c = Rooms::room(&*doc_c, "batch", MODEL, FIRST).expect("load limits");
+    let old_term = 1_u64 << LeaseId::MINTED_UNDER;
+    let new_term = 2_u64 << LeaseId::MINTED_UNDER;
+    let now_c = Instant::now();
+    assert!(engine_c.tickets.lead_taken(&*doc_c, new_term, now_c));
+    let h1_ask = TicketAsked {
+        admission: "batch",
+        model: MODEL,
+        band: -1,
+        part: Part::default(),
+        pools: FIRST,
+        seed: 1,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: new_term,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+    let Admitted::Held { id: h1_id, .. } =
+        engine_c.tickets.admit(&h1_ask, &*room_c, &*doc_c, now_c)
+    else {
+        panic!("h1 must wait");
+    };
+    let retained_ask = TicketAsked {
+        band: -5,
+        seed: 2,
+        ticket: Some(old_term | 99),
+        ..h1_ask
+    };
+    assert!(matches!(
+        engine_c
+            .tickets
+            .admit(&retained_ask, &*room_c, &*doc_c, now_c),
+        Admitted::Held { id, .. } if id == (old_term | 99)
+    ));
+    assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
+    drop((v1, w1));
+    assert!(
+        engine_c.tickets.turned_for(h1_id, MODEL, FIRST),
+        "h1 takes victim 1's handed room"
+    );
+    assert!(
+        put_out(&w0).is_none(),
+        "re-asked stated ticket must never preempt when promoted by handed room"
+    );
+    drop((v0, w0));
+}
+
+#[tokio::test]
+async fn expired_promoted_head_is_not_collected_or_evicted_on_handed_turn() {
+    let engine = engine_of_two(8);
+    let members = PublishedList::new(pool(2));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("h1 must wait");
+    };
+    let Err(Unplaced::Held(_h2)) = engine.place(&ask()) else {
+        panic!("h2 must wait");
+    };
+    assert!(put_out(&w1).is_some());
+
+    // Mark w1 NotReady so dropping v1 owes the room without running handed yet.
+    members.workers()[1].set_status(WorkerStatus::NotReady);
+    drop((v1, w1));
+    assert!(room_is_owed(engine));
+
+    members.workers()[1].set_status(WorkerStatus::Ready);
+    let past_deadline = Instant::now() + Duration::from_secs(5);
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let _ = admitted.swept(&engine.clock, past_deadline);
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("load limits");
+    let (taken, deferred, wakes) =
+        engine
+            .tickets
+            .handed(&room, (MODEL, FIRST), &*doc, past_deadline);
+    drop(wakes);
+    assert!(taken, "h1 takes the handed room");
+    assert!(
+        deferred.is_none(),
+        "expired promoted head must not be collected by deferred_from_order"
+    );
+    assert_eq!(engine.turn(h1).await, Turn::Now);
+    assert!(
+        put_out(&w0).is_none(),
+        "expired promoted head must not evict victim 0"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((v0, w0));
+}
+
+#[tokio::test]
+async fn shared_worker_promoted_head_makes_one_look_and_waits_for_pr1b() {
+    let limit_two = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&putting_out(holding(stock("round_robin"), 1, limit_two, 8)));
+    let members = PublishedList::new(pool(1));
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
+    let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("h1 must wait");
+    };
+    let Err(Unplaced::Held(_h2)) = engine.place(&ask()) else {
+        panic!("h2 must wait");
+    };
+    assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
+    assert!(put_out(&w0).is_none());
+
+    drop((v1, w1));
+    assert_eq!(engine.turn(h1).await, Turn::Now);
+    let mut p1 = engine
+        .place(&request(
+            -5,
+            0,
+            Some(h1),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("h1 places on shared worker");
+    p1.sent(Side::Single);
+    assert!(
+        put_out(&w0).is_none(),
+        "PR 1a does not retry a shared-worker look that met an open turn (left for PR 1b)"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((p1, v0, w0));
+}

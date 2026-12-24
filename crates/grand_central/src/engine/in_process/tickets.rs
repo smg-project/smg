@@ -951,10 +951,12 @@ impl Counts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seek {
+    /// Fresh eligible waiter not yet attempted, or any ticket under a non-preempting spec.
     Idle,
-    /// An arrival or deferred recheck holds the exclusive right to attempt one
-    /// eviction for this ticket outside the file lock.
+    /// Holds or spent its one eviction attempt, or is ineligible to preempt (put-back, stated
+    /// ticket, or a band without `can_preempt`).
     Claimed,
+    /// Armed to attempt one eviction at the head (after an unbook hold or a handed victim room).
     Deferred,
 }
 
@@ -1652,11 +1654,13 @@ impl File {
         if lent != self.under {
             return None;
         }
+        let now = tokio::time::Instant::now().into_std().max(now);
         let (admission, model, band, part, pools, stated) = {
             let ticket = self.tickets.get(&id)?;
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
                 || ticket.seek != Seek::Deferred
+                || now >= ticket.waiter.deadline
             {
                 return None;
             }
@@ -1706,6 +1710,7 @@ impl File {
         if ticket.seek != Seek::Deferred
             || ticket.stands != Stands::Waiting
             || ticket.under != under
+            || now >= ticket.waiter.deadline
             || room.unbooking_closed()
             || !room.sought(ticket.stated).1
             || Self::order_has_starved(tickets, order, room.entries(), now)
@@ -1729,6 +1734,36 @@ impl File {
         let held = self.held.get(admission)?;
         let order = held.orders.get(model)?;
         Self::deferred_from_order(&self.tickets, order, room, self.under, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_promoted(tickets: &mut FxHashMap<u64, Ticket>, order: &Order, under: u64) {
+        let Some(&(_, id)) = order.first() else {
+            return;
+        };
+        if let Some(ticket) = tickets.get_mut(&id) {
+            if ticket.stands == Stands::Waiting
+                && ticket.under == under
+                && ticket.seek == Seek::Idle
+            {
+                ticket.seek = Seek::Deferred;
+            }
+        }
+    }
+
+    fn arm_promoted_for(&mut self, admission: &str, model: &str, lent: u64) {
+        if lent != self.under {
+            return;
+        }
+        let Some(order) = self
+            .held
+            .get(admission)
+            .and_then(|held| held.orders.get(model))
+        else {
+            return;
+        };
+        Self::arm_promoted(&mut self.tickets, order, self.under);
     }
 
     #[cold]
@@ -2340,11 +2375,14 @@ impl File {
                     }
                     return;
                 }
-                Self::hand_owed_of(&room, |handed, passes| {
+                let handed = Self::hand_owed_of(&room, |handed, passes| {
                     Self::wake_order(tickets, told, (order, waiting), handed, passes, now);
                 });
                 let passes = room.entries().passes();
                 Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
+                if handed {
+                    Self::arm_promoted(tickets, order, under);
+                }
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }
@@ -2368,8 +2406,11 @@ impl File {
             }
             for (adm, model, room) in to_refresh {
                 let owed = |h: &Handed<'_>, a| locked.wake(&adm, &model, h, a, under, now);
-                Self::hand_owed_of(&room, owed);
+                let handed = Self::hand_owed_of(&room, owed);
                 locked.wake(&adm, &model, &room, room.entries().passes(), under, now);
+                if handed {
+                    locked.arm_promoted_for(&adm, &model, under);
+                }
                 let id = locked.deferred_for(&adm, &model, &room, under, now);
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
             }
@@ -2389,7 +2430,7 @@ impl File {
     ) -> Option<(u64, u64)> {
         let (admission, model) = (Arc::clone(&ticket.admission), Arc::clone(&ticket.model));
         let (part, pools, band) = (ticket.part, ticket.pools, ticket.band);
-        (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Idle);
+        (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Claimed);
         if ticket.counts == Counts::Aged {
             (ticket.counts, ticket.starved) = (Counts::End, false);
         }
@@ -2469,7 +2510,8 @@ impl File {
             .map(|seek_id| (seek_id, under))
     }
 
-    fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
+    fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) -> bool {
+        let mut taken = false;
         while let Some(owing) = room.owing() {
             let handed = Handed {
                 room: owing,
@@ -2482,7 +2524,9 @@ impl File {
                 }
                 break;
             }
+            taken = true;
         }
+        taken
     }
 }
 
@@ -3010,6 +3054,16 @@ impl Tickets {
                 terms,
                 taken: AtomicBool::new(false),
             });
+            let seek = if entries.puts_out()
+                && (back
+                    || put_back(id)
+                    || asked.ticket.is_some()
+                    || entries.right_of(asked.band).is_none())
+            {
+                Seek::Claimed
+            } else {
+                Seek::Idle
+            };
             file.tickets.insert(
                 id,
                 Ticket {
@@ -3027,7 +3081,7 @@ impl Tickets {
                     filed_under,
                     counts: Counts::End,
                     starved,
-                    seek: Seek::Idle,
+                    seek,
                     held_tokens,
                     charged_cached,
                     waiter,
@@ -3240,10 +3294,14 @@ impl Tickets {
         };
         let passes = room.hold().entries.passes();
         file.wake(room.name(), model, &handed, passes, rooms.number(), now);
+        let taken = !handed.left.get();
+        if taken {
+            file.arm_promoted_for(room.name(), model, rooms.number());
+        }
         let deferred = file
             .deferred_for(room.name(), model, &lent, rooms.number(), now)
             .map(|id| DeferredSeek(id, rooms.number(), lent));
-        (!handed.left.get(), deferred, file.into_wakes())
+        (taken, deferred, file.into_wakes())
     }
 
     #[cold]
@@ -3363,11 +3421,14 @@ impl Tickets {
                         }
                     }
                     let file = &mut *locked;
-                    File::hand_owed_of(lent, |handed, passes| {
+                    let handed = File::hand_owed_of(lent, |handed, passes| {
                         file.wake(admission, back.model, handed, passes, in_force, now);
                     });
                     let passes = lent.hold().entries.passes();
                     file.wake(admission, back.model, lent, passes, in_force, now);
+                    if handed {
+                        file.arm_promoted_for(admission, back.model, in_force);
+                    }
                     let deferred_lent = file
                         .deferred_for(admission, back.model, lent, in_force, now)
                         .map(|id| DeferredSeek(id, in_force, lent));

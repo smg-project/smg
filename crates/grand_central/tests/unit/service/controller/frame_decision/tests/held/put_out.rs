@@ -934,3 +934,47 @@ fn a_remembered_offer_pins_its_room_across_republication_and_sweep_so_late_dispa
         "forgetting the remembered offer unpins the room for retirement"
     );
 }
+
+#[test]
+fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_handed_room() {
+    let bed = bed_of(crossed_at_two(true));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let sent = two_sent(&bed, &hand);
+
+    let first = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let second = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+    assert_eq!(
+        session.take_named(),
+        [sent[1].id.0],
+        "only the first arrival names a lease while the second waits behind it"
+    );
+
+    completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    assert_eq!(
+        turned(store, OTHER),
+        [first],
+        "first arrival gets its turn when the first victim ends"
+    );
+    assert_eq!(
+        session.take_named(),
+        [sent[0].id.0],
+        "promoted second arrival names the remaining preemptible lease"
+    );
+
+    let placed_first = answered(&bed, arrival(3, Some(first)), OTHER, false);
+    assert!(placed_first.pick().is_some(), "first turn taken up");
+
+    completed(store, &hand, &ended_with_no_byte(&sent[0])).expect("the frame reads");
+    assert_eq!(counted_out(store), Some(2));
+    assert_eq!(tries(store), [0, 2, 0]);
+    assert_eq!(
+        turned(store, OTHER),
+        [second],
+        "second arrival gets its turn when the second victim ends"
+    );
+    let placed_second = answered(&bed, arrival(4, Some(second)), OTHER, false);
+    assert!(placed_second.pick().is_some(), "second turn taken up");
+    assert!(session.take_named().is_empty());
+}

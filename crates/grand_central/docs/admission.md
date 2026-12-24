@@ -997,7 +997,7 @@ Decision 57 gave the block these three parts.
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
 
-- An arrival looks once, right behind its ticket's filing in the same ask, and only where its ticket stands first in its order.
+- An arrival looks once: right behind its ticket's filing when it stands first in its order, or when a victim's handed room takes the ticket ahead of it and puts it first.
 
 - The 32 are read from the lowest queue up and from the newest, and a request that left meanwhile counts among them.
   An arrival tries one request: where its first byte or its end comes first, nobody is put out.
@@ -1039,7 +1039,7 @@ Decision 57 gave the block these three parts.
   Each pass of the upkeep, once a second, offers it again, and a room that no ticket waits for is forgiven.
 
 - **One ticket puts out one request, and one wait can put out more.**
-  A ticket looks once, at its filing.
+  A ticket looks once, at its filing or when a handed room puts it first.
   Where it gives up before the room went on, the next arrival that stands first looks too, and can put a second request out.
 
 - **A request can be put out for nothing.**
