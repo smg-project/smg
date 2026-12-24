@@ -1359,10 +1359,24 @@ Output: `summary.json` (mean/p50/p90/p99 TTFT, per-request mean ITL (TPOT)
 distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
-hit-over-oracle, per-worker request and uncached-token counts, balance) and
+hit-over-oracle, per-worker request and uncached-token counts, balance,
+`unstated_completion_token_requests`) and
 `requests.csv` with one row per request (ending with `trace_row`, the 0-based
 index in the trace file including `--skip`, while `row` stays the 0-based index
 inside the replayed window used by `--warmup`).
+
+In `requests.csv`, `tokens_seen` counts chunks with non-empty `delta.content`,
+`reasoning_tokens` counts chunks with non-empty `delta.reasoning_content` or
+`delta.reasoning` and no content, and `invisible_tokens` holds a positive stated
+completion count when a stream finished with neither. `completion_tokens` holds
+the last integer `usage.completion_tokens` the stream stated when no content or
+reasoning chunk followed it (a `usage` block without the field states nothing;
+a stated `0` beside shown output is written as `0` and the row stays `ok`), and
+falls back to `tokens_seen + reasoning_tokens` otherwise. `summary.json` counts
+the scored `ok` rows that used the fallback as
+`unstated_completion_token_requests` (the `--warmup` rows are left out, as in
+`invisible_token_requests`), and `replay` prints one notice on stderr with the
+count over every `ok` row of `requests.csv` when that is above `0`.
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \

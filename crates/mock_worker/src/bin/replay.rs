@@ -215,6 +215,7 @@ struct ReqResult {
     worker: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    completion_tokens_stated: bool,
     cached_tokens: u32,
     oracle_tokens: Option<u32>,
     queued_ms: Option<f64>,
@@ -684,9 +685,8 @@ struct StreamObserver {
     tokens_seen: u32,
     reasoning_tokens: u32,
     prompt_tokens: u32,
-    completion_tokens: u32,
+    stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
-    saw_usage: bool,
 }
 
 impl StreamObserver {
@@ -730,19 +730,23 @@ impl StreamObserver {
             }
             self.first_signal.get_or_insert(now);
             self.last_token = Some(now);
+            // A count that output follows is a running count, not the answer's.
+            self.stated_completion_tokens = None;
         } else if finished {
             self.first_signal.get_or_insert(now);
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
-            self.saw_usage = true;
             self.prompt_tokens = usage
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32;
-            self.completion_tokens = usage
+            if let Some(n) = usage
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                self.stated_completion_tokens = Some(n);
+            }
             self.cached_tokens = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
@@ -760,7 +764,6 @@ impl StreamObserver {
         result.request_id = self.request_id;
         result.worker = self.worker;
         result.prompt_tokens = self.prompt_tokens;
-        result.completion_tokens = self.completion_tokens;
         result.cached_tokens = self.cached_tokens;
         result.tokens_seen = self.tokens_seen;
         result.reasoning_tokens = self.reasoning_tokens;
@@ -774,13 +777,22 @@ impl StreamObserver {
             result.itl_mean_ms = Some(mean(&self.itls));
             result.itl_p99_ms = Some(percentile(&sorted, 0.99));
         }
-        if result.completion_tokens < shown {
-            result.completion_tokens = shown;
+        match self.stated_completion_tokens {
+            Some(n) => {
+                result.completion_tokens = n;
+                result.completion_tokens_stated = true;
+            }
+            None => {
+                result.completion_tokens = shown;
+                result.completion_tokens_stated = false;
+            }
         }
-        if shown == 0 && self.completion_tokens > 0 && result.ttft_ms.is_some() {
-            result.invisible_tokens = self.completion_tokens;
+        if shown == 0 && result.completion_tokens > 0 && result.ttft_ms.is_some() {
+            result.invisible_tokens = result.completion_tokens;
         }
-        if result.status == "ok" && (result.ttft_ms.is_none() || result.completion_tokens == 0) {
+        if result.status == "ok"
+            && (result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0))
+        {
             result.status = "no-tokens".to_string();
         }
     }
@@ -984,6 +996,21 @@ fn warn_sanitized(file: &str, altered: usize) {
     if altered > 0 {
         let noun = if altered == 1 { "cell" } else { "cells" };
         eprintln!("{file}: sanitized {altered} text {noun} to keep columns aligned");
+    }
+}
+
+fn unstated_completion_token_requests<'a>(rows: impl IntoIterator<Item = &'a ReqResult>) -> usize {
+    rows.into_iter()
+        .filter(|r| r.status == "ok" && !r.completion_tokens_stated)
+        .count()
+}
+
+fn warn_unstated_completion_tokens(count: usize) {
+    if count > 0 {
+        let noun = if count == 1 { "request" } else { "requests" };
+        eprintln!(
+            "requests.csv: {count} ok {noun} stated no final usage.completion_tokens; wrote the count of chunks seen"
+        );
     }
 }
 
@@ -1421,6 +1448,7 @@ async fn main() -> Result<()> {
         "ok": ok.len(),
         "errors": scored.len() - ok.len(),
         "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
+        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
         "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
         "speedup": args.speedup,
         "wall_s": wall_s,
@@ -1450,6 +1478,7 @@ async fn main() -> Result<()> {
     let (csv, altered_csv) = requests_csv(&results);
     fs::write(args.out.join("requests.csv"), csv)?;
     warn_sanitized("requests.csv", altered_csv);
+    warn_unstated_completion_tokens(unstated_completion_token_requests(&results));
     let (table, altered_t4) = decision_table(&results, args.t4_rows);
     fs::write(args.out.join("t4.md"), table)?;
     warn_sanitized("t4.md", altered_t4);
@@ -1791,6 +1820,160 @@ mod tests {
         assert_eq!(result.reasoning_tokens, 2);
         assert_eq!(result.tokens_seen, 0);
         assert_eq!(result.invisible_tokens, 0);
+    }
+
+    fn observe_stream(chunks: &[Value], status: &str) -> ReqResult {
+        let started = Instant::now();
+        let mut observer = StreamObserver::default();
+        for (i, chunk) in chunks.iter().enumerate() {
+            observer.observe(chunk, started + Duration::from_millis((i as u64 + 1) * 10));
+        }
+        let mut result = ReqResult {
+            status: status.to_string(),
+            ..Default::default()
+        };
+        observer.finish(started, &mut result);
+        result
+    }
+
+    fn observe_ok(chunks: &[Value]) -> ReqResult {
+        observe_stream(chunks, "ok")
+    }
+
+    fn token_summary(r: &ReqResult) -> (&str, u32, bool, u32, u32, u32) {
+        (
+            r.status.as_str(),
+            r.completion_tokens,
+            r.completion_tokens_stated,
+            r.tokens_seen,
+            r.reasoning_tokens,
+            r.invisible_tokens,
+        )
+    }
+
+    fn finish_stop() -> Value {
+        json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    }
+
+    fn usage_ct(n: u32) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": n}})
+    }
+
+    fn content_usage(text: &str, finish: Option<&str>, completion: u32) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}], "usage": {"prompt_tokens": 10, "completion_tokens": completion}})
+    }
+
+    #[test]
+    fn stated_completion_tokens_below_chunk_count_is_not_inflated() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let mixed = observe_ok(&[
+            r("r1"),
+            r("r2"),
+            c("c1"),
+            c("c2"),
+            finish_stop(),
+            usage_ct(2),
+        ]);
+        assert_eq!(token_summary(&mixed), ("ok", 2, true, 2, 2, 0));
+
+        let split = observe_ok(&[c("hel"), c("lo"), finish_stop(), usage_ct(1)]);
+        assert_eq!(token_summary(&split), ("ok", 1, true, 2, 0, 0));
+    }
+
+    #[test]
+    fn stated_completion_tokens_above_chunk_count_is_preserved() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[c("hello world today"), finish_stop(), usage_ct(5)]);
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn missing_or_partial_usage_falls_back_to_chunk_count() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let no_usage = observe_ok(&[r("r1"), c("c1"), c("c2"), finish_stop()]);
+        assert_eq!(token_summary(&no_usage), ("ok", 3, false, 2, 1, 0));
+
+        let partial_u = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10}});
+        let partial = observe_ok(&[c("a"), c("b"), finish_stop(), partial_u]);
+        assert_eq!(partial.prompt_tokens, 10);
+        assert_eq!(token_summary(&partial), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn a_usage_block_without_the_count_keeps_an_earlier_stated_count() {
+        let c = |s| delta_chunk("content", s);
+        let partial = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 7}});
+        let kept = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(1), partial.clone()]);
+        assert_eq!(kept.prompt_tokens, 7);
+        assert_eq!(token_summary(&kept), ("ok", 1, true, 2, 0, 0));
+
+        let null_count =
+            json!({"id": "chatcmpl-t", "choices": [], "usage": {"completion_tokens": null}});
+        let kept = observe_ok(&[c("a"), c("b"), usage_ct(1), null_count]);
+        assert_eq!(token_summary(&kept), ("ok", 1, true, 2, 0, 0));
+
+        let dropped = observe_ok(&[c("a"), usage_ct(1), c("b"), partial]);
+        assert_eq!(token_summary(&dropped), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn usage_followed_by_output_uses_chunk_count_unless_later_usage_arrives() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let trailing = observe_ok(&[content_usage("a", None, 1), c("b"), c("c"), finish_stop()]);
+        assert_eq!(token_summary(&trailing), ("ok", 3, false, 3, 0, 0));
+
+        let stale = observe_ok(&[content_usage("a", None, 10), r("r"), finish_stop()]);
+        assert_eq!(token_summary(&stale), ("ok", 2, false, 1, 1, 0));
+
+        let with_final = observe_ok(&[
+            content_usage("a", None, 1),
+            c("b"),
+            c("c"),
+            finish_stop(),
+            usage_ct(2),
+        ]);
+        assert_eq!(token_summary(&with_final), ("ok", 2, true, 3, 0, 0));
+    }
+
+    #[test]
+    fn stated_zero_with_shown_output_stays_ok_and_without_output_is_no_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let shown = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(0)]);
+        assert_eq!(token_summary(&shown), ("ok", 0, true, 2, 0, 0));
+
+        let empty = observe_ok(&[finish_stop(), usage_ct(0)]);
+        assert_eq!(token_summary(&empty), ("no-tokens", 0, true, 0, 0, 0));
+    }
+
+    #[test]
+    fn usage_inside_last_content_chunk_matches_separate_usage_chunk() {
+        let c = |s| delta_chunk("content", s);
+        let inline = observe_ok(&[c("a"), content_usage("b", Some("stop"), 1)]);
+        let separate = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(1)]);
+        assert_eq!(inline.prompt_tokens, separate.prompt_tokens);
+        assert_eq!(token_summary(&inline), token_summary(&separate));
+        assert_eq!(token_summary(&inline), ("ok", 1, true, 2, 0, 0));
+    }
+
+    #[test]
+    fn unstated_completion_token_requests_counts_only_ok_fallback_rows() {
+        let c = |s| delta_chunk("content", s);
+        let partial = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 5}});
+        let rows = [
+            observe_ok(&[c("a"), c("b"), usage_ct(1)]),
+            observe_ok(&[c("a"), usage_ct(0)]),
+            observe_ok(&[c("a"), finish_stop()]),
+            observe_ok(&[c("a"), partial]),
+            observe_ok(&[usage_ct(1), c("a")]),
+            observe_ok(&[finish_stop()]),
+            observe_stream(&[c("a")], "stream-error: eof"),
+        ];
+        assert_eq!(rows[5].status, "no-tokens");
+        assert_eq!(unstated_completion_token_requests(&rows), 3);
+        assert_eq!(unstated_completion_token_requests(&rows[..2]), 0);
     }
 
     #[test]
