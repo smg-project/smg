@@ -237,22 +237,65 @@ pub fn prefill_side_bound_behind_encode(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
 ) -> Option<Duration> {
-    let (_, wedge, _) = thresholds();
-    prefill_side_bound_behind_encode_with(worker, prompt_tokens, wedge)
+    prefill_side_bound_behind_encoders(worker, std::iter::empty(), prompt_tokens)
 }
 
-/// [`prefill_side_bound_behind_encode`] at the given wedge threshold.
+/// [`prefill_side_bound_behind_encode`] with the request's assigned encode workers so text-only
+/// answers or warm peer encoders do not extinguish a cold worker's behind-encode grace.
+pub fn prefill_side_bound_behind_encoders<'a>(
+    worker: &Arc<dyn Worker>,
+    encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+    prompt_tokens: u64,
+) -> Option<Duration> {
+    let (_, wedge, _) = thresholds();
+    prefill_side_bound_behind_encoders_with(worker, encoders, prompt_tokens, wedge)
+}
+
+fn remaining_encoded_cold_grace(state: Option<&WorkerRuntime>) -> Duration {
+    state
+        .and_then(WorkerRuntime::encoded_cold_start_unanswered_total)
+        .map_or(Duration::ZERO, |spent| {
+            COLD_SHAPE_GRACE.saturating_sub(spent)
+        })
+}
+
+#[cfg(test)]
 fn prefill_side_bound_behind_encode_with(
     worker: &Arc<dyn Worker>,
+    prompt_tokens: u64,
+    wedge: Duration,
+) -> Option<Duration> {
+    prefill_side_bound_behind_encoders_with(worker, std::iter::empty(), prompt_tokens, wedge)
+}
+
+fn prefill_side_bound_behind_encoders_with<'a>(
+    worker: &Arc<dyn Worker>,
+    encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
     prompt_tokens: u64,
     wedge: Duration,
 ) -> Option<Duration> {
     let state = worker.runtime_state();
     let state = state.as_deref();
     let grace = match worker.prefill_answered_ago() {
-        None => COLD_SHAPE_GRACE
-            .saturating_sub(state.map_or(Duration::ZERO, WorkerRuntime::prefill_unanswered_total)),
-        Some(_) => cold_shape_grace(state, prompt_tokens),
+        None => {
+            // Cap by the prefill worker's own spend-once budget until it proves alive.
+            let plain_spent = state.map_or(Duration::ZERO, WorkerRuntime::prefill_unanswered_total);
+            let encoded_spent = state
+                .and_then(WorkerRuntime::encoded_cold_start_unanswered_total)
+                .unwrap_or(Duration::ZERO);
+            COLD_SHAPE_GRACE.saturating_sub(plain_spent.max(encoded_spent))
+        }
+        Some(_) => {
+            let prefill_grace = remaining_encoded_cold_grace(state);
+            let encoder_grace = encoders
+                .into_iter()
+                .map(|encoder| remaining_encoded_cold_grace(encoder.runtime_state().as_deref()))
+                .max()
+                .unwrap_or(Duration::ZERO);
+            prefill_grace
+                .max(encoder_grace)
+                .max(cold_shape_grace(state, prompt_tokens))
+        }
     };
     side_bound_given(state, prompt_tokens, wedge, 2, grace)
 }
@@ -4439,8 +4482,17 @@ mod tests {
             .note_prefill_ended(95, true, Some(0));
         assert_eq!(
             prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "plain text answers alone keep behind-encode cold-start grace"
+        );
+        w.runtime_state().unwrap().note_encoded_cold_start_started();
+        w.runtime_state()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+        assert_eq!(
+            prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
-            "the worker has answered: the threshold, as a plain side"
+            "after an encoded answer: the threshold, as a plain side"
         );
         assert_eq!(
             prefill_side_bound_behind_encode_with(&w, 1_162, DEFAULT_WEDGE),
@@ -4451,7 +4503,7 @@ mod tests {
             assert_eq!(
                 prefill_side_bound_behind_encode_with(&w, prompt_tokens, DEFAULT_WEDGE),
                 prefill_side_bound_with(&w, prompt_tokens, DEFAULT_WEDGE),
-                "a worker that has answered is judged as a plain side is ({prompt_tokens} tokens)"
+                "a worker that has answered an encoded side is judged as a plain side is ({prompt_tokens} tokens)"
             );
         }
         w.runtime_state()
@@ -4461,6 +4513,76 @@ mod tests {
             prefill_side_bound_behind_encode_with(&w, 32_768, DEFAULT_WEDGE),
             prefill_side_bound_with(&w, 32_768, DEFAULT_WEDGE),
             "behind a backlog too"
+        );
+    }
+
+    #[test]
+    fn behind_encoders_keeps_cold_grace_for_text_then_media_and_cold_peer_encoder_with_spend_once_cap(
+    ) {
+        let prefill = worker();
+        let e1 = worker();
+        let e2 = worker();
+        let t0 = now_ms().max(1);
+
+        // Plain text answers warm prefill's text path, not its behind-encode path.
+        let p_rt = prefill.runtime_state().unwrap();
+        p_rt.note_prefill_started_at(42, true, t0);
+        p_rt.note_prefill_ended_at(42, true, Some(0), t0 + 100);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e1], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "first media prompt shorter than longest text prompt still gets grace"
+        );
+
+        // First encoded answer warms both prefill and e1.
+        let e1_rt = e1.runtime_state().unwrap();
+        p_rt.note_encoded_cold_start_started_at(t0 + 100);
+        e1_rt.note_encoded_cold_start_started_at(t0 + 100);
+        p_rt.note_encoded_cold_start_ended_at(true, t0 + 5_000);
+        e1_rt.note_encoded_cold_start_ended_at(true, t0 + 5_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e1], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "warm prefill + warm e1 returns to threshold"
+        );
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e1], 512, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "warm prefill + warm e1 still gets cold-shape grace for a longer prompt"
+        );
+
+        // Cold e2 in a 2E pool gets its own spend-once grace even after e1 warmed prefill.
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e2], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "cold e2 gets grace after e1 answered"
+        );
+        let e2_rt = e2.runtime_state().unwrap();
+        e2_rt.note_encoded_cold_start_started_at(t0 + 5_000);
+        e2_rt.note_encoded_cold_start_ended_at(false, t0 + 125_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e2], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "dead e2 spends grace once then drops to threshold"
+        );
+
+        // A dead prefill worker never gets a second grace across plain, encoded, or another encoder.
+        let dead_p = worker();
+        let fresh_e = worker();
+        let dead_rt = dead_p.runtime_state().unwrap();
+        dead_rt.note_prefill_started_at(30, false, t0);
+        dead_rt.note_prefill_ended_at(30, false, None, t0 + 3_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
+            Some(Duration::from_secs(117)),
+            "plain silence deducts from dead prefill worker's budget"
+        );
+        dead_rt.note_encoded_cold_start_started_at(t0 + 3_000);
+        dead_rt.note_encoded_cold_start_ended_at(false, t0 + 123_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "dead prefill worker never gets another grace from a fresh encoder"
         );
     }
 

@@ -1238,6 +1238,8 @@ pub(crate) struct PrefillTicket {
     runtime: Option<Arc<WorkerRuntime>>,
     tokens: u64,
     timed: bool,
+    behind_encode: bool,
+    cold_encoders: Vec<Arc<WorkerRuntime>>,
     released: bool,
 }
 
@@ -1256,6 +1258,59 @@ impl PrefillTicket {
         (prompt_tokens > 0).then(|| Self::open(worker.runtime_state(), prompt_tokens, true, now_ms))
     }
 
+    /// Book a prefill side awaiting encode workers, tracking cold-start state on still-cold workers.
+    pub(crate) fn book_behind_encode<'a>(
+        worker: &Arc<dyn Worker>,
+        encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        prompt_tokens: u64,
+    ) -> Option<Self> {
+        Self::book_behind_encode_at(worker, encoders, prompt_tokens, liveness::now_ms())
+    }
+
+    pub(crate) fn book_behind_encode_at<'a>(
+        worker: &Arc<dyn Worker>,
+        encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        prompt_tokens: u64,
+        now_ms: u64,
+    ) -> Option<Self> {
+        (prompt_tokens > 0).then(|| {
+            let now_ms = now_ms.max(1);
+            let runtime = worker.runtime_state();
+            let behind_encode = runtime.as_ref().is_some_and(|rt| {
+                rt.note_prefill_started_at(prompt_tokens, true, now_ms);
+                let cold = !rt.encoded_cold_start_answered();
+                if cold {
+                    rt.note_encoded_cold_start_started_at(now_ms);
+                }
+                cold
+            });
+            let mut cold_encoders = Vec::new();
+            for encoder in encoders {
+                let Some(enc_rt) = encoder.runtime_state() else {
+                    continue;
+                };
+                if enc_rt.encoded_cold_start_answered() {
+                    continue;
+                }
+                if runtime.as_ref().is_some_and(|rt| Arc::ptr_eq(rt, &enc_rt))
+                    || cold_encoders.iter().any(|seen| Arc::ptr_eq(seen, &enc_rt))
+                {
+                    continue;
+                }
+                enc_rt.note_encoded_cold_start_started_at(now_ms);
+                cold_encoders.push(enc_rt);
+            }
+            Self {
+                runtime,
+                tokens: prompt_tokens,
+                timed: true,
+                behind_encode,
+                cold_encoders,
+                released: false,
+            }
+        })
+    }
+
     fn open(
         runtime: Option<Arc<WorkerRuntime>>,
         prompt_tokens: u64,
@@ -1270,6 +1325,8 @@ impl PrefillTicket {
             runtime,
             tokens: prompt_tokens,
             timed,
+            behind_encode: false,
+            cold_encoders: Vec::new(),
             released: false,
         }
     }
@@ -1277,9 +1334,16 @@ impl PrefillTicket {
     fn first_response_at(&mut self, cached: u64, now_ms: u64) {
         if !self.released {
             self.released = true;
+            let now_ms = now_ms.max(1);
             if let Some(runtime) = &self.runtime {
                 // 0 is the runtime's unset stamp.
-                runtime.note_prefill_ended_at(self.tokens, self.timed, Some(cached), now_ms.max(1));
+                runtime.note_prefill_ended_at(self.tokens, self.timed, Some(cached), now_ms);
+                if self.behind_encode {
+                    runtime.note_encoded_cold_start_ended_at(true, now_ms);
+                }
+            }
+            for encoder in &self.cold_encoders {
+                encoder.note_encoded_cold_start_ended_at(true, now_ms);
             }
         }
     }
@@ -1290,6 +1354,12 @@ impl Drop for PrefillTicket {
         if !self.released {
             if let Some(runtime) = &self.runtime {
                 runtime.note_prefill_ended(self.tokens, self.timed, None);
+                if self.behind_encode {
+                    runtime.note_encoded_cold_start_ended(false);
+                }
+            }
+            for encoder in &self.cold_encoders {
+                encoder.note_encoded_cold_start_ended(false);
             }
         }
     }

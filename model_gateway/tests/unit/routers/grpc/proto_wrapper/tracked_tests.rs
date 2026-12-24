@@ -370,6 +370,62 @@ fn a_prefill_ticket_notes_its_start_and_its_answer_no_lower_than_stamp_one() {
     );
 }
 
+#[test]
+fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_once_warm() {
+    let prefill: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
+    let e1: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e1:8001").build());
+    let e2: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e2:8002").build());
+
+    // Duplicate e1 and self-reference prefill are deduplicated to one cold encoder entry.
+    let mut ticket =
+        PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e1, &prefill], 35, 1_000).unwrap();
+    assert!(ticket.behind_encode, "cold prefill tracked");
+    assert_eq!(ticket.cold_encoders.len(), 1, "e1 deduplicated once");
+    assert_eq!(
+        e1.runtime_state()
+            .unwrap()
+            .encoded_cold_start_unanswered_total_at(4_000),
+        Some(std::time::Duration::from_secs(3)),
+        "open cold-start run on e1"
+    );
+
+    ticket.first_response_at(0, 5_000);
+    assert!(
+        prefill
+            .runtime_state()
+            .unwrap()
+            .encoded_cold_start_answered(),
+        "first response warmed prefill"
+    );
+    assert!(
+        e1.runtime_state().unwrap().encoded_cold_start_answered(),
+        "first response warmed e1"
+    );
+
+    // Warm prefill + warm e1 book no cold-start tracking and allocate no encoder Vec.
+    let warm = PrefillTicket::book_behind_encode_at(&prefill, [&e1], 35, 6_000).unwrap();
+    assert!(!warm.behind_encode, "warm prefill skips cold tracking");
+    assert_eq!(
+        warm.cold_encoders.capacity(),
+        0,
+        "warm path allocates no encoder Vec"
+    );
+    drop(warm);
+
+    // Warm prefill + cold e2 tracks only e2 and banks unanswered time on drop.
+    let cold_e2 = PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e2], 35, 10_000).unwrap();
+    assert!(!cold_e2.behind_encode, "prefill already warm");
+    assert_eq!(cold_e2.cold_encoders.len(), 1, "only cold e2 tracked");
+    drop(cold_e2);
+    assert!(
+        e2.runtime_state()
+            .unwrap()
+            .encoded_cold_start_unanswered_total_at(10_000)
+            .is_some(),
+        "dropped ticket leaves e2 cold and balanced"
+    );
+}
+
 #[tokio::test]
 async fn the_first_response_pulled_ahead_is_replayed_to_the_reader_once() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());

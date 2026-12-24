@@ -1761,9 +1761,21 @@ async fn execute_parallel_pd(
     // embeddings come from an encode worker has the encoder's forward and
     // the transfer in front of its first response as well.
     let prefill_worker = workers.prefill_worker();
+    let encode_workers = || {
+        workers
+            .encode_assignments()
+            .into_iter()
+            .flatten()
+            .map(|assignment| &assignment.worker)
+    };
     let bound = prefill_worker.and_then(|worker| {
         if prefill_request.awaits_encode() {
-            PrefillBound::behind_encode(worker, sides.prompt_tokens, prefill_start)
+            PrefillBound::behind_encoders(
+                worker,
+                encode_workers(),
+                sides.prompt_tokens,
+                prefill_start,
+            )
         } else {
             PrefillBound::at(worker, sides.prompt_tokens, prefill_start)
         }
@@ -1781,8 +1793,13 @@ async fn execute_parallel_pd(
     }
     // Booked before its call is polled: a servicer that sends headers with the first message
     // answers only once prefill is done. The bound above was read before booking.
-    let prefill_ticket =
-        prefill_worker.and_then(|worker| PrefillTicket::book(worker, sides.prompt_tokens));
+    let prefill_ticket = prefill_worker.and_then(|worker| {
+        if prefill_request.awaits_encode() {
+            PrefillTicket::book_behind_encode(worker, encode_workers(), sides.prompt_tokens)
+        } else {
+            PrefillTicket::book(worker, sides.prompt_tokens)
+        }
+    });
     let mut counts = count.legs(2);
     let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
@@ -2449,18 +2466,24 @@ impl PrefillBound {
         Self::on(worker, prompt_tokens, bound, dispatched)
     }
 
-    /// [`Self::at`] for a side whose embeddings come from an encode worker:
-    /// a worker that has answered nothing gets what is left of the
-    /// cold-shape grace, its first prompt being the encoder's first as well
-    /// (see [`liveness::prefill_side_bound_behind_encode`]). A stalled
-    /// decode partner is read once the side's bound has passed, as under
-    /// the cold-shape grace: at the grace while it is in force.
+    #[cfg(test)]
     pub(crate) fn behind_encode(
         worker: &Arc<dyn Worker>,
         prompt_tokens: u64,
         dispatched: Instant,
     ) -> Option<Self> {
-        let bound = liveness::prefill_side_bound_behind_encode(worker, prompt_tokens)?;
+        Self::behind_encoders(worker, std::iter::empty(), prompt_tokens, dispatched)
+    }
+
+    /// [`Self::at`] for a side awaiting encode workers (see
+    /// [`liveness::prefill_side_bound_behind_encoders`]).
+    pub(crate) fn behind_encoders<'a>(
+        worker: &Arc<dyn Worker>,
+        encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        prompt_tokens: u64,
+        dispatched: Instant,
+    ) -> Option<Self> {
+        let bound = liveness::prefill_side_bound_behind_encoders(worker, encoders, prompt_tokens)?;
         Self::on(worker, prompt_tokens, bound, dispatched)
     }
 
@@ -4982,6 +5005,97 @@ pub(crate) mod tests {
             spent.bound,
             Duration::from_secs(3),
             "the grace spent: the threshold until the worker answers"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_media_after_text_and_cold_peer_encoder_wait_out_cold_forward() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let encode_worker = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .build(),
+            )
+        };
+        let e1 = encode_worker("grpc://encode-1:30020");
+        let e2 = encode_worker("grpc://encode-2:30022");
+
+        // Plain text answers first with a longer prompt than the unexpanded media prompt.
+        let text_rt = prefill.runtime_state().unwrap();
+        text_rt.note_prefill_started(42, true);
+        text_rt.note_prefill_ended(42, true, Some(0));
+
+        // First media request (unexpanded 35 <= 42) gets cold grace and waits out cold e1.
+        let first_media =
+            PrefillBound::behind_encoders(&prefill, [&e1, &e1], 35, Instant::now()).unwrap();
+        assert_eq!(
+            first_media.bound,
+            Duration::from_secs(120),
+            "first media behind cold e1 after plain text gets cold grace"
+        );
+        let started = tokio::time::Instant::now();
+        let status = failure(
+            first_media_prompt(
+                &prefill,
+                first_media,
+                answers_after(Duration::from_millis(3_500)),
+            )
+            .await,
+        );
+        assert!(
+            !is_prefill_silence(&status),
+            "first media after text waited out cold encoder: {status:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(3_500));
+
+        // First encoded answer warms both prefill and e1; second media on e1 uses threshold.
+        text_rt.note_encoded_cold_start_started();
+        text_rt.note_encoded_cold_start_ended(true);
+        e1.runtime_state()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        e1.runtime_state()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+        let warm_e1 = PrefillBound::behind_encoders(&prefill, [&e1], 35, Instant::now()).unwrap();
+        assert_eq!(
+            warm_e1.bound,
+            Duration::from_secs(3),
+            "second media on warm e1 returns to threshold"
+        );
+
+        // Cold e2 gets its own spend-once grace even after e1 warmed prefill.
+        let cold_e2 = PrefillBound::behind_encoders(&prefill, [&e2], 35, Instant::now()).unwrap();
+        assert_eq!(
+            cold_e2.bound,
+            Duration::from_secs(120),
+            "cold e2 gets grace after e1 warmed prefill"
+        );
+        let started = tokio::time::Instant::now();
+        let status = failure(
+            first_media_prompt(
+                &prefill,
+                cold_e2,
+                answers_after(Duration::from_millis(3_500)),
+            )
+            .await,
+        );
+        assert!(!is_prefill_silence(&status), "cold e2 waited out forward");
+        assert!(started.elapsed() >= Duration::from_millis(3_500));
+
+        // Dropping an unanswered behind-encode ticket banks time on e2 so dead e2 spends grace once.
+        let t0 = liveness::now_ms().max(1);
+        let dead_ticket = PrefillTicket::book_behind_encode_at(&prefill, [&e2], 35, t0);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        drop(dead_ticket);
+        let spent_e2 = PrefillBound::behind_encoders(&prefill, [&e2], 35, Instant::now()).unwrap();
+        assert_eq!(
+            spent_e2.bound,
+            Duration::from_secs(3),
+            "dead e2 falls back to threshold after spending grace once"
         );
     }
 

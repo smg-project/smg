@@ -977,6 +977,7 @@ pub struct WorkerRuntime {
     /// One lock for the whole book: a request's end racing another's start would otherwise lose
     /// the busy interval.
     prefill: Mutex<PrefillBook>,
+    encoded_cold_start_answered: AtomicBool,
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
@@ -1114,6 +1115,58 @@ fn advance_epoch_word(cur: u64) -> u64 {
     (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
 }
 
+#[derive(Debug, Default)]
+struct ColdStartClock {
+    answered: bool,
+    pending: u32,
+    run_since_ms: u64,
+    unanswered_ms: u64,
+}
+
+impl ColdStartClock {
+    fn started(&mut self, now_ms: u64) {
+        if self.answered {
+            return;
+        }
+        if self.pending == 0 {
+            self.run_since_ms = now_ms.max(1);
+        }
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    fn ended(&mut self, answered: bool, now_ms: u64) -> bool {
+        if self.answered {
+            return false;
+        }
+        self.pending = self.pending.saturating_sub(1);
+        if answered {
+            self.answered = true;
+            self.pending = 0;
+            self.run_since_ms = 0;
+            self.unanswered_ms = 0;
+            return true;
+        }
+        if self.pending == 0 && self.run_since_ms > 0 {
+            self.unanswered_ms = self
+                .unanswered_ms
+                .saturating_add(now_ms.saturating_sub(self.run_since_ms));
+            self.run_since_ms = 0;
+        }
+        false
+    }
+
+    fn unanswered_total(&self, now_ms: u64) -> Option<Duration> {
+        (!self.answered).then(|| {
+            let open = if self.pending > 0 && self.run_since_ms > 0 {
+                now_ms.saturating_sub(self.run_since_ms)
+            } else {
+                0
+            };
+            Duration::from_millis(self.unanswered_ms.saturating_add(open))
+        })
+    }
+}
+
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
 /// interval and makes no sample.
 #[derive(Debug, Default)]
@@ -1135,6 +1188,7 @@ struct PrefillBook {
     run_since_ms: u64,
     run_answered: bool,
     unanswered_ms: u64,
+    encoded_cold_start: ColdStartClock,
 }
 
 impl PrefillBook {
@@ -1452,6 +1506,7 @@ impl WorkerRuntime {
             divert_until_ms: AtomicU64::new(0),
             activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
             prefill: Mutex::new(PrefillBook::default()),
+            encoded_cold_start_answered: AtomicBool::new(false),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
@@ -2231,6 +2286,62 @@ impl WorkerRuntime {
     /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
         self.prefill.lock().unanswered_total(now_ms)
+    }
+
+    /// Whether this worker has answered a behind-encode prefill.
+    #[inline]
+    pub fn encoded_cold_start_answered(&self) -> bool {
+        self.encoded_cold_start_answered.load(Ordering::Acquire)
+    }
+
+    /// Record that a behind-encode prefill started on this worker.
+    pub fn note_encoded_cold_start_started(&self) {
+        self.note_encoded_cold_start_started_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_started`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_started_at(&self, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        self.prefill.lock().encoded_cold_start.started(now_ms);
+    }
+
+    /// Record that a behind-encode prefill finished on this worker.
+    pub fn note_encoded_cold_start_ended(&self, answered: bool) {
+        self.note_encoded_cold_start_ended_at(answered, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_ended`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_ended_at(&self, answered: bool, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        if self
+            .prefill
+            .lock()
+            .encoded_cold_start
+            .ended(answered, now_ms)
+        {
+            self.encoded_cold_start_answered
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Unanswered behind-encode time before this worker's first encoded answer, or `None` once warm.
+    pub fn encoded_cold_start_unanswered_total(&self) -> Option<Duration> {
+        self.encoded_cold_start_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::encoded_cold_start_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn encoded_cold_start_unanswered_total_at(&self, now_ms: u64) -> Option<Duration> {
+        if self.encoded_cold_start_answered() {
+            return None;
+        }
+        self.prefill
+            .lock()
+            .encoded_cold_start
+            .unanswered_total(now_ms)
     }
 
     pub fn swap_waiting_reqs(&self, waiting: i64) -> i64 {
@@ -3301,6 +3412,64 @@ pub(crate) mod tests {
             runtime.prefill_unanswered_total_at(21_000),
             Duration::from_secs(1),
             "the run after the answer, from its start"
+        );
+    }
+
+    #[test]
+    fn encoded_cold_start_tracks_burst_and_banked_time_independently_of_plain_answers() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        assert!(!runtime.encoded_cold_start_answered());
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(1_000),
+            Some(Duration::ZERO),
+            "fresh worker starts cold"
+        );
+        // Plain text prefill answers leave the behind-encode cold-start clock untouched.
+        runtime.note_prefill_started_at(42, true, 1_000);
+        runtime.note_prefill_ended_at(42, true, Some(0), 2_000);
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(5_000),
+            Some(Duration::ZERO),
+            "plain text answers do not clear behind-encode cold start"
+        );
+        // Concurrent burst shares one open-run start and banks once the last request drops.
+        runtime.note_encoded_cold_start_started_at(5_000);
+        runtime.note_encoded_cold_start_started_at(8_000);
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(10_000),
+            Some(Duration::from_secs(5)),
+            "burst measures from the first dispatch"
+        );
+        runtime.note_encoded_cold_start_ended_at(false, 12_000);
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(15_000),
+            Some(Duration::from_secs(10)),
+            "still open while one request remains in flight"
+        );
+        runtime.note_encoded_cold_start_ended_at(false, 15_000);
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(30_000),
+            Some(Duration::from_secs(10)),
+            "banked after burst ends without answer; idle time adds nothing"
+        );
+        runtime.note_encoded_cold_start_started_at(30_000);
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(34_000),
+            Some(Duration::from_secs(14)),
+            "banked plus open run"
+        );
+        runtime.note_encoded_cold_start_ended_at(true, 34_000);
+        assert!(runtime.encoded_cold_start_answered());
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(40_000),
+            None,
+            "first encoded answer flips worker warm"
+        );
+        runtime.note_encoded_cold_start_ended_at(false, 45_000);
+        assert_eq!(
+            runtime.encoded_cold_start_unanswered_total_at(50_000),
+            None,
+            "late drop after answer stays warm"
         );
     }
 
