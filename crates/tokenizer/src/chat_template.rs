@@ -3,6 +3,8 @@
 //! This module provides functionality to apply chat templates to messages,
 //! similar to HuggingFace transformers' apply_chat_template method.
 
+mod lower;
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -953,6 +955,9 @@ struct RenderedKey {
     thinking_mode_words: bool,
 }
 
+/// `(source, emit_split_rewrote)` from load-time lowering.
+type LoweredTemplate = (String, bool);
+
 /// What a template's text says before it is compiled: the answers a
 /// [`ChatTemplateState`] keeps per template.
 #[derive(Default)]
@@ -972,8 +977,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
-    /// Pre-lowered template source from the single detection AST parse, when rewritten.
-    lowered: Option<String>,
+    /// Pre-lowered template source `(source, emit_split_rewrote)` from the single detection parse.
+    lowered: Option<LoweredTemplate>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -1018,7 +1023,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
-    Option<String>,
+    Option<LoweredTemplate>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -1043,7 +1048,10 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
-    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
+    let lowered = match emit_split::split_emit_concats_from_nodes(&template, &nodes).0 {
+        Some(s) => Some((lower::materialize_indexed_slices(&s).unwrap_or(s), true)),
+        None => lower::materialize_indexed_slices_from_ast(&template, &ast).map(|s| (s, false)),
+    };
     (
         content_format,
         think_in_prefill,
@@ -3705,7 +3713,11 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
-    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    let plain = plain_generation_blocks(&template);
+    let lowered = match emit_split::split_emit_concats(&plain) {
+        Some(s) => Some((lower::materialize_indexed_slices(&s).unwrap_or(s), true)),
+        None => lower::materialize_indexed_slices(&plain).map(|s| (s, false)),
+    };
     build_environment_with_lowered(template, lowered)
 }
 
@@ -3713,7 +3725,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 /// the original template if compiling the rewritten source fails.
 fn build_environment_with_lowered(
     template: String,
-    lowered: Option<String>,
+    lowered: Option<LoweredTemplate>,
 ) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
@@ -3733,13 +3745,14 @@ fn build_environment_with_lowered(
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    let (compiled, was_lowered) = match lowered {
-        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
-            Ok(()) => (Ok(()), true),
+    let (compiled, register_emit_split) = match lowered {
+        Some((rewritten, emit_split)) => match env.add_template_owned("chat".to_owned(), rewritten)
+        {
+            Ok(()) => (Ok(()), emit_split),
             Err(error) => {
                 tracing::debug!(
                     error = %error,
-                    "emit_split rewrite did not compile; using the template as written"
+                    "load-time template lowering did not compile; using the template as written"
                 );
                 (env.add_template_owned("chat".to_owned(), template), false)
             }
@@ -3755,7 +3768,7 @@ fn build_environment_with_lowered(
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
-    if was_lowered {
+    if register_emit_split {
         use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
@@ -6253,8 +6266,8 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
-    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
-    /// every observable of a loaded template other than render speed equals the unlowered build.
+    /// Unlowered source kept when load-time lowering rewrote `env`; all post-load analyses read
+    /// this so every observable of a loaded template other than render speed equals the unlowered build.
     original_source: Option<String>,
 }
 
@@ -6768,8 +6781,8 @@ impl ChatTemplateState {
         render_chat_template(env, messages, params, &self.output_len, wide)
     }
 
-    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
-    /// sees the original template and all observables other than render speed stay unchanged.
+    /// Returns the unlowered source when load-time lowering rewrote `env`, so every post-load
+    /// analysis sees the original template and all observables other than render speed stay unchanged.
     fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
         self.original_source
             .as_deref()

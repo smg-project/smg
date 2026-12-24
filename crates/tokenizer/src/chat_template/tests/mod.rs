@@ -4,6 +4,7 @@ mod method_dispatch;
 mod random_filter;
 mod render_context;
 mod render_copies;
+mod slice_lowering;
 
 use super::*;
 
