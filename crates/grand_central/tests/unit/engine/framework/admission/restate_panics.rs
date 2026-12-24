@@ -3563,6 +3563,11 @@ async fn suspended_automatic_rebind_retains_newest_matching_snapshot_and_clears_
     let member_c = admitted
         .member_of(&limits_a, 0, (id_b, 0))
         .expect("replacement worker C member");
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        1,
+        "recovery sweep must open ready replacement worker C's queue under idle-missing enforcement"
+    );
     assert_ne!(
         member_c.load.over.load(SeqCst) & UNREPORTED,
         0,
@@ -3807,6 +3812,11 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
     let member_b = admitted
         .member_of(&limits_a, 0, (id_b, 1))
         .expect("recovered worker B member");
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        1,
+        "recovery sweep must open ready B's queue with no sends under idle-missing enforcement"
+    );
     assert_ne!(
         member_b.load.over.load(SeqCst) & UNREPORTED,
         0,
@@ -3850,6 +3860,11 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
             .reported(&s_stale_idle, &clock, t0 + Duration::from_secs(5))
             .1,
         0
+    );
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        1,
+        "replaying an older idle snapshot must keep ready B's queue open"
     );
     assert_ne!(
         member_b.load.over.load(SeqCst) & UNREPORTED,
@@ -4586,6 +4601,11 @@ async fn suspended_retry_merges_withdrawal_across_publication_gap_before_republi
     let member_b = admitted
         .member_of(&limits_a, 0, (id_b, 1))
         .expect("republished worker B member");
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        1,
+        "republishing ready B after a publication-gap withdrawal must open its queue under idle-missing enforcement"
+    );
     assert_ne!(
         member_b.load.over.load(SeqCst) & UNREPORTED,
         0,
@@ -4624,6 +4644,11 @@ async fn suspended_retry_merges_withdrawal_across_publication_gap_before_republi
             .reported(&s_stale_idle, &clock, t0 + Duration::from_secs(5))
             .1,
         0
+    );
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        1,
+        "replaying an older idle snapshot after gap withdrawal recovery must keep ready B's queue open"
     );
     assert_ne!(
         member_b.load.over.load(SeqCst) & UNREPORTED,
