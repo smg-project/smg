@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::counting_alloc::{Counting, HELD_BYTES, OWN};
+use common::counting_alloc::{counted, Counting, HELD_BYTES};
 use image::{DynamicImage, GrayImage, Luma, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool, configure_parallelism,
@@ -19,25 +19,6 @@ use llm_multimodal::{
 static GLOBAL: Counting = Counting;
 
 static SERIAL: Mutex<()> = Mutex::new(());
-
-#[derive(Debug, Clone, Copy)]
-struct AllocDelta {
-    bytes: usize,
-    large: usize,
-}
-
-fn counted<T>(work: impl FnOnce() -> T) -> (T, AllocDelta) {
-    let [_, bytes, large] = OWN.get();
-    let value = work();
-    let [_, bytes_after, large_after] = OWN.get();
-    (
-        value,
-        AllocDelta {
-            bytes: bytes_after - bytes,
-            large: large_after - large,
-        },
-    )
-}
 
 #[test]
 fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
