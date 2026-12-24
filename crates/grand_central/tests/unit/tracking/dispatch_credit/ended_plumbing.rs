@@ -402,7 +402,7 @@ fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
 }
 
 #[test]
-fn completed_ignores_stale_publication_when_newer_publication_is_installed() {
+fn completed_credits_newer_publication_told_ahead_of_end_and_rejects_later() {
     let rank = (WorkerId(19), 0);
     let sent = DispatchCredit::new(SentSettings::default());
     sent.dispatched(
@@ -418,9 +418,14 @@ fn completed_ignores_stale_publication_when_newer_publication_is_installed() {
     let row = tally.get(&rank).expect("dispatched row");
     assert_eq!(
         row.release_counting(10_000, 2, 0),
-        0,
-        "completion referencing an older publication must not credit a newer publication"
+        1,
+        "completion ending after newer publication was told must credit that publication"
     );
+    sent.reported(rank, 3, || 10_600, (1, 0), 10_600);
     sent.completed(rank, (8_000, 10_500), (1, 0), Some((2, 10_200)), || 10_000);
-    assert_eq!(row.release_counting(10_000, 2, 0), 1);
+    assert_eq!(
+        row.release_counting(10_600, 3, 0),
+        0,
+        "newer publication told at or after the end is already rejected by at < ended"
+    );
 }

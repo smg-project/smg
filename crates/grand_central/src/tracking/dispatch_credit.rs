@@ -166,7 +166,7 @@ impl DispatchCredit {
             if let Some((publication, told)) = latest {
                 row.count_behind(publication, sampled, delay, told);
             }
-            row.completed(sent, ended, latest.map(|(p, _)| p));
+            row.completed(sent, ended);
         }
     }
 

@@ -697,7 +697,8 @@ fn next_publication() -> u64 {
 
 static PUBLISHED_LOADS: AtomicU64 = AtomicU64::new(0);
 
-/// Monotonic counter incremented when a load snapshot publication commits.
+/// Process-wide counter across all load feeds: a value read before borrowing a feed, if still
+/// equal later, means that feed published nothing newer. Compare for equality only.
 pub fn published_loads() -> u64 {
     PUBLISHED_LOADS.load(Ordering::Acquire)
 }
@@ -1522,7 +1523,7 @@ impl LoadSnapshot {
             .then_some((e.publication, e.published_at, s.complete()))
     }
 
-    /// Newest complete-rank sample instant among scored entries in this snapshot stream.
+    /// Newest complete scored sample instant published since the last clear.
     #[inline]
     pub fn latest_complete_at(&self) -> Option<Instant> {
         self.latest_complete_at
@@ -1755,8 +1756,9 @@ impl TestFeed {
         Self(tx)
     }
 
-    fn replace(&self, next: LoadSnapshot) {
+    fn replace(&self, mut next: LoadSnapshot) {
         self.0.send_modify(|snapshot| {
+            next.latest_complete_at = next.latest_complete_at.max(snapshot.latest_complete_at);
             *snapshot = Arc::new(next);
             PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
         });
@@ -6835,6 +6837,13 @@ mod tests {
         ]);
         assert_eq!(state.snapshot().latest_complete_at(), Some(t2));
 
+        state.publish(vec![(Arc::clone(&w1), Empty)]);
+        assert_eq!(
+            state.snapshot().latest_complete_at(),
+            Some(t2),
+            "LoadState withdrawal must keep high-water mark until clear"
+        );
+
         state.clear();
         assert_eq!(state.snapshot().latest_complete_at(), None);
 
@@ -6877,5 +6886,21 @@ mod tests {
             &HashMap::from([("http://lca-feed:8000".to_owned(), complete(t5))]),
         );
         assert_eq!(rx.borrow().latest_complete_at(), Some(t5));
+
+        feed.publish(&HashMap::new());
+        assert_eq!(
+            rx.borrow().latest_complete_at(),
+            Some(t5),
+            "TestFeed empty publish must preserve high-water mark"
+        );
+        feed.publish(&HashMap::from([(
+            "http://lca-feed:8000".to_owned(),
+            complete(t3),
+        )]));
+        assert_eq!(
+            rx.borrow().latest_complete_at(),
+            Some(t5),
+            "TestFeed older publish must not lower high-water mark"
+        );
     }
 }

@@ -466,7 +466,41 @@ async fn incomplete_dp_ranks_yield_zero_sample_cutoff_while_complete_ranks_repor
         "excluded DP rank must report zero cutoff"
     );
 
-    let t2 = wait_next_micro(engine, engine.clock.micros(t1));
+    let t_under = wait_next_micro(engine, engine.clock.micros(t1));
+    let snap_under = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(
+            a.url().to_owned(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                sampled_at: Some(t_under),
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    sampled_at: Some(t_under),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )],
+        |_| Some(Arc::clone(&a)),
+    );
+    let (pub_under, _, cov_under) = snap_under
+        .scored_coverage_for(a.as_ref())
+        .expect("pub_under");
+    assert_eq!(
+        cov_under,
+        Some((1, t_under)),
+        "one-row report with dp_rank_count: 1 must carry 1-rank coverage"
+    );
+    tx.send_replace(snap_under);
+    settle().await;
+    assert_eq!(
+        row_told(engine, a.as_ref()),
+        (pub_under, 0, 0),
+        "1-rank coverage on a 2-rank worker must report zero cutoff"
+    );
+
+    let t2 = wait_next_micro(engine, engine.clock.micros(t_under));
     let snap_complete = dp_snap(true, false, t2);
     let (pub2, _, _) = snap_complete.scored_coverage_for(a.as_ref()).expect("pub2");
     tx.send_replace(snap_complete);

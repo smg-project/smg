@@ -663,8 +663,17 @@ fn newest_if_sees_first_publication_once_newest_does() {
 fn keep_publishes_newest_before_seen_published() {
     use smg_worker::load::state::published_loads;
 
+    struct ExitGuard<'a>(&'a AtomicBool);
+    impl Drop for ExitGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const SLOTS: usize = 2_000;
+    const STEP_TIMEOUT: Duration = Duration::from_secs(5);
     let (feed, mut channel) = monitor(&reports(2, 0));
-    let slots: Vec<super::Loads> = (0..50_000)
+    let slots: Vec<super::Loads> = (0..SLOTS)
         .map(|_| {
             let loads = super::Loads::default();
             loads.hand_over(channel.clone());
@@ -674,42 +683,70 @@ fn keep_publishes_newest_before_seen_published() {
         .collect();
     feed.publish(&reports(2, 1));
     let target_pub = published_loads();
-    let current = AtomicUsize::new(0);
-    let started = AtomicBool::new(false);
+    let ready = AtomicUsize::new(0);
+    let reader_exited = AtomicBool::new(false);
     let observations = AtomicUsize::new(0);
-    let done = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| {
-            started.store(true, Ordering::Release);
-            while !done.load(Ordering::Acquire) {
-                let loads = &slots[current.load(Ordering::Acquire)];
-                if loads.seen_published() >= target_pub && loads.seen_published() != u64::MAX {
-                    observations.fetch_add(1, Ordering::Relaxed);
-                    let kept = loads.newest();
-                    let waiting = kept
-                        .as_deref()
-                        .and_then(|k| k.1.report(&url(1)))
-                        .map(|(r, _)| r.total_waiting_uncached_tokens());
-                    assert_eq!(
-                        waiting,
-                        Some(0),
-                        "seen_published advanced before newest published the new snapshot"
+            let _guard = ExitGuard(&reader_exited);
+            for (i, loads) in slots.iter().enumerate() {
+                ready.store(i + 1, Ordering::Release);
+                let deadline = Instant::now() + STEP_TIMEOUT;
+                let mut spins = 0u32;
+                loop {
+                    let seen = loads.seen_published();
+                    if seen >= target_pub && seen != super::UNSEEN {
+                        observations.fetch_add(1, Ordering::Relaxed);
+                        let kept = loads.newest();
+                        let waiting = kept
+                            .as_deref()
+                            .and_then(|k| k.1.report(&url(1)))
+                            .map(|(r, _)| r.total_waiting_uncached_tokens());
+                        assert_eq!(
+                            waiting,
+                            Some(0),
+                            "seen_published advanced before newest published the new snapshot"
+                        );
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for slot {i} seen_published acknowledgment"
                     );
+                    spins = spins.wrapping_add(1);
+                    if spins.is_multiple_of(1024) {
+                        thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 }
             }
         });
-        while !started.load(Ordering::Acquire) {
-            std::hint::spin_loop();
-        }
         for (i, loads) in slots.iter().enumerate() {
-            current.store(i, Ordering::Release);
+            let deadline = Instant::now() + STEP_TIMEOUT;
+            let mut spins = 0u32;
+            while ready.load(Ordering::Acquire) <= i {
+                if reader_exited.load(Ordering::Acquire) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for reader on slot {i}"
+                );
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(1024) {
+                    thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
             loads.keep(1, Some(&mut channel), |_| {});
         }
-        done.store(true, Ordering::Release);
     });
-    assert!(
-        observations.load(Ordering::Relaxed) > 0,
-        "reader must observe at least one seen_published update"
+    assert_eq!(
+        observations.load(Ordering::Relaxed),
+        SLOTS,
+        "reader must observe every slot's seen_published update"
     );
 }
 
@@ -717,30 +754,36 @@ fn keep_publishes_newest_before_seen_published() {
 fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
     let (_feed1, mut rx1) = monitor(&reports(2, 0));
     let (_feed2, mut rx2) = monitor(&reports(2, 1));
+    let (_feed3, rx3) = monitor(&reports(2, 0));
     let loads = super::Loads::default();
     loads.hand_over(rx1.clone());
     assert_eq!(
         loads.seen_published(),
-        u64::MAX,
+        super::UNSEEN,
         "hand_over must invalidate seen_published"
     );
     loads.keep(1, Some(&mut rx1), |_| {});
     let seen_after_first = loads.seen_published();
-    assert_ne!(seen_after_first, u64::MAX);
+    assert_ne!(seen_after_first, super::UNSEEN);
     assert_ne!(seen_after_first, 0);
 
     loads.hand_over(rx2.clone());
     assert_eq!(
         loads.seen_published(),
-        u64::MAX,
+        super::UNSEEN,
         "second hand_over must reset seen_published to UNSEEN"
     );
 
-    // Stale keep from feed_gen 1 must not clobber newest or seen_published.
-    loads.keep(1, Some(&mut rx1), |_| {});
+    // Stale keep from feed_gen 1 must neither run tell nor clobber newest/seen_published.
+    let mut stale_told = false;
+    loads.keep(1, Some(&mut rx1), |_| stale_told = true);
+    assert!(
+        !stale_told,
+        "stale feed_gen keep must not run its tell callback"
+    );
     assert_eq!(
         loads.seen_published(),
-        u64::MAX,
+        super::UNSEEN,
         "stale feed_gen keep must not acknowledge seen_published"
     );
 
@@ -749,7 +792,7 @@ fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
     loads.keep(2, Some(&mut rx2), |_| {});
     assert_ne!(
         loads.seen_published(),
-        u64::MAX,
+        super::UNSEEN,
         "current feed_gen keep must commit after handed_again"
     );
     let waiting = loads
@@ -759,14 +802,30 @@ fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
         .map(|(r, _)| r.total_waiting_uncached_tokens());
     assert_eq!(waiting, Some(0), "newest must hold second feed's snapshot");
 
+    // Concurrent hand_over during tell must still be rejected by the final feed_gen check.
+    loads.keep(2, Some(&mut rx2), |_| {
+        loads.hand_over(rx3.clone());
+    });
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "concurrent hand_over during tell must prevent keep from committing"
+    );
+
     #[cfg(feature = "controller")]
     {
+        let mut rx3 = rx3;
         loads.clear_kept();
-        assert_eq!(loads.seen_published(), u64::MAX);
-        loads.keep(2, Some(&mut rx2), |_| {});
+        assert_eq!(loads.seen_published(), super::UNSEEN);
+        let mut cleared_told = false;
+        loads.keep(3, Some(&mut rx3), |_| cleared_told = true);
+        assert!(
+            !cleared_told,
+            "keep from cleared feed_gen must not run its tell callback"
+        );
         assert_eq!(
             loads.seen_published(),
-            u64::MAX,
+            super::UNSEEN,
             "keep from cleared feed_gen must be ignored"
         );
     }

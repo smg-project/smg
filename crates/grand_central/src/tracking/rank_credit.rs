@@ -784,18 +784,15 @@ impl RankCredit {
     }
 
     /// Counts a completed request when the newest report reflects its send and was told ahead of
-    /// its end, after the instant the row stands behind (`told().sends[1]`). When `publication` is
-    /// given, skips the increment if a newer publication has already superseded it.
+    /// its end, after the instant the row stands behind (`told().sends[1]`).
     #[cfg(feature = "controller")]
-    pub(crate) fn completed(&self, sent_micros: u64, ended_micros: u64, publication: Option<u64>) {
+    pub(crate) fn completed(&self, sent_micros: u64, ended_micros: u64) {
         let _first = self.lanes[0].dispatches.lock();
         let told = self.told();
         let through = told.since.load(Ordering::Relaxed);
         let [at, note] = [0, 1].map(|sum| told.sends[sum].load(Ordering::Relaxed) as u64);
         let counts = note < sent_micros && sent_micros <= through && at < ended_micros;
-        let done = self.done.load(Ordering::Relaxed);
-        let same_pub = publication.is_none_or(|p| done >> DONE_BITS == p);
-        if counts && same_pub && done & DONE_MASK != DONE_MASK {
+        if counts && self.done.load(Ordering::Relaxed) & DONE_MASK != DONE_MASK {
             self.done.fetch_add(1, Ordering::Release);
             self.oldest_micros
                 .fetch_min(READ_CALLED_FOR, Ordering::AcqRel);

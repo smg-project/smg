@@ -61,7 +61,10 @@ pub(super) struct Loads {
     feed: Mutex<(u64, u64, Option<LoadReceiver>)>,
     newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
+    /// Complete-rank sample high-water mark in microseconds on `InProcess::clock`.
     pub(super) latest_sample: AtomicU64,
+    /// A `published_loads()` value read before the borrow and stored after `newest`, under `feed`;
+    /// `UNSEEN` after a hand-over or a clear. Compare it for equality only.
     seen_published: AtomicU64,
 }
 
@@ -114,6 +117,9 @@ impl Loads {
         tell: impl FnOnce(&Arc<LoadSnapshot>),
     ) {
         if let Some(feed) = feed {
+            if self.feed.lock().1 != feed_gen {
+                return;
+            }
             let published = published_loads();
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
