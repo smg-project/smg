@@ -1446,6 +1446,7 @@ class _ManagerFromVllm035(_FakeManager):
 def test_tracing_collects_engine_stats_even_when_logging_is_off(
     monkeypatch, manager, keyword, disable_logs, endpoint, collect
 ):
+    _install_fake_servicer(monkeypatch, lambda *, otlp_traces_endpoint=None: None)
     _stub_engine_core_launch(monkeypatch, _parallel())
     _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=manager)
     args = argparse.Namespace(model="org/m", host=None, port=50051)
@@ -1461,6 +1462,14 @@ def test_tracing_collects_engine_stats_even_when_logging_is_off(
     assert {"collect_stats", "log_stats"}.intersection(started.kwargs) == {keyword}
     assert facts["log_stats"] is collect
     assert facts.get("otlp_traces_endpoint") == endpoint
+
+
+def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog):
+    _install_fake_servicer(monkeypatch, lambda *, model_path: None)
+    config = _config()
+    config.observability_config = SimpleNamespace(otlp_traces_endpoint="collector:4317")
+    assert "otlp_traces_endpoint" not in rust.model_info_from_config(config)
+    assert "Upgrade smg" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1573,6 +1582,7 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     signature = inspect.signature(servicer.VllmGrpcServer)
     _stub_engine_core_launch(monkeypatch, _parallel())
     _stub_engine_exceptions(monkeypatch)
+    monkeypatch.setattr(FakeServer, "__signature__", signature, raising=False)
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)

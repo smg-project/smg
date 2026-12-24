@@ -44,19 +44,22 @@ pub(super) struct Trace {
 impl Trace {
     pub(super) fn init(endpoint: &str, slot: &OnceLock<Self>) -> Result<(), String> {
         let protocol = env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL);
+        let protocol = match protocol.as_deref() {
+            Ok(value) => value,
+            Err(env::VarError::NotPresent) => GRPC,
+            Err(e) => return Err(format!("{OTEL_EXPORTER_OTLP_TRACES_PROTOCOL}: {e}")),
+        };
         let endpoint = match endpoint.split_once("://") {
             None => format!("http://{endpoint}"),
             Some(("http", _)) => endpoint.to_owned(),
-            _ => return Err("OTLP traces endpoint must use host:port or http://".into()),
+            Some(("grpc", addr)) if protocol == GRPC => format!("http://{addr}"),
+            Some((scheme, _)) => return Err(format!("unsupported {protocol} scheme {scheme:?}")),
         };
         let builder = SpanExporter::builder();
-        let exporter = match protocol.as_deref() {
-            Ok(GRPC) | Err(env::VarError::NotPresent) => {
-                builder.with_tonic().with_endpoint(endpoint).build()
-            }
-            Ok(HTTP_PROTOBUF) => builder.with_http().with_endpoint(endpoint).build(),
-            Ok(other) => return Err(format!("unsupported OTLP traces protocol {other:?}")),
-            Err(e) => return Err(format!("{OTEL_EXPORTER_OTLP_TRACES_PROTOCOL}: {e}")),
+        let exporter = match protocol {
+            GRPC => builder.with_tonic().with_endpoint(endpoint).build(),
+            HTTP_PROTOBUF => builder.with_http().with_endpoint(endpoint).build(),
+            other => return Err(format!("unsupported OTLP traces protocol {other:?}")),
         }
         .map_err(|e| format!("vLLM trace export: {e}"))?;
         let provider = SdkTracerProvider::builder()

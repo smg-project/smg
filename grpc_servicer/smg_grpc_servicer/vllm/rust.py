@@ -156,7 +156,13 @@ def model_info_from_config(
     # itself, by the same rule, and its binding takes no such keyword.
     facts.pop("multimodal_encoder_dtype", None)
     if view.otlp_traces_endpoint is not None:
-        facts["otlp_traces_endpoint"] = view.otlp_traces_endpoint
+        if _binding_takes(VllmLauncher.server_class, "otlp_traces_endpoint"):
+            facts["otlp_traces_endpoint"] = view.otlp_traces_endpoint
+        else:
+            logger.warning(
+                "The installed smg binding does not support otlp_traces_endpoint. "
+                "Upgrade smg to enable vLLM request tracing."
+            )
     # KV-event publishing, as the Python servicer resolves it: only vLLM's ZMQ
     # publisher can be relayed; anything else leaves SubscribeKvEvents off.
     events = view.kv_events
