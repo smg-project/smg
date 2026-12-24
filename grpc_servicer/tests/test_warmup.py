@@ -2116,6 +2116,52 @@ def test_repetition_penalty_warmup_parses_defaults_and_plans_steps(monkeypatch):
     )
 
 
+def test_repetition_penalty_wire_roundtrip_preserves_non_neutral_float32_boundaries():
+    """Verify extreme non-neutral penalties remain non-neutral after float32 protobuf round-trip."""
+    from smg_grpc_proto import sglang_scheduler_pb2
+
+    wire = sglang_warmup.GrpcWire.__new__(sglang_warmup.GrpcWire)
+    wire._media = None
+    sent_payloads: list[bytes] = []
+
+    def _capture_generate(message, timeout=None):
+        sent_payloads.append(message.SerializeToString())
+        return iter(
+            [
+                sglang_scheduler_pb2.GenerateResponse(
+                    complete=sglang_scheduler_pb2.GenerateComplete()
+                )
+            ]
+        )
+
+    wire._stub = SimpleNamespace(Generate=_capture_generate)
+
+    for raw, expect_non_neutral in (
+        (1.0, False),
+        (1.05, True),
+        (1.00000001, True),
+        (0.99999999, True),
+        (1e-300, True),
+    ):
+        sent_payloads.clear()
+        req = warmup.WarmupRequest(
+            request_id=f"pen-{raw}",
+            prompt_tokens=4,
+            max_tokens=1,
+            seed=0,
+            vocab_size=32000,
+            repetition_penalty=raw,
+        )
+        wire.generate(req, timeout=5.0)
+        decoded = sglang_scheduler_pb2.GenerateRequest()
+        decoded.ParseFromString(sent_payloads[0])
+        pen = decoded.sampling_params.repetition_penalty
+        if expect_non_neutral:
+            assert 0.0 < pen <= 2.0 and pen != 1.0, (raw, pen)
+        else:
+            assert pen == 1.0, (raw, pen)
+
+
 def test_repetition_penalty_warmup_triggers_installed_sglang_penalty_path():
     """Verify the warmed repetition_penalty activates SGLang's scaling-penalty path."""
     pytest.importorskip("sglang")

@@ -21,10 +21,10 @@ and no first request of a prompt-length class pays a kernel compile under the
 Router's prefill-liveness bound. The prefill side skips the decode staircase (:attr:`WarmupInputs.prefill_only`):
 its decode steps run on its peer. Under ``SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP``
 (default ``auto``), senders that accept an empty final KV chunk enable the
-full prefill ladder (bucket grid, length classes on ``full``, odd variants,
-multi-sequence prefill batches, logprob step, optional repetition-penalty steps
-when ``default_sampling_params_json`` sets a non-neutral ``repetition_penalty``,
-and second pass) while skipping
+full prefill ladder (optional repetition-penalty steps first, when
+``default_sampling_params_json`` sets a non-neutral ``repetition_penalty``;
+then bucket grid, length classes on ``full``, odd variants, multi-sequence
+prefill batches, logprob step, and second pass) while skipping
 the decode staircase; older or unconfirmed releases keep to one small stand-in
 request per rank (carrying the default ``repetition_penalty`` when set, plus the
 media step when asked for) so held stand-in KV stays
@@ -55,6 +55,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
+import struct
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -105,6 +107,25 @@ DEFAULT_STEP_TOKENS = 16384
 CONTEXT_RESERVE_TOKENS = 6
 # The engine's own gRPC server sends messages up to this size.
 _MAX_MESSAGE_BYTES = 1024 * 1024 * 256
+# Fallback float32-representable penalties used only when a valid non-neutral
+# float64 penalty would round to 1.0 or underflow to 0.0 on the protobuf wire.
+_WIRE_PENALTY_ABOVE_ONE_FALLBACK = 1.05
+_WIRE_PENALTY_BELOW_ONE_FALLBACK = 0.95
+
+
+def _wire_repetition_penalty(value: float) -> float:
+    """Return a float32-representable penalty, preserving non-neutrality on the wire."""
+    if value == 1.0:
+        return 1.0
+    if not math.isfinite(value):
+        return _WIRE_PENALTY_ABOVE_ONE_FALLBACK
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:
+        f32 = float("inf")
+    if not math.isfinite(f32) or not (0.0 < f32 <= 2.0) or f32 == 1.0:
+        return _WIRE_PENALTY_ABOVE_ONE_FALLBACK if value > 1.0 else _WIRE_PENALTY_BELOW_ONE_FALLBACK
+    return f32
 
 
 def parse_prefill_step(text: str | None) -> str:
@@ -374,7 +395,7 @@ class GrpcWire:
                 temperature=0.0,
                 top_p=1.0,
                 top_k=1,
-                repetition_penalty=request.repetition_penalty,
+                repetition_penalty=_wire_repetition_penalty(request.repetition_penalty),
                 n=1,
                 max_new_tokens=request.max_tokens,
                 ignore_eos=True,
