@@ -6666,6 +6666,134 @@ mod tests {
     }
 
     #[test]
+    fn render_xtml_presizes_benchmark_shapes_without_realloc_and_bounds_hostile_inputs() {
+        let fill = |n: usize| "a".repeat(n);
+        let msg = |role: &str, text: String| json!({"role": role, "content": text});
+        let p_plain = ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+
+        let conv_a = vec![msg("user", "Hello, how are you today?".to_string())];
+        let conv_b = vec![
+            msg("system", fill(2048)),
+            msg("user", "Summarize the key latency invariants.".to_string()),
+        ];
+        let mut conv_c = vec![msg("system", fill(300))];
+        for i in 0..19 {
+            conv_c.push(msg(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                fill(300),
+            ));
+        }
+        let tools: Vec<Value> = (0..4)
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{t}"),
+                        "description": "tool desc",
+                        "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+        let mut conv_d = vec![msg("system", fill(300))];
+        for i in 0..12 {
+            conv_d.push(msg(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                fill(300),
+            ));
+        }
+        conv_d.push(msg("user", fill(300)));
+        for call_n in 1..=2 {
+            let id = format!("call_000{call_n}");
+            let name = format!("tool_{call_n}");
+            conv_d.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": {"p0": "v0", "p1": 60, "p2": true}
+                    }
+                }]
+            }));
+            conv_d.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "name": name,
+                "content": "{\"ok\": true}"
+            }));
+        }
+        conv_d.push(msg("assistant", fill(300)));
+        conv_d.push(msg("user", fill(300)));
+        let conv_e = vec![msg("user", fill(102_400))];
+        let p_tools = ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(&tools),
+            ..Default::default()
+        };
+
+        for (label, msgs, p) in [
+            ("a", &conv_a, &p_plain),
+            ("b", &conv_b, &p_plain),
+            ("c", &conv_c, &p_plain),
+            ("d", &conv_d, &p_tools),
+            ("e", &conv_e, &p_plain),
+        ] {
+            let want_cap = initial_segment_capacity(
+                msgs,
+                p.tools.is_some_and(|t| !t.is_empty()),
+                resolve_thinking(p.template_kwargs, p.thinking),
+                p.add_generation_prompt,
+            );
+            let rendered = render_xtml_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, None)
+                .unwrap_or_else(|e| panic!("shape {label}: {e}"));
+            assert!(
+                rendered.segments.len() <= want_cap,
+                "shape {label}: len={} exceeded hint={want_cap}",
+                rendered.segments.len()
+            );
+            assert_eq!(
+                rendered.segments.capacity(),
+                want_cap,
+                "shape {label}: Vec<PromptSegment> reallocated (len={} start={want_cap} end={})",
+                rendered.segments.len(),
+                rendered.segments.capacity()
+            );
+        }
+
+        // Hostile no-segment conversations (1, 100, 10_000, 1_000_000 empty objects):
+        // head must never reserve above MAX_INITIAL_SEGMENTS slots.
+        let p_quiet = ChatTemplateParams {
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let empty_obj = Value::Object(Map::new());
+        for count in [1usize, 100, 10_000, 1_000_000] {
+            let msgs = vec![empty_obj.clone(); count];
+            let rendered = render_xtml(KimiXtml::K3, &msgs, &p_quiet, None).expect("empty turns");
+            assert!(rendered.segments.is_empty());
+            assert!(
+                rendered.segments.capacity() <= MAX_INITIAL_SEGMENTS,
+                "count={count}: cap={} exceeded MAX_INITIAL_SEGMENTS={MAX_INITIAL_SEGMENTS}",
+                rendered.segments.capacity()
+            );
+            if count >= 100 {
+                assert_eq!(
+                    rendered.segments.capacity(),
+                    MAX_INITIAL_SEGMENTS,
+                    "count={count}: expected capped capacity"
+                );
+            }
+        }
+        assert_eq!(size_of::<PromptSegment>(), 32);
+    }
+
+    #[test]
     fn dirty_run_reuses_prescan_index_and_matches_full_normalization() {
         let msgs = vec![
             json!({
