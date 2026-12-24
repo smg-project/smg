@@ -309,7 +309,7 @@ jobs:
       - name: Run Python unit tests
         run: |
           cd bindings/python
-          python3 -m pip install pytest pytest-asyncio pytest-cov pytest-xdist
+          python3 -m pip install pytest pytest-asyncio pytest-cov
           pytest -q tests --cov=smg --cov-config=.coveragerc --cov-report=term-missing --cov-fail-under=80
 
       - name: Run grpc_servicer unit tests
@@ -336,18 +336,18 @@ jobs:
       - name: Install the tools the tooling tests drive
         run: |
           bash scripts/ci_apt_install.sh sudo -y --no-install-recommends make
+          python -m pip install pytest-xdist
           bash scripts/ci_retry.sh 5 10 timeout 300 cargo --version
 
-      # Every test under scripts/tests runs: the Python files as one pytest run, the
-      # shell tests one by one. The tools the step above can install come from there; a
-      # test that needs one it cannot skips itself and says so under -rs. A new test
-      # file runs from its first commit instead of waiting for a name here;
-      # scripts/tests/test_ci_tooling_tests.py pins this step. `python -m pytest`, not
-      # the console script: it puts the repository root on sys.path, which the tests
-      # that import `scripts.<module>` need to collect.
+      # Four pytest workers run the Python tests in scripts/tests. Give each
+      # test its own paths and ports and keep it independent of test order.
+      # Shell tests run one at a time. Both commands pick up new files
+      # automatically. The -rs flag reports skips for missing tools.
+      # Use python -m pytest so tests can import scripts.<module> from
+      # the repository root. scripts/tests/test_ci_tooling_tests.py pins this step.
       - name: Run CI tooling unit tests
         run: |
-          python -m pytest -q -rs scripts/tests
+          python -m pytest -n 4 -q -rs scripts/tests
           for test in scripts/tests/test_*.sh; do bash "$test"; done
 
       # CPU-only unit tests for the e2e harness itself (connection-mode parsing,

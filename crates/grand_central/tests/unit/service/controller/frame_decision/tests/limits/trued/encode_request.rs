@@ -181,7 +181,6 @@ fn holding_encodes() -> PolicySpec {
             "decode": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 2, "timeout_ms": 60000 }],
         },

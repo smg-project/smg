@@ -65,10 +65,6 @@ pub struct Engine {
     json_answer: bool,
     past_the_end: bool,
     passed_the_stop: bool,
-    explicit_stops: bool,
-    stop_candidates: VecDeque<Range<usize>>,
-    active_stop: Option<Range<usize>>,
-    parsed: usize,
     stop_tail: String,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
@@ -424,10 +420,6 @@ impl Engine {
             json_answer: false,
             past_the_end: false,
             passed_the_stop: false,
-            explicit_stops: false,
-            stop_candidates: VecDeque::new(),
-            active_stop: None,
-            parsed: 0,
             stop_tail: String::new(),
             quoted: Quoted::default(),
             handed: None,
@@ -455,43 +447,13 @@ impl Engine {
     }
 
     /// Framing text after the first stop is content, not dropped: the output runs on past the
-    /// model's stop (`ignore_eos`). Without [`Self::with_explicit_stop_ranges`] (or once spans
-    /// become uncounted), the stop is matched by [`Format::stop_tokens`] text; otherwise only byte
-    /// ranges supplied via [`Self::note_stop_range`] mark the stop.
+    /// model's stop (`ignore_eos`). The stop is the first text of [`Format::stop_tokens`], whichever
+    /// tokens spell it. Only a string of a JSON answer ([`Self::reads_json_answer`]) hides it: a
+    /// stop spelled in a call's arguments counts.
     #[must_use]
     pub fn past_the_end(mut self) -> Self {
         self.past_the_end = true;
         self
-    }
-
-    /// Under [`Self::past_the_end`], the stop is supplied as output byte ranges via
-    /// [`Self::note_stop_range`]; text-mode stop matching stays off while spans remain valid and
-    /// counted.
-    #[must_use]
-    pub fn with_explicit_stop_ranges(mut self) -> Self {
-        self.explicit_stops = true;
-        self
-    }
-
-    /// Records a stop token's byte range under [`Self::with_explicit_stop_ranges`], in
-    /// non-decreasing start order; offsets count output bytes fed through [`Input::Delta`]
-    /// starting from 0 (excluding [`Input::Prompt`]).
-    pub fn note_stop_range(&mut self, range: Range<usize>) {
-        if !self.past_the_end
-            || self.passed_the_stop
-            || !self.explicit_stops
-            || range.start > range.end
-        {
-            return;
-        }
-        if self
-            .stop_candidates
-            .back()
-            .is_some_and(|last| range.start < last.start)
-        {
-            return;
-        }
-        self.stop_candidates.push_back(range);
     }
 
     /// The engine that starts a JSON call at its name: `ToolCallStart` comes once the name's
@@ -792,11 +754,6 @@ impl Engine {
         // The header's bytes went to the shape, not through `feed`: the start's events carried
         // them out, so the region counts them as taken too.
         self.region.fed = self.region.fed.max(self.region.out);
-        let header_end = self.tokens.emitted();
-        if header_end > self.parsed {
-            self.advance_tokenized_stops_range(header_end);
-            self.parsed = header_end;
-        }
         again
     }
 
@@ -820,8 +777,6 @@ impl Engine {
     }
 
     fn text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
-        let pos = self.parsed;
-        self.parsed += text.len();
         let track_json = self.json_answer && self.emits() == Emits::Content && self.in_json();
         let quoted_before =
             (track_json && !self.format.hands_on_json(self.state)).then_some(self.quoted);
@@ -836,51 +791,6 @@ impl Engine {
             self.end_stay(out);
             if self.passed_the_stop {
                 out.push_content(self.tokens.text(text));
-            } else if self.explicit_stops {
-                loop {
-                    self.advance_tokenized_stops(pos, &text, None, false);
-                    let Some(stop) = self.active_stop.clone() else {
-                        out.push(Event::Dropped {
-                            text: self.tokens.text(text),
-                            why: DropReason::Wrapper,
-                        });
-                        break;
-                    };
-                    if pos >= stop.end {
-                        self.passed_the_stop = true;
-                        self.active_stop = None;
-                        self.stop_candidates.clear();
-                        if !text.is_empty() {
-                            out.push_content(self.tokens.text(text));
-                        }
-                        break;
-                    } else if pos + text.len() <= stop.end {
-                        if pos + text.len() == stop.end {
-                            self.passed_the_stop = true;
-                            self.active_stop = None;
-                            self.stop_candidates.clear();
-                        }
-                        out.push(Event::Dropped {
-                            text: self.tokens.text(text),
-                            why: DropReason::Wrapper,
-                        });
-                        break;
-                    } else {
-                        let split = stop.end - pos;
-                        if text.is_char_boundary(split) {
-                            out.push(Event::Dropped {
-                                text: self.tokens.text(part(&text, 0..split)),
-                                why: DropReason::Wrapper,
-                            });
-                            self.passed_the_stop = true;
-                            self.active_stop = None;
-                            self.stop_candidates.clear();
-                            out.push_content(self.tokens.text(part(&text, split..text.len())));
-                            break;
-                        }
-                        self.active_stop = None;
-                    }
-                }
             } else if self.past_the_end {
                 if let Some(end) = self.scan_extra_stop(&text) {
                     out.push(Event::Dropped {
@@ -904,46 +814,7 @@ impl Engine {
             }
             return;
         }
-        if self.explicit_stops && !self.passed_the_stop {
-            if let Some(stop) = self.active_stop.clone() {
-                if pos >= stop.end {
-                    self.passed_the_stop = true;
-                    self.active_stop = None;
-                    self.stop_candidates.clear();
-                } else if pos + text.len() >= stop.end {
-                    if text.is_char_boundary(stop.end - pos) {
-                        self.passed_the_stop = true;
-                        self.active_stop = None;
-                        self.stop_candidates.clear();
-                    } else {
-                        self.active_stop = None;
-                    }
-                }
-            }
-            if !self.passed_the_stop
-                && self.active_stop.is_none()
-                && !self.stop_candidates.is_empty()
-            {
-                let whole_quoted = if quoted_before.is_some() {
-                    false
-                } else {
-                    self.quoted()
-                };
-                self.advance_tokenized_stops(pos, &text, quoted_before, whole_quoted);
-                if self
-                    .active_stop
-                    .as_ref()
-                    .is_some_and(|stop| stop.end <= pos + text.len())
-                {
-                    self.passed_the_stop = true;
-                    self.active_stop = None;
-                    self.stop_candidates.clear();
-                }
-            }
-        } else if self.past_the_end
-            && !self.passed_the_stop
-            && !self.explicit_stops
-            && !self.format.extra_stop_tokens().is_empty()
+        if self.past_the_end && !self.passed_the_stop && !self.format.extra_stop_tokens().is_empty()
         {
             if let Some(quoted) = quoted_before {
                 self.scan_extra_stop_unquoted(&text, quoted);
@@ -1327,8 +1198,6 @@ impl Engine {
                 self.text(Cow::Owned(text), out);
                 return;
             }
-            self.parsed += text.len();
-            self.advance_tokenized_stops_range(self.parsed);
             let emits = self.emits();
             if emits == Emits::Arguments {
                 if let Some(call) = &mut self.call {
@@ -1364,9 +1233,7 @@ impl Engine {
             });
             return;
         }
-        let is_stop = self.past_the_end
-            && !self.explicit_stops
-            && self.format.is_stop_token(self.format.terminal_text(index));
+        let is_stop = self.past_the_end && self.format.holds_a_stop(index);
         self.terminal_step(index, out);
         if is_stop {
             self.passed_the_stop = true;
@@ -1385,8 +1252,6 @@ impl Engine {
                 && !self.format.is_remade(self.state)
             {
                 if self.behind_the_guard(index) {
-                    self.parsed += text.len();
-                    self.advance_tokenized_stops_range(self.parsed);
                     if self.stay.held.len() == 1 {
                         self.end_stay(out);
                         out.push(Event::Dropped {
@@ -1410,84 +1275,16 @@ impl Engine {
         if self.format.leading_next(self.state, index).is_some() {
             // A boundary closer joins the held run instead of ending the stay, so later text or a
             // call decides who owns the held whitespace.
-            let text = self.format.terminal_text(index).to_string();
-            self.parsed += text.len();
-            self.advance_tokenized_stops_range(self.parsed);
             if self.format.closer_guard().is_some() {
                 self.drop_held_terminals(out);
             }
-            self.stay.held.push(Held::Ignored(text));
+            self.stay
+                .held
+                .push(Held::Ignored(self.format.terminal_text(index).to_string()));
             self.state = next;
             return;
         }
         self.take_row(index, next, None, out);
-    }
-
-    fn advance_tokenized_stops(
-        &mut self,
-        pos: usize,
-        text: &str,
-        quoted_before: Option<Quoted>,
-        whole_quoted: bool,
-    ) {
-        if !self.explicit_stops || self.passed_the_stop || self.active_stop.is_some() {
-            return;
-        }
-        let end_pos = pos + text.len();
-        let mut quoted = quoted_before;
-        let mut q_at = 0;
-        while let Some(cand) = self.stop_candidates.front().cloned() {
-            if cand.start >= end_pos {
-                break;
-            }
-            self.stop_candidates.pop_front();
-            if cand.start >= pos && !text.is_char_boundary(cand.start - pos) {
-                continue;
-            }
-            if cand.end >= pos && cand.end <= end_pos && !text.is_char_boundary(cand.end - pos) {
-                continue;
-            }
-            let in_string = if let Some(q) = quoted.as_mut() {
-                let rel = cand.start.saturating_sub(pos);
-                if rel > q_at {
-                    q.advance(&text[q_at..rel]);
-                    q_at = rel;
-                }
-                q.in_string
-            } else {
-                whole_quoted
-            };
-            if !in_string {
-                self.active_stop = Some(cand);
-                return;
-            }
-        }
-    }
-
-    fn advance_tokenized_stops_range(&mut self, end_pos: usize) {
-        if !self.explicit_stops || self.passed_the_stop {
-            return;
-        }
-        if let Some(stop) = &self.active_stop {
-            if stop.end <= end_pos {
-                self.passed_the_stop = true;
-                self.active_stop = None;
-                self.stop_candidates.clear();
-            }
-            return;
-        }
-        if let Some(cand) = self.stop_candidates.front().cloned() {
-            if cand.start >= end_pos {
-                return;
-            }
-            self.stop_candidates.pop_front();
-            if cand.end <= end_pos {
-                self.passed_the_stop = true;
-                self.stop_candidates.clear();
-            } else {
-                self.active_stop = Some(cand);
-            }
-        }
     }
 
     fn scan_extra_stop_unquoted(&mut self, text: &str, mut quoted: Quoted) {
@@ -1584,7 +1381,6 @@ impl Engine {
         out: &mut Events,
     ) {
         let terminal = self.format.terminal_text(index).to_string();
-        self.parsed += terminal.len();
         let shows = self.format.shown(index)
             && !(self.format.frames_messages(index)
                 && self.emits() == Emits::Reasoning
@@ -1609,7 +1405,6 @@ impl Engine {
             }
         }
         self.stop_tail.clear();
-        self.advance_tokenized_stops_range(self.parsed);
         self.enter_with(next, call, out);
         if shown && !self.format.is_trimmed(next) {
             self.stay.begun = true;
@@ -1882,8 +1677,6 @@ impl Engine {
     }
 
     fn drop_cut_tag(&mut self, text: String, closed: Closed, out: &mut Events) {
-        self.parsed += text.len();
-        self.advance_tokenized_stops_range(self.parsed);
         self.end_stay(out);
         if self.emits() == Emits::Arguments {
             self.close_call(closed, "", out);
@@ -1912,7 +1705,6 @@ impl Engine {
             Emits::Content | Emits::Wrapper => {}
         }
         self.state = 0;
-        debug_assert_eq!(self.parsed, self.tokens.received());
         self.tokens.finish(out);
         let reason = match finish {
             EngineFinish::Stop => FinishReason::Stop,
@@ -1974,22 +1766,6 @@ impl Parser for Engine {
                 }
                 self.stage = Stage::Streaming;
                 self.tokens.note(text, spans);
-                if self.past_the_end
-                    && !self.passed_the_stop
-                    && self.explicit_stops
-                    && !self.tokens.counting()
-                {
-                    if self
-                        .active_stop
-                        .as_ref()
-                        .is_some_and(|stop| self.parsed >= stop.end)
-                    {
-                        self.passed_the_stop = true;
-                    }
-                    self.explicit_stops = false;
-                    self.stop_candidates.clear();
-                    self.active_stop = None;
-                }
                 // A delta that is text whole, with no header pending, is taken as the one piece
                 // the scan would make of it, without the scan and the piece.
                 if self.pending.is_none() && self.scanner.reads_as_text(text) {
@@ -2545,6 +2321,43 @@ mod tests {
         } else {
             format
         }
+    }
+
+    #[test]
+    fn past_the_end_a_close_marker_that_holds_the_stop_ends_the_turn() {
+        // A response template's close with the stop after it is one marker of its table.
+        let read = |past_the_end: bool| {
+            let format = Format::new("answer")
+                .terminal("open", "<answer>")
+                .terminal("close", "</answer><eos>")
+                .state("outside", Emits::Content)
+                .state("answer", Emits::Content)
+                .transition("outside", "open", "answer")
+                .transition("answer", "close", "outside")
+                .framing("outside")
+                .stop_tokens(["<eos>"]);
+            let mut engine = Engine::with_call_ids(Arc::new(format), weather_declared(), ids());
+            if past_the_end {
+                engine = engine.past_the_end();
+            }
+            let mut out = Events::new();
+            for input in [
+                Input::Delta {
+                    token_ids: &[],
+                    text: "<answer>OK</answer><eos>tail",
+                    spans: &[],
+                },
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+            ] {
+                engine.feed(input, &mut out).expect("in order");
+            }
+            let [content, ..] = kinds(&out.into_owned().drain());
+            content
+        };
+        assert_eq!(read(false), "OK");
+        assert_eq!(read(true), "OKtail");
     }
 
     fn kinds(events: &[Event]) -> [String; 4] {

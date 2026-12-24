@@ -628,7 +628,7 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_kv_index_entries",
-        "Distinct entries in the KV index, by model: distinct blocks per index shard, summed (on a standalone gateway, content held on two of a model's shards counts twice)"
+        "Distinct entries in the KV index, by model: distinct blocks on a chain"
     );
     describe_gauge!(
         "smg_kv_index_runs_live",
@@ -664,8 +664,8 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_kv_index_engine_conflicts",
-        "Stored blocks whose engine hash differed from the one their chain index shard holds, \
-         summed across shards (cumulative; cross-shard disagreements are not counted), by model"
+        "Stored blocks whose engine hash differed from the one the chain index holds for \
+         the block, a fleet whose engines do not name content alike (cumulative), by model"
     );
     describe_gauge!(
         "smg_kv_index_cap_refusals",

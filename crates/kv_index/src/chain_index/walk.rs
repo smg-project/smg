@@ -49,8 +49,6 @@ impl ChainIndex {
         below: impl FnMut(u32) -> u32,
         kept: &mut Vec<(u32, u32)>,
     ) -> usize {
-        // Sentinel for single-walk cut-tie count: draws only in finish, first arg is exact count.
-        let probe = kept.as_slice() == [(u32::MAX, 0)];
         kept.clear();
         let Some(first) = content_hashes.first() else {
             return 0;
@@ -70,20 +68,24 @@ impl ChainIndex {
             cut: 0,
             coming: 1,
             seen: 0,
-            probe,
         };
         let walked = self.walk_from(entry, content_hashes, hash_of, false, &mut deepest);
         deepest.finish();
         walked
     }
 
+    #[inline(never)]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let (root_id, key) = self.root_for_key(first);
-        let root = self.slab.run(root_id);
+        let (shard, key) = self.root_for_key(first);
+        let root = &self.roots[shard as usize].run;
         loop {
-            let (window, version) = root.snapshot();
-            let found = self.arena.table_find(window.children, key);
-            if root.confirm(version) {
+            let (window, version) = root.run.snapshot();
+            let found = if window.children == NONE {
+                root.find_single(key)
+            } else {
+                self.arena.table_find(window.children, key)
+            };
+            if root.run.confirm(version) {
                 return found;
             }
         }
@@ -156,7 +158,8 @@ impl ChainIndex {
                 {
                     let (_, used) = self.arena.partials_shape(window.partials);
                     for slot in self.arena.words(window.partials + 2, used) {
-                        let entry = slot.load(Ordering::Relaxed);
+                        // Acquire pairs with partial_remove's Release TOMB; re-read sees promotion.
+                        let entry = slot.load(Ordering::Acquire);
                         if entry != 0 && entry != TOMB && partials < MAX_PARTIAL {
                             partial[partials] = entry;
                             partials += 1;
@@ -364,14 +367,6 @@ impl Group {
         self.ones = [0; MAX_WORDS];
     }
 
-    fn add_one(&mut self, worker: u32) {
-        let (i, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
-        let w = self.words[i] & 0u64.wrapping_sub(u64::from(self.mask & (1 << i) != 0));
-        let add = u32::from(w & bit == 0);
-        (self.mask, self.words[i], self.count) = (self.mask | (1 << i), w | bit, self.count + add);
-        self.ones[i] += add as u8;
-    }
-
     #[inline]
     fn take_from(&mut self, index: usize, nth: u32) -> u32 {
         let word = self.words[index];
@@ -471,27 +466,6 @@ pub(super) fn select(word: u64, mut nth: u32) -> u32 {
     pos + u32::from(nth >= (((word >> pos) & 1) as u32))
 }
 
-#[cfg(test)]
-thread_local! {
-    static PEAK_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn take_peak_kept() -> usize {
-    PEAK_KEPT.replace(0)
-}
-
-pub(super) fn sift_down(k: &mut [(u32, u32)], mut i: usize) {
-    for _ in 0..k.len() {
-        let c = i * 2 + 1;
-        let s = c + usize::from(k.get(c + 1).is_some_and(|x| x.1.cmp(&k[c].1).is_lt()));
-        if k.get(c).is_none_or(|_| k[i].1.cmp(&k[s].1).is_le()) {
-            break;
-        }
-        i = (k.swap(i, s), s).1;
-    }
-}
-
 struct Deepest<'a, B> {
     within: &'a [u64],
     cap: usize,
@@ -501,7 +475,6 @@ struct Deepest<'a, B> {
     cut: u8,
     coming: u8,
     seen: u32,
-    probe: bool,
 }
 
 impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
@@ -519,26 +492,6 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
     }
 
     fn push(&mut self, worker: u32, score: u32) {
-        if self.probe {
-            let (c, k) = (&mut self.groups[self.cut as usize], &mut *self.kept);
-            if c.count != 0 && score <= c.score {
-                let _ = (score == c.score).then(|| c.add_one(worker));
-                return;
-            }
-            let (mut i, ()) = (k.len(), k.push((worker, score)));
-            #[cfg(test)]
-            PEAK_KEPT.with(|cell| cell.set(cell.get().max(k.len())));
-            while i > 0 && k[(i - 1) / 2].1.cmp(&score).is_gt() {
-                i = (k.swap(i, (i - 1) / 2), (i - 1) / 2).1;
-            }
-            if k.len() == self.cap {
-                (c.score, c.count, c.mask, c.ones) = (k[0].1, 0, 0, [0; MAX_WORDS]);
-                while k.first().is_some_and(|x| x.1 == c.score) {
-                    sift_down((c.add_one(k.swap_remove(0).0), &mut *k).1, 0);
-                }
-            }
-            return;
-        }
         if self.kept.len() < self.cap {
             self.kept.push((worker, score));
             if self.kept.len() == self.cap {
@@ -581,10 +534,6 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             return;
         }
         let score = self.groups[coming].score;
-        let cut = &self.groups[self.cut as usize];
-        if self.probe && cut.count != 0 && score.cmp(&cut.score).is_lt() {
-            return self.groups[coming].clear();
-        }
         debug_assert!(
             self.groups[self.cut as usize].count == 0
                 || self.groups[self.cut as usize].score < score,
@@ -601,9 +550,6 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
         }
         if !level && above + coming_count as usize >= self.cap {
             self.kept.retain(|kept| kept.1 > score);
-            let n = self.kept.len();
-            self.probe
-                .then(|| (0..n).rev().for_each(|i| sift_down(self.kept, i)));
             std::mem::swap(&mut self.cut, &mut self.coming);
             self.groups[self.coming as usize].clear();
             return;
@@ -714,80 +660,4 @@ impl<B: FnMut(u32) -> u32> Holders for Deepest<'_, B> {
         self.settle();
         self.push(worker, score);
     }
-}
-
-#[cfg(test)]
-pub(super) fn test_group_add_one(workers: &[u32]) -> (u32, u16, [u64; 3], [u8; 3]) {
-    let mut g = Group::NONE;
-    g.words[0] = u64::MAX;
-    g.words[1] = u64::MAX;
-    g.words[2] = u64::MAX;
-    for &w in workers {
-        g.add_one(w);
-    }
-    (
-        g.count,
-        g.mask,
-        [g.words[0], g.words[1], g.words[2]],
-        [g.ones[0], g.ones[1], g.ones[2]],
-    )
-}
-
-#[cfg(test)]
-pub(super) struct ProbeIn<'a> {
-    pub(super) cap: usize,
-    pub(super) pushes: &'a [(u32, u32)],
-    pub(super) word: Option<(u64, u32)>,
-    pub(super) after: &'a [(u32, u32)],
-    pub(super) check_heap: bool,
-}
-
-#[cfg(test)]
-pub(super) type ProbeOut = (Vec<(u32, u32)>, usize, Option<u32>);
-
-#[cfg(test)]
-pub(super) fn test_probe_deepest(input: ProbeIn<'_>) -> ProbeOut {
-    let ProbeIn {
-        cap,
-        pushes,
-        word,
-        after,
-        check_heap,
-    } = input;
-    PEAK_KEPT.set(0);
-    let mut kept = Vec::with_capacity(cap);
-    let mut d = Deepest {
-        within: &[u64::MAX; 4],
-        cap,
-        below: |_: u32| 0,
-        kept: &mut kept,
-        groups: [Group::NONE, Group::NONE],
-        cut: 0,
-        coming: 1,
-        seen: 0,
-        probe: true,
-    };
-    for &(w, s) in pushes {
-        d.push(w, s);
-        if check_heap {
-            for i in 0..d.kept.len() {
-                for c in [i * 2 + 1, i * 2 + 2] {
-                    if c < d.kept.len() {
-                        assert!(d.kept[i].1 <= d.kept[c].1, "{:?}", d.kept);
-                    }
-                }
-            }
-        }
-    }
-    let after_settle = word.map(|(mask, score)| {
-        d.word(0, mask, score);
-        d.settle();
-        d.kept.first().map_or(0, |x| x.1)
-    });
-    for &(w, s) in after {
-        d.push(w, s);
-    }
-    d.finish();
-    let cap_out = kept.capacity();
-    (kept, cap_out, after_settle)
 }

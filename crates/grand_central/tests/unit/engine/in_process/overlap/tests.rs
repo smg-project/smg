@@ -1438,6 +1438,6 @@ impl Affinity {
             .by_worker
             .load()
             .as_deref()
-            .map_or(0, |(_, by)| by.len())
+            .map_or(0, |h| h.cur.by_model.len())
     }
 }

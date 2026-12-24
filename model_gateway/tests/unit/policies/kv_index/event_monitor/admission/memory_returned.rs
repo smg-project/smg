@@ -15,11 +15,10 @@ const CHAIN_LEN: usize = 8;
 const CYCLES: u64 = 6;
 const RUNS_PER_POPULATE: usize = 5;
 const BLOCKS_PER_POPULATE: usize = CHAIN_LEN * RUNS_PER_POPULATE;
-// Per-index `RandomState` root-shard placement can grow rank-0's root table from 2 to 4 slots.
-const ROOT_TABLE_2_SLOTS: usize = 48;
+// Per-index `RandomState` root-shard placement can promote rank-0's inline root to a 4-slot table.
 const ROOT_TABLE_4_SLOTS: usize = 80;
-const ROOT_TABLE_GROWTH_SLACK: usize = ROOT_TABLE_2_SLOTS + 2 * ROOT_TABLE_4_SLOTS;
-const ROOT_TABLE_STEP_SLACK: usize = ROOT_TABLE_4_SLOTS - ROOT_TABLE_2_SLOTS;
+const ROOT_TABLE_GROWTH_SLACK: usize = 2 * ROOT_TABLE_4_SLOTS;
+const ROOT_TABLE_STEP_SLACK: usize = ROOT_TABLE_4_SLOTS;
 
 fn open_standalone() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32) {
     let index = Arc::new(KvIndex::chain());
@@ -197,6 +196,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 applied: last,
                 replay_pending: true,
                 degraded: false,
+                publisher_incarnation: 0,
             }),
             "cycle {cycle}: reconnect before unrecovered gap must keep replay pending"
         );
@@ -265,6 +265,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 applied: gap_seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -368,6 +369,7 @@ fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
                 applied: 1,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -447,6 +449,7 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
             applied: 11,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 

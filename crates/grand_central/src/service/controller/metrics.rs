@@ -73,7 +73,6 @@ pub(crate) const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_value
 pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
-pub(crate) const SPEC_STORE_REFUSED: &str = "smg_grand_central_spec_store_refused";
 pub(crate) const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 pub(crate) const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 pub(crate) const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
@@ -295,7 +294,7 @@ impl HeldKv {
             ),
             (
                 KV_INDEX_ENTRIES,
-                "Distinct entries in the KV index, by model: distinct blocks per index shard, summed (on a standalone gateway, content held on two of a model's shards counts twice)",
+                "Distinct entries in the KV index, by model: distinct blocks on a chain",
             ),
             (
                 KV_EVENT_DEGRADED_RANKS,
@@ -498,7 +497,6 @@ struct SpecSeries {
     applied: Counter,
     rejected: Counter,
     file_differs: Gauge,
-    store_refused: Gauge,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -873,11 +871,6 @@ impl Metrics {
                 None,
                 "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
             );
-            self.recorder.describe_gauge(
-                KeyName::from_const_str(SPEC_STORE_REFUSED),
-                None,
-                "Generations on file above the one the controller runs: ones its start refused, until a write runs above them".into(),
-            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -893,9 +886,6 @@ impl Metrics {
                 file_differs: self
                     .recorder
                     .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
-                store_refused: self
-                    .recorder
-                    .register_gauge(&Key::from_name(SPEC_STORE_REFUSED), &metadata),
                 generations,
             }
         });
@@ -971,8 +961,6 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
             let differs = spec.generations.file_differs(sample.synced);
             spec.file_differs.set(if differs { 1.0 } else { 0.0 });
-            spec.store_refused
-                .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), sample.leads, &mut one);
