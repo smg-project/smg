@@ -22,11 +22,18 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic `/generate` takes
+  a flat `input_ids` list of 32-bit IDs as its prompt ahead of `text` (refusing
+  a batch of ID lists with 412, and falling back to `text` for any other
+  `input_ids`) and answers in the native shape (`text`, `output_ids`,
+  `meta_info` — streamed: one frame per token with the cumulative `text` so far
+  and `finish_reason: null`, a final frame with `output_ids: []`,
+  `finish_reason`, counts and `e2e_latency`, then `[DONE]`, with no separate
+  usage chunk); with
   `stream_options.include_usage: true`, chat and text completion streams (and
-  realistic or scripted `/generate`, but not canned `/generate`'s native
-  `meta_info` frame or a prefill worker's prompt-side answer) append a final
-  chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  scripted `/generate`, but not realistic `/generate`, canned `/generate`'s
+  native `meta_info` frame, or a prefill worker's prompt-side answer) append a
+  final chunk with empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
   by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
@@ -403,7 +410,8 @@ experiments against it transfer to engines:
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
   prefill and reports `cached_tokens` (gRPC chunks, HTTP
-  `usage.prompt_tokens_details.cached_tokens`, ZMQ
+  `usage.prompt_tokens_details.cached_tokens` on chat and completions and
+  `meta_info.cached_tokens` on `/generate`, ZMQ
   `prefill_stats.num_cached_tokens`).
 - **shared KV tier** — `--global-l3-blocks <n>` gives the process one LRU
   store of `n` blocks that every engine writes its completed blocks to, as
@@ -437,8 +445,9 @@ experiments against it transfer to engines:
   local tokenizer: a benchmark must then separately verify those IDs against
   its pinned tokenizer and special IDs. The worker logs a warning when local
   tokenizer files give no such table (they do not load, or decode no ID of
-  the range); a `--tokenizer` that is no local path stays quiet. An HTTP
-  worker sends text and no IDs, so it loads no tokenizer for this.
+  the range); a `--tokenizer` that is no local path stays quiet. A realistic
+  `/generate` states `output_ids`, so an HTTP worker's engine takes the same
+  table.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -982,7 +991,15 @@ without `output_ids` is encoded on the token wires with the worker's
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
-canned answer; one without `output_text` has no frames on the HTTP wire.
+canned answer; one without `output_text` has no frames on the HTTP wire. When
+a request's token limit cuts a scripted answer, the cut keeps the first `limit`
+output tokens (the ids, or the pieces of an answer without ids); `output_text`
+and `logprobs` are cut with them when they hold one entry per token and dropped
+otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
+cuts an answer whose non-empty `output_text` is not one piece per id is refused
+on the HTTP wire with 412 and the reason (the answers taken for the refused
+request are spent; give one piece per id to have the text cut); a limit of 0
+answers no text.
 
 A worker that stalls is scripted with the same fields:
 

@@ -2844,8 +2844,9 @@ fn a_large_removal_stays_bounded_and_skips_an_empty_worker() {
 }
 
 #[test]
-fn a_large_hybrid_event_chunks_group_ops_and_keeps_scratch_bounded() {
+fn a_large_hybrid_event_reuses_and_bounds_group_scratch() {
     const LARGE: usize = 2 * SCRATCH_CAP + 5;
+    const PRIME: usize = SCRATCH_CAP / 2 + 100;
     let recorded = RecordingIndex::new();
     let w1 = recorded.inner.intern_worker("http://w1:8000").unwrap();
     let mut wb = WorkerIndexState::default();
@@ -2879,7 +2880,7 @@ fn a_large_hybrid_event_chunks_group_ops_and_keeps_scratch_bounded() {
     assert_eq!(recorded.max_stored.get(), LARGE);
     assert!(wb.scratch_stored.capacity() <= SCRATCH_CAP);
     assert!(wb.scratch_indexed.capacity() <= SCRATCH_CAP);
-    assert!(wb.scratch_hashes.capacity() <= SCRATCH_CAP);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
     let view = recorded.inner.groups().get(w1).expect("the view");
     assert_eq!(view.retained_blocks(), LARGE + 1);
     assert_eq!(wb.counters.group_blocks, (LARGE + 1) as u64);
@@ -2914,27 +2915,71 @@ fn a_large_hybrid_event_chunks_group_ops_and_keeps_scratch_bounded() {
         (LARGE + 1) as u32
     );
 
-    let mut all_hashes = hashes;
+    let mut all_hashes = hashes.clone();
     all_hashes.extend(pending_hashes);
-    let group_gone = KvBlocksRemoved {
+    let group_gone_ev = remove_event(KvBlocksRemoved {
         block_hashes: all_hashes.clone(),
         group_idx: Some(1),
         ..Default::default()
-    };
-    let main_gone = KvBlocksRemoved {
-        block_hashes: all_hashes,
-        group_idx: Some(0),
-        ..Default::default()
-    };
-    recorded.removed_calls.set(0);
-    apply_events(
-        &[remove_event(group_gone), remove_event(main_gone)],
+    });
+
+    wb.scratch_hashes = Vec::new();
+    assert_eq!(wb.scratch_hashes.capacity(), 0);
+    apply_event(&group_gone_ev, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
+    assert_eq!(view.retained_blocks(), 0);
+    let remove_ptr = wb.scratch_hashes.as_ptr();
+    apply_event(&group_gone_ev, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_hashes.as_ptr(), remove_ptr);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
+
+    wb.scratch_hashes = Vec::new();
+    assert_eq!(wb.scratch_hashes.capacity(), 0);
+    let cap_store_a = group_store(1, Some("sliding_window"), Some(16), &hashes[..SCRATCH_CAP]);
+    let cap_store_b = group_store(
+        1,
+        Some("sliding_window"),
+        Some(16),
+        &hashes[SCRATCH_CAP..2 * SCRATCH_CAP],
+    );
+    apply_event(&cap_store_a, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
+    let store_ptr = wb.scratch_hashes.as_ptr();
+    apply_event(&cap_store_b, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_hashes.as_ptr(), store_ptr);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
+    assert_eq!(view.retained_blocks(), 2 * SCRATCH_CAP);
+
+    wb.scratch_hashes = Vec::with_capacity(PRIME);
+    assert_eq!(wb.scratch_hashes.capacity(), PRIME);
+    apply_event(&group_gone_ev, w1, &recorded, &mut wb);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
+    assert_eq!(view.retained_blocks(), 0);
+
+    apply_event(&removal_in(0, all_hashes[0]), w1, &recorded, &mut wb);
+    assert!(!wb.scratch_hashes.is_empty());
+    let blocks_before = wb.counters.group_blocks;
+    let unplaced_before = wb.counters.group_unplaced;
+    apply_event(
+        &group_store(1, Some("sliding_window"), Some(16), &[all_hashes[1]]),
         w1,
         &recorded,
         &mut wb,
     );
+    assert_eq!(wb.counters.group_blocks, blocks_before + 1);
+    assert_eq!(wb.counters.group_unplaced, unplaced_before);
+    assert_eq!(view.pending_blocks(), 0);
+    apply_event(&removal_in(1, all_hashes[1]), w1, &recorded, &mut wb);
+
+    let main_gone = KvBlocksRemoved {
+        block_hashes: all_hashes[1..].to_vec(),
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    recorded.removed_calls.set(0);
+    apply_events(&[remove_event(main_gone)], w1, &recorded, &mut wb);
     assert_eq!(recorded.removed_calls.get(), 1);
-    assert!(wb.scratch_hashes.capacity() <= SCRATCH_CAP);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
     assert_eq!(recorded.inner.current_size(), 0);
     assert_eq!(view.retained_blocks(), 0);
     assert_eq!(view.named_blocks(), 0);
@@ -3149,7 +3194,7 @@ fn repeated_held_hash_in_large_removal_deduplicates_without_growing_scratch() {
     );
     assert_eq!(r1.removed_calls.get(), 1);
     assert_eq!(r1.max_removed.get(), 1);
-    assert!(wb1.scratch_hashes.capacity() <= 4);
+    assert_eq!(wb1.scratch_hashes.capacity(), SCRATCH_CAP);
     assert_eq!(wb1.blocks.len(), 0);
     assert_eq!(r1.inner.current_size(), 0);
 
@@ -3179,7 +3224,7 @@ fn repeated_held_hash_in_large_removal_deduplicates_without_growing_scratch() {
     );
     assert_eq!(r2.removed_calls.get(), 1);
     assert_eq!(r2.max_removed.get(), 1);
-    assert!(wb2.scratch_hashes.capacity() <= 4);
+    assert_eq!(wb2.scratch_hashes.capacity(), SCRATCH_CAP);
     assert_eq!(wb2.blocks.len(), 1_999);
     assert!(!wb2.blocks.contains_key(SequenceHash::from(2_000i64)));
     assert!(wb2.blocks.contains_key(SequenceHash::from(1_999i64)));
@@ -3205,7 +3250,7 @@ fn repeated_held_hash_in_large_removal_deduplicates_without_growing_scratch() {
     );
     assert_eq!(r3.removed_calls.get(), 1);
     assert_eq!(r3.max_removed.get(), 1);
-    assert!(wb3.scratch_hashes.capacity() <= 4);
+    assert_eq!(wb3.scratch_hashes.capacity(), SCRATCH_CAP);
     assert_eq!(wb3.blocks.len(), 0);
     assert!(wb3.copies.is_empty());
     assert_eq!(wb3.counters.unknown_copy, 0);
@@ -3228,10 +3273,93 @@ fn repeated_held_hash_in_large_removal_deduplicates_without_growing_scratch() {
     );
     assert_eq!(r3.removed_calls.get(), 1);
     assert_eq!(r3.max_removed.get(), 1);
-    assert!(wb3.scratch_hashes.capacity() <= 4);
+    assert_eq!(wb3.scratch_hashes.capacity(), SCRATCH_CAP);
     assert_eq!(wb3.blocks.len(), 0);
     assert!(wb3.copies.is_empty());
     assert_eq!(wb3.counters.unknown_copy, (REPEATED - 2) as u64);
+
+    let r4 = RecordingIndex::new();
+    let w4 = r4.inner.intern_worker("http://w4:8000").unwrap();
+    let mut wb4 = WorkerIndexState::default();
+    apply_stored(&stored_event(42, &TOKENS), w4, &r4, &mut wb4);
+    let mut below_threshold = vec![42i64, 42];
+    below_threshold.extend(100_000..100_000 + (SCRATCH_CAP as i64 - 1));
+    apply_removed(
+        &KvBlocksRemoved {
+            block_hashes: below_threshold,
+            ..Default::default()
+        },
+        w4,
+        &r4,
+        &mut wb4,
+    );
+    assert_eq!(r4.removed_calls.get(), 1);
+    assert_eq!(r4.max_removed.get(), 2);
+    assert_eq!(wb4.blocks.len(), 0);
+    assert_eq!(r4.inner.current_size(), 0);
+    assert!(wb4.scratch_hashes.capacity() <= SCRATCH_CAP);
+
+    let r5 = RecordingIndex::new();
+    let w5 = r5.inner.intern_worker("http://w5:8000").unwrap();
+    let mut wb5 = WorkerIndexState::default();
+    apply_stored(
+        &KvBlocksStored {
+            blocks: vec![block(1, &[1, 3, 5, 7]), block(2, &[2, 4, 6, 8])],
+            parent_block_hash: None,
+            ..Default::default()
+        },
+        w5,
+        &r5,
+        &mut wb5,
+    );
+    apply_removed(
+        &KvBlocksRemoved {
+            block_hashes: (0..REPEATED)
+                .map(|i| if i % 2 == 0 { 1 } else { 2 })
+                .collect(),
+            ..Default::default()
+        },
+        w5,
+        &r5,
+        &mut wb5,
+    );
+    assert_eq!(r5.removed_calls.get(), 1);
+    assert_eq!(r5.max_removed.get(), 2);
+    assert_eq!(wb5.scratch_hashes.capacity(), SCRATCH_CAP);
+    assert_eq!(wb5.blocks.len(), 0);
+    assert_eq!(r5.inner.current_size(), 0);
+
+    let r6 = RecordingIndex::new();
+    let w6 = r6.inner.intern_worker("http://w6:8000").unwrap();
+    let mut wb6 = WorkerIndexState::default();
+    apply_stored(
+        &KvBlocksStored {
+            blocks: (1..=SCRATCH_CAP as i64)
+                .map(|i| block(i, &[i as u32, 43, 47, 53]))
+                .collect(),
+            parent_block_hash: None,
+            ..Default::default()
+        },
+        w6,
+        &r6,
+        &mut wb6,
+    );
+    let mut distinct_then_repeats: Vec<i64> = (1..=SCRATCH_CAP as i64).collect();
+    distinct_then_repeats.extend(std::iter::repeat_n(1i64, 4 * SCRATCH_CAP));
+    apply_removed(
+        &KvBlocksRemoved {
+            block_hashes: distinct_then_repeats,
+            ..Default::default()
+        },
+        w6,
+        &r6,
+        &mut wb6,
+    );
+    assert_eq!(r6.removed_calls.get(), 1);
+    assert_eq!(r6.max_removed.get(), SCRATCH_CAP);
+    assert_eq!(wb6.scratch_hashes.capacity(), SCRATCH_CAP);
+    assert_eq!(wb6.blocks.len(), 0);
+    assert_eq!(r6.inner.current_size(), 0);
 }
 
 #[test]
@@ -3408,4 +3536,92 @@ fn large_removal_forwards_released_hashes_to_group_view_when_map_is_empty() {
     );
     assert_eq!(view.pending_blocks(), 3);
     assert_eq!(view.retained_blocks(), 0);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn concurrent_cap_never_sees_partial_large_state_group_store() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const LEN: usize = 2 * SCRATCH_CAP;
+    const WINDOW_TAIL: usize = 4;
+    const ROUNDS: u32 = 12;
+
+    let index = KvIndex::chain();
+    let w1 = index.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut root = stored_event(1, &[1, 2, 3, 4]);
+    root.kv_cache_spec_kind = Some("full_attention".to_string());
+    root.group_idx = Some(0);
+    let chain_ev = KvBlocksStored {
+        blocks: (2..=LEN as i64)
+            .map(|i| block(i, &[i as u32, 2, 3, 4]))
+            .collect(),
+        parent_block_hash: Some(1),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        group_idx: Some(0),
+        ..Default::default()
+    };
+    let tail_hashes: Vec<i64> = ((LEN - WINDOW_TAIL + 1) as i64..=LEN as i64).collect();
+    apply_events(
+        &[
+            store_event(root),
+            store_event(chain_ev),
+            group_store(1, Some("sliding_window"), Some(16), &tail_hashes),
+        ],
+        w1,
+        &index,
+        &mut wb,
+    );
+
+    let view = index.groups().get(w1).expect("group view");
+    let contents: Vec<ContentHash> = (1..=LEN as u32)
+        .map(|i| compute_content_hash(&[i, 2, 3, 4]))
+        .collect();
+    let prefixes = request_prefix_hashes(&contents);
+    assert_eq!(view.cap(&prefixes, LEN as u32, 4).depth, LEN as u32);
+
+    let all_hashes: Vec<i64> = (1..=LEN as i64).collect();
+    let mamba_stores: Vec<KvCacheEvent> = (2..2 + ROUNDS)
+        .map(|group| group_store(group, Some("mamba"), None, &all_hashes))
+        .collect();
+
+    let reads = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let min_depth = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut min_depth = u32::MAX;
+                    loop {
+                        min_depth = min_depth.min(view.cap(&prefixes, LEN as u32, 4).depth);
+                        reads.fetch_add(1, Ordering::Release);
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    min_depth
+                })
+            })
+            .collect();
+        while reads.load(Ordering::Acquire) < 4 {
+            std::thread::yield_now();
+        }
+        for ev in &mamba_stores {
+            apply_event(ev, w1, &index, &mut wb);
+        }
+        done.store(true, Ordering::Release);
+        readers
+            .into_iter()
+            .map(|h| h.join().expect("reader thread"))
+            .min()
+            .unwrap()
+    });
+
+    assert!(reads.load(Ordering::Acquire) > 0);
+    assert_eq!(min_depth, LEN as u32);
+    assert_eq!(view.retained_blocks(), LEN);
+    assert_eq!(wb.scratch_hashes.capacity(), SCRATCH_CAP);
+    assert_eq!(view.cap(&prefixes, LEN as u32, 4).depth, LEN as u32);
 }

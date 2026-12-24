@@ -422,16 +422,7 @@ fn apply_group_stored<I: BlockIndex>(
     for group in (0..u16::BITS).filter(|group| mask & (1 << group) != 0) {
         view.learn(group, kind, width as u32);
     }
-    let (mut placed, mut unplaced) = (0usize, 0usize);
-    worker_blocks.for_hash_chunks(
-        &stored.blocks,
-        |block| SequenceHash::from(block.block_hash),
-        |hashes| {
-            let (chunk_placed, chunk_unplaced) = view.stored(mask, hashes);
-            placed += chunk_placed;
-            unplaced += chunk_unplaced;
-        },
-    );
+    let (placed, unplaced) = worker_blocks.store_group_blocks(&view, mask, &stored.blocks);
     worker_blocks.counters.group_stores += 1;
     worker_blocks.counters.group_blocks += placed as u64;
     worker_blocks.counters.group_unplaced += unplaced as u64;
@@ -448,13 +439,7 @@ fn apply_group_removed<H: HeldBlocks>(
         return;
     }
     worker_blocks.counters.group_removals += 1;
-    if let Some(view) = worker_blocks.groups.clone() {
-        worker_blocks.for_hash_chunks(
-            &removed.block_hashes,
-            |&hash| SequenceHash::from(hash),
-            |hashes| view.removed(mask, hashes),
-        );
-    }
+    worker_blocks.remove_group_hashes(mask, &removed.block_hashes);
 }
 
 /// A removal names one tier; a block leaves the index only when no indexed copy remains on
@@ -1183,20 +1168,39 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         }
     }
 
-    fn for_hash_chunks<T>(
+    fn store_group_blocks(
         &mut self,
-        items: &[T],
-        mut hash_of: impl FnMut(&T) -> SequenceHash,
-        mut apply: impl FnMut(&[SequenceHash]),
-    ) {
+        view: &WorkerGroups,
+        mask: u16,
+        blocks: &[KvBlock],
+    ) -> (usize, usize) {
+        // Hold one write guard across the whole store so concurrent `cap` never sees a new group
+        // active with only part of this event placed.
         let mut hashes = std::mem::take(&mut self.scratch_hashes);
-        for chunk in items.chunks(SCRATCH_CAP) {
-            hashes.clear();
-            reserve_bounded(&mut hashes, chunk.len());
-            hashes.extend(chunk.iter().map(&mut hash_of));
-            apply(&hashes);
-        }
+        hashes.clear();
+        hashes.extend(
+            blocks
+                .iter()
+                .map(|block| SequenceHash::from(block.block_hash)),
+        );
+        let counts = view.stored(mask, &hashes);
+        hashes.clear();
+        hashes.shrink_to(SCRATCH_CAP);
         self.scratch_hashes = hashes;
+        counts
+    }
+
+    fn remove_group_hashes(&mut self, mask: u16, block_hashes: &[i64]) {
+        if let Some(view) = &self.groups {
+            let mut hashes = std::mem::take(&mut self.scratch_hashes);
+            for chunk in block_hashes.chunks(SCRATCH_CAP) {
+                hashes.clear();
+                reserve_bounded(&mut hashes, chunk.len());
+                hashes.extend(chunk.iter().map(|&hash| SequenceHash::from(hash)));
+                view.removed(mask, &hashes);
+            }
+            self.scratch_hashes = hashes;
+        }
     }
 
     fn remove_from<I: BlockIndex<Held = H>>(
@@ -1223,7 +1227,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         // split at the slab cap clears the worker.
         if over_cap {
             let mut view_chunk = Vec::new();
-            let mut seen = FxHashSet::default();
+            let mut next_dedup = SCRATCH_CAP;
+            let mut deduped = false;
             for chunk in block_hashes.chunks(SCRATCH_CAP) {
                 view_chunk.clear();
                 for &h in chunk {
@@ -1234,7 +1239,13 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                     if self.groups.is_some() {
                         push_bounded(&mut view_chunk, seq_hash);
                     }
-                    if self.blocks.contains_key(seq_hash) && seen.insert(seq_hash) {
+                    if self.blocks.contains_key(seq_hash) {
+                        if seq_hashes.len() == next_dedup {
+                            seq_hashes.sort_unstable();
+                            seq_hashes.dedup();
+                            deduped = true;
+                            next_dedup = seq_hashes.len().saturating_mul(2).max(SCRATCH_CAP);
+                        }
                         push_bounded(&mut seq_hashes, seq_hash);
                     }
                 }
@@ -1245,7 +1256,10 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 }
             }
             drop(view_chunk);
-            drop(seen);
+            if deduped {
+                seq_hashes.sort_unstable();
+                seq_hashes.dedup();
+            }
             if !seq_hashes.is_empty() {
                 indexer.apply_removed(worker_id, &seq_hashes, &mut self.blocks);
             }
