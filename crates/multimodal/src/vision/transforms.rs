@@ -4741,7 +4741,8 @@ mod avx2 {
                 buffer_pool, resize_pil_bytes_in, Buffers, FixedKernel, HeightPass,
                 KernelQuantization, PilResizeFilter, SplitTaps,
             },
-            V_BAND_WIDE_MIN_ROW, V_ROW_CONST_14_CALLS, V_ROW_GENERAL_CALLS, V_ROW_P57_CALLS,
+            V_CONST_MAX_PAIRS, V_ROW_CONST_14_CALLS, V_ROW_FALLBACK_CALLS, V_ROW_GENERAL_CALLS,
+            V_ROW_P57_CALLS, V_ROW_P57_SUB5_CALLS, V_WHOLE_WIDE_MAX_PAIRS, V_WHOLE_WIDE_MIN_PAIRS,
         };
 
         fn make_rows(in_h: usize, row_len: usize, seed: usize) -> Vec<u8> {
@@ -4756,56 +4757,89 @@ mod avx2 {
             out
         }
 
+        struct BandCounts {
+            pairs: usize,
+            whole: bool,
+            c14: usize,
+            c_sub5: usize,
+            c57: usize,
+            cgen: usize,
+            cfb: usize,
+        }
+
         fn check_v_band(
             (in_h, out_h, row_len): (usize, usize, usize),
             (y0, rows): (usize, usize),
             filter: PilResizeFilter,
             quant: KernelQuantization,
             seed: usize,
-        ) -> (usize, bool, usize, usize, usize) {
+        ) -> BandCounts {
             let kernel = FixedKernel::new(in_h, out_h, filter, quant);
             let split = SplitTaps::new(&kernel, y0, rows, 2, 2);
-            let src = make_rows(in_h, row_len, seed);
+            let full_src = make_rows(in_h, row_len, seed);
+            // Exercise `first_row > 0` whenever `y0 > 0`, matching `BandedPasses::rows`.
+            let first_row = if y0 > 0 { kernel.bounds[y0].0 } else { 0 };
+            let src = &full_src[first_row * row_len..];
 
             let mut want = vec![0x5a_u8; rows * row_len];
-            HeightPass::Portable.rows(&src, 0, &kernel, row_len, y0, &mut want);
+            HeightPass::Portable.rows(src, first_row, &kernel, row_len, y0, &mut want);
 
             V_ROW_CONST_14_CALLS.with(|c| c.set(0));
             V_ROW_P57_CALLS.with(|c| c.set(0));
+            V_ROW_P57_SUB5_CALLS.with(|c| c.set(0));
             V_ROW_GENERAL_CALLS.with(|c| c.set(0));
+            V_ROW_FALLBACK_CALLS.with(|c| c.set(0));
             let mut got = vec![0xa5_u8; rows * row_len];
-            HeightPass::Avx2.rows(&src, 0, &kernel, row_len, y0, &mut got);
+            HeightPass::Avx2.rows(src, first_row, &kernel, row_len, y0, &mut got);
             let c14 = V_ROW_CONST_14_CALLS.with(std::cell::Cell::get);
             let c57 = V_ROW_P57_CALLS.with(std::cell::Cell::get);
+            let c_sub5 = V_ROW_P57_SUB5_CALLS.with(std::cell::Cell::get);
             let cgen = V_ROW_GENERAL_CALLS.with(std::cell::Cell::get);
+            let cfb = V_ROW_FALLBACK_CALLS.with(std::cell::Cell::get);
 
             assert_eq!(
                 got, want,
-                "portable height parity in_h={in_h} out_h={out_h} row_len={row_len} y0={y0} rows={rows} pairs={} whole={} filter={filter:?} quant={quant:?}",
+                "portable height parity in_h={in_h} out_h={out_h} row_len={row_len} first_row={first_row} y0={y0} rows={rows} pairs={} whole={} filter={filter:?} quant={quant:?}",
                 split.pairs, split.whole
             );
 
-            if row_len >= V_BAND_WIDE_MIN_ROW {
-                if split.whole && (5..=7).contains(&split.pairs) {
-                    let want_p57 = kernel.bounds[y0..y0 + rows]
-                        .iter()
-                        .filter(|&&(_, n)| (5..=7).contains(&n.div_ceil(2)))
-                        .count();
-                    assert_eq!(
-                        (c57, cgen),
-                        (want_p57, 0),
-                        "p57 dispatch mismatch in_h={in_h} out_h={out_h} pairs={} y0={y0} rows={rows}",
-                        split.pairs
-                    );
-                } else {
-                    assert_eq!(
-                        c57, 0,
-                        "non-p57 band entered p57 path in_h={in_h} out_h={out_h} pairs={} whole={}",
-                        split.pairs, split.whole
-                    );
-                }
+            let takes_p57 = row_len >= 64
+                && split.whole
+                && (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&split.pairs);
+            if takes_p57 {
+                let want_p57 = kernel.bounds[y0..y0 + rows]
+                    .iter()
+                    .filter(|&&(_, n)| {
+                        (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&n.div_ceil(2))
+                    })
+                    .count();
+                let want_sub5 = kernel.bounds[y0..y0 + rows]
+                    .iter()
+                    .filter(|&&(_, n)| (1..=V_CONST_MAX_PAIRS).contains(&n.div_ceil(2)))
+                    .count();
+                assert_eq!(
+                    (c_sub5, c57, cgen, cfb),
+                    (want_sub5, want_p57, 0, 0),
+                    "p57 row counts in_h={in_h} out_h={out_h} row_len={row_len} pairs={} y0={y0} rows={rows}",
+                    split.pairs
+                );
+            } else {
+                assert_eq!(
+                    (c_sub5, c57),
+                    (0, 0),
+                    "non-p57 band entered p57 path in_h={in_h} out_h={out_h} row_len={row_len} pairs={} whole={}",
+                    split.pairs, split.whole
+                );
             }
-            (split.pairs, split.whole, c14, c57, cgen)
+            BandCounts {
+                pairs: split.pairs,
+                whole: split.whole,
+                c14,
+                c_sub5,
+                c57,
+                cgen,
+                cfb,
+            }
         }
 
         #[test]
@@ -4815,37 +4849,47 @@ mod avx2 {
             }
             let mut saw_p = [0usize; 8];
             let mut saw_tail = [false; 32];
-            // P = 5 (720->336), P = 6 (1080->378), P = 7 (1080->336) plus tiny heights 1..=9.
-            let pair_shapes: &[(usize, usize, usize)] = &[
-                (100, 46, 5),
-                (120, 42, 6),
-                (140, 44, 7),
-                (26, 9, 5),
-                (30, 9, 6),
-                (34, 9, 7),
-                (12, 4, 5),
-                (6, 2, 5),
-                (3, 1, 5),
+            // Covers P = 5, 6, 7 across full outputs and every output height 1..=9.
+            let pair_shapes: &[(usize, usize)] = &[
+                (100, 46),
+                (120, 42),
+                (140, 44),
+                (26, 9),
+                (24, 8),
+                (21, 7),
+                (18, 6),
+                (15, 5),
+                (12, 4),
+                (9, 3),
+                (6, 2),
+                (3, 1),
             ];
-            for (idx, &(in_h, out_h, _)) in pair_shapes.iter().enumerate() {
-                // Sweep every trailing remainder 0..=31 bytes past multiples of 32 around 64..=127.
+            for (idx, &(in_h, out_h)) in pair_shapes.iter().enumerate() {
                 for rem in 0..32usize {
                     let row_len = 64 + rem + if idx % 2 == 1 { 32 } else { 0 };
-                    let (p, whole, _, c57, _) = check_v_band(
+                    let b = check_v_band(
                         (in_h, out_h, row_len),
                         (0, out_h),
                         PilResizeFilter::Bicubic,
                         KernelQuantization::TorchUint8,
                         idx * 37 + rem,
                     );
-                    if whole && (5..=7).contains(&p) && c57 > 0 {
-                        saw_p[p] += 1;
+                    if b.whole && (5..=7).contains(&b.pairs) && b.c57 > 0 {
+                        saw_p[b.pairs] += 1;
                         saw_tail[row_len % 32] = true;
                     }
                 }
             }
-            // Clamped first/last bands & sub-bands (odd/even heights, C=1, 3, 4 row lengths).
+            // Pin both sides of `V_BAND_WIDE_MIN_ROW` (63 narrow vs 64 wide) plus `first_row > 0` sub-bands.
             for &(in_h, out_h) in &[(720usize, 336usize), (1080, 378), (1080, 336)] {
+                let b63 = check_v_band(
+                    (in_h, out_h, 63),
+                    (0, 8),
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                    in_h + 63,
+                );
+                assert_eq!((b63.c_sub5, b63.c57), (0, 0));
                 for &row_len in &[64usize, 67, 96, 128, 131, 160] {
                     for (y0, rows) in [
                         (0, 1),
@@ -4868,14 +4912,14 @@ mod avx2 {
             // Bilinear whole-tap in P = 5..=7 (support = 1.0 -> 5x..7x downscale on out_h = 40).
             let mut saw_bilinear = false;
             for in_h in (180..=300).step_by(12) {
-                let (p, whole, _, c57, _) = check_v_band(
+                let b = check_v_band(
                     (in_h, 40, 99),
                     (0, 40),
                     PilResizeFilter::Bilinear,
                     KernelQuantization::TorchUint8,
                     in_h,
                 );
-                if whole && (5..=7).contains(&p) && c57 > 0 {
+                if b.whole && (5..=7).contains(&b.pairs) && b.c57 > 0 {
                     saw_bilinear = true;
                 }
             }
@@ -4893,7 +4937,6 @@ mod avx2 {
             if !std::arch::is_x86_feature_detected!("avx2") {
                 return;
             }
-            // Sweep in_h on out_h = 40 across exact boundaries 4|5 and 7|8.
             let mut crossed_45 = false;
             let mut crossed_78 = false;
             let mut prev_p = None;
@@ -4911,92 +4954,87 @@ mod avx2 {
                 let p = s.pairs;
                 if prev_p == Some(4) && p == 5 {
                     crossed_45 = true;
-                    let (p4, _, c14_4, c57_4, cgen_4) = check_v_band(
+                    let b4 = check_v_band(
                         (in_h - 1, 40, 99),
                         (0, 40),
                         PilResizeFilter::Bicubic,
                         KernelQuantization::TorchUint8,
                         in_h,
                     );
-                    assert_eq!(
-                        (p4, c57_4, cgen_4),
-                        (4, 0, 0),
-                        "P=4 must stay on 1..=4 const"
-                    );
-                    assert!(c14_4 > 0, "P=4 must hit V_ROW_CONST_14_CALLS");
-                    let (p5, _, _, c57_5, cgen_5) = check_v_band(
+                    assert_eq!((b4.pairs, b4.c57, b4.cgen), (4, 0, 0));
+                    assert!(b4.c14 > 0, "P=4 must hit V_ROW_CONST_14_CALLS");
+                    let b5 = check_v_band(
                         (in_h, 40, 99),
                         (0, 40),
                         PilResizeFilter::Bicubic,
                         KernelQuantization::TorchUint8,
                         in_h + 1,
                     );
-                    assert_eq!((p5, cgen_5), (5, 0), "P=5 must stay off general");
-                    assert!(c57_5 > 0, "P=5 must hit V_ROW_P57_CALLS");
+                    assert_eq!((b5.pairs, b5.cgen, b5.cfb), (5, 0, 0));
+                    assert!(b5.c57 > 0, "P=5 must hit V_ROW_P57_CALLS");
                 }
                 if prev_p == Some(7) && p == 8 {
                     crossed_78 = true;
-                    let (p7, _, _, c57_7, cgen_7) = check_v_band(
+                    let b7 = check_v_band(
                         (in_h - 1, 40, 99),
                         (0, 40),
                         PilResizeFilter::Bicubic,
                         KernelQuantization::TorchUint8,
                         in_h + 2,
                     );
-                    assert_eq!((p7, cgen_7), (7, 0), "P=7 must stay off general");
-                    assert!(c57_7 > 0, "P=7 must hit V_ROW_P57_CALLS");
-                    let (p8, _, _, c57_8, cgen_8) = check_v_band(
+                    assert_eq!((b7.pairs, b7.cgen, b7.cfb), (7, 0, 0));
+                    assert!(b7.c57 > 0, "P=7 must hit V_ROW_P57_CALLS");
+                    let b8 = check_v_band(
                         (in_h, 40, 99),
                         (0, 40),
                         PilResizeFilter::Bicubic,
                         KernelQuantization::TorchUint8,
                         in_h + 3,
                     );
-                    assert_eq!((p8, c57_8), (8, 0), "P=8 must stay off p57");
-                    assert!(cgen_8 > 0, "P=8 must hit V_ROW_GENERAL_CALLS");
+                    assert_eq!((b8.pairs, b8.c57), (8, 0));
+                    assert!(b8.cgen > 0, "P=8 must hit V_ROW_GENERAL_CALLS");
                 }
                 prev_p = Some(p);
             }
             assert!(crossed_45, "never crossed 4|5 boundary");
             assert!(crossed_78, "never crossed 7|8 boundary");
 
-            // Pin bands whose interior rows mix pair counts across dispatch edges:
-            // 1080 -> 504 mixes P = 3, 4, 5 inside a split.pairs == 5 band;
-            // 1080 -> 300 mixes P = 4..=8 inside a split.pairs == 8 band.
-            for (in_h, out_h, want_max_p) in [(1080usize, 504usize, 5usize), (1080, 300, 8)] {
-                let k = FixedKernel::new(
-                    in_h,
-                    out_h,
-                    PilResizeFilter::Bicubic,
-                    KernelQuantization::TorchUint8,
-                );
-                let s = SplitTaps::new(&k, 0, out_h, 2, 2);
-                assert!(s.whole && s.pairs == want_max_p);
-                let has_mixed = k.bounds.iter().any(|&(_, n)| n.div_ceil(2) < want_max_p)
-                    && k.bounds.iter().any(|&(_, n)| n.div_ceil(2) == want_max_p);
-                assert!(has_mixed, "expected mixed pair counts in {in_h}->{out_h}");
-                check_v_band(
-                    (in_h, out_h, 131),
-                    (0, out_h),
-                    PilResizeFilter::Bicubic,
-                    KernelQuantization::TorchUint8,
-                    in_h + out_h,
-                );
-            }
+            // Mixed-pair bands across dispatch edges: 1080->504 mixes 2 P=3, 178 P=4, 324 P=5 rows
+            // (0 fallback calls); 1080->300 mixes P=4..=8 in a split.pairs==8 band.
+            let b_mix5 = check_v_band(
+                (1080, 504, 131),
+                (0, 504),
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                1584,
+            );
+            assert_eq!(
+                (b_mix5.pairs, b_mix5.c_sub5, b_mix5.c57, b_mix5.cfb),
+                (5, 180, 324, 0),
+                "1080->504 mixed 3/4/5-pair rows must stay on const kernels with 0 fallbacks"
+            );
+            let b_mix8 = check_v_band(
+                (1080, 300, 131),
+                (0, 300),
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                1380,
+            );
+            assert_eq!((b_mix8.pairs, b_mix8.c_sub5, b_mix8.c57), (8, 0, 0));
+            assert!(b_mix8.cgen > 0);
 
-            // Non-whole Pillow kernel at P = 5..=7 must stay off v_band_wide_whole_57.
             let mut saw_nonwhole = false;
             for in_h in [100usize, 120, 140] {
-                let (_, whole, _, c57, _) = check_v_band(
+                let b = check_v_band(
                     (in_h, 40, 99),
                     (0, 40),
                     PilResizeFilter::Bicubic,
                     KernelQuantization::Pillow,
                     in_h + 9,
                 );
-                if !whole {
+                if !b.whole {
                     saw_nonwhole = true;
-                    assert_eq!(c57, 0);
+                    assert_eq!((b.c_sub5, b.c57), (0, 0));
                 }
             }
             assert!(
@@ -5011,9 +5049,9 @@ mod avx2 {
                 return;
             }
             static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
-            // P = 5 (720->336), P = 6 (1080->378), P = 7 (1080->336), width 260 (>= 256 KiB output).
+            // Width 261 makes every 3-channel output >= 256 KiB (336 * 261 * 3 = 263,088 B).
             for &(in_h, out_h) in &[(720usize, 336usize), (1080, 378), (1080, 336)] {
-                let w = 260usize;
+                let w = 261usize;
                 let src = make_rows(in_h, w * 3, in_h);
                 let k = FixedKernel::new(
                     in_h,
@@ -5030,6 +5068,7 @@ mod avx2 {
                     let addr = dirty.as_ptr();
                     buffer_pool::recycle(dirty);
                     V_ROW_P57_CALLS.with(|c| c.set(0));
+                    V_ROW_FALLBACK_CALLS.with(|c| c.set(0));
                     let got = resize_pil_bytes_in::<3>(
                         &src,
                         (w as u32, in_h as u32),
@@ -5047,14 +5086,53 @@ mod avx2 {
                             V_ROW_P57_CALLS.with(std::cell::Cell::get) > 0,
                             "pooled resize did not enter v_band_wide_whole_57 for {in_h}->{out_h}"
                         );
+                        assert_eq!(V_ROW_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
                     }
                     assert_eq!(got, want, "pooled resize mismatch {in_h}->{out_h}");
                     buffer_pool::recycle(got);
                 });
             }
+
+            // 2D multi-band `BandedPasses` resize (`520x1080 -> 261x378`, `first_row > 0`, pooled `mid` + output).
+            let src2 = make_rows(1080, 520 * 3, 777);
+            let fresh = resize_pil_bytes_in::<3>(
+                &src2,
+                (520, 1080),
+                (261, 378),
+                (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                Buffers::Fresh,
+            );
+            buffer_pool::with_pool(&POOL, || {
+                let len = 378 * 261 * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xa5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                V_ROW_P57_CALLS.with(|c| c.set(0));
+                V_ROW_FALLBACK_CALLS.with(|c| c.set(0));
+                let got = resize_pil_bytes_in::<3>(
+                    &src2,
+                    (520, 1080),
+                    (261, 378),
+                    (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                    Buffers::Pooled,
+                );
+                assert_eq!(got.as_ptr(), addr, "2D banded pooled output not reused");
+                if !super::super::avx512::detected() {
+                    assert!(
+                        V_ROW_P57_CALLS.with(std::cell::Cell::get) > 0,
+                        "2D banded resize did not enter v_band_wide_whole_57"
+                    );
+                    assert_eq!(V_ROW_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+                }
+                assert_eq!(
+                    got, fresh,
+                    "2D banded dirty pooled resize diverged from fresh"
+                );
+                buffer_pool::recycle(got);
+            });
         }
     }
-
     #[cfg(test)]
     mod paired_g1_tests {
         use super::{
