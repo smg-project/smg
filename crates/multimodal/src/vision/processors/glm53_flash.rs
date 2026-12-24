@@ -871,10 +871,15 @@ where
 {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::pixel_convert::avx2;
+
     const PATCH: usize = 14;
 
     let (block_rows, block_cols, blocks, block_bytes) =
         checked_wire_band(rgb, geometry, params, element_size, band.len())?;
+    if !avx2::detected() {
+        return Ok(false);
+    }
     let (content_h, content_w) = geometry.content;
     let merged_patch = params.merge * PATCH;
     let full_br = (content_h / merged_patch).min(block_rows);
@@ -3838,7 +3843,7 @@ mod tests {
 
     #[test]
     fn glm53_f32_fused_band_writer_matches_reference_counts_bands_and_falls_back() {
-        use crate::pixel_convert::f32_patch_grid_probe;
+        use crate::pixel_convert::patch_grid_probe;
 
         let can_dispatch = {
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -3858,7 +3863,6 @@ mod tests {
         let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::Float32).unwrap();
         static F32_STATS: WireBandStats = WireBandStats::new();
 
-        // Aligned and padded shapes (odd sizes, non-multiples of 14/16, single-row/col fallback).
         for (w, h, tasks) in [
             (28u32, 28u32, 1usize),
             (112, 112, 1),
@@ -3891,14 +3895,14 @@ mod tests {
 
             let (probe_calls, snap, got) = if tasks == 1 {
                 execution::on_caller(|| {
-                    let before = f32_patch_grid_probe::count();
+                    let before = patch_grid_probe::f32_count();
                     let (snap, out) = with_wire_band_stats(&F32_STATS, || {
                         let mut out = vec![0xA5u8; len];
                         write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks)
                             .unwrap();
                         out
                     });
-                    (f32_patch_grid_probe::count() - before, snap, out)
+                    (patch_grid_probe::f32_count() - before, snap, out)
                 })
             } else {
                 let (snap, out) = with_wire_band_stats(&F32_STATS, || {
@@ -3911,7 +3915,6 @@ mod tests {
             };
 
             assert_eq!(got, want, "GLM f32 parity {w}x{h} tasks={tasks}");
-            // Verify both temporal copies of every sub-patch channel plane are byte-equal.
             let plane_bytes = params.patch * params.patch * writer.element_size();
             let chan_bytes = params.temporal * plane_bytes;
             for ch in got.chunks_exact(chan_bytes) {
@@ -3945,7 +3948,6 @@ mod tests {
             }
         }
 
-        // Non-default merge sizes (merge_size = 1 and 3, aligned and padded).
         for (label, merge, w, h) in [
             ("merge1_14x14", 1usize, 14u32, 14u32),
             ("merge1_45x31", 1, 45, 31),
@@ -3965,7 +3967,7 @@ mod tests {
                 .into_bytes_as(EncoderDtype::Float32)
                 .unwrap();
             let (calls, got) = execution::on_caller(|| {
-                let before = f32_patch_grid_probe::count();
+                let before = patch_grid_probe::f32_count();
                 let out = p
                     .preprocess_wire(&[&img], EncoderDtype::Float32)
                     .unwrap()
@@ -3973,13 +3975,12 @@ mod tests {
                     .encoder_input
                     .into_bytes_as(EncoderDtype::Float32)
                     .unwrap();
-                (f32_patch_grid_probe::count() - before, out)
+                (patch_grid_probe::f32_count() - before, out)
             });
             assert_eq!(got, want, "GLM f32 {label} parity");
             assert_eq!(calls > 0, can_dispatch, "GLM f32 {label} dispatch");
         }
 
-        // Fallbacks: table-only f32 writer, temporal != 2, and patch != 14 stay at 0 fused calls.
         let small = crate::test_support::lcg_rgb_image(112, 112, 43);
         let (params, geometry) = proc.image_geometry(112, 112).unwrap();
         let rgb = small.as_rgb8().unwrap().as_raw();
@@ -3997,10 +3998,10 @@ mod tests {
         )
         .unwrap();
         let (tbl_calls, got_tbl) = execution::on_caller(|| {
-            let before = f32_patch_grid_probe::count();
+            let before = patch_grid_probe::f32_count();
             let mut out = vec![0xA5u8; len];
             write_image_wire_in_bands(rgb, geometry, params, &table_writer, &mut out, 1).unwrap();
-            (f32_patch_grid_probe::count() - before, out)
+            (patch_grid_probe::f32_count() - before, out)
         });
         assert_eq!(tbl_calls, 0, "table-only f32 writer must fall back");
         assert_eq!(got_tbl, want_tbl, "table-only f32 bytes mismatch");
@@ -4027,7 +4028,7 @@ mod tests {
                 .into_bytes_as(EncoderDtype::Float32)
                 .unwrap();
             let (calls, got) = execution::on_caller(|| {
-                let before = f32_patch_grid_probe::count();
+                let before = patch_grid_probe::f32_count();
                 let out = p
                     .preprocess_wire(&[&img], EncoderDtype::Float32)
                     .unwrap()
@@ -4035,10 +4036,121 @@ mod tests {
                     .encoder_input
                     .into_bytes_as(EncoderDtype::Float32)
                     .unwrap();
-                (f32_patch_grid_probe::count() - before, out)
+                (patch_grid_probe::f32_count() - before, out)
             });
             assert_eq!(calls, 0, "GLM f32 {label} must fall back");
             assert_eq!(got, want, "GLM f32 {label} bytes mismatch");
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    fn glm53_fused_band_writer_declines_without_avx2_before_spawning_or_writing() {
+        use crate::pixel_convert::patch_grid_probe;
+
+        let proc = Glm53FlashProcessor::new();
+        patch_grid_probe::without_avx2(|| {
+            let no_avx_f32 = WireWriter::new(&proc.pixels.norm, EncoderDtype::Float32).unwrap();
+            let no_avx_bf16 = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+            assert!(no_avx_f32.f32_formula().is_none());
+            assert!(no_avx_bf16.bf16_affine_params().is_none());
+        });
+        let f32_writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::Float32).unwrap();
+        let bf16_writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        let Some(formula) = f32_writer.f32_formula() else {
+            return;
+        };
+        let Some(affine) = bf16_writer.bf16_affine_params() else {
+            return;
+        };
+        static NO_AVX2_STATS: WireBandStats = WireBandStats::new();
+
+        for (w, h, tasks) in [(112u32, 112u32, 1usize), (225, 197, 1), (225, 197, 4)] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w * 19 + h);
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let rgb = image.as_rgb8().unwrap().as_raw();
+
+            let f32_len = grid_h * grid_w * params.features() * f32_writer.element_size();
+            let before_f32 = patch_grid_probe::f32_count();
+            let (snap_f32, (wrote_f32, out_f32)) = with_wire_band_stats(&NO_AVX2_STATS, || {
+                patch_grid_probe::without_avx2(|| {
+                    let mut out = vec![0xA5u8; f32_len];
+                    let wrote = try_write_image_wire_f32_fused(
+                        rgb,
+                        geometry,
+                        params,
+                        &f32_writer,
+                        &mut out,
+                        tasks,
+                        formula,
+                    )
+                    .unwrap();
+                    (wrote, out)
+                })
+            });
+            assert!(!wrote_f32, "f32 fused must decline without AVX2");
+            assert_eq!(patch_grid_probe::f32_count() - before_f32, 0);
+            assert_eq!(snap_f32.tasks, 0, "f32 must spawn 0 tasks without AVX2");
+            assert_eq!(snap_f32.edge_blocks, 0, "f32 must write 0 edge blocks");
+            assert_eq!(snap_f32.fused_blocks, 0, "f32 must write 0 fused blocks");
+            assert_eq!(snap_f32.fused_calls, 0, "f32 must make 0 fused calls");
+            assert!(
+                out_f32.iter().all(|&b| b == 0xA5),
+                "f32 must leave band untouched without AVX2"
+            );
+
+            let bf16_len = grid_h * grid_w * params.features() * bf16_writer.element_size();
+            let before_bf16 = patch_grid_probe::count();
+            let (snap_bf16, (wrote_bf16, out_bf16)) = with_wire_band_stats(&NO_AVX2_STATS, || {
+                patch_grid_probe::without_avx2(|| {
+                    let mut out = vec![0xA5u8; bf16_len];
+                    let wrote = try_write_image_wire_bf16_fused(
+                        rgb,
+                        geometry,
+                        params,
+                        &bf16_writer,
+                        &mut out,
+                        tasks,
+                        affine,
+                    )
+                    .unwrap();
+                    (wrote, out)
+                })
+            });
+            assert!(!wrote_bf16, "bf16 fused must decline without AVX2");
+            assert_eq!(patch_grid_probe::count() - before_bf16, 0);
+            assert_eq!(snap_bf16.tasks, 0, "bf16 must spawn 0 tasks without AVX2");
+            assert_eq!(snap_bf16.edge_blocks, 0, "bf16 must write 0 edge blocks");
+            assert_eq!(snap_bf16.fused_blocks, 0, "bf16 must write 0 fused blocks");
+            assert_eq!(snap_bf16.fused_calls, 0, "bf16 must make 0 fused calls");
+            assert!(
+                out_bf16.iter().all(|&b| b == 0xA5),
+                "bf16 must leave band untouched without AVX2"
+            );
+        }
+
+        let padded = crate::test_support::lcg_rgb_image(225, 197, 83);
+        let (params, geometry) = proc.image_geometry(225, 197).unwrap();
+        let (grid_h, grid_w) = params.patch_grid(geometry);
+        let rgb = padded.as_rgb8().unwrap().as_raw();
+        for (label, writer) in [("f32", &f32_writer), ("bf16", &bf16_writer)] {
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let mut want = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, writer, &mut want, 1)
+                .unwrap();
+            let (snap, got) = with_wire_band_stats(&NO_AVX2_STATS, || {
+                patch_grid_probe::without_avx2(|| {
+                    let mut out = vec![0xA5u8; len];
+                    write_image_wire_in_bands(rgb, geometry, params, writer, &mut out, 4).unwrap();
+                    out
+                })
+            });
+            assert_eq!(got, want, "{label} fallback parity without AVX2");
+            assert_eq!(snap.fused_calls, 0, "{label} fused calls without AVX2");
+            assert_eq!(snap.fused_blocks, 0, "{label} fused blocks without AVX2");
+            assert_eq!(snap.edge_blocks, 0, "{label} edge blocks without AVX2");
+            assert_eq!(snap.tasks, 4, "{label} only fallback tasks without AVX2");
         }
     }
 
