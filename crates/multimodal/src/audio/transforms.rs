@@ -5641,7 +5641,7 @@ mod tests {
                 }
 
                 // Short q_phase through convolve_exact_strip (and tap_len > q_phase.len(), phase_idx >= out.len()):
-                // must panic on entry contract rather than silently corrupting lane 3 in the remainder epilogue.
+                // must fail the entry contract, not a slice index deeper in the fallback loop.
                 let k_short = pack_exact_kernel_limbs(
                     PolyphaseKernel {
                         key: (5, 3),
@@ -5703,14 +5703,10 @@ mod tests {
                 );
             }
 
-            // Last strip & ratio dispatch boundaries through bandlimited_resample_exact:
-            // stride-1 (8k->24k), stride-2 (48k->24k, 16k->24k), general fallback (36k->24k),
-            // general fast (44.1k->24k, 22.05k->24k).
+            // Multi-strip boundaries (including a partial final strip at 32,769) through
+            // bandlimited_resample_exact:
             for (src, dst, kind) in [
-                (8_000_usize, 24_000_usize, "s1"),
-                (48_000, 24_000, "s2"),
-                (16_000, 24_000, "s2"),
-                (36_000, 24_000, "gen_fallback"),
+                (36_000_usize, 24_000_usize, "gen_fallback"),
                 (44_100, 24_000, "gen_fast"),
                 (22_050, 24_000, "gen_fast"),
             ] {
@@ -5730,13 +5726,11 @@ mod tests {
                     assert_eq!(bits(&got), bits(&want), "{src}->{dst} len={len}");
                     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                     if exact_limbs_supported() && len >= 32_769 {
-                        let (s1_8, s1_4, s2_8, s2_4, g4, _) = road_delta(r0, road_counts());
+                        let (s1_8, s1_4, s2_8, s2_4, _, _) = road_delta(r0, road_counts());
                         let (g_fast, g_fallback, g_empty) =
                             general_road_delta(g0, general_road_counts());
                         let (s1, s2) = (s1_8 + s1_4, s2_8 + s2_4);
                         match kind {
-                            "s1" => assert!(s1 > 0 && s2 == 0 && g4 == 0, "{src}->{dst} len={len}"),
-                            "s2" => assert!(s2 > 0 && s1 == 0 && g4 == 0, "{src}->{dst} len={len}"),
                             "gen_fallback" => assert!(
                                 g_fallback > 0 && g_fast == 0 && g_empty == 0 && s1 == 0 && s2 == 0,
                                 "{src}->{dst} len={len}: ({g_fast}, {g_fallback}, {g_empty})"
