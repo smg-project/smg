@@ -1207,7 +1207,7 @@ script:
   - send:
       as: behind
       path: /generate
-      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4294967297 } }
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4294967298 } }
 expect:
   - answers: { of: behind, status: 200, ended_after: ahead }
 ",
