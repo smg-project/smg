@@ -1126,6 +1126,16 @@ impl SseReader {
                         limit: MAX_SSE_EVENT_BYTES,
                     });
                 }
+                let needed = self.frame.len() + data.len() + usize::from(self.frame_lines > 0);
+                if needed > self.frame.capacity() {
+                    let target = self
+                        .frame
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(needed)
+                        .min(MAX_SSE_EVENT_BYTES);
+                    self.frame.reserve_exact(target - self.frame.len());
+                }
                 if self.frame_lines > 0 {
                     self.frame.push('\n');
                 }
@@ -3000,10 +3010,12 @@ mod tests {
         for eol in ["\n", "\r\n", "\r"] {
             let exact =
                 format!("data: {p1}{eol}data: {p2_exact}{eol}{eol}data: {{\"ok\":1}}{eol}{eol}");
+            let mut exact_reader = SseReader::default();
             assert_eq!(
-                SseReader::default().feed_vec(exact.as_bytes()),
+                exact_reader.feed_vec(exact.as_bytes()),
                 vec![json!({"a": a_val, "b": b_val}), json!({"ok": 1})]
             );
+            assert!(exact_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
 
             let over = format!("data: {p1}{eol}data: {p2_over}{eol}{eol}");
             let (mut reader, mut got) = (SseReader::default(), Vec::new());
