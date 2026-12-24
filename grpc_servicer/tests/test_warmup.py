@@ -1882,6 +1882,104 @@ def test_unexpected_standin_probe_failure_logs_the_cause_and_keeps_the_small_pla
     assert "RuntimeError: sender unavailable" in caplog.text
 
 
+def test_standin_probe_detects_unconditional_send_kv_without_predicate(monkeypatch, caplog):
+    """SGLang v1.0.1+ dropped should_send_kv_chunk when send_kv replaced send_kv_chunk."""
+    from smg_grpc_servicer.sglang import compat
+
+    fake_mod = "sglang.srt.disaggregation.fake.conn"
+    prefill_mod = "sglang.srt.disaggregation.prefill"
+
+    class UnconditionalFakeSender:
+        def send(self, kv_indices, state_indices=None, num_kv_tokens=None):
+            return None
+
+        def poll(self):
+            return None
+
+    class SendOnlySender:
+        def send(self, kv_indices, state_indices=None, num_kv_tokens=None):
+            return None
+
+    class PollOnlySender:
+        def poll(self):
+            return None
+
+    class RejectingPredicateSender(UnconditionalFakeSender):
+        def should_send_kv_chunk(self, num_pages, last_chunk):
+            return num_pages > 0
+
+    class LegacyMixin:
+        def send_kv_chunk(self, req, last_chunk=False, end_idx=None):
+            return None
+
+    class AmbiguousMixin(LegacyMixin):
+        def send_kv(self, req, end_idx=None):
+            return None
+
+    class NonCallableMixin:
+        send_kv = True
+
+    class ModernMixin:
+        def send_kv(self, req, end_idx=None):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules, fake_mod, SimpleNamespace(FakeKVSender=UnconditionalFakeSender)
+    )
+    monkeypatch.setitem(sys.modules, prefill_mod, None)
+    assert not compat.standin_kv_freed()
+
+    for mixin in (LegacyMixin, AmbiguousMixin, NonCallableMixin, ModernMixin):
+        monkeypatch.setitem(
+            sys.modules, prefill_mod, SimpleNamespace(SchedulerDisaggregationPrefillMixin=mixin)
+        )
+        assert compat.standin_kv_freed() is (mixin is ModernMixin), mixin
+
+    # Even with the modern prefill mixin, incomplete or rejecting senders stay False.
+    monkeypatch.setitem(
+        sys.modules, prefill_mod, SimpleNamespace(SchedulerDisaggregationPrefillMixin=ModernMixin)
+    )
+    for sender in (object, SendOnlySender, PollOnlySender, RejectingPredicateSender):
+        monkeypatch.setitem(sys.modules, fake_mod, SimpleNamespace(FakeKVSender=sender))
+        assert not compat.standin_kv_freed(), sender
+
+    class BrokenPrefillModule:
+        def __getattr__(self, name):
+            raise RuntimeError("prefill import broken")
+
+    monkeypatch.setitem(
+        sys.modules, fake_mod, SimpleNamespace(FakeKVSender=UnconditionalFakeSender)
+    )
+    monkeypatch.setitem(sys.modules, prefill_mod, BrokenPrefillModule())
+    caplog.clear()
+    assert not compat.standin_kv_freed()
+    assert "RuntimeError: prefill import broken" in caplog.text
+
+
+def test_standin_probe_matches_installed_sglang_release():
+    """Verify standin_kv_freed against a real installed SGLang release."""
+    pytest.importorskip("sglang")
+    import numpy as np
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVSender
+    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+    from smg_grpc_servicer.sglang import compat
+
+    if hasattr(FakeKVSender, "should_send_kv_chunk"):
+        expected = FakeKVSender.__new__(FakeKVSender).should_send_kv_chunk(0, True) is True
+        assert compat.standin_kv_freed() is expected
+    elif callable(getattr(SchedulerDisaggregationPrefillMixin, "send_kv", None)) and not hasattr(
+        SchedulerDisaggregationPrefillMixin, "send_kv_chunk"
+    ):
+        assert compat.standin_kv_freed() is True
+        sender = FakeKVSender(mgr=None, bootstrap_addr="2.2.2.2:0", bootstrap_room=0)
+        sender.init(0, 0)
+        sender.send(np.array([], dtype=np.int32))
+        assert sender.poll() == KVPoll.Success
+    else:
+        assert compat.standin_kv_freed() is False
+
+
 def test_auto_checks_empty_final_chunk_support(monkeypatch, caplog):
     from smg_grpc_servicer.sglang import compat
 

@@ -331,14 +331,33 @@ def declare_server_args(server_args: Any, source: str, **fields: Any) -> bool:
 
 
 def standin_kv_freed() -> bool:
-    """Only enable the ladder if a stand-in sender accepts an empty final chunk."""
+    """Only enable the ladder if stand-in prefill requests send an empty final chunk.
+
+    SGLang v0.5.21-v1.0.0 expose ``FakeKVSender.should_send_kv_chunk(0, True)``.
+    SGLang v1.0.1+ removed that predicate when ``SchedulerDisaggregationPrefillMixin``
+    replaced ``send_kv_chunk`` with ``send_kv`` and sent empty final chunks
+    unconditionally.
+    """
     try:
         from sglang.srt.disaggregation.fake.conn import FakeKVSender
 
-        # The predicate needs no live transfer. Bind it once so a signature
-        # mismatch cannot shift last_chunk into the num_pages argument.
-        sender = FakeKVSender.__new__(FakeKVSender)
-        return sender.should_send_kv_chunk(0, True) is True
+        if hasattr(FakeKVSender, "should_send_kv_chunk"):
+            # The predicate needs no live transfer. Bind it once so a signature
+            # mismatch cannot shift last_chunk into the num_pages argument.
+            sender = FakeKVSender.__new__(FakeKVSender)
+            return sender.should_send_kv_chunk(0, True) is True
+
+        if not (
+            callable(getattr(FakeKVSender, "send", None))
+            and callable(getattr(FakeKVSender, "poll", None))
+        ):
+            return False
+
+        from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+
+        return callable(
+            getattr(SchedulerDisaggregationPrefillMixin, "send_kv", None)
+        ) and not hasattr(SchedulerDisaggregationPrefillMixin, "send_kv_chunk")
     except (ImportError, AttributeError, TypeError) as error:
         logging.getLogger(__name__).debug("SGLang stand-in KV probe unavailable: %r", error)
         return False
