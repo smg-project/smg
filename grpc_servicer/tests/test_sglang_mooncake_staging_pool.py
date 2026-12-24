@@ -482,7 +482,7 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     assert engine.transfers[-1][4] == b"B" * 256
     enc._deregister_shared_mr(mm_b)
 
-    # 2. Post-publication confirmed GPU slot arms its GC backstop via mark_ready().
+    # 2. Post-publication confirmed GPU slot clears its event via mark_ready() and reclaims on GC.
     src_gc = _AsyncByteTensor(bytearray(b"G" * 256), 0, 256, dev, dtype="f32")
     mm_gc = SimpleNamespace(req_id="gc-after-publish", embedding=src_gc, _mr_ptr=None)
     enc._register_shared_mr(mm_gc, src_gc)
@@ -620,7 +620,7 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     pool4 = epd_encoder._install_mooncake_staging_pool(enc4)
     assert pool4 is not None
 
-    # Transient one-shot sync failure on batch [t0, t1, t2]: t0 syncs and arms its backstop,
+    # Transient one-shot sync failure on batch [t0, t1, t2]: t0 syncs and clears its event,
     # t1 fails once during publish, then all three succeed during rollback -> zero slots remain
     # in flight and close() deregisters the slab cleanly.
     sync_calls = {"count": 0}
@@ -711,12 +711,13 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     pool_later.close()
     assert engine_later.deregister_calls == [pool_later.base]
 
-    # aclose() polls pending orphaned events asynchronously within the shutdown budget:
+    # aclose() polls live and pending orphaned slots asynchronously within the shutdown budget:
     # 1) completes within budget -> deregisters BEFORE reading pool stats;
     # 2) stalls past budget -> returns promptly within budget and keeps slab pinned;
-    # 3) close() called BEFORE last lease is collected -> bounded recheck deregisters without
-    #    anyone reading in_flight_slots;
-    # 4) event.query() raising logs once with slot, device, and exception context.
+    # 3) aclose() started BEFORE last lease is collected -> continues polling within budget and
+    #    deregisters once late-GC'd copy completes, without reading pool stats;
+    # 4) transient event.query() failure logs once and recovers on subsequent poll, whereas
+    #    persistent query failures pin the slot after bounded retries with a single warning.
     engine_aclose = _FakeMooncakeEngine()
     enc_aclose = _make_fake_encoder(engine_aclose, device="cuda:0")
     enc_aclose._stage_embedding_batch = lambda batch: batch
@@ -786,8 +787,8 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     assert engine_stalled.deregister_calls == [], "timed-out aclose must keep slab pinned"
     assert "timed out" in caplog.text
 
-    # close() called BEFORE the last lease is collected: bounded recheck deregisters automatically
-    # once the late-orphaned event completes, without any caller reading in_flight_slots.
+    # aclose() started BEFORE the last lease is collected: keeps polling within timeout and
+    # deregisters automatically once the late-GC'd copy completes, without reading pool stats.
     engine_late_gc = _FakeMooncakeEngine()
     enc_late_gc = _make_fake_encoder(engine_late_gc, device="cuda:0")
     enc_late_gc._stage_embedding_batch = lambda batch: batch
@@ -802,21 +803,61 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
 
     cuda_mod2.Event = _LateGcEvent
     src_lg = _AsyncByteTensor(bytearray(b"L" * 256), 0, 256, dev, dtype="f32")
-    mm_lg = SimpleNamespace(req_id="late-gc-orphan", embedding=src_lg, _mr_ptr=None)
-    enc_late_gc._register_shared_mr(mm_lg, src_lg)
-    pool_late_gc.close()
-    assert engine_late_gc.deregister_calls == []
-    del mm_lg
-    gc.collect()
-    late_gc_ready["done"] = True
-    deadline = epd_encoder.time.monotonic() + 0.5
-    while not engine_late_gc.deregister_calls and epd_encoder.time.monotonic() < deadline:
-        epd_encoder.time.sleep(0.005)
+    holder_lg = [SimpleNamespace(req_id="late-gc-orphan", embedding=src_lg, _mr_ptr=None)]
+    enc_late_gc._register_shared_mr(holder_lg[0], src_lg)
+
+    async def _run_late_gc_during_aclose():
+        async def _drop_and_finish():
+            await asyncio.sleep(0.01)
+            holder_lg.clear()
+            gc.collect()
+            await asyncio.sleep(0.015)
+            late_gc_ready["done"] = True
+
+        dropper = asyncio.create_task(_drop_and_finish())
+        try:
+            await pool_late_gc.aclose(timeout=0.5)
+        finally:
+            await dropper
+
+    asyncio.run(_run_late_gc_during_aclose())
     assert engine_late_gc.deregister_calls == [pool_late_gc.base], (
-        "bounded closing recheck must deregister late-orphaned slot without reading pool stats"
+        "aclose() must deregister late-GC'd slot within budget without reading pool stats"
     )
 
-    # event.query() raising logs once with slot, device, and exception context, and keeps pinned.
+    # Transient event.query() failure logs once and recovers when a subsequent query returns True.
+    engine_qtrans = _FakeMooncakeEngine()
+    enc_qtrans = _make_fake_encoder(engine_qtrans, device="cuda:0")
+    enc_qtrans._stage_embedding_batch = lambda batch: batch
+    pool_qtrans = epd_encoder._install_mooncake_staging_pool(enc_qtrans)
+    assert pool_qtrans is not None
+    trans_calls = {"count": 0}
+
+    class _TransientQueryEvent(_DelayedEvent):
+        def query(self):
+            trans_calls["count"] += 1
+            if trans_calls["count"] == 1:
+                raise RuntimeError("one-shot query error")
+            return True
+
+    cuda_mod2.Event = _TransientQueryEvent
+    src_qt = _AsyncByteTensor(bytearray(b"T" * 256), 0, 256, dev, dtype="f32")
+    mm_qt = SimpleNamespace(req_id="query-transient", embedding=src_qt, _mr_ptr=None)
+    enc_qtrans._register_shared_mr(mm_qt, src_qt)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        del mm_qt
+        gc.collect()
+        # Second poll (via try_alloc or close) recovers the slot and deregisters the slab.
+        pool_qtrans.close()
+    assert engine_qtrans.deregister_calls == [pool_qtrans.base], (
+        "transient query failure must recover on retry and deregister slab"
+    )
+    assert trans_calls["count"] == 2
+    assert len([r for r in caplog.records if "event.query() failed" in r.message]) == 1
+
+    # Persistent event.query() failures log once with slot, device, and exception context, stop
+    # polling after bounded retries, and keep the slot pinned.
     engine_qerr = _FakeMooncakeEngine()
     enc_qerr = _make_fake_encoder(engine_qerr, device="cuda:0")
     enc_qerr._stage_embedding_batch = lambda batch: batch
@@ -837,10 +878,12 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     with caplog.at_level(logging.WARNING):
         del mm_qe
         gc.collect()
-        assert pool_qerr.in_flight_slots == 1
-        assert pool_qerr.in_flight_slots == 1
-        pool_qerr.close()
-    assert query_calls["count"] == 1, "failed query slot must not re-poll repeatedly"
+        for _ in range(6):
+            assert pool_qerr.in_flight_slots == 1
+        asyncio.run(pool_qerr.aclose(timeout=0.05))
+    assert query_calls["count"] == epd_encoder._STAGING_POOL_MAX_QUERY_RETRIES, (
+        "persistent query failures must stop polling after bounded retries"
+    )
     qerr_logs = [r.message for r in caplog.records if "event.query() failed" in r.message]
     assert len(qerr_logs) == 1
     assert "slot 0" in qerr_logs[0] and str(pool_qerr.device) in qerr_logs[0]
@@ -887,8 +930,10 @@ def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
     order = []
 
     orig_aclose = pool.aclose
+    aclose_timeouts = []
 
     async def _track_aclose(*, timeout=0.0):
+        aclose_timeouts.append(timeout)
         order.append("pool.close")
         return await orig_aclose(timeout=timeout)
 
@@ -973,6 +1018,7 @@ def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
         asyncio.run(epd_launcher.serve(config, args))
 
     assert order == ["pool.close", "backend.stop"]
+    assert len(aclose_timeouts) == 1 and 0.0 <= aclose_timeouts[0] <= 1.0
     assert engine.deregister_calls == [pool.base]
     assert pool._buffer is None
 
