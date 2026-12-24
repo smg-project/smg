@@ -1448,6 +1448,10 @@ first one in a stream marks the row `sse-error` (with `: <code>` or `: <type>`
 when the error object states a non-empty string), keeps the columns seen before
 it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
 `t4.md`, and `unstated_completion_token_requests`.
+The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
+frame's `data:` lines with a line feed (falling back to parsing each `data:`
+line individually when the joined payload is not one JSON value), and ignores
+non-`data:` lines. A final frame that no empty line closes is dropped.
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \
