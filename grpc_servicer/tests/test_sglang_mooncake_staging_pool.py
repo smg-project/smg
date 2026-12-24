@@ -1551,9 +1551,10 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     gc.collect()
     assert slab_ref7() is None
 
-    # 7. Late post-aclose permanent pin: both leases outlast aclose() with nothing pinned yet;
-    #    slot 0 pins only after aclose() returns, and pin-time drain quarantine still retains the
-    #    slab across encoder+pool GC without another close()/aclose().
+    # 7. Late post-aclose permanent pin: three leases outlast aclose() with nothing pinned yet;
+    #    after timeout, dropping the first and explicitly releasing the other two triggers the
+    #    third retry and pin-time quarantine inside release() before any pool stat read.
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 768)
     engine8 = _FakeMooncakeEngine()
     enc8 = _make_fake_encoder(engine8, device="cuda:0")
     enc8._stage_embedding_batch = lambda batch: batch
@@ -1561,10 +1562,13 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     assert pool8 is not None
     src8_0 = _FakeByteTensor(bytearray(b"0" * 256), 0, 256, dev7, dtype="f32")
     src8_1 = _FakeByteTensor(bytearray(b"1" * 256), 0, 256, dev7, dtype="f32")
+    src8_2 = _FakeByteTensor(bytearray(b"2" * 256), 0, 256, dev7, dtype="f32")
     mm8_0 = SimpleNamespace(req_id="late-pin-0", embedding=src8_0, _mr_ptr=None)
     mm8_1 = SimpleNamespace(req_id="late-pin-1", embedding=src8_1, _mr_ptr=None)
+    mm8_2 = SimpleNamespace(req_id="late-pin-2", embedding=src8_2, _mr_ptr=None)
     enc8._register_shared_mr(mm8_0, src8_0)
     enc8._register_shared_mr(mm8_1, src8_1)
+    enc8._register_shared_mr(mm8_2, src8_2)
     slab_ref8 = weakref.ref(pool8._buffer)
     pool_ref8 = weakref.ref(pool8)
     try:
@@ -1574,14 +1578,18 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
             del mm8_0
             gc.collect()  # poll 1 (via _drain_deferred_nonblocking)
             enc8._deregister_shared_mr(mm8_1)  # poll 2 (via release)
-            assert pool8.in_flight_slots == 1  # poll 3 -> closing shortcut pins + quarantines
+            enc8._deregister_shared_mr(mm8_2)  # poll 3 (via release -> pins + quarantines)
             assert len(pool8._pinned_failed_slots) == 1
+            assert any(s is slab_ref8() for s in epd_encoder._PINNED_FAILED_SLABS), (
+                "final release() must quarantine slab before reading pool statistics"
+            )
+            assert pool8.in_flight_slots == 1
             caplog.clear()
-        del mm8_1, enc8, pool8
+        del mm8_1, mm8_2, enc8, pool8
         gc.collect()
         assert pool_ref8() is None
         assert slab_ref8() is not None, (
-            "slab pinned via post-aclose drain must survive encoder+pool GC"
+            "slab pinned via post-aclose release() must survive encoder+pool GC"
         )
         assert engine8.deregister_calls == []
     finally:
@@ -1654,6 +1662,71 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
             epd_encoder._PINNED_FAILED_SLABS.clear()
     gc.collect()
     assert slab_ref9() is None
+
+    # 9. Re-entrant GC during _quarantine_slab(): cyclic GC triggered while scanning
+    #    _PINNED_FAILED_SLABS finalizes a third lease whose drain pins a second failing slot
+    #    and re-enters _quarantine_slab(); RLock avoids deadlock and quarantines the slab once.
+    monkeypatch.setitem(sys.modules, "torch", torch7)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 768)
+    engine10 = _FakeMooncakeEngine()
+    enc10 = _make_fake_encoder(engine10, device="cuda:0")
+    enc10._stage_embedding_batch = lambda batch: batch
+    pool10 = epd_encoder._install_mooncake_staging_pool(enc10)
+    assert pool10 is not None
+    src10_a = _FakeByteTensor(bytearray(b"A" * 256), 0, 256, dev7, dtype="f32")
+    src10_b = _FakeByteTensor(bytearray(b"B" * 256), 0, 256, dev7, dtype="f32")
+    src10_c = _FakeByteTensor(bytearray(b"C" * 256), 0, 256, dev7, dtype="f32")
+    mm10_a = SimpleNamespace(req_id="reent-a", embedding=src10_a, _mr_ptr=None)
+    mm10_b = SimpleNamespace(req_id="reent-b", embedding=src10_b, _mr_ptr=None)
+    mm10_c = SimpleNamespace(req_id="reent-c", embedding=src10_c, _mr_ptr=None)
+    enc10._register_shared_mr(mm10_a, src10_a)
+    enc10._register_shared_mr(mm10_b, src10_b)
+    enc10._register_shared_mr(mm10_c, src10_c)
+    slab10 = pool10._buffer
+    gc_fired = {"count": 0}
+
+    class _GCOnIterList(list):
+        def __iter__(self):
+            if gc_fired["count"] == 0:
+                gc_fired["count"] += 1
+                gc.collect()
+            return super().__iter__()
+
+    reentrant_slabs = _GCOnIterList()
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", reentrant_slabs)
+    was_gc_enabled = gc.isenabled()
+    close_err = []
+    try:
+        del mm10_a
+        gc.collect()  # slot A fail 1
+        del mm10_b
+        gc.collect()  # slot A fail 2, slot B fail 1
+        gc.disable()
+        cyc = [mm10_c]
+        cyc.append(cyc)
+        del mm10_c, cyc
+
+        def _run_close():
+            try:
+                pool10.close()
+            except BaseException as exc:
+                close_err.append(exc)
+
+        close_thread = threading.Thread(target=_run_close, daemon=True)
+        close_thread.start()
+        close_thread.join(timeout=2.0)
+        assert not close_thread.is_alive(), (
+            "re-entrant GC during _quarantine_slab() deadlocked pool.close()"
+        )
+        assert close_err == []
+        assert gc_fired["count"] == 1
+        assert len(pool10._pinned_failed_slots) >= 2
+        assert sum(s is slab10 for s in reentrant_slabs) == 1
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            reentrant_slabs.clear()
 
 
 def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
