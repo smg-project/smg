@@ -11,12 +11,15 @@ use std::{
 
 use parking_lot::Mutex;
 use tokio::{sync::watch, task::JoinError};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::super::{
     replication::standby::Lag,
     warm_lists, wire,
-    workers::worker_wire::{self, Refused as Unfollowed},
+    workers::{
+        membership::MembershipCalls,
+        worker_wire::{self, Refused as Unfollowed},
+    },
 };
 pub(crate) use crate::document::operator::{
     spec_file::Leading, ApplyOutcome, Format, SpecRejected,
@@ -178,28 +181,52 @@ fn tell_sessions(entered: &watch::Sender<u64>, generation: u64) {
 }
 
 impl Generations {
-    /// The hook runs under the door's lock, which comes ahead of the holder's turn (the order of
-    /// the locks is said at [`Objects`]).
+    /// The hook runs under the document door's `applying` lock, ahead of the membership door's
+    /// turn and the holder's turn (the order of the locks is said at [`Objects`]).
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
         holder: Arc<Objects<Members>>,
         fence: Option<Arc<Fence>>,
         lag: Arc<Lag>,
+        membership: Option<Arc<MembershipCalls>>,
     ) -> Self {
+        let warm_store = Arc::clone(&store);
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
         let warm_holder = Arc::clone(&holder);
         let warm: Preparing = Box::new(move |needs, commit| {
-            if !needs.ring {
-                return commit();
-            }
-            warm_holder.warm_rings();
-            #[cfg(test)]
-            tests::after_outside_warm();
-            warm_holder.turn(|| {
+            if needs.ring {
                 warm_holder.warm_rings();
-                commit()
-            })
+                #[cfg(test)]
+                tests::after_outside_warm();
+            }
+            let mut run = || {
+                warm_holder.turn(|| {
+                    if needs.ring {
+                        warm_holder.warm_rings();
+                    }
+                    let published = commit()?;
+                    let moved = if published {
+                        warm_holder.restate_event_signals_locked(&warm_store)
+                    } else {
+                        0
+                    };
+                    Ok((published, moved))
+                })
+            };
+            let (published, moved) = match &membership {
+                Some(membership) => membership.in_turn(run)?,
+                None => run()?,
+            };
+            if moved > 0 {
+                let generation = warm_store.with_snapshot(|world| world.spec().generation());
+                info!(
+                    generation,
+                    moved,
+                    "found workers' rows state their cache-event signal again under the spec in force"
+                );
+            }
+            Ok(published)
         });
         let states = states_on(holder, fence.clone());
         let entered = watch::Sender::new(0);

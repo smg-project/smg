@@ -39,6 +39,7 @@ use smg_worker::{
 use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
+use tokio::sync::watch;
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -68,8 +69,6 @@ use super::{
     remainder::RowRemainder,
     DISCOVERY,
 };
-#[cfg(feature = "controller")]
-use crate::document::spec::ViewLists;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -81,6 +80,11 @@ use crate::{
         encoding::EncodeOffer,
         pairing::{Member, PairClasses, PairingDescriptor},
     },
+};
+#[cfg(feature = "controller")]
+use crate::{
+    document::spec::ViewLists,
+    engine::{view::WireModes, Engine},
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
@@ -402,6 +406,24 @@ fn card_labels_changed(standing: &BasicWorker, row: &WorkerRow) -> bool {
 }
 
 #[cfg(feature = "controller")]
+fn discovery_event_signal(laid: &Laid, engine: &Engine) -> Option<bool> {
+    let (rem, worker) = (&laid.remainder, laid.object.as_ref());
+    if !matches!(&rem.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+        || !rem.wire_modes.contains(WireModes::GRPC)
+        || worker.status() == ObjectStatus::Draining
+    {
+        return None;
+    }
+    let phase = super::membership_writer::phase_of(super::object::role(*worker.worker_type()));
+    let mut wanted = false;
+    worker.any_model(&mut |card| {
+        wanted = engine.needs_for(&card.id, phase).events;
+        true
+    });
+    Some(wanted)
+}
+
+#[cfg(feature = "controller")]
 fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     old.alike_but_models(next, |old, next| {
         let held = |(name, id): &(&String, &String)| *name != KV_ENGINE_ID_LABEL || id.is_empty();
@@ -409,7 +431,7 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     })
 }
 
-/// Lock order: a door's turn or document door's `applying` lock, the holder's turn, the registry's
+/// Lock order: document door's `applying` lock, a door's turn, the holder's turn, the registry's
 /// atomic batch gate (when batching) and `staged`, the document door's `held` lock, a leases' file
 /// turn, an object's mutation lock, the store's membership lock (`workers`, then `loads`).
 /// Publication takes `held` and membership under `Objects::turn`, so no `on_standing` or
@@ -451,6 +473,8 @@ pub struct Objects<G> {
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
     #[cfg(feature = "controller")]
     pub(crate) idle: Arc<host_count::IdleWake>,
+    signals_changed: watch::Sender<u64>,
+    signals_reset: Mutex<HashSet<ObjectId>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -526,6 +550,8 @@ impl<G: Generation> Objects<G> {
             rings: Mutex::new(Vec::new()),
             #[cfg(feature = "controller")]
             idle: Arc::default(),
+            signals_changed: watch::Sender::new(0),
+            signals_reset: Mutex::new(HashSet::new()),
         }
     }
 
@@ -756,6 +782,80 @@ impl<G: Generation> Objects<G> {
         for row in rows {
             self.copy_status(store, row);
         }
+    }
+
+    pub(crate) fn subscribe_event_signals(&self) -> watch::Receiver<u64> {
+        self.signals_changed.subscribe()
+    }
+
+    pub(crate) fn take_signals_reset(&self) -> HashSet<ObjectId> {
+        std::mem::take(&mut *self.signals_reset.lock())
+    }
+
+    #[cfg(feature = "controller")]
+    fn set_event_signal(&self, held: &mut Held, id: WorkerId, oid: ObjectId, on: bool) -> bool {
+        let Some(mut laid) = held.rows.get(&oid).cloned() else {
+            return false;
+        };
+        if laid.object.status() == ObjectStatus::Draining {
+            return false;
+        }
+        Arc::make_mut(&mut laid.remainder).signals.events = on;
+        let dialed = self.dials_row(laid.remainder.reachable_from);
+        if let Some(entry) = held.objects.get_mut(&id) {
+            entry.1 = laid.clone();
+        }
+        if let Some(tables) = held.tables.as_ref().filter(|_| dialed) {
+            tables.member(&laid.remainder.row(laid.object.as_ref()));
+        }
+        held.rows.insert(oid, laid);
+        true
+    }
+
+    /// Reconciles discovery gRPC workers' cache-event signals and KV-index lanes in place under
+    /// the active spec. Caller holds `self.turn`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restate_event_signals_locked(&self, store: &MemoryStore) -> usize {
+        let world = store.snapshot();
+        let engine = world.spec().engine();
+        let mut changes = Vec::new();
+        for (oid, laid) in &self.held.read().rows {
+            let rem = &laid.remainder;
+            if let Some(wanted) =
+                discovery_event_signal(laid, engine).filter(|&wanted| wanted != rem.signals.events)
+            {
+                changes.push((rem.standing.row, oid.clone(), rem.dp_rank, wanted));
+            }
+        }
+        if changes.is_empty() {
+            return 0;
+        }
+        // Disable first to free index slots, then enable upper ranks ahead of rank 0.
+        changes.sort_unstable_by_key(|&(_, _, rank, on)| {
+            (u8::from(on), if on { u16::MAX - rank } else { rank })
+        });
+        let mut moved = 0;
+        let mut reset = Vec::new();
+        let mut held = self.held.write();
+        for (row_id, oid, rank, wanted) in changes {
+            if self.set_event_signal(&mut held, row_id, oid.clone(), wanted) {
+                if !wanted && rank == 0 {
+                    reset.push(oid);
+                }
+                moved += 1;
+            }
+        }
+        drop(held);
+        if !reset.is_empty() {
+            let mut pending = self.signals_reset.lock();
+            if self.signals_changed.receiver_count() > 0 {
+                pending.extend(reset);
+            }
+        }
+        if moved > 0 {
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        moved
     }
 
     /// The registry the objects stand in.

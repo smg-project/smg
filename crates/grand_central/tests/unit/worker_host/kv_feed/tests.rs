@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use kv_index::{
     salt::{content_hash_with_seed, namespace_seed},
@@ -12,11 +15,12 @@ use smg_worker::{
     kv_events::{port::KvCursor, KvEventCollector},
     registry::Generation,
 };
+use tokio::task::JoinSet;
 
 use super::KvFeed;
 use crate::{
     engine::view::WorkerId,
-    worker_host::{kv_tables::KvSummary, KvHost, KvTables},
+    worker_host::{kv_tables::KvSummary, KvHost, KvTables, Objects},
 };
 
 mod partitions;
@@ -25,8 +29,36 @@ mod stream_recovery;
 pub(super) const BLOCK_SIZE: u32 = 4;
 
 impl<G: Generation> KvFeed<G> {
+    pub(crate) fn with_host(objects: Arc<Objects<G>>) -> (Self, Arc<KvHost<G>>) {
+        let registry = Arc::clone(objects.registry());
+        let host = Arc::new(KvHost::new(Arc::clone(&objects)));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        (
+            Self {
+                collector,
+                registry,
+                objects,
+                loads: OnceLock::new(),
+            },
+            host,
+        )
+    }
+
     pub(crate) fn collector(&self) -> &Arc<KvEventCollector<KvHost<G>>> {
         &self.collector
+    }
+
+    pub(crate) async fn reconcile_signals_for_test(&self, told: &mut HashSet<String>) {
+        self.reconcile_signals(told).await;
+    }
+
+    pub(crate) async fn reconcile_for_test(
+        &self,
+        told: &mut HashSet<String>,
+        removals: &mut JoinSet<()>,
+    ) {
+        self.reconcile(told, removals).await;
     }
 }
 

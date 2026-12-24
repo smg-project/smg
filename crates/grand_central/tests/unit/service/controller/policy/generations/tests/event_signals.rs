@@ -1,0 +1,951 @@
+use std::{
+    collections::HashSet,
+    mem,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+use smg_grpc_client::engine_port::GrpcConnector;
+use smg_worker::{
+    common_proto::{kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch},
+    identity::builder::rank_url,
+    kv_events::{
+        port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
+        KvEventHost, SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS,
+    },
+    load::monitor::WorkerMonitor,
+    registry::WorkerRegistry,
+    test_support::LoadReaders,
+};
+use tokio::{
+    sync::watch,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+use tracing::{
+    subscriber::{DefaultGuard, NoSubscriber},
+    Dispatch,
+};
+
+use super::{
+    super::Generations, election, followed, ring_warm::on_outside_warm, sent, yaml, LEAST_LOAD,
+};
+use crate::{
+    document::{
+        operator::{test_support::Logged, ApplyOutcome},
+        spec::PolicySpec,
+    },
+    engine::view::{Role, WireModes, WorkerId},
+    service::controller::{
+        replication::{election::LeasePlace, standby::Lag, tests::journaled_from},
+        workers::membership::MembershipCalls,
+        Controller,
+    },
+    stages::registry::StageRegistry,
+    store::{
+        memory::seam, GatewayId, MemoryStore, Position, Reachability, Registrant, Signals,
+        StoreCheckpoint, WorkerFacts, WorkerRow,
+    },
+    worker_host::{KvFeed, KvHost, KvTables, Members, Objects, DISCOVERY},
+};
+
+const TERM: u64 = 3;
+const MODEL: &str = "served";
+const WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(1);
+
+const RING_AND_CACHE_AWARE: &str = "\
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+profiles:
+  ring_cache:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          weight: 4.0
+      - prefix-affinity:
+          weight: 4.0
+      - least-load
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: ring_cache
+";
+
+fn pd_pair_yaml(prefill: &str, decode: &str) -> String {
+    format!(
+        "apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy]
+    score:
+      - prefix-affinity: {{ weight: 4.0 }}
+      - least-load
+    pick: best
+  least_load:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+bindings:
+  - plan: pd-pair
+    profile: {{ prefill: {prefill}, decode: {decode} }}
+"
+    )
+}
+
+fn cache_aware_yaml() -> String {
+    let mut spec = PolicySpec::preset("cache_aware").expect("preset");
+    spec.generation = 0;
+    serde_yaml::to_string(&spec).expect("yaml")
+}
+
+fn discovery(url: &str) -> Registrant {
+    Registrant::provider(DISCOVERY, url).expect("provider")
+}
+
+fn catalog() -> Arc<StageRegistry> {
+    Arc::new(Controller::served_catalog(StageRegistry::builtin()))
+}
+
+struct Lines {
+    written: Logged,
+    _beside: Dispatch,
+    _kept: DefaultGuard,
+}
+
+impl Lines {
+    fn kept() -> Self {
+        let written = Logged::default();
+        let writer = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        Self {
+            written,
+            _beside: Dispatch::new(NoSubscriber::default()),
+            _kept: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    fn text(&self) -> String {
+        let said = mem::take(&mut *self.written.0.lock());
+        String::from_utf8(said).expect("utf-8 logs")
+    }
+}
+
+struct Replica {
+    store: Arc<MemoryStore>,
+    tables: Arc<KvTables>,
+    objects: Arc<Objects<Members>>,
+    door: Arc<MembershipCalls>,
+    generations: Generations,
+}
+
+impl Replica {
+    fn new() -> Self {
+        Self::with_term(Some(TERM))
+    }
+
+    fn standby() -> Self {
+        Self::with_term(None)
+    }
+
+    fn with_term(term: Option<u64>) -> Self {
+        let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
+        if let Some(term) = term {
+            MemoryStore::set_term(store.as_ref(), term);
+        }
+        let tables = Arc::new(KvTables::default());
+        let objects = Arc::new(
+            Objects::new(Arc::new(WorkerRegistry::new()))
+                .with_connector(Arc::new(GrpcConnector))
+                .with_kv_tables(Arc::clone(&tables)),
+        );
+        let door = Arc::new(MembershipCalls::based(
+            Arc::clone(&store),
+            log,
+            0,
+            Arc::clone(&objects),
+        ));
+        let lag = Lag::new(Duration::ZERO).1;
+        let generations = Generations::stating(
+            Arc::clone(&store),
+            catalog(),
+            Arc::clone(&objects),
+            None,
+            lag,
+            Some(Arc::clone(&door)),
+        );
+        Self {
+            store,
+            tables,
+            objects,
+            door,
+            generations,
+        }
+    }
+
+    fn lay(&self, facts: WorkerFacts, maker: Registrant) -> WorkerId {
+        self.objects
+            .upsert(&self.store, facts, maker)
+            .expect("store accepts write")
+            .id()
+    }
+
+    fn lay_grpc(&self, url: &str, role: Role) -> WorkerId {
+        let facts = WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            role,
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            ..WorkerFacts::default()
+        };
+        self.lay(facts, discovery(url))
+    }
+
+    fn lay_dp_rank(&self, engine: &str, rank: u16, role: Role) -> WorkerId {
+        let key = rank_url(engine, usize::from(rank));
+        let facts = WorkerFacts {
+            key,
+            engine: engine.to_owned(),
+            role,
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank: rank,
+            dp_size: 2,
+            ..WorkerFacts::default()
+        };
+        self.lay(facts, discovery(engine))
+    }
+
+    fn row(&self, url: &str) -> WorkerRow {
+        self.objects.read_row_under(url).expect("row stands")
+    }
+
+    fn asks(&self, url: &str) -> bool {
+        self.row(url).facts.signals.events
+    }
+
+    fn snapshot(&self, engine: &str) -> [BatchOutcome; 2] {
+        let host = KvHost::new(Arc::clone(&self.objects));
+        let lowest = self
+            .objects
+            .registry()
+            .get_by_url(&rank_url(engine, 0))
+            .expect("rank 0 object");
+        let (sink, row) = host
+            .open(host.enroll(&lowest, MODEL), &lowest, MODEL)
+            .expect("rank 0 feed");
+        sink.resync(row, None, ResyncReason::Snapshot);
+        [0_u16, 1].map(|rank| {
+            let block = KvBlock {
+                block_hash: i64::from(rank) + 1,
+                token_ids: vec![7, u32::from(rank) + 1],
+                block_size: 16,
+                ..KvBlock::default()
+            };
+            let batch = KvEventBatch {
+                events: vec![KvCacheEvent {
+                    data: Some(Data::Stored(KvBlocksStored {
+                        blocks: vec![block],
+                        ..KvBlocksStored::default()
+                    })),
+                    ..KvCacheEvent::default()
+                }],
+                ..KvEventBatch::default()
+            };
+            sink.admit(
+                row,
+                rank,
+                BatchFacts {
+                    sequence: 1,
+                    snapshot: Some(SnapshotChunk::default()),
+                    ..BatchFacts::default()
+                },
+                &batch,
+            )
+        })
+    }
+}
+
+#[test]
+fn reload_leaves_control_http_draining_empty_and_non_dialed_lanes_untouched() {
+    let logs = Lines::kept();
+    let r = Replica::new();
+    r.objects.follow_as(GatewayId(1));
+
+    let dialed_url = "grpc://10.90.1.1:9000";
+    let control_url = "grpc://10.90.1.2:9000";
+    let http_url = "http://10.90.1.3:8000";
+    let draining_url = "grpc://10.90.1.4:9000";
+    let empty_url = "grpc://10.90.1.5:9000";
+    let foreign_url = "grpc://10.90.1.6:9000";
+
+    let dialed_id = r.lay_grpc(dialed_url, Role::Single);
+    let control_id = r.lay(
+        WorkerFacts {
+            key: control_url.to_owned(),
+            engine: control_url.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            ..WorkerFacts::default()
+        },
+        Registrant::Control,
+    );
+    let http_id = r.lay(
+        WorkerFacts {
+            key: http_url.to_owned(),
+            engine: http_url.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::HTTP,
+            ..WorkerFacts::default()
+        },
+        discovery(http_url),
+    );
+    let draining_id = r.lay_grpc(draining_url, Role::Single);
+    let draining_row = r.row(draining_url);
+    assert!(r
+        .objects
+        .drain_row(&r.store, draining_row.id, draining_row.revision));
+    let empty_id = r.lay(
+        WorkerFacts {
+            key: empty_url.to_owned(),
+            engine: empty_url.to_owned(),
+            models: Vec::new(),
+            wire_modes: WireModes::GRPC,
+            ..WorkerFacts::default()
+        },
+        discovery(empty_url),
+    );
+    let foreign_id = r.lay(
+        WorkerFacts {
+            key: foreign_url.to_owned(),
+            engine: foreign_url.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            reachable_from: Reachability::Gateway(GatewayId(99)),
+            ..WorkerFacts::default()
+        },
+        discovery(foreign_url),
+    );
+
+    yaml(&r.generations, cache_aware_yaml()).expect("apply cache_aware");
+
+    let lanes = r.tables.lane_metrics();
+    assert!(r.asks(dialed_url) && lanes.contains_key(&dialed_id));
+    assert!(!r.asks(control_url) && !lanes.contains_key(&control_id));
+    assert!(!r.asks(http_url) && !lanes.contains_key(&http_id));
+    assert!(!r.asks(draining_url) && !lanes.contains_key(&draining_id));
+    assert!(!r.asks(empty_url) && !lanes.contains_key(&empty_id));
+    assert!(
+        r.asks(foreign_url) && !lanes.contains_key(&foreign_id),
+        "non-dialed row updates signal without allocating a local KV lane"
+    );
+    let said = logs.text();
+    assert!(
+        said.contains("state their cache-event signal again") && said.contains("moved=2"),
+        "expected restatement log for 2 moved rows, got: {said}"
+    );
+
+    // Uncommitted apply (fenced non-leader) must not restate signals.
+    let elector = election();
+    let (f_store, f_log, _) = journaled_from(&LeasePlace::Process, 0);
+    let f_objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::new())).with_kv_tables(Arc::new(KvTables::default())),
+    );
+    let f_door = Arc::new(MembershipCalls::based(
+        Arc::clone(&f_store),
+        f_log,
+        0,
+        Arc::clone(&f_objects),
+    ));
+    let f_gen = Generations::stating(
+        Arc::clone(&f_store),
+        catalog(),
+        Arc::clone(&f_objects),
+        Some(elector.fence()),
+        Lag::new(Duration::ZERO).1,
+        Some(f_door),
+    );
+    let url = "grpc://10.90.1.7:9000";
+    f_objects
+        .upsert(
+            &f_store,
+            WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                models: vec![MODEL.to_owned()],
+                wire_modes: WireModes::GRPC,
+                ..WorkerFacts::default()
+            },
+            discovery(url),
+        )
+        .expect("row");
+    let outcome = yaml(&f_gen, cache_aware_yaml()).expect("waits without lead");
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Waits(0),
+        "fenced non-leader must wait"
+    );
+    assert!(
+        !f_objects
+            .read_row_under(url)
+            .expect("row")
+            .facts
+            .signals
+            .events,
+        "uncommitted apply must not flip signals"
+    );
+}
+
+#[test]
+fn reload_serializes_with_dp_and_plain_to_dp_lay_ready_via_membership_turn() {
+    let r = Arc::new(Replica::new());
+    let engine = "grpc://10.90.2.1:9000";
+    let plain_id = r.lay_grpc(engine, Role::Single);
+    let plain_rev = r.row(engine).revision;
+
+    let (mid_lay_tx, mid_lay_rx) = mpsc::channel();
+    let (entering_lock_tx, entering_lock_rx) = mpsc::channel();
+    let applied = Arc::new(AtomicBool::new(false));
+    let applied_flag = Arc::clone(&applied);
+
+    let lay_replica = Arc::clone(&r);
+    let lay_thread = thread::spawn(move || {
+        lay_replica.door.in_turn(|| {
+            lay_replica.lay_dp_rank(engine, 0, Role::Single);
+            mid_lay_tx.send(()).expect("signal mid lay_ready");
+            entering_lock_rx
+                .recv_timeout(WAIT)
+                .expect("reloader reached membership turn");
+            assert!(
+                !applied_flag.load(Ordering::SeqCst),
+                "reload must not complete while MembershipCalls.turn is held"
+            );
+            assert!(
+                !lay_replica.asks(&rank_url(engine, 0)) && !lay_replica.asks(engine),
+                "reload must not flip @0 or retiring plain row mid-lay_ready"
+            );
+            lay_replica.lay_dp_rank(engine, 1, Role::Single);
+            assert!(lay_replica
+                .objects
+                .remove(&lay_replica.store, plain_id, plain_rev)
+                .is_some());
+        });
+    });
+
+    mid_lay_rx.recv_timeout(WAIT).expect("lay_ready wrote @0");
+    let reload_replica = Arc::clone(&r);
+    let reload_thread = thread::spawn(move || {
+        on_outside_warm(move || {
+            entering_lock_tx
+                .send(())
+                .expect("signal reloader entering membership turn");
+        });
+        yaml(&reload_replica.generations, RING_AND_CACHE_AWARE).expect("reload applies");
+        applied.store(true, Ordering::SeqCst);
+    });
+
+    lay_thread.join().expect("lay thread finishes");
+    reload_thread.join().expect("reload thread finishes");
+
+    assert!(r.objects.read_row_under(engine).is_none());
+    assert!(r.asks(&rank_url(engine, 0)) && r.asks(&rank_url(engine, 1)));
+    assert_eq!(
+        r.snapshot(engine),
+        [BatchOutcome::Applied, BatchOutcome::Applied]
+    );
+
+    // Reverse order: Generations::apply holds MembershipCalls.turn across commit + restate.
+    let door_probe = Arc::clone(&r.door);
+    let spawned = Arc::new(parking_lot::Mutex::new(None));
+    let spawned_hook = Arc::clone(&spawned);
+    seam::on_turn(move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let door = Arc::clone(&door_probe);
+        let handle = thread::spawn(move || {
+            started_tx.send(()).expect("probe started");
+            door.in_turn(|| {
+                entered_tx.send(()).expect("probe entered door turn");
+            });
+        });
+        started_rx.recv_timeout(WAIT).expect("probe thread started");
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "MembershipCalls.turn must stay held across store commit and signal restatement"
+        );
+        *spawned_hook.lock() = Some((handle, entered_rx));
+    });
+    yaml(&r.generations, LEAST_LOAD).expect("reload to least_load");
+    let (handle, entered_rx) = spawned.lock().take().expect("seam ran");
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("door turn unblocks after reload");
+    handle.join().expect("probe thread joins");
+    assert!(!r.asks(&rank_url(engine, 0)) && !r.asks(&rank_url(engine, 1)));
+}
+
+#[test]
+fn reload_frees_outgoing_lanes_before_enabling_incoming_at_index_cap_and_holds_objects_turn() {
+    let r = Replica::new();
+    let mut prefill_urls = Vec::with_capacity(1_023);
+    for i in 0..1_023_usize {
+        let url = format!("grpc://10.91.{}.{}:9000", i / 256, i % 256);
+        r.lay_grpc(&url, Role::Prefill);
+        prefill_urls.push(url);
+    }
+    let decode_engine = "grpc://10.92.0.1:9000";
+    let d0 = r.lay_dp_rank(decode_engine, 0, Role::Decode);
+    let d1 = r.lay_dp_rank(decode_engine, 1, Role::Decode);
+
+    yaml(&r.generations, pd_pair_yaml("cache_aware", "least_load")).expect("gen 1 prefill events");
+    assert_eq!(r.tables.lane_metrics().len(), 1_023);
+    assert!(!r.tables.lane_metrics().contains_key(&d0));
+    assert!(!r.tables.lane_metrics().contains_key(&d1));
+
+    let cp_objects = Arc::clone(&r.objects);
+    let cp_store = Arc::clone(&r.store);
+    let cp_handle = Arc::new(parking_lot::Mutex::new(None));
+    let cp_hook = Arc::clone(&cp_handle);
+    seam::on_turn(move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let objects = Arc::clone(&cp_objects);
+        let store = Arc::clone(&cp_store);
+        let handle = thread::spawn(move || {
+            started_tx.send(()).expect("checkpoint thread started");
+            let cut = objects.checkpoint(&store);
+            done_tx.send(cut).expect("checkpoint sent");
+        });
+        started_rx
+            .recv_timeout(WAIT)
+            .expect("checkpoint thread reached turn");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "Objects.turn must stay held across store commit and restatement"
+        );
+        *cp_hook.lock() = Some((handle, done_rx));
+    });
+
+    yaml(&r.generations, pd_pair_yaml("least_load", "cache_aware")).expect("gen 2 decode events");
+
+    let (handle, done_rx) = cp_handle.lock().take().expect("seam ran");
+    let cut = done_rx.recv_timeout(WAIT).expect("checkpoint completes");
+    handle.join().expect("checkpoint thread joins");
+
+    let d0_row = cut.rows.iter().find(|row| row.id == d0).expect("d0 in cut");
+    let d1_row = cut.rows.iter().find(|row| row.id == d1).expect("d1 in cut");
+    assert!(
+        d0_row.facts.signals.events && d1_row.facts.signals.events,
+        "checkpoint after commit must observe restated decode signals"
+    );
+    assert!(
+        cut.rows
+            .iter()
+            .filter(|row| row.facts.role == Role::Prefill)
+            .all(|row| !row.facts.signals.events),
+        "checkpoint after commit must observe disabled prefill signals"
+    );
+
+    let lanes = r.tables.lane_metrics();
+    assert_eq!(lanes.len(), 2);
+    assert!(lanes.contains_key(&d0) && lanes.contains_key(&d1));
+    assert_eq!(
+        r.snapshot(decode_engine),
+        [BatchOutcome::Applied, BatchOutcome::Applied]
+    );
+    assert!(prefill_urls.iter().all(|url| !r.asks(url)));
+}
+
+#[tokio::test]
+async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_clears_on_shutdown() {
+    let logs = Lines::kept();
+    let r = Replica::new();
+    let single = "grpc://127.0.0.1:49031";
+    let engine = "grpc://127.0.0.1:49032";
+    let r0 = rank_url(engine, 0);
+    let r1 = rank_url(engine, 1);
+    r.lay_grpc(single, Role::Single);
+    r.lay_dp_rank(engine, 0, Role::Single);
+    r.lay_dp_rank(engine, 1, Role::Single);
+
+    let before_single = r.objects.registry().get_by_url(single).expect("single");
+    let before_r0 = r.objects.registry().get_by_url(&r0).expect("r0");
+
+    let feed = KvFeed::new(Arc::clone(&r.objects));
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(r.objects.registry()),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    feed.set_loads_wanted(&monitor);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let loads_single = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(single).await {
+                        break id;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("single opens loads stream");
+            let loads_r0 = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
+                        break id;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("dp opens loads stream");
+
+            // Switch Loads -> Events in place.
+            yaml(&r.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
+            let events_single = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(single).await {
+                        if id != loads_single {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("single switches to events");
+            let events_r0 = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
+                        if id != loads_r0 {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("dp r0 switches to events");
+            assert!(Arc::ptr_eq(
+                &r.objects.registry().get_by_url(single).expect("single"),
+                &before_single
+            ));
+            assert!(Arc::ptr_eq(
+                &r.objects.registry().get_by_url(&r0).expect("r0"),
+                &before_r0
+            ));
+            assert_eq!(
+                feed.stream_of(
+                    &r.objects.registry().get_id_by_url(&r1).expect("r1 id"),
+                    &r.objects.registry().get_by_url(&r1).expect("r1"),
+                ),
+                Some(SubscriptionKind::Loads)
+            );
+            assert_eq!(
+                r.snapshot(engine),
+                [BatchOutcome::Applied, BatchOutcome::Applied]
+            );
+
+            // Rapid off -> on bounce before KvFeed wakes forces restart_worker_stream.
+            yaml(&r.generations, LEAST_LOAD).expect("gen 2 least_load");
+            yaml(&r.generations, cache_aware_yaml()).expect("gen 3 cache_aware");
+            let restarted_r0 = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
+                        if id != events_r0 {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("dp r0 restarts for fresh snapshot on off-then-on bounce");
+            let restarted_single = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(single).await {
+                        if id != events_single {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("single restarts for fresh snapshot on off-then-on bounce");
+            assert_eq!(
+                r.snapshot(engine),
+                [BatchOutcome::Applied, BatchOutcome::Applied]
+            );
+            let said = logs.text();
+            assert!(
+                said.contains("Restarting KV event subscription for a fresh snapshot"),
+                "expected fresh-snapshot restart log, got: {said}"
+            );
+
+            // Switch Events -> Loads in place.
+            yaml(&r.generations, LEAST_LOAD).expect("gen 4 least_load");
+            timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(single).await {
+                        if id != restarted_single {
+                            break;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("single returns to loads");
+            timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
+                        if id != restarted_r0 {
+                            break;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("dp r0 returns to loads");
+
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both).await.expect("feed test finishes");
+
+    // After KvFeed stops, signals_reset is empty and stays empty across further reloads.
+    assert!(r.objects.take_signals_reset().is_empty());
+    yaml(&r.generations, cache_aware_yaml()).expect("gen 5 cache_aware");
+    yaml(&r.generations, LEAST_LOAD).expect("gen 6 least_load");
+    assert!(
+        r.objects.take_signals_reset().is_empty(),
+        "signals_reset must stay empty when no KvFeed subscribes"
+    );
+
+    // Without LoadMonitor, Events -> None ends the stream cleanly.
+    let no_loads = Replica::new();
+    let url = "grpc://127.0.0.1:49033";
+    no_loads.lay_grpc(url, Role::Single);
+    yaml(&no_loads.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
+    let bare_feed = KvFeed::new(Arc::clone(&no_loads.objects));
+    let mut told = HashSet::new();
+    bare_feed.reconcile_signals_for_test(&mut told).await;
+    assert!(bare_feed.collector().slot_ids(url).await.0.is_some());
+    yaml(&no_loads.generations, LEAST_LOAD).expect("gen 2 least_load");
+    bare_feed.reconcile_signals_for_test(&mut told).await;
+    assert_eq!(bare_feed.collector().slot_ids(url).await, (None, None));
+    bare_feed.collector().stop().await;
+}
+
+#[tokio::test]
+async fn reconcile_signals_records_url_so_lag_stops_removed_worker() {
+    let r = Replica::new();
+    let url = "grpc://127.0.0.1:49041";
+    let id = r.lay_grpc(url, Role::Single);
+    let rev = r.row(url).revision;
+    yaml(&r.generations, cache_aware_yaml()).expect("apply cache_aware");
+
+    let feed = KvFeed::new(Arc::clone(&r.objects));
+    let mut told = HashSet::new();
+    let mut removals = JoinSet::new();
+
+    timeout(WAIT, async {
+        feed.reconcile_signals_for_test(&mut told).await;
+        assert!(
+            told.contains(url),
+            "reconcile_signals must record url in told"
+        );
+        assert!(feed.collector().slot_ids(url).await.0.is_some());
+
+        assert!(r.objects.remove(&r.store, id, rev).is_some());
+        feed.reconcile_for_test(&mut told, &mut removals).await;
+        while let Some(res) = removals.join_next().await {
+            res.expect("removal task joins");
+        }
+        assert_eq!(feed.collector().slot_ids(url).await, (None, None));
+    })
+    .await
+    .expect("lag recovery finishes");
+    feed.collector().stop().await;
+}
+
+#[tokio::test]
+async fn standby_following_generation_and_snapshot_restore_restate_event_signals_in_place() {
+    let leader = Replica::new();
+    let url = "grpc://127.0.0.1:49051";
+    leader.lay_grpc(url, Role::Single);
+    yaml(&leader.generations, cache_aware_yaml()).expect("leader applies cache_aware");
+    let event = sent(&leader.generations);
+
+    // Part A: standby follows replicated Event::Generation.
+    let standby = Replica::new();
+    let standby_id = standby.lay_grpc(url, Role::Single);
+    let before = standby.objects.registry().get_by_url(url).expect("worker");
+    let feed = KvFeed::new(Arc::clone(&standby.objects));
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            assert_eq!(feed.collector().slot_ids(url).await, (None, None));
+            followed(&standby.generations, &event).expect("standby follows generation");
+            assert!(standby.asks(url));
+            assert!(standby.tables.lane_metrics().contains_key(&standby_id));
+            assert!(Arc::ptr_eq(
+                &standby.objects.registry().get_by_url(url).expect("worker"),
+                &before
+            ));
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url).await.0.is_some() {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("standby KvFeed opens events stream");
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both)
+        .await
+        .expect("standby generation follow");
+
+    // Part B: standby restores snapshot with stale signals.events = false alongside cache_aware.
+    let restored = Replica::standby();
+    let mut stale_row = leader.row(url);
+    stale_row.facts.signals.events = false;
+    let cut = StoreCheckpoint {
+        at: Position { term: TERM, seq: 5 },
+        epoch: 1,
+        rows: vec![stale_row],
+    };
+    let mut following = restored
+        .generations
+        .following_snapshot(&event)
+        .expect("following snapshot");
+    let landed = restored
+        .objects
+        .restore_from_with(&restored.store, cut, |store, cut, dropped| {
+            following.restore_handed(store, cut, dropped)
+        })
+        .expect("restore succeeds");
+    assert!(landed);
+    assert!(
+        restored.asks(url),
+        "restore_from_with must restate stale discovery signals under the restored spec"
+    );
+    assert!(restored
+        .tables
+        .lane_metrics()
+        .contains_key(&restored.row(url).id));
+}
+
+#[tokio::test]
+async fn slow_removal_does_not_block_unrelated_signal_reconcile() {
+    let r = Replica::new();
+    let url_a = "grpc://127.0.0.1:49061";
+    let url_b = "grpc://127.0.0.1:49062";
+    let row_a = r.lay(
+        WorkerFacts {
+            key: url_a.to_owned(),
+            engine: url_a.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        },
+        Registrant::Control,
+    );
+    let rev_a = r.row(url_a).revision;
+    r.lay_grpc(url_b, Role::Single);
+
+    let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let slot_a = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_a).await {
+                        if host.sink().has_feed(row_a) {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A opens events stream and sink feed");
+            assert_eq!(feed.collector().slot_ids(url_b).await, (None, None));
+
+            let permits = SINK_REMOVAL_PERMITS
+                .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+                .await
+                .expect("removal permits");
+            assert!(r.objects.remove(&r.store, row_a, rev_a).is_some());
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url_a).await == (None, Some(slot_a)) {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A parked on sink removal permit");
+
+            yaml(&r.generations, cache_aware_yaml()).expect("reload enables engine B");
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url_b).await.0.is_some() {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine B reconciles without waiting on engine A's removal");
+            assert_eq!(
+                feed.collector().slot_ids(url_a).await,
+                (None, Some(slot_a)),
+                "engine A is still parked while B started"
+            );
+
+            drop(permits);
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url_a).await == (None, None) {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A finishes removal once permits release");
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT * 3, both)
+        .await
+        .expect("slow removal isolation");
+}

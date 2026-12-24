@@ -172,6 +172,10 @@ impl<G: Generation> Objects<G> {
             },
             OldLife::Ends,
         );
+        #[cfg(feature = "controller")]
+        if landed {
+            self.restate_event_signals_locked(store);
+        }
         drop(turn);
         #[cfg(feature = "controller")]
         store.drain_keepers();

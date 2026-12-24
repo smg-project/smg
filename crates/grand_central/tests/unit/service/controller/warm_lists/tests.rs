@@ -249,7 +249,14 @@ fn stating_controller() -> (Arc<MemoryStore>, Arc<Objects<Members>>, Generations
     );
     let catalog = Arc::new(Controller::served_catalog(StageRegistry::builtin()));
     let lag = Lag::new(Duration::ZERO).1;
-    let door = Generations::stating(Arc::clone(&store), catalog, Arc::clone(&objects), None, lag);
+    let door = Generations::stating(
+        Arc::clone(&store),
+        catalog,
+        Arc::clone(&objects),
+        None,
+        lag,
+        None,
+    );
     (store, objects, door)
 }
 
@@ -967,7 +974,14 @@ fn stale_snapshot_does_not_stamp_retired_applied_into_reloaded_cell() {
     let store = Arc::new(MemoryStore::new());
     let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
     let lag = Lag::new(Duration::ZERO).1;
-    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&objects), None, lag);
+    let door = Generations::stating(
+        Arc::clone(&store),
+        stock(),
+        Arc::clone(&objects),
+        None,
+        lag,
+        None,
+    );
 
     ready(&store, &objects, "w0", MODEL, Role::Single, WireModes::GRPC);
     door.apply(POWER_OF_TWO_YAML.as_bytes().to_vec(), Format::Yaml)
@@ -1909,6 +1923,7 @@ fn snapshot_restore_of_ring_policy_warms_rings_and_prefills_global_list_before_f
         Arc::clone(&standby_objects),
         None,
         lag,
+        None,
     ));
     let follower = Follower::new(
         Arc::clone(&standby_store),

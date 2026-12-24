@@ -1201,3 +1201,83 @@ async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
         .expect("the worker's object");
     assert_eq!(feed.stream_of(&id, &worker), Some(SubscriptionKind::Events));
 }
+
+#[tokio::test]
+async fn generations_reload_at_512_workers_updates_signals_in_place_with_zero_membership_epochs() {
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            policy::generations::{Format, Generations},
+            replication::standby::Lag,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    const FLEET: usize = 512;
+    let bed = Bed::new();
+    let urls: Vec<String> = (0..FLEET)
+        .map(|row| format!("grpc://10.3.{}.{}:9000", row / 256, row % 256))
+        .collect();
+    for url in &urls {
+        bed.lay(url, WireModes::GRPC, discovery(url));
+    }
+    let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
+    let lag = Lag::new(Duration::ZERO).1;
+    let generations = Generations::stating(
+        Arc::clone(&bed.store),
+        Arc::new(StageRegistry::builtin()),
+        Arc::clone(&bed.objects),
+        None,
+        lag,
+        None,
+    );
+    let mut cache_spec = PolicySpec::preset("cache_aware").expect("preset");
+    cache_spec.generation = 0;
+    let cache_aware = serde_yaml::to_string(&cache_spec)
+        .expect("yaml")
+        .into_bytes();
+    let mut least_spec = PolicySpec::preset("least_load").expect("preset");
+    least_spec.generation = 0;
+    let least_load = serde_yaml::to_string(&least_spec)
+        .expect("yaml")
+        .into_bytes();
+    let tables = bed.objects.kv_tables().expect("tables");
+
+    let epoch_before = bed.store.epoch();
+    let seq_before = bed.log.head().seq;
+    #[cfg(feature = "test-util")]
+    let builds_before = bed.objects.registry().fleet_builds();
+
+    generations
+        .apply(cache_aware, Format::Yaml)
+        .expect("apply cache_aware");
+    let first_pass = bed.signals.pass().await;
+
+    assert_eq!(bed.store.epoch() - epoch_before, 0);
+    assert_eq!(bed.log.head().seq - seq_before, 1);
+    #[cfg(feature = "test-util")]
+    assert_eq!(bed.objects.registry().fleet_builds() - builds_before, 1);
+    let replaced = urls
+        .iter()
+        .zip(&standing)
+        .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
+        .count();
+    assert_eq!(replaced, 0);
+    assert!(urls.iter().all(|url| bed.asks(url)));
+    assert_eq!(tables.lane_metrics().len(), FLEET);
+    assert_eq!(first_pass, Ok(moved(0)));
+    assert_eq!(bed.turns(), 0);
+
+    let epoch_off = bed.store.epoch();
+    let seq_off = bed.log.head().seq;
+    generations
+        .apply(least_load, Format::Yaml)
+        .expect("apply least_load");
+
+    assert_eq!(bed.store.epoch() - epoch_off, 0);
+    assert_eq!(bed.log.head().seq - seq_off, 1);
+    assert!(urls.iter().all(|url| !bed.asks(url)));
+    assert_eq!(tables.lane_metrics().len(), 0);
+    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.turns(), 0);
+}
