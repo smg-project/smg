@@ -4067,6 +4067,10 @@ mod avx2 {
     }
 
     const V_BAND_WIDE_MIN_ROW: usize = 64;
+    const V_CONST_MAX_PAIRS: usize = 4;
+    const V_WHOLE_WIDE_MIN_PAIRS: usize = V_CONST_MAX_PAIRS + 1;
+    const V_WHOLE_WIDE_MAX_PAIRS: usize = 7;
+    const _: () = assert!(V_WHOLE_WIDE_MIN_PAIRS == 5 && V_WHOLE_WIDE_MAX_PAIRS == 7);
 
     const V_PACK_PERMUTE: i32 = 0b11_01_10_00;
 
@@ -4081,7 +4085,9 @@ mod avx2 {
         band: &mut [u8],
     ) {
         if row_len >= V_BAND_WIDE_MIN_ROW {
-            if split.whole && (5..=7).contains(&split.pairs) {
+            if split.whole
+                && (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&split.pairs)
+            {
                 v_band_wide_whole_57(src, first_row, kernel, split, row_len, y0, band);
             } else {
                 v_band_wide(src, first_row, kernel, split, row_len, y0, band);
@@ -4189,7 +4195,9 @@ mod avx2 {
     thread_local! {
         static V_ROW_CONST_14_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static V_ROW_P57_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_P57_SUB5_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static V_ROW_GENERAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -4215,8 +4223,56 @@ mod avx2 {
         }
     }
 
-    /// Whole-tap constant-pair row kernel owned exclusively by `v_band_wide_whole_57` so
-    /// `v_row_const::<true, 1..=4>` keeps its single caller inside `v_band_wide`.
+    /// Shared constant-pair vertical row body expanded into both `v_row_const` and
+    /// `v_row_const_whole_57` so each keeps a single caller (avoiding LLVM un-inlining `P = 4`
+    /// out of `v_band_wide` under Cargo's default release profile).
+    macro_rules! v_row_const_body {
+        ($whole:expr, $p:ident, $src:expr, $row_len:expr, $start:expr, $n:expr, $hi:expr, $lo:expr, $half:expr, $shift:expr, $chunks:expr) => {{
+            let mut rem = &$src[$start * $row_len..][..$n * $row_len];
+            let mut pairs_a: [&[[u8; 32]]; $p] = [&[]; $p];
+            let mut pairs_b: [&[[u8; 32]]; $p] = [&[]; $p];
+            for k in 0..$p {
+                if rem.len() < $row_len {
+                    debug_assert!(false, "short window");
+                    return false;
+                }
+                let (ra, after_a) = rem.split_at($row_len);
+                let (rb, next) = if after_a.len() >= $row_len {
+                    after_a.split_at($row_len)
+                } else {
+                    (ra, after_a)
+                };
+                rem = next;
+                pairs_a[k] = ra.as_chunks::<32>().0;
+                pairs_b[k] = rb.as_chunks::<32>().0;
+            }
+            let n_chunks = $chunks.len();
+            if (0..$p).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
+                debug_assert!(false, "short row");
+                return false;
+            }
+            let zero = _mm256_setzero_si256();
+            let tap_lo: [__m256i; $p] = std::array::from_fn(|k| _mm256_set1_epi32($lo[k]));
+            let tap_hi: [__m256i; $p] = std::array::from_fn(|k| {
+                if $whole {
+                    zero
+                } else {
+                    _mm256_set1_epi32($hi[k])
+                }
+            });
+            for (x, out) in $chunks.iter_mut().enumerate() {
+                let (mut sums_hi, mut sums_lo) = ([zero; 4], [$half; 4]);
+                for k in 0..$p {
+                    let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
+                    v_madd_cols::<$whole>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
+                }
+                store32(out, v_pack_32::<$whole>(sums_hi, sums_lo, $shift));
+            }
+            true
+        }};
+    }
+
+    /// Whole-tap constant-pair row kernel owned exclusively by `v_band_wide_whole_57`.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn v_row_const_whole_57<const P: usize>(
@@ -4227,44 +4283,11 @@ mod avx2 {
         (half, shift): (__m256i, __m128i),
         chunks: &mut [[u8; 32]],
     ) -> bool {
-        let mut rem = &src[start * row_len..][..n * row_len];
-        let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
-        let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
-        for k in 0..P {
-            if rem.len() < row_len {
-                debug_assert!(false, "short window");
-                return false;
-            }
-            let (ra, after_a) = rem.split_at(row_len);
-            let (rb, next) = if after_a.len() >= row_len {
-                after_a.split_at(row_len)
-            } else {
-                (ra, after_a)
-            };
-            rem = next;
-            pairs_a[k] = ra.as_chunks::<32>().0;
-            pairs_b[k] = rb.as_chunks::<32>().0;
-        }
-        let n_chunks = chunks.len();
-        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
-            debug_assert!(false, "short row");
-            return false;
-        }
-        let zero = _mm256_setzero_si256();
-        let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
-        for (x, out) in chunks.iter_mut().enumerate() {
-            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
-            for k in 0..P {
-                let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
-                v_madd_cols::<true>(cols, zero, tap_lo[k], &mut sums_hi, &mut sums_lo);
-            }
-            store32(out, v_pack_32::<true>(sums_hi, sums_lo, shift));
-        }
-        true
+        v_row_const_body!(true, P, src, row_len, start, n, lo, lo, half, shift, chunks)
     }
 
-    /// Specialized whole-tap vertical band pass for kernels with 5 to 7 tap pairs, kept out of
-    /// line so `v_band_wide`'s 1-to-4-pair dispatch compiles unchanged.
+    /// Out-of-line whole-tap vertical band pass for kernels with 5 to 7 tap pairs, kept separate
+    /// from `v_rows` so `v_band_wide`'s 1-to-4-pair codegen compiles unchanged.
     #[target_feature(enable = "avx2")]
     #[inline(never)]
     fn v_band_wide_whole_57(
@@ -4277,7 +4300,9 @@ mod avx2 {
         band: &mut [u8],
     ) {
         assert!(
-            row_len >= V_BAND_WIDE_MIN_ROW && split.whole && (5..=7).contains(&split.pairs),
+            row_len >= V_BAND_WIDE_MIN_ROW
+                && split.whole
+                && (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&split.pairs),
             "v_band_wide_whole_57 requires wide rows and whole taps with 5 to 7 pairs"
         );
         let round = (
@@ -4295,26 +4320,66 @@ mod avx2 {
                 let (chunks, rest) = out_row.as_chunks_mut::<32>();
                 let row = (start, n);
                 let ok = match pairs {
-                    1 => v_row_const_whole_57::<1>(src, row_len, row, lo, round, chunks),
-                    2 => v_row_const_whole_57::<2>(src, row_len, row, lo, round, chunks),
-                    3 => v_row_const_whole_57::<3>(src, row_len, row, lo, round, chunks),
-                    4 => v_row_const_whole_57::<4>(src, row_len, row, lo, round, chunks),
-                    5 => {
+                    1 => {
+                        let ok = v_row_const_whole_57::<1>(src, row_len, row, lo, round, chunks);
                         #[cfg(test)]
-                        V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
-                        v_row_const_whole_57::<5>(src, row_len, row, lo, round, chunks)
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    2 => {
+                        let ok = v_row_const_whole_57::<2>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    3 => {
+                        let ok = v_row_const_whole_57::<3>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    4 => {
+                        let ok = v_row_const_whole_57::<4>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    5 => {
+                        let ok = v_row_const_whole_57::<5>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
                     }
                     6 => {
+                        let ok = v_row_const_whole_57::<6>(src, row_len, row, lo, round, chunks);
                         #[cfg(test)]
-                        V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
-                        v_row_const_whole_57::<6>(src, row_len, row, lo, round, chunks)
+                        if ok {
+                            V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
                     }
                     7 => {
+                        let ok = v_row_const_whole_57::<7>(src, row_len, row, lo, round, chunks);
                         #[cfg(test)]
-                        V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
-                        v_row_const_whole_57::<7>(src, row_len, row, lo, round, chunks)
+                        if ok {
+                            V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
                     }
-                    _ => false,
+                    _ => {
+                        debug_assert_eq!(pairs, 0, "v_band_wide_whole_57 covers 1..=7 pairs");
+                        false
+                    }
                 };
                 if ok && !rest.is_empty() {
                     let done = chunks.len() * 32;
@@ -4395,47 +4460,7 @@ mod avx2 {
         (half, shift): (__m256i, __m128i),
         chunks: &mut [[u8; 32]],
     ) -> bool {
-        let mut rem = &src[start * row_len..][..n * row_len];
-        let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
-        let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
-        for k in 0..P {
-            if rem.len() < row_len {
-                debug_assert!(false, "short window");
-                return false;
-            }
-            let (ra, after_a) = rem.split_at(row_len);
-            let (rb, next) = if after_a.len() >= row_len {
-                after_a.split_at(row_len)
-            } else {
-                (ra, after_a)
-            };
-            rem = next;
-            pairs_a[k] = ra.as_chunks::<32>().0;
-            pairs_b[k] = rb.as_chunks::<32>().0;
-        }
-        let n_chunks = chunks.len();
-        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
-            debug_assert!(false, "short row");
-            return false;
-        }
-        let zero = _mm256_setzero_si256();
-        let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
-        let tap_hi: [__m256i; P] = std::array::from_fn(|k| {
-            if WHOLE {
-                zero
-            } else {
-                _mm256_set1_epi32(hi[k])
-            }
-        });
-        for (x, out) in chunks.iter_mut().enumerate() {
-            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
-            for k in 0..P {
-                let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
-                v_madd_cols::<WHOLE>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
-            }
-            store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
-        }
-        true
+        v_row_const_body!(WHOLE, P, src, row_len, start, n, hi, lo, half, shift, chunks)
     }
 
     #[target_feature(enable = "avx2")]
@@ -4591,6 +4616,8 @@ mod avx2 {
         (first_row, row_len, y): (usize, usize, usize),
         band: &mut [u8],
     ) {
+        #[cfg(test)]
+        V_ROW_FALLBACK_CALLS.with(|c| c.set(c.get() + 1));
         super::pil_v_band(src, first_row, kernel, row_len, y, band);
     }
 
