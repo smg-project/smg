@@ -14,6 +14,7 @@ use super::{
     super::{connection::test_hosts::HostOverride, TransportNotice, INSTANCE_ID_METADATA_KEY},
     *,
 };
+use crate::RequestDeadline;
 
 type LiveCell = Arc<Mutex<Option<(Channel, Arc<End>)>>>;
 
@@ -137,11 +138,11 @@ fn reentrant_transport_hook_does_not_deadlock_on_nested_notify() {
                     drop(log);
                     if first {
                         if let Some((ch, end)) = live_cell.lock().expect("cell").clone() {
+                            ch.shared.notify(TransportNotice::DialFailed);
                             ch.shared.notify(TransportNotice::ConnectionConfirmed {
                                 end: &end,
                                 epoch: 2,
                             });
-                            ch.shared.notify(TransportNotice::ConnectionFailed(&end));
                         }
                     }
                     live_depth.fetch_sub(1, Ordering::AcqRel);
@@ -152,14 +153,17 @@ fn reentrant_transport_hook_does_not_deadlock_on_nested_notify() {
                     .await
                     .expect("connect");
             let live_end = Arc::clone(&live_ch.shared.live().expect("live").end);
-            *live_cell.lock().expect("cell") = Some((live_ch.clone(), live_end));
-            live_ch.shared.notify(TransportNotice::DialFailed);
+            *live_cell.lock().expect("cell") = Some((live_ch.clone(), Arc::clone(&live_end)));
+            live_ch.shared.notify(TransportNotice::ConnectionConfirmed {
+                end: &live_end,
+                epoch: 0,
+            });
             assert_eq!(
                 *live_events.lock().expect("events"),
                 [
-                    TransportState::Failed,
                     TransportState::Connected,
                     TransportState::Failed,
+                    TransportState::Connected,
                 ],
                 "reentrant notifications must drain in FIFO decision order"
             );
@@ -488,33 +492,37 @@ fn panic_inside_transport_hook_drains_queued_events_before_resuming_panic() {
             .expect("connect");
         let end = Arc::clone(&ch.shared.live().expect("live").end);
 
-        // Thread 1 enters hook(Failed) and will panic once released.
+        // Thread 1 enters hook(Connected, epoch 0 -> 1) and will panic once released.
         let shared_t1 = Arc::clone(&ch.shared);
+        let end_t1 = Arc::clone(&end);
         let t1 = std::thread::spawn(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                shared_t1.notify(TransportNotice::DialFailed);
+                shared_t1.notify(TransportNotice::ConnectionConfirmed {
+                    end: &end_t1,
+                    epoch: 0,
+                });
             }))
         });
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("t1 entered hook");
 
-        // While t1 is inside the hook, t2 queues Connected (epoch 2) and t3 queues
-        // ConnectionFailed (setting failed_reported = true so no duplicate can re-trigger drain).
+        // While t1 is inside the hook, t2 queues DialFailed (epoch 1 -> 2) and t3 queues
+        // Connected (epoch 2 -> 3); both remain valid at drain time and must drain FIFO before
+        // t1's own panic is resumed.
         let shared_t2 = Arc::clone(&ch.shared);
-        let end_t2 = Arc::clone(&end);
         let t2 = std::thread::spawn(move || {
-            shared_t2.notify(TransportNotice::ConnectionConfirmed {
-                end: &end_t2,
-                epoch: 2,
-            });
+            shared_t2.notify(TransportNotice::DialFailed);
         });
         t2.join().expect("t2 joined");
 
         let shared_t3 = Arc::clone(&ch.shared);
         let end_t3 = Arc::clone(&end);
         let t3 = std::thread::spawn(move || {
-            shared_t3.notify(TransportNotice::ConnectionFailed(&end_t3));
+            shared_t3.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t3,
+                epoch: 2,
+            });
         });
         t3.join().expect("t3 joined");
 
@@ -524,9 +532,9 @@ fn panic_inside_transport_hook_drains_queued_events_before_resuming_panic() {
         assert_eq!(
             *events.lock().expect("events"),
             [
-                TransportState::Failed,
                 TransportState::Connected,
                 TransportState::Failed,
+                TransportState::Connected,
             ],
             "queued notifications must drain in FIFO order before resuming the panic, without needing a later trigger"
         );
@@ -583,41 +591,44 @@ fn concurrent_notifications_deliver_in_fifo_order_without_blocking_other_threads
         let end = Arc::clone(&ch.shared.live().expect("live").end);
 
         let shared_t1 = Arc::clone(&ch.shared);
+        let end_t1 = Arc::clone(&end);
         let t1 = std::thread::spawn(move || {
-            shared_t1.notify(TransportNotice::DialFailed);
+            shared_t1.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t1,
+                epoch: 0,
+            });
         });
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("t1 entered hook");
 
-        // While t1 holds the hook, t2 queues Connected (epoch 2 -> 3) and then t3 queues Failed
-        // on the same connection; both must return without blocking on t1, and t1 must deliver
-        // [Connected, Failed] in FIFO order rather than LIFO [Failed, Connected].
+        // While t1 holds the hook, t2 queues DialFailed (epoch 1 -> 2) and then t3 queues
+        // Connected (epoch 2 -> 3); both must return without blocking on t1, and t1 must deliver
+        // [Failed, Connected] in FIFO order rather than LIFO [Connected, Failed].
         let (t2_done_tx, t2_done_rx) = mpsc::channel::<()>();
         let shared_t2 = Arc::clone(&ch.shared);
-        let end_t2 = Arc::clone(&end);
         let t2 = std::thread::spawn(move || {
-            shared_t2.notify(TransportNotice::ConnectionConfirmed {
-                end: &end_t2,
-                epoch: 2,
-            });
+            shared_t2.notify(TransportNotice::DialFailed);
             let _ = t2_done_tx.send(());
         });
         t2_done_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("t2 must queue Connected and return without waiting on t1's hook");
+            .expect("t2 must queue Failed and return without waiting on t1's hook");
         t2.join().expect("t2 joined");
 
         let (t3_done_tx, t3_done_rx) = mpsc::channel::<()>();
         let shared_t3 = Arc::clone(&ch.shared);
         let end_t3 = Arc::clone(&end);
         let t3 = std::thread::spawn(move || {
-            shared_t3.notify(TransportNotice::ConnectionFailed(&end_t3));
+            shared_t3.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t3,
+                epoch: 2,
+            });
             let _ = t3_done_tx.send(());
         });
         t3_done_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("t3 must queue Failed and return without waiting on t1's hook");
+            .expect("t3 must queue Connected and return without waiting on t1's hook");
         t3.join().expect("t3 joined");
 
         drop(release_tx);
@@ -626,9 +637,9 @@ fn concurrent_notifications_deliver_in_fifo_order_without_blocking_other_threads
         assert_eq!(
             *events.lock().expect("events"),
             [
-                TransportState::Failed,
                 TransportState::Connected,
                 TransportState::Failed,
+                TransportState::Connected,
             ],
             "queued concurrent notifications must drain in FIFO decision order"
         );
@@ -689,10 +700,15 @@ fn queued_failed_dial_superseded_by_newer_live_connection_is_dropped() {
 
         // Queue a failed redial stamped against L1 while t1 holds the hook.
         ch.shared.notify(TransportNotice::DialFailed);
+        assert_eq!(ch.shared.events.lock().expect("events").entries.len(), 1);
         // Publish a fresh live connection L2 before t1 drains the queued DialFailed.
         ch.shared.dial().await.expect("dial L2");
         let l2_end = Arc::clone(&ch.shared.live().expect("L2").end);
         assert!(!Arc::ptr_eq(&l1_end, &l2_end));
+        assert!(
+            ch.shared.events.lock().expect("events").entries.is_empty(),
+            "publishing L2 must immediately discard superseded queued events"
+        );
 
         drop(release_tx);
         t1.join().expect("t1 joined");
@@ -766,7 +782,7 @@ async fn notify_ignores_duplicate_stale_closed_and_failed_connection_notices() {
     let live_end = Arc::clone(&ch.shared.live().expect("live").end);
     let foreign_end = Arc::new(End::default());
 
-    // Foreign End notices are ignored.
+    // Foreign End notices are ignored without advancing confirm_gen.
     ch.shared
         .notify(TransportNotice::ConnectionFailed(&foreign_end));
     ch.shared.notify(TransportNotice::ConnectionConfirmed {
@@ -774,18 +790,20 @@ async fn notify_ignores_duplicate_stale_closed_and_failed_connection_notices() {
         epoch: 0,
     });
     assert!(events.lock().expect("events").is_empty());
+    assert_eq!(foreign_end.confirm_gen.load(Ordering::Acquire), 0);
 
-    // Closed live End (before failed_reported is set) cannot confirm Connected.
+    // Closed live End (before failed_reported is set) cannot confirm Connected or advance epoch.
     live_end.closed.store(true, Ordering::Release);
     ch.shared.notify(TransportNotice::ConnectionConfirmed {
         end: &live_end,
         epoch: 0,
     });
     assert!(events.lock().expect("events").is_empty());
+    assert_eq!(live_end.confirm_gen.load(Ordering::Acquire), 0);
     live_end.closed.store(false, Ordering::Release);
 
     // Live ConnectionFailed fires once; duplicate is ignored, and Connected is blocked even while
-    // closed is false.
+    // closed is false without advancing confirm_gen.
     ch.shared
         .notify(TransportNotice::ConnectionFailed(&live_end));
     ch.shared
@@ -795,6 +813,7 @@ async fn notify_ignores_duplicate_stale_closed_and_failed_connection_notices() {
         epoch: 0,
     });
     assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+    assert_eq!(live_end.confirm_gen.load(Ordering::Acquire), 0);
 
     drop(ch);
     peer.stop().await;
@@ -943,4 +962,844 @@ async fn probe_instance_id_stays_pinned_across_reconnect_and_new_probe_sees_new_
     drop(ch);
     task1.abort();
     task2.abort();
+}
+
+#[test]
+fn queued_connected_is_dropped_when_connection_closes_or_epoch_advances_before_drain() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        // Case 1: real connection driver exits (sets closed + queues ConnectionFailed) while
+        // the hook is busy holding a prior event and a Connected is queued behind it.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let events = Arc::clone(&events);
+            let release_rx = Arc::clone(&release_rx);
+            move |state| {
+                let mut log = events.lock().expect("events");
+                let first = log.is_empty();
+                log.push(state);
+                drop(log);
+                if first {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .expect("release")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+
+        let shared_t1 = Arc::clone(&ch.shared);
+        let t1 = std::thread::spawn(move || {
+            shared_t1.notify(TransportNotice::DialFailed);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 entered hook");
+
+        // Queue Connected (epoch 2 -> 3) behind the busy hook, then kill the peer so the driver
+        // sets `end.closed = true` and queues ConnectionFailed.
+        ch.shared.notify(TransportNotice::ConnectionConfirmed {
+            end: &end,
+            epoch: 2,
+        });
+        peer.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !end.closed.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver exited and set closed");
+        drop(release_tx);
+        t1.join().expect("t1 joined");
+        assert!(
+            !events
+                .lock()
+                .expect("events")
+                .contains(&TransportState::Connected),
+            "queued Connected must be dropped once the connection closed"
+        );
+        drop(ch);
+
+        // Case 2..4: individual `is_superseded` conditions for a queued Connected:
+        // (2) closed=true alone, (3) failed_reported=true alone, (4) confirm_gen advanced.
+        #[derive(Clone, Copy, Debug)]
+        enum Invalidate {
+            Closed,
+            FailedReported,
+            Epoch,
+        }
+        for mode in [
+            Invalidate::Closed,
+            Invalidate::FailedReported,
+            Invalidate::Epoch,
+        ] {
+            let (in_tx, in_rx) = mpsc::channel::<()>();
+            let (rel_tx, rel_rx) = mpsc::channel::<()>();
+            let rel_rx = Arc::new(Mutex::new(rel_rx));
+            let log = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+            let d = EngineDial::default().with_transport_hook(Some(Arc::new({
+                let log = Arc::clone(&log);
+                let rel_rx = Arc::clone(&rel_rx);
+                move |state| {
+                    let mut guard = log.lock().expect("log");
+                    let first = guard.is_empty();
+                    guard.push(state);
+                    drop(guard);
+                    if first {
+                        let _ = in_tx.send(());
+                        let _ = rel_rx
+                            .lock()
+                            .expect("rel")
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            })));
+            let p = OkPeer::start("127.0.0.1:0").await;
+            let c = super::super::connect_channel_with(&p.url, DEFAULT_CONNECT_TIMEOUT, &d)
+                .await
+                .expect("connect");
+            let e = Arc::clone(&c.shared.live().expect("live").end);
+            let s1 = Arc::clone(&c.shared);
+            let th = std::thread::spawn(move || s1.notify(TransportNotice::DialFailed));
+            in_rx.recv_timeout(Duration::from_secs(5)).expect("in hook");
+
+            c.shared
+                .notify(TransportNotice::ConnectionConfirmed { end: &e, epoch: 2 });
+            match mode {
+                Invalidate::Closed => e.closed.store(true, Ordering::Release),
+                Invalidate::FailedReported => e.failed_reported.store(true, Ordering::Release),
+                Invalidate::Epoch => e.advance_unconfirmed_epoch(),
+            }
+            drop(rel_tx);
+            th.join().expect("th joined");
+            assert_eq!(
+                *log.lock().expect("log"),
+                [TransportState::Failed],
+                "mode={mode:?}: stale queued Connected must be dropped at drain"
+            );
+            drop(c);
+            p.stop().await;
+        }
+    });
+}
+
+#[test]
+fn stalled_hook_compacts_consecutive_failures_and_prunes_stale_connected() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        // Case A (`for_live == None`): 50 repeated failed dials compact into 1 queued entry.
+        let (in_tx, in_rx) = mpsc::channel::<()>();
+        let (rel_tx, rel_rx) = mpsc::channel::<()>();
+        let rel_rx = Arc::new(Mutex::new(rel_rx));
+        let count = Arc::new(AtomicUsize::new(0));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let count = Arc::clone(&count);
+            let rel_rx = Arc::clone(&rel_rx);
+            move |_| {
+                if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                    let _ = in_tx.send(());
+                    let _ = rel_rx
+                        .lock()
+                        .expect("rel")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+        let ch = Channel::unconnected_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+        let s1 = Arc::clone(&ch.shared);
+        let t1 = std::thread::spawn(move || s1.notify(TransportNotice::DialFailed));
+        in_rx.recv_timeout(Duration::from_secs(5)).expect("in hook");
+
+        for _ in 0..50 {
+            ch.shared.notify(TransportNotice::DialFailed);
+        }
+        assert_eq!(
+            ch.shared.events.lock().expect("events").entries.len(),
+            1,
+            "consecutive failures for None must compact to one counted entry"
+        );
+        drop(rel_tx);
+        t1.join().expect("t1 joined");
+        assert_eq!(count.load(Ordering::Acquire), 51);
+        drop(ch);
+
+        // Case B (`for_live == Some(L1)`): a failure prunes queued Connected and compacts 20
+        // consecutive failures into one entry; a failure for a replaced L2 does not coalesce into
+        // L1's superseded entry.
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let (in2_tx, in2_rx) = mpsc::channel::<()>();
+        let (rel2_tx, rel2_rx) = mpsc::channel::<()>();
+        let rel2_rx = Arc::new(Mutex::new(rel2_rx));
+        let events2 = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial2 = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let events2 = Arc::clone(&events2);
+            let rel2_rx = Arc::clone(&rel2_rx);
+            move |state| {
+                let mut g = events2.lock().expect("events2");
+                let first = g.is_empty();
+                g.push(state);
+                drop(g);
+                if first {
+                    let _ = in2_tx.send(());
+                    let _ = rel2_rx
+                        .lock()
+                        .expect("rel2")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+        let ch2 = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial2)
+            .await
+            .expect("connect L1");
+        let l1_end = Arc::clone(&ch2.shared.live().expect("L1").end);
+        let s2 = Arc::clone(&ch2.shared);
+        let t2 = std::thread::spawn(move || s2.notify(TransportNotice::DialFailed));
+        in2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("in hook 2");
+
+        ch2.shared.notify(TransportNotice::ConnectionConfirmed {
+            end: &l1_end,
+            epoch: 2,
+        });
+        assert_eq!(ch2.shared.events.lock().expect("events").entries.len(), 1);
+        for _ in 0..20 {
+            ch2.shared.notify(TransportNotice::DialFailed);
+        }
+        assert_eq!(
+            ch2.shared.events.lock().expect("events").entries.len(),
+            1,
+            "DialFailed must prune stale Connected and compact consecutive Failed entries"
+        );
+        // Simulate L2 becoming live before discard_superseded_events runs: L2's DialFailed must
+        // push a distinct entry instead of coalescing into L1's superseded entry.
+        let l2_conn = super::super::connection::connect(
+            &ch2.shared.origin,
+            RequestDeadline::after(DEFAULT_CONNECT_TIMEOUT),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("connect L2");
+        *ch2.shared.live.lock().expect("live") = Some(l2_conn);
+        ch2.shared.notify(TransportNotice::DialFailed);
+        assert_eq!(
+            ch2.shared.events.lock().expect("events").entries.len(),
+            2,
+            "L2 failure must not coalesce into L1's superseded entry"
+        );
+        drop(rel2_tx);
+        t2.join().expect("t2 joined");
+        assert_eq!(
+            *events2.lock().expect("events2"),
+            [TransportState::Failed, TransportState::Failed],
+            "L1's 20 compacted failures are dropped as superseded, while L2's failure is delivered"
+        );
+
+        drop(ch2);
+        peer.stop().await;
+    });
+}
+
+#[test]
+fn deferred_hook_panic_does_not_abort_unrelated_caller_rpc() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let (in_tx, in_rx) = mpsc::channel::<()>();
+        let (rel_tx, rel_rx) = mpsc::channel::<()>();
+        let rel_rx = Arc::new(Mutex::new(rel_rx));
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let events = Arc::clone(&events);
+            let rel_rx = Arc::clone(&rel_rx);
+            move |state| {
+                events.lock().expect("events").push(state);
+                if state == TransportState::Connected {
+                    let _ = in_tx.send(());
+                    let _ = rel_rx
+                        .lock()
+                        .expect("rel")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                assert!(
+                    state != TransportState::Failed,
+                    "simulated deferred Failed hook panic"
+                );
+            }
+        })));
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let mut ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+
+        let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .expect("response head");
+        let body = resp.into_body();
+
+        // Drain the response body on a dedicated thread so its `poll_frame` holds `hook(Connected)`.
+        let rpc_thread = std::thread::spawn(move || {
+            let local_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("local rt");
+            local_rt.block_on(async move {
+                let mut stream = body;
+                let mut saw_ok_trailer = false;
+                while let Some(frame) = poll_fn(|cx| Pin::new(&mut stream).poll_frame(cx)).await {
+                    let frame = frame.expect("valid frame");
+                    if let Ok(trailers) = frame.into_trailers() {
+                        if trailers.get("grpc-status").and_then(|v| v.to_str().ok()) == Some("0") {
+                            saw_ok_trailer = true;
+                        }
+                    }
+                }
+                saw_ok_trailer
+            })
+        });
+
+        in_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("RPC task entered hook(Connected)");
+
+        // Another thread (like the connection driver) queues Failed whose hook will panic.
+        let shared_other = Arc::clone(&ch.shared);
+        let end_other = Arc::clone(&end);
+        let driver_thread = std::thread::spawn(move || {
+            shared_other.notify(TransportNotice::ConnectionFailed(&end_other));
+        });
+        driver_thread.join().expect("driver queued and returned");
+
+        // Release the RPC task: it drains the deferred panicking Failed hook, catches and logs it,
+        // and still returns its own valid OK trailers without panicking.
+        drop(rel_tx);
+        let saw_ok_trailer = rpc_thread
+            .join()
+            .expect("RPC task must not panic from another thread's deferred hook");
+        assert!(saw_ok_trailer, "RPC task must return its valid OK trailers");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [TransportState::Connected, TransportState::Failed]
+        );
+
+        drop(ch);
+        peer.stop().await;
+    });
+}
+
+#[test]
+fn coalesced_foreign_failure_must_not_panic_drainer() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let cell: LiveCell = Arc::new(Mutex::new(None));
+        let (reentrant_pushed_tx, reentrant_pushed_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let cell = Arc::clone(&cell);
+            let events = Arc::clone(&events);
+            let release_rx = Arc::clone(&release_rx);
+            move |state| {
+                let mut log = events.lock().expect("events");
+                let call_idx = log.len();
+                log.push(state);
+                drop(log);
+                if call_idx == 0 {
+                    // Drainer T1 queues its own reentrant Failed FIRST, then waits for T2.
+                    if let Some((ch, _)) = cell.lock().expect("cell").clone() {
+                        ch.shared.notify(TransportNotice::DialFailed);
+                    }
+                    let _ = reentrant_pushed_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .expect("release")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                // Call 2 (index 2) is foreign T2's ConnectionFailed: must NOT unwind T1.
+                assert!(call_idx != 2, "simulated foreign failure hook panic");
+            }
+        })));
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+        *cell.lock().expect("cell") = Some((ch.clone(), Arc::clone(&end)));
+
+        let shared_t1 = Arc::clone(&ch.shared);
+        let end_t1 = Arc::clone(&end);
+        let t1 = std::thread::spawn(move || {
+            shared_t1.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t1,
+                epoch: 0,
+            });
+        });
+        reentrant_pushed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("T1 queued its own reentrant Failed");
+
+        // Foreign T2 queues ConnectionFailed after T1's reentrant Failed.
+        let shared_t2 = Arc::clone(&ch.shared);
+        let end_t2 = Arc::clone(&end);
+        let t2 = std::thread::spawn(move || {
+            shared_t2.notify(TransportNotice::ConnectionFailed(&end_t2));
+        });
+        t2.join().expect("T2 queued and returned");
+
+        drop(release_tx);
+        t1.join()
+            .expect("foreign T2 failure panic must not unwind drainer T1");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                TransportState::Connected,
+                TransportState::Failed,
+                TransportState::Failed,
+            ]
+        );
+        *cell.lock().expect("cell") = None;
+        drop(ch);
+        peer.stop().await;
+    });
+}
+
+#[test]
+fn coalesced_own_reentrant_failure_panic_must_not_be_swallowed() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let cell: LiveCell = Arc::new(Mutex::new(None));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (foreign_pushed_tx, foreign_pushed_rx) = mpsc::channel::<()>();
+        let foreign_pushed_rx = Arc::new(Mutex::new(foreign_pushed_rx));
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let cell = Arc::clone(&cell);
+            let events = Arc::clone(&events);
+            let foreign_pushed_rx = Arc::clone(&foreign_pushed_rx);
+            move |state| {
+                let mut log = events.lock().expect("events");
+                let call_idx = log.len();
+                log.push(state);
+                drop(log);
+                if call_idx == 0 {
+                    let _ = entered_tx.send(());
+                    let _ = foreign_pushed_rx
+                        .lock()
+                        .expect("foreign_pushed")
+                        .recv_timeout(Duration::from_secs(5));
+                    // Foreign T2 already queued Failed; now T1 queues its own reentrant Failed.
+                    if let Some((ch, _)) = cell.lock().expect("cell").clone() {
+                        ch.shared.notify(TransportNotice::DialFailed);
+                    }
+                }
+                // Call 2 (index 2) is T1's own reentrant Failed: its panic MUST resume on T1.
+                assert!(call_idx != 2, "simulated own reentrant failure hook panic");
+            }
+        })));
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+        *cell.lock().expect("cell") = Some((ch.clone(), Arc::clone(&end)));
+
+        let shared_t1 = Arc::clone(&ch.shared);
+        let end_t1 = Arc::clone(&end);
+        let t1 = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared_t1.notify(TransportNotice::ConnectionConfirmed {
+                    end: &end_t1,
+                    epoch: 0,
+                });
+            }))
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("T1 entered hook");
+
+        // Foreign T2 queues Failed FIRST.
+        let shared_t2 = Arc::clone(&ch.shared);
+        let t2 = std::thread::spawn(move || {
+            shared_t2.notify(TransportNotice::DialFailed);
+        });
+        t2.join().expect("T2 queued and returned");
+        drop(foreign_pushed_tx);
+
+        let result = t1.join().expect("T1 thread joined");
+        assert!(
+            result.is_err(),
+            "T1's own reentrant failure panic must be resumed on T1, not swallowed"
+        );
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                TransportState::Connected,
+                TransportState::Failed,
+                TransportState::Failed,
+            ]
+        );
+        *cell.lock().expect("cell") = None;
+        drop(ch);
+        peer.stop().await;
+    });
+}
+
+#[test]
+fn stalled_hook_queue_stays_bounded_at_two_failure_entries_across_drainer_and_foreign_threads() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let cell: LiveCell = Arc::new(Mutex::new(None));
+        let (phase1_tx, phase1_rx) = mpsc::channel::<()>();
+        let (phase2_tx, phase2_rx) = mpsc::channel::<()>();
+        let (phase3_tx, phase3_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let phase2_rx = Arc::new(Mutex::new(phase2_rx));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let count = Arc::new(AtomicUsize::new(0));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let cell = Arc::clone(&cell);
+            let count = Arc::clone(&count);
+            let phase2_rx = Arc::clone(&phase2_rx);
+            let release_rx = Arc::clone(&release_rx);
+            move |_| {
+                if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                    let ch = cell.lock().expect("cell").as_ref().expect("ch").0.clone();
+                    for _ in 0..10 {
+                        ch.shared.notify(TransportNotice::DialFailed);
+                    }
+                    let _ = phase1_tx.send(());
+                    let _ = phase2_rx
+                        .lock()
+                        .expect("p2")
+                        .recv_timeout(Duration::from_secs(5));
+                    for _ in 0..10 {
+                        ch.shared.notify(TransportNotice::DialFailed);
+                    }
+                    let _ = phase3_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .expect("rel")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+        *cell.lock().expect("cell") = Some((ch.clone(), Arc::clone(&end)));
+
+        let shared_t1 = Arc::clone(&ch.shared);
+        let end_t1 = Arc::clone(&end);
+        let t1 = std::thread::spawn(move || {
+            shared_t1.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t1,
+                epoch: 0,
+            });
+        });
+        phase1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("T1 pushed first 10");
+
+        let shared_t2 = Arc::clone(&ch.shared);
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..15 {
+                shared_t2.notify(TransportNotice::DialFailed);
+            }
+        });
+        t2.join().expect("T2 joined");
+        drop(phase2_tx);
+        phase3_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("T1 pushed second 10");
+
+        let shared_t3 = Arc::clone(&ch.shared);
+        let t3 = std::thread::spawn(move || {
+            for _ in 0..15 {
+                shared_t3.notify(TransportNotice::DialFailed);
+            }
+        });
+        t3.join().expect("T3 joined");
+        assert_eq!(
+            ch.shared.events.lock().expect("events").entries.len(),
+            2,
+            "interleaved drainer + multiple foreign failures must stay bounded at 2 entries"
+        );
+
+        drop(release_tx);
+        t1.join().expect("T1 joined");
+        assert_eq!(count.load(Ordering::Acquire), 51);
+        *cell.lock().expect("cell") = None;
+        drop(ch);
+        peer.stop().await;
+    });
+}
+
+#[test]
+fn compaction_by_origin_preserves_failed_before_connected_fifo_order() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let cell: LiveCell = Arc::new(Mutex::new(None));
+        let (reentrant_tx, reentrant_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let cell = Arc::clone(&cell);
+            let events = Arc::clone(&events);
+            let release_rx = Arc::clone(&release_rx);
+            move |state| {
+                let mut log = events.lock().expect("events");
+                let first = log.is_empty();
+                log.push(state);
+                drop(log);
+                if first {
+                    let ch = cell.lock().expect("cell").as_ref().expect("ch").0.clone();
+                    ch.shared.notify(TransportNotice::DialFailed);
+                    let _ = reentrant_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .expect("rel")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+        *cell.lock().expect("cell") = Some((ch.clone(), Arc::clone(&end)));
+
+        let shared_t1 = Arc::clone(&ch.shared);
+        let end_t1 = Arc::clone(&end);
+        let t1 = std::thread::spawn(move || {
+            shared_t1.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t1,
+                epoch: 0,
+            });
+        });
+        reentrant_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("T1 queued DialFailed (epoch 1 -> 2)");
+
+        let shared_t2 = Arc::clone(&ch.shared);
+        let t2 = std::thread::spawn(move || {
+            shared_t2.notify(TransportNotice::DialFailed);
+        });
+        t2.join().expect("T2 queued DialFailed (epoch 2 -> 4)");
+
+        let shared_t3 = Arc::clone(&ch.shared);
+        let end_t3 = Arc::clone(&end);
+        let t3 = std::thread::spawn(move || {
+            shared_t3.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_t3,
+                epoch: 4,
+            });
+        });
+        t3.join().expect("T3 queued Connected (epoch 4 -> 5)");
+        assert_eq!(
+            ch.shared.events.lock().expect("events").entries.len(),
+            3,
+            "hard ceiling is 2 Failed entries (drainer + foreign) + 1 trailing Connected"
+        );
+
+        drop(release_tx);
+        t1.join().expect("T1 joined");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                TransportState::Connected,
+                TransportState::Failed,
+                TransportState::Failed,
+                TransportState::Connected,
+            ],
+            "both Failed entries must drain before the trailing Connected"
+        );
+        *cell.lock().expect("cell") = None;
+        drop(ch);
+        peer.stop().await;
+    });
+}
+
+#[test]
+fn panic_inside_coalesced_failure_delivers_remaining_count_and_clears_drainer() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let peer = OkPeer::start("127.0.0.1:0").await;
+
+        let (in_tx, in_rx) = mpsc::channel::<()>();
+        let (rel_tx, rel_rx) = mpsc::channel::<()>();
+        let rel_rx = Arc::new(Mutex::new(rel_rx));
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let events = Arc::clone(&events);
+            let rel_rx = Arc::clone(&rel_rx);
+            move |state| {
+                let mut log = events.lock().expect("events");
+                let idx = log.len();
+                log.push(state);
+                drop(log);
+                if idx == 0 {
+                    let _ = in_tx.send(());
+                    let _ = rel_rx
+                        .lock()
+                        .expect("rel")
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                assert!(idx != 1 && idx != 5, "simulated panic at idx={idx}");
+            }
+        })));
+        let ch = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect");
+        let end = Arc::clone(&ch.shared.live().expect("live").end);
+
+        let s1 = Arc::clone(&ch.shared);
+        let e1 = Arc::clone(&end);
+        let t1 = std::thread::spawn(move || {
+            s1.notify(TransportNotice::ConnectionConfirmed { end: &e1, epoch: 0 });
+        });
+        in_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("T1 in hook");
+
+        let s2 = Arc::clone(&ch.shared);
+        let e2 = Arc::clone(&end);
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                s2.notify(TransportNotice::DialFailed);
+            }
+            s2.notify(TransportNotice::ConnectionConfirmed { end: &e2, epoch: 6 });
+        });
+        t2.join().expect("T2 joined");
+        assert_eq!(ch.shared.events.lock().expect("events").entries.len(), 2);
+
+        drop(rel_tx);
+        t1.join()
+            .expect("foreign coalesced failure panic must not unwind T1");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                TransportState::Connected,
+                TransportState::Failed,
+                TransportState::Failed,
+                TransportState::Failed,
+                TransportState::Connected,
+            ],
+            "all 3 coalesced failures and the trailing Connected must still deliver"
+        );
+
+        let s4 = Arc::clone(&ch.shared);
+        let t4 = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                s4.notify(TransportNotice::DialFailed);
+            }))
+        });
+        assert!(
+            t4.join().expect("T4 joined").is_err(),
+            "next drainer thread must resume its own panic after previous drainer exited"
+        );
+        drop(ch);
+
+        let cell_b: LiveCell = Arc::new(Mutex::new(None));
+        let events_b = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let dial_b = EngineDial::default().with_transport_hook(Some(Arc::new({
+            let cell_b = Arc::clone(&cell_b);
+            let events_b = Arc::clone(&events_b);
+            move |state| {
+                let mut log = events_b.lock().expect("events_b");
+                let idx = log.len();
+                log.push(state);
+                drop(log);
+                if idx == 0 {
+                    let (ch_b, end_b) = cell_b.lock().expect("cell").as_ref().expect("ch").clone();
+                    for _ in 0..3 {
+                        ch_b.shared.notify(TransportNotice::DialFailed);
+                    }
+                    ch_b.shared.notify(TransportNotice::ConnectionConfirmed {
+                        end: &end_b,
+                        epoch: 6,
+                    });
+                }
+                assert!(idx != 1, "simulated own coalesced failure panic");
+            }
+        })));
+        let ch_b = super::super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial_b)
+            .await
+            .expect("connect B");
+        let end_b = Arc::clone(&ch_b.shared.live().expect("live B").end);
+        *cell_b.lock().expect("cell") = Some((ch_b.clone(), Arc::clone(&end_b)));
+
+        let own_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ch_b.shared.notify(TransportNotice::ConnectionConfirmed {
+                end: &end_b,
+                epoch: 0,
+            });
+        }));
+        assert!(
+            own_res.is_err(),
+            "drainer's own coalesced failure panic must be resumed after draining"
+        );
+        assert_eq!(
+            *events_b.lock().expect("events_b"),
+            [
+                TransportState::Connected,
+                TransportState::Failed,
+                TransportState::Failed,
+                TransportState::Failed,
+                TransportState::Connected,
+            ]
+        );
+        *cell_b.lock().expect("cell") = None;
+        drop(ch_b);
+        peer.stop().await;
+    });
 }

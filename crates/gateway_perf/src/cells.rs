@@ -16,7 +16,7 @@ use crate::{
     bed::{enqueue, Bed, BedConfig, ScriptCounts},
     counters::{parse_jemalloc, settled_snapshot, snapshot, PerfStat, Snapshot},
     gate, hms, loadavg, now_seconds,
-    paths::{answers, interleaved_order, PathSpec},
+    paths::{answer, interleaved_order, PathSpec},
     py_g,
     report::{numbers_table, thousands},
     SIDES,
@@ -236,11 +236,8 @@ fn measure(
     if let Some(spec) = spec {
         enqueue(
             bed,
-            &answers(
-                spec,
-                (rate * seconds as f64) as usize + 256,
-                settings.bed.fleet.wire(),
-            ),
+            &answer(spec, settings.bed.fleet.wire()),
+            (rate * seconds as f64) as usize + 256,
         )?;
     }
     thread::sleep(Duration::from_secs(2));
@@ -799,11 +796,8 @@ fn soak_windows(
         fs::create_dir_all(&wdir)?;
         enqueue(
             bed,
-            &answers(
-                spec,
-                (rate * seconds as f64) as usize + 256,
-                settings.bed.fleet.wire(),
-            ),
+            &answer(spec, settings.bed.fleet.wire()),
+            (rate * seconds as f64) as usize + 256,
         )?;
         summaries.push(run_client(
             settings,
@@ -828,11 +822,8 @@ fn soak_windows(
     fs::create_dir_all(&bdir)?;
     enqueue(
         bed,
-        &answers(
-            spec,
-            (rate * burst * seconds as f64) as usize + 256,
-            settings.bed.fleet.wire(),
-        ),
+        &answer(spec, settings.bed.fleet.wire()),
+        (rate * burst * seconds as f64) as usize + 256,
     )?;
     summaries.push(run_client(
         settings,
@@ -999,7 +990,7 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
     for spec in paths {
         let sdir = settings.out.join("smoke").join(spec.name);
         fs::create_dir_all(&sdir)?;
-        enqueue(bed, &answers(spec, 16, settings.bed.fleet.wire()))?;
+        enqueue(bed, &answer(spec, settings.bed.fleet.wire()), 16)?;
         let summary = run_client(
             settings,
             bed,
