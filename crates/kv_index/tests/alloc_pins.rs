@@ -5,7 +5,9 @@ use std::{
     cell::Cell,
 };
 
-use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
+use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree};
+
+const MATCHED_TENANTS_CAP: usize = 8;
 
 const LARGE: usize = 1024;
 
@@ -54,6 +56,12 @@ fn counted(work: impl FnOnce()) -> (u64, u64) {
     let before = (CALLS.get(), LARGE_CALLS.get());
     work();
     (CALLS.get() - before.0, LARGE_CALLS.get() - before.1)
+}
+
+fn counted_bytes(work: impl FnOnce()) -> (u64, u64) {
+    let before = (CALLS.get(), BYTES.get());
+    work();
+    (CALLS.get() - before.0, BYTES.get() - before.1)
 }
 
 fn mix(mut word: u64) -> u64 {
@@ -397,4 +405,159 @@ fn a_lookup_sizes_its_score_map_once() {
         counted(|| drop(partials.find_matches(&request[..16], true))).0,
         1
     );
+}
+
+#[test]
+fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
+    let tree = TokenTree::new();
+    let shared: Vec<u32> = (0..64).collect();
+    let mut leaf = shared.clone();
+    leaf.extend(100..116);
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_tokens(&shared, &format!("http://tok-pin-{i}:8000"));
+    }
+    let owner = "http://tok-pin-0:8000";
+    tree.insert_tokens(&leaf, owner);
+    let _ = tree.match_and_insert_with(&leaf, |_| Some(owner));
+    let _ = tree.match_and_insert_with(&shared, |_| Some(owner));
+
+    let single = counted(|| {
+        let res = tree.match_and_insert_with(&leaf, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), 1);
+    })
+    .0;
+    let capped = counted(|| {
+        let res = tree.match_and_insert_with(&shared, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    assert!(
+        single <= 2 && capped <= 2,
+        "token fused hit asked the heap ({single}, {capped}) times, expected <= 2"
+    );
+
+    let cached_root = tree.match_prefix_with_counts(&[]).tenant;
+    tree.remove_tenant_all(&cached_root);
+    let stale_root = counted(|| {
+        let res = tree.match_prefix_with_counts(&[]);
+        assert_ne!(res.tenant, cached_root);
+    })
+    .0;
+    assert_eq!(
+        stale_root, 0,
+        "token stale cached root owner asked the heap {stale_root} times, expected 0"
+    );
+}
+
+#[test]
+fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
+    let owners = 128usize;
+    let prefix: Vec<u32> = (0..16).collect();
+    let child: Vec<u32> = (0..32).collect();
+    let setup = |with_child: bool| {
+        let tree = TokenTree::new();
+        for i in 0..owners {
+            tree.insert_tokens(&prefix, &format!("http://evict-pin-{i}:8000"));
+        }
+        if with_child {
+            tree.insert_tokens(&child, "http://evict-pin-0:8000");
+        }
+        tree
+    };
+
+    let leaf_tree = setup(false);
+    let leaf_target = leaf_tree.total_token_size() - 1;
+    let (_, leaf_large) = counted(|| leaf_tree.evict_tenant_by_size(leaf_target));
+
+    let internal_tree = setup(true);
+    let internal_target = internal_tree.total_token_size() - 1;
+    let (_, internal_large) = counted(|| internal_tree.evict_tenant_by_size(internal_target));
+    assert_eq!(
+        internal_large, leaf_large,
+        "128-owner internal eviction made {internal_large} large allocs vs {leaf_large} for leaf"
+    );
+
+    let demote_tree = setup(false);
+    for i in 1..owners {
+        demote_tree.remove_tenant_all(&format!("http://evict-pin-{i}:8000").into());
+    }
+    let (demoted_calls, demoted_large) = counted(|| {
+        let res = demote_tree.match_prefix_with_counts(&prefix);
+        assert_eq!(res.matched_tenants.len(), 1);
+        assert_eq!(res.matched_tenants[0].as_ref(), "http://evict-pin-0:8000");
+    });
+    assert!(
+        demoted_calls <= 1 && demoted_large == 0,
+        "demoted singleton node asked the heap ({demoted_calls} calls, {demoted_large} large)"
+    );
+}
+
+#[test]
+fn removing_many_unknown_hashes_stays_bounded_by_map() {
+    const UNKNOWN: usize = 65_536;
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("http://w1:8000").unwrap();
+    let mut map = ChainBlockMap::new();
+    let unknown: Vec<SequenceHash> = (0..UNKNOWN as u64)
+        .map(|i| SequenceHash(mix((1u64 << 48) + i + 1)))
+        .collect();
+
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "removing {UNKNOWN} unknown hashes from an empty map allocated {calls} times ({bytes} bytes)"
+    );
+
+    let small = blocks(100, 0, 4);
+    index.apply_stored(worker, &small, None, &mut map).unwrap();
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert!(
+        bytes <= 4 * 8,
+        "removing {UNKNOWN} unknown hashes from a 4-block map allocated {bytes} bytes ({calls} calls)"
+    );
+    assert_eq!(map.len(), 4);
+
+    let large = blocks(101, 0, 2_048);
+    index.apply_stored(worker, &large, None, &mut map).unwrap();
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert!(
+        calls <= 1 && bytes <= 2_052 * 8,
+        "removing {UNKNOWN} unknown hashes from a 2052-block map allocated {bytes} bytes ({calls} calls)"
+    );
+    let (small_calls, small_bytes) =
+        counted_bytes(|| index.apply_removed(worker, &unknown[..4], &mut map));
+    assert!(
+        small_calls <= 1 && small_bytes <= 4 * 8,
+        "removing 4 unknown hashes from a 2052-block map allocated {small_bytes} bytes ({small_calls} calls)"
+    );
+    assert_eq!(map.len(), 2_052);
+}
+
+#[test]
+fn removing_few_held_blocks_in_a_large_batch_stays_bounded() {
+    const TOTAL: usize = 65_536;
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("http://w1:8000").unwrap();
+    let mut map = ChainBlockMap::new();
+    let held = blocks(200, 0, 4);
+    index.apply_stored(worker, &held, None, &mut map).unwrap();
+
+    let mut batch: Vec<SequenceHash> = (0..TOTAL as u64)
+        .map(|i| SequenceHash(mix((2u64 << 48) + i + 1)))
+        .collect();
+    batch[100] = held[1].seq_hash;
+    batch[TOTAL - 1] = held[3].seq_hash;
+
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &batch, &mut map));
+    assert!(
+        bytes < 1024,
+        "removing 2 held blocks in a {TOTAL}-hash batch allocated {bytes} bytes ({calls} calls)"
+    );
+    assert_eq!(map.len(), 2);
+    assert_eq!(index.worker_block_count(worker), 2);
+    assert!(index.is_held(&map, held[0].seq_hash));
+    assert!(!index.is_held(&map, held[1].seq_hash));
+    assert!(index.is_held(&map, held[2].seq_hash));
+    assert!(!index.is_held(&map, held[3].seq_hash));
 }

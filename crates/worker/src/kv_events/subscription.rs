@@ -600,7 +600,9 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
     }
 }
 
-/// Read the next batch, failing with `DeadlineExceeded` after `limit` of silence.
+/// Read the next batch, failing with `DeadlineExceeded` after `limit` of silence. `silence` is
+/// re-armed only once it fires, so it must be created with `limit` and every call sharing it must
+/// pass that same `limit`: a shorter one would time out late.
 async fn next_within<St>(
     stream: &mut TrackedStream<St>,
     mut silence: std::pin::Pin<&mut tokio::time::Sleep>,

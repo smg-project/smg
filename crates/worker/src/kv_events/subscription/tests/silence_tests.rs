@@ -540,6 +540,18 @@ async fn heartbeats_alone_keep_the_stream_open_until_they_stop() {
             "{kind:?}: reconnect happened before STREAM_SILENCE_TIMEOUT elapsed"
         );
         assert_eq!(deadline_exceeded_count(&worker), 1);
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "{kind:?}: silence timeout must not veto a worker before the replacement stream delivers data"
+        );
+        assert!(
+            !worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "{kind:?}: silence timeout must not flag a pending transport failure"
+        );
 
         drop(stream_tx1);
         leave.send(()).expect("task waits on shutdown");
@@ -1145,7 +1157,13 @@ async fn local_processing_past_old_deadline_does_not_falsely_time_out_the_next_r
     }
 
     let started = tokio::time::Instant::now();
-    match next_within(&mut stream, silence.as_mut(), Some(STREAM_SILENCE_TIMEOUT)).await {
+    let timed_out = tokio::time::timeout(
+        STREAM_SILENCE_TIMEOUT + Duration::from_secs(1),
+        next_within(&mut stream, silence.as_mut(), Some(STREAM_SILENCE_TIMEOUT)),
+    )
+    .await
+    .expect("silent stream must time out within STREAM_SILENCE_TIMEOUT");
+    match timed_out {
         Some((Err(status), _, _)) => {
             assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
             assert!(
