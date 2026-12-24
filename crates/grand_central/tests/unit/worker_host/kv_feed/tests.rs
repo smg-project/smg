@@ -7,6 +7,7 @@ use kv_index::{
     salt::{content_hash_with_seed, namespace_seed},
     ContentHash,
 };
+use parking_lot::Mutex;
 use smg_worker::{
     common_proto::{
         kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared,
@@ -28,7 +29,43 @@ mod stream_recovery;
 
 pub(super) const BLOCK_SIZE: u32 = 4;
 
+type AfterDesiredHook = (String, Box<dyn FnOnce() + Send>);
+
+static AFTER_DESIRED_READ: Mutex<Option<AfterDesiredHook>> = Mutex::new(None);
+
+pub(super) fn after_desired_read(url: &str) {
+    let hook = {
+        let mut slot = AFTER_DESIRED_READ.lock();
+        match slot.as_ref() {
+            Some((target, _)) if target == url => slot.take().map(|(_, hook)| hook),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+pub(crate) struct AfterDesiredGuard(String);
+
+impl Drop for AfterDesiredGuard {
+    fn drop(&mut self) {
+        let mut slot = AFTER_DESIRED_READ.lock();
+        if slot.as_ref().is_some_and(|(target, _)| *target == self.0) {
+            slot.take();
+        }
+    }
+}
+
 impl<G: Generation> KvFeed<G> {
+    pub(crate) fn on_after_desired_read(
+        url: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> AfterDesiredGuard {
+        *AFTER_DESIRED_READ.lock() = Some((url.to_owned(), Box::new(hook)));
+        AfterDesiredGuard(url.to_owned())
+    }
+
     pub(crate) fn with_host(objects: Arc<Objects<G>>) -> (Self, Arc<KvHost<G>>) {
         let registry = Arc::clone(objects.registry());
         let host = Arc::new(KvHost::new(Arc::clone(&objects)));

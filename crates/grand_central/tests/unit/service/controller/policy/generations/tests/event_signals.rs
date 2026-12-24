@@ -148,7 +148,7 @@ struct Replica {
     tables: Arc<KvTables>,
     objects: Arc<Objects<Members>>,
     door: Arc<MembershipCalls>,
-    generations: Generations,
+    generations: Arc<Generations>,
 }
 
 impl Replica {
@@ -178,14 +178,14 @@ impl Replica {
             Arc::clone(&objects),
         ));
         let lag = Lag::new(Duration::ZERO).1;
-        let generations = Generations::stating(
+        let generations = Arc::new(Generations::stating(
             Arc::clone(&store),
             catalog(),
             Arc::clone(&objects),
             None,
             lag,
             Some(Arc::clone(&door)),
-        );
+        ));
         Self {
             store,
             log,
@@ -1135,10 +1135,8 @@ fn restate_releases_held_write_lock_between_rows_so_readers_proceed() {
 #[tokio::test]
 async fn reconcile_signals_restarts_stream_when_events_return_mid_pass_after_reset_taken() {
     let r = Replica::new();
-    let url_a = "grpc://127.0.0.1:49071";
-    let url_b = "grpc://127.0.0.1:49072";
-    let row_a = r.lay_grpc(url_a, Role::Single);
-    let row_b = r.lay_grpc(url_b, Role::Single);
+    let url = "grpc://127.0.0.1:49071";
+    let row = r.lay_grpc(url, Role::Single);
     yaml(&r.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
 
     let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
@@ -1150,84 +1148,61 @@ async fn reconcile_signals_restarts_stream_when_events_return_mid_pass_after_res
         false,
     ));
     feed.set_loads_wanted(&monitor);
+    let _signals = r.objects.subscribe_event_signals();
+    let _ = r.objects.take_signals_reset();
+    let mut told = HashSet::new();
 
-    let (stop, stopped) = watch::channel(false);
-    let both = async {
-        tokio::join!(biased; feed.run(stopped), async {
-            let slot_a = timeout(WAIT, async {
-                loop {
-                    if let (Some(id), None) = feed.collector().slot_ids(url_a).await {
-                        if host.sink().has_feed(row_a) {
-                            break id;
-                        }
-                    }
-                    sleep(POLL).await;
+    feed.reconcile_signals_for_test(&mut told).await;
+    let slot_before = timeout(WAIT, async {
+        loop {
+            if let (Some(id), None) = feed.collector().slot_ids(url).await {
+                if host.sink().has_feed(row) {
+                    break id;
                 }
-            })
-            .await
-            .expect("engine A opens events stream and sink feed");
-            let slot_b = timeout(WAIT, async {
-                loop {
-                    if let (Some(id), None) = feed.collector().slot_ids(url_b).await {
-                        if host.sink().has_feed(row_b) {
-                            break id;
-                        }
-                    }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("engine B opens events stream and sink feed");
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("worker opens initial Events stream and sink feed");
 
-            // Hold sink cleanup permits so the first engine visited by reconcile_signals pauses
-            // after take_signals_reset() has already consumed both engines' resets.
-            let permits = SINK_REMOVAL_PERMITS
-                .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
-                .await
-                .expect("removal permits");
-            yaml(&r.generations, LEAST_LOAD).expect("gen 2 least_load");
+    // Disable events so the lane is forgotten and the reset is queued.
+    yaml(&r.generations, LEAST_LOAD).expect("gen 2 least_load");
 
-            timeout(WAIT, async {
-                loop {
-                    if feed.collector().slot_ids(url_a).await == (None, Some(slot_a))
-                        || feed.collector().slot_ids(url_b).await == (None, Some(slot_b))
-                    {
-                        break;
-                    }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("first engine parked in Events -> Loads teardown mid-pass");
+    // Re-enable events strictly after reconcile_signals reads `desired = Loads` and before
+    // reconcile_worker acquires the collector slot lock.
+    let bounce_gens = Arc::clone(&r.generations);
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_ran);
+    let _guard = KvFeed::<Members>::on_after_desired_read(url, move || {
+        yaml(&bounce_gens, cache_aware_yaml()).expect("gen 3 cache_aware bounce");
+        hook_flag.store(true, Ordering::SeqCst);
+    });
 
-            // Turn events back on while the serial pass is paused mid-loop, then release permits.
-            yaml(&r.generations, cache_aware_yaml()).expect("gen 3 cache_aware");
-            drop(permits);
-
-            // Both engines must end on brand-new Events slots (fresh snapshots), never keeping
-            // their pre-bounce slots.
-            timeout(WAIT, async {
-                loop {
-                    let cur_a = feed.collector().slot_ids(url_a).await;
-                    let cur_b = feed.collector().slot_ids(url_b).await;
-                    if let ((Some(new_a), None), (Some(new_b), None)) = (cur_a, cur_b) {
-                        if new_a != slot_a
-                            && new_b != slot_b
-                            && host.sink().has_feed(row_a)
-                            && host.sink().has_feed(row_b)
-                        {
-                            break;
-                        }
-                    }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("both engines restart with fresh Events slots after mid-pass bounce");
-            stop.send_replace(true);
-        });
+    feed.reconcile_signals_for_test(&mut told).await;
+    assert!(hook_ran.load(Ordering::SeqCst), "bounce hook must fire");
+    let (Some(slot_after_pass1), None) = feed.collector().slot_ids(url).await else {
+        panic!("worker must hold a Loads slot after pass 1 downgrades");
     };
-    timeout(WAIT * 3, both)
-        .await
-        .expect("mid-pass bounce test finishes");
+    assert_ne!(
+        slot_after_pass1, slot_before,
+        "pass 1 must tear down the old Events slot even when events return before the slot lock"
+    );
+
+    // Next wake upgrades Loads -> Events onto a brand-new slot for a fresh snapshot.
+    feed.reconcile_signals_for_test(&mut told).await;
+    let slot_final = timeout(WAIT, async {
+        loop {
+            if let (Some(id), None) = feed.collector().slot_ids(url).await {
+                if id != slot_after_pass1 && host.sink().has_feed(row) {
+                    break id;
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("pass 2 opens fresh Events stream after downgrade");
+    assert_ne!(slot_final, slot_before);
+    feed.collector().stop().await;
 }

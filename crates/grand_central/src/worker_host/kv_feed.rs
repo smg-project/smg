@@ -124,7 +124,11 @@ impl<G: Generation> KvFeed<G> {
         workers.retain(|(_, worker)| *worker.connection_mode() == ConnectionMode::Grpc);
         workers.sort_by_key(|(_, worker)| worker.dp_rank());
         for (id, worker) in workers {
+            // Read once and passed as is: read again under the slot lock, an off-then-on reload
+            // in between would keep the old stream after its reset was already taken.
             let desired = self.stream_of(&id, &worker);
+            #[cfg(all(test, feature = "controller"))]
+            tests::after_desired_read(worker.url());
             if desired == Some(SubscriptionKind::Events) && reset.contains(&id) {
                 self.collector
                     .restart_worker_stream(&worker, SubscriptionKind::Events)
