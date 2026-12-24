@@ -1223,29 +1223,8 @@ pub(crate) mod tests {
         pub(crate) static V41_SPAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    pub(crate) use super::V41Render as SpanRender;
     use super::{super::deepseek_common::object_arguments_render_one_parameter_per_key_through, *};
     use crate::chat_template::developer_messages_as_system;
-
-    pub(crate) fn render_spans(
-        messages: Cow<'_, [Value]>,
-        request_tools: Option<&[Value]>,
-        request_response_format: impl FnOnce() -> Option<Value>,
-        thinking_mode: ThinkingMode,
-        params: EncodeParams,
-        continue_final_message: bool,
-        prefix_reserve: usize,
-    ) -> Result<V41Render, DsEncodingError> {
-        render_v41(
-            messages,
-            request_tools,
-            request_response_format(),
-            thinking_mode,
-            params,
-            continue_final_message,
-            prefix_reserve,
-        )
-    }
 
     pub(crate) fn v41_span_calls() -> usize {
         V41_SPAN_CALLS.with(std::cell::Cell::get)
@@ -1265,13 +1244,13 @@ pub(crate) mod tests {
         let v_before = v41_span_calls();
         let d_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let f_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
-        let SpanRender::Direct {
+        let V41Render::Direct {
             spans,
             continued_final_message: continued,
-        } = render_spans(
+        } = render_v41(
             Cow::Borrowed(msgs),
             tools,
-            || response_format.clone(),
+            response_format.clone(),
             mode,
             p,
             continue_final_message,
@@ -1543,7 +1522,10 @@ pub(crate) mod tests {
                 0,
             );
             if expect_err {
-                assert!(res.is_err(), "{lbl}: expected UnsupportedContentPart error");
+                assert!(
+                    matches!(res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "{lbl}: expected UnsupportedContentPart error"
+                );
             } else {
                 let got = res.unwrap_or_else(|e| panic!("{lbl}: {e}"));
                 assert!(
@@ -1655,10 +1637,10 @@ pub(crate) mod tests {
     fn render_spans_base_capacity_honours_prefix_and_saturates() {
         let p_def = params(None);
         let msgs = [user("Hello")];
-        let SpanRender::Direct { mut spans, .. } = render_spans(
+        let V41Render::Direct { mut spans, .. } = render_v41(
             Cow::Borrowed(&msgs),
             None,
-            || None,
+            None,
             ThinkingMode::Chat,
             p_def,
             false,
@@ -1696,12 +1678,12 @@ pub(crate) mod tests {
             reasoning_effort: Some(ReasoningEffort::Max),
             ..p_def
         };
-        let SpanRender::Direct {
+        let V41Render::Direct {
             spans: mut s_think, ..
-        } = render_spans(
+        } = render_v41(
             Cow::Borrowed(&msgs),
             None,
-            || None,
+            None,
             ThinkingMode::Thinking,
             p_max,
             false,
@@ -1868,7 +1850,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn text_part_type_lists_stay_in_sync_across_guard_and_flatten() {
+    fn text_part_type_lists_stay_in_sync_across_render_v41_and_flatten() {
         let candidates = [
             "text",
             "input_text",
