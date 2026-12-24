@@ -9350,12 +9350,9 @@ fn torch_aa_passes_impl<F: FnMut(&[f32]), const WIDTH_KEPT: bool, const USE_VERT
             } else {
                 false
             };
-            if ran_vert_4 {
-                #[cfg(test)]
-                torch_aa_test::record_vert_taps(true);
-            } else {
-                #[cfg(test)]
-                torch_aa_test::record_vert_taps(false);
+            #[cfg(test)]
+            torch_aa_test::record_vert_taps(ran_vert_4);
+            if !ran_vert_4 {
                 let wrapped = (first + count).saturating_sub(kept);
                 let mut taps = y.weights[written][..count].iter().zip(
                     rows[first * row..(first + count - wrapped) * row]
