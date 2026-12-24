@@ -953,6 +953,48 @@ async fn grpc_cuts_a_scripted_answer_at_the_requests_max_new_tokens() {
 }
 
 #[tokio::test]
+async fn grpc_cut_to_zero_reports_zero_tokens_when_text_is_one_string() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"one":1,"two":2,"three":3},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write the tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("the worker starts");
+    script::enqueue(
+        &worker,
+        vec![
+            script::Answer::parse(&json!({"output_ids": [30, 31, 32], "output_text": "one two three", "matched_stop": 32})).expect("ids+text"),
+            script::Answer::parse(&json!({"output_text": "one two three"})).expect("text-only"),
+        ],
+    )
+    .expect("a started worker");
+    for id in ["ids-and-string", "encoded-text-only"] {
+        let mut request = grpc_request(id, &[7, 8, 9], true, false);
+        request.sampling_params = Some(ts::SamplingParams {
+            max_new_tokens: Some(0),
+            ..Default::default()
+        });
+        let frames = generate(&client, request)
+            .await
+            .expect("the worker answers");
+        assert_eq!(frames.len(), 1, "{id}: no chunk at limit 0: {frames:?}");
+        assert!(
+            matches!(
+                frames[0].response.as_ref(),
+                Some(GenResp::Complete(c))
+                    if c.output_ids.is_empty() && c.completion_tokens == 0 && c.finish_reason == "length" && c.matched_stop.is_none()
+            ),
+            "{id}: {frames:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn grpc_answers_an_empty_scripted_text_with_the_completion_alone() {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
@@ -1054,6 +1096,67 @@ async fn http_cuts_a_scripted_text_at_the_requests_max_tokens() {
     );
     assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
     assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+}
+
+#[tokio::test]
+async fn http_cut_drops_unmatched_text_piece_and_attaches_no_logprobs() {
+    let (base, worker) = start_http(config(None)).await.expect("the worker starts");
+    let http = common::http_client();
+    let answer = |with_lp: bool| {
+        let mut spec = json!({"output_ids": [30, 31, 32], "output_text": "one two three"});
+        if with_lp {
+            spec["logprobs"] = json!([-0.1, -0.2, -0.3]);
+        }
+        script::Answer::parse(&spec).expect("an answer")
+    };
+    let ask = |max_tokens: u32, stream: bool, logprobs: bool| {
+        json!({
+            "model": MODEL, "messages": [{"role": "user", "content": "count"}],
+            "max_tokens": max_tokens, "stream": stream, "logprobs": logprobs,
+            "stream_options": {"include_usage": true},
+        })
+    };
+    for (limit, want_lp) in [(0, false), (2, false), (1, true)] {
+        script::enqueue(&worker, vec![answer(want_lp), answer(want_lp)]).expect("started worker");
+        let url = format!("{base}/v1/chat/completions");
+        let plain: Value = http
+            .post(&url)
+            .json(&ask(limit, false, want_lp))
+            .send()
+            .await
+            .expect("resp")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(plain["choices"][0]["message"]["content"], "", "{plain}");
+        assert_eq!(plain["choices"][0]["finish_reason"], "length", "{plain}");
+        assert_eq!(plain["usage"]["completion_tokens"], limit, "{plain}");
+        assert!(plain["choices"][0]["logprobs"].is_null(), "{plain}");
+
+        let body = http
+            .post(&url)
+            .json(&ask(limit, true, want_lp))
+            .send()
+            .await
+            .expect("stream")
+            .text()
+            .await
+            .expect("body");
+        let frames = sse_data(&body).expect("SSE data");
+        assert_eq!(frames.len(), 3, "finish, usage, [DONE]: {frames:?}");
+        let finish: Value = serde_json::from_str(&frames[0]).expect("finish");
+        assert_eq!(
+            (
+                &finish["choices"][0]["delta"],
+                &finish["choices"][0]["finish_reason"]
+            ),
+            (&json!({}), &json!("length"))
+        );
+        assert!(finish["choices"][0]["logprobs"].is_null(), "{finish}");
+        let usage: Value = serde_json::from_str(&frames[1]).expect("usage");
+        assert_eq!(usage["usage"]["completion_tokens"], limit, "{usage}");
+        assert_eq!(frames[2], "[DONE]");
+    }
 }
 
 #[tokio::test]

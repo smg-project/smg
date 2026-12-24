@@ -982,7 +982,12 @@ without `output_ids` is encoded on the token wires with the worker's
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
-canned answer; one without `output_text` has no frames on the HTTP wire.
+canned answer; one without `output_text` has no frames on the HTTP wire. When
+a request's token limit cuts a scripted answer, the cut keeps the first `limit`
+ids and truncates `output_text` and `logprobs` only when they are one per unit;
+pieces or `logprobs` that are not one per unit are dropped. Because an HTTP
+worker carries no tokenizer, a cut answer whose `output_text` was dropped sends
+no text on the HTTP wire; give one piece per id to have the text cut.
 
 A worker that stalls is scripted with the same fields:
 
