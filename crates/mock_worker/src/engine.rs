@@ -3227,6 +3227,19 @@ impl SchedulerState {
             }
             last_index = Some(c.index);
             if let Some(run) = runs.last_mut() {
+                let extra_keys = if c.index == 0 {
+                    cache_salt
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
+                        .map(|salt| {
+                            vec![common::KvBlockExtraKey {
+                                key: Some(common::kv_block_extra_key::Key::Text(salt.clone())),
+                            }]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 run.blocks.push((
                     c.index,
                     common::KvBlock {
@@ -3235,7 +3248,7 @@ impl SchedulerState {
                         block_size: p.block_size as i32,
                         lora_id: None,
                         cache_level: None,
-                        ..Default::default()
+                        extra_keys,
                     },
                 ));
             }
@@ -4903,7 +4916,16 @@ mod tests {
         assert_eq!(c, 0);
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].cache_salt.as_deref(), Some("tenant-a"));
-        assert!(ev[0].blocks.iter().all(|b| b.extra_keys.is_empty()));
+        assert_eq!(
+            ev[0].blocks[0].extra_keys,
+            vec![common::KvBlockExtraKey {
+                key: Some(common::kv_block_extra_key::Key::Text(
+                    "tenant-a".to_string()
+                )),
+            }],
+            "sequence block 0 carries the salt as its one text extra key"
+        );
+        assert!(ev[0].blocks[1..].iter().all(|b| b.extra_keys.is_empty()));
         let a_hashes: Vec<u64> = ev[0].blocks.iter().map(|b| b.block_hash as u64).collect();
         assert_ne!(a_hashes, plain_keys);
         assert_eq!(run(&mut st, "a2", None, Some("tenant-a")).0, 12);
@@ -4913,6 +4935,7 @@ mod tests {
         let (c, ev) = run(&mut st, "u1", None, None);
         assert_eq!(c, 0, "unsalted misses salted blocks");
         assert_eq!(ev[0].cache_salt, None);
+        assert!(ev[0].blocks.iter().all(|b| b.extra_keys.is_empty()));
         let u_hashes: Vec<u64> = ev[0].blocks.iter().map(|b| b.block_hash as u64).collect();
         assert_eq!(
             u_hashes, plain_keys,
@@ -5006,7 +5029,7 @@ mod tests {
 
         let long_salt = "a".repeat(300);
         let cases: &[(&str, Vec<u32>)] = &[
-            ("a", vec![0x3030_3030, 0x6161_6161, 7, 8, 9]),
+            ("a", vec![0x3030_3030, 7, 8, 9, 10]),
             ("a0", vec![0x3030_3030, 7, 8, 9, 10]),
             ("a0000", vec![7, 8, 9, 10, 11]),
             ("a\0", vec![0x0000_0000, 7, 8, 9, 10]),
@@ -5030,6 +5053,27 @@ mod tests {
                 by_salt.push((salt, keys));
             }
         }
+        let bs4_short = prompt_blocks_with_seed(
+            &[
+                0x3030_3030,
+                0x3030_3030,
+                0x3030_3030,
+                0x3030_3030,
+                7,
+                8,
+                9,
+                10,
+            ],
+            4,
+            salt_seed(Some("a")),
+        )
+        .0;
+        let bs4_long =
+            prompt_blocks_with_seed(&[7, 8, 9, 10], 4, salt_seed(Some("a0000000000000000"))).0;
+        assert_ne!(
+            bs4_short[1], bs4_long[0],
+            "block_size=4: 16-byte token block under 'a' must not collide with salt 'a' + 16*'0'"
+        );
     }
 
     fn rev_run(
@@ -5283,11 +5327,34 @@ mod tests {
             "salted OutputSeed::Prompt matches unsalted output"
         );
         assert_eq!(p_none, p_empty);
-        assert_ne!(h_a, h_b, "block hashes still differ across salts");
+        for (tag, h) in [
+            ("salt-a", &h_a),
+            ("salt-b", &h_b),
+            ("none", &h_none),
+            ("empty", &h_empty),
+        ] {
+            assert_eq!(h.len(), 7, "{tag}: 5 prompt + 2 decode blocks");
+        }
         assert_ne!(
-            h_a, h_none,
-            "salted block hashes still differ from unsalted"
+            h_a[..5],
+            h_b[..5],
+            "prompt block hashes differ across salts"
         );
+        assert_ne!(
+            h_a[..5],
+            h_none[..5],
+            "salted prompt block hashes differ from unsalted"
+        );
+        for slot in 5..7 {
+            assert_ne!(
+                h_a[slot], h_b[slot],
+                "decode block {slot} differs across salts"
+            );
+            assert_ne!(
+                h_a[slot], h_none[slot],
+                "salted decode block {slot} differs from unsalted"
+            );
+        }
         assert_eq!(h_none, h_empty);
 
         let mut media_keys = prompt.clone();
@@ -5307,10 +5374,18 @@ mod tests {
             pm_a, pm_b,
             "salt does not alter media OutputSeed::Prompt output"
         );
+        assert_eq!((hm_a.len(), hm_b.len()), (7, 7));
         assert_ne!(
-            hm_a, hm_b,
-            "media + distinct salts still produce distinct block hashes"
+            hm_a[..5],
+            hm_b[..5],
+            "media + distinct salts produce distinct prompt block hashes"
         );
+        for slot in 5..7 {
+            assert_ne!(
+                hm_a[slot], hm_b[slot],
+                "media + distinct salts produce distinct decode block {slot} hash"
+            );
+        }
 
         let (id_a, _) = draw(OutputSeed::RequestId, "same-id", None, Some("salt-a"));
         let (id_b, _) = draw(OutputSeed::RequestId, "same-id", None, Some("salt-b"));
@@ -6992,7 +7067,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             keys_a[..2]
         );
-        assert!(s1[0].blocks.iter().all(|b| b.extra_keys.is_empty()));
+        assert_eq!(
+            s1[0].blocks[0].extra_keys,
+            vec![common::KvBlockExtraKey {
+                key: Some(common::kv_block_extra_key::Key::Text("ev-a".to_string())),
+            }]
+        );
+        assert!(s1[0].blocks[1].extra_keys.is_empty());
 
         let (r2, _rx2) = req("s2", prompt12.clone(), 1);
         st.enqueue_salted(r2, None, Some("ev-a".into()), &p);
@@ -7006,6 +7087,10 @@ mod tests {
             "parent link stays inside one salt"
         );
         assert_eq!(s2[0].blocks[0].block_hash as u64, keys_a[2]);
+        assert!(
+            s2[0].blocks[0].extra_keys.is_empty(),
+            "child store block has no extra_keys"
+        );
 
         let (r3, _rx3) = req("s3", prompt12, 1);
         st.enqueue_salted(r3, None, Some("ev-b".into()), &p);

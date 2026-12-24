@@ -615,10 +615,12 @@ compatibility and pre-bind KV-event sockets before registering or sending READY.
 - Payload: vLLM's `EventBatch`, `[ts, events, data_parallel_rank]`; events are
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
-  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` on a non-empty salted
-  store with no parent and no span (`[salt]` for the first block and `nil` for
-  later entries, omitted on child, decode, and spanned stores so the relay
-  inherits the salt down the parent chain), `group_idx`,
+  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when any block carries
+  extra keys (on a salted request, sequence block 0 alone carries `[salt]` as
+  its extra key and later blocks in that store carry `nil`; stores without
+  sequence block 0 omit `extra_keys`, so the relay takes a child store's salt
+  from its parent and forwards a parentless store without block 0 unsalted),
+  `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
   one store per cache group of `--kv-cache-groups`, a sparse group's store
   carrying the step's whole `token_ids` span while its `block_hashes` name
