@@ -619,23 +619,26 @@ impl Channel {
             .and_then(|conn| conn.end.peer_addr.get().copied())
     }
 
-    /// The `smg-instance-id` that the peer's health check answers with on this channel's
-    /// connection (dialled first when none is live); `Ok(None)` when the peer names no instance.
+    /// The `smg-instance-id` that the peer's health check answers with on this channel's live
+    /// connection; `Ok(None)` when the peer names no instance. It does not connect: when no
+    /// connection is live it fails at once, so a caller that needs one makes a call first.
     pub async fn probe_instance_id(&self) -> Result<Option<String>, tonic::Status> {
+        let connection = match &self.shared.pinned {
+            Some(pinned) => pinned.clone(),
+            None => self
+                .shared
+                .live()
+                .filter(|conn| !conn.end.closed.load(Ordering::Acquire))
+                .ok_or_else(|| {
+                    tonic::Status::unavailable("channel has no live connection to probe")
+                })?,
+        };
         let deadline = RequestDeadline::after(self.shared.connect_timeout);
-        let id = tokio::time::timeout_at(deadline.at(), async {
-            let connection = match &self.shared.pinned {
-                Some(pinned) => pinned.clone(),
-                None => self
-                    .shared
-                    .ready()
-                    .await
-                    .map_err(tonic::Status::from_error)?,
-            };
-            self.probe_id(connection).await
-        })
-        .await
-        .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("identity probe timed out")))?;
+        let id = tokio::time::timeout_at(deadline.at(), self.probe_id(connection))
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded("identity probe timed out"))
+            })?;
         Ok(id.and_then(|value| value.to_str().ok().map(str::to_owned)))
     }
 
