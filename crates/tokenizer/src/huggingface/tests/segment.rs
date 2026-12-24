@@ -170,11 +170,11 @@ fn chat_params() -> ChatTemplateParams<'static> {
     }
 }
 
-/// The native renderers write the generation header whatever the request
-/// asked, as the engines' own encoders do, and report it: a prompt
-/// rendered under `add_generation_prompt: false` still ends in the header
-/// and the open think block, so the gateway keeps its reasoning parser
-/// armed for it.
+/// After a final user turn the native renderers write the generation
+/// header whatever the request asked, as the engines' own encoders do, and
+/// report it: a prompt rendered under `add_generation_prompt: false` still
+/// ends in the header and the open think block, so the gateway keeps its
+/// reasoning parser armed for it.
 #[test]
 fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked() {
     let messages = [json!({"role": "user", "content": "hi"})];
@@ -240,7 +240,7 @@ fn v41_continues_the_final_message_only_when_asked() {
 
 /// The native path reports a continuation only where the renderer
 /// continued, and the header only where it wrote one: V4 closes a
-/// trailing assistant message with EOS whatever the request asked (no
+/// trailing assistant message with EOS, under `add_generation_prompt: false` with nothing after (no
 /// continuation, no header), and V4.1 continues a trailing assistant
 /// message only, so a trailing user message takes the header.
 #[test]
@@ -276,6 +276,73 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     );
     assert!(!rendered.continued_final_message);
     assert!(rendered.generation_prompt);
+}
+
+/// After a final assistant message V4 reports the header exactly where it writes one.
+#[test]
+fn v4_reports_the_generation_header_it_writes_after_a_final_assistant_message() {
+    let messages = [
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": "Sure."}),
+    ];
+    for (add_generation_prompt, ending) in [
+        (true, "Sure.<｜end▁of▁sentence｜><｜Assistant｜><think>"),
+        (false, "Sure.<｜end▁of▁sentence｜>"),
+    ] {
+        let params = ChatTemplateParams {
+            add_generation_prompt,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let rendered = v4_like(&ADDED)
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation");
+        assert!(rendered.text.ends_with(ending), "{}", rendered.text);
+        assert_eq!(rendered.generation_prompt, add_generation_prompt);
+        assert!(!rendered.continued_final_message);
+    }
+}
+
+/// With no message V4 writes the header only when asked, but tools or a non-empty schema make an
+/// empty system message, which takes the header whatever the request asked.
+#[test]
+fn v4_writes_the_header_after_the_system_message_that_tools_or_a_schema_make() {
+    let tools = [
+        json!({"type": "function", "function": {"name": "lookup_weather",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}}),
+    ];
+    let schema = HashMap::from([(
+        "response_format".to_string(),
+        json!({"type": "json_schema", "json_schema": {"name": "answer",
+            "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}}),
+    )]);
+    let render = |tools: Option<&[Value]>, template_kwargs: Option<&HashMap<String, Value>>| {
+        let params = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(true),
+            tools,
+            template_kwargs,
+            ..Default::default()
+        };
+        v4_like(&ADDED)
+            .apply_chat_template_with_encoding(&[], params, None)
+            .expect("the renderer renders the conversation")
+    };
+    let rendered = render(None, None);
+    assert_eq!(rendered.text, "<｜begin▁of▁sentence｜>");
+    assert!(!rendered.generation_prompt);
+    for (rendered, written) in [
+        (render(Some(&tools[..]), None), "lookup_weather"),
+        (render(None, Some(&schema)), "## Response Format:"),
+    ] {
+        assert!(
+            rendered.text.contains(written) && rendered.text.ends_with("<｜Assistant｜><think>"),
+            "{}",
+            rendered.text
+        );
+        assert!(rendered.generation_prompt);
+        assert!(!rendered.continued_final_message);
+    }
 }
 
 /// The report follows the text where the encoders differ on a trailing

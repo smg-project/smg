@@ -140,10 +140,10 @@ pub struct ChatTemplateOutput {
     /// renders it: the renderer's generation header follows the last turn
     /// where its reference writes one. False when the request asked for no
     /// header and the renderer honoured it, and when the final message was
-    /// continued instead. A renderer with an encoder of its own writes the
-    /// header whatever the request asked, as the engines' own encoders do,
-    /// and reports true; the reasoning decisions read this rather than the
-    /// request, since nothing opens a reasoning block without the header.
+    /// continued instead. A renderer with an encoder of its own writes the header whatever was
+    /// asked, as the engines' own encoders do, and reports true (DeepSeek V4's, after a final
+    /// assistant message or alone, only as asked, and never before a prefix in thinking mode); the
+    /// reasoning decisions read this, not the request: no reasoning block opens without the header.
     pub generation_prompt: bool,
 }
 

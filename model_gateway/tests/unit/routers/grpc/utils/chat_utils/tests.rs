@@ -15,7 +15,10 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
-use crate::observability::logging::test_support::TestSubscriber;
+use crate::{
+    observability::logging::test_support::TestSubscriber,
+    routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill,
+};
 
 /// The door as these tests ask it: under the profile the request's own model name selects.
 fn validate_chat_template_content_parts(
@@ -5852,4 +5855,167 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
     );
+}
+
+/// A V4 chat request ending with an assistant message ends with the reported generation header
+/// unless it asks for none; each case pins where the thinking switch and the V4 table start.
+#[test]
+fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_generation_header() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let table = symphony::formats::deepseek_v4();
+    // (request fields, prompt ending, header reported, switch in thought, table in thought)
+    for (fields, ending, header, switch, thought) in [
+        (
+            json!({}),
+            "Hello.<｜end▁of▁sentence｜><｜Assistant｜><think>",
+            true,
+            true,
+            true,
+        ),
+        (
+            json!({"thinking": {"type": "disabled"}}),
+            "Hello.<｜end▁of▁sentence｜><｜Assistant｜></think>",
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"add_generation_prompt": false}),
+            "Hello.<｜end▁of▁sentence｜>",
+            false,
+            false,
+            true,
+        ),
+    ] {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."}
+        ]});
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let processed = process_chat_messages(&request, tok.as_ref(), None).unwrap();
+        assert!(processed.text.ends_with(ending), "{:?}", processed.text);
+        assert_eq!(processed.generation_prompt, header, "{fields}");
+        assert!(!processed.continued_final_message);
+        assert_eq!(
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                processed.generation_prompt,
+                processed.continued_final_message,
+                tok.as_ref(),
+            ),
+            switch,
+            "the tokenizer's thinking switch for {fields}"
+        );
+        assert_eq!(
+            table.reasoning_open(&processed.text),
+            thought,
+            "where the DeepSeek V4 table starts the reader for {fields}"
+        );
+    }
+}
+
+/// After an assistant message or alone, the gateway's V4 continuation takes no header in thinking
+/// mode (the V4 table starts in the thought) and the API's prefix header with thinking off.
+#[test]
+fn a_v4_continuation_ends_as_the_engine_in_thinking_mode_and_as_the_api_with_thinking_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let table = symphony::formats::deepseek_v4();
+    let after_an_assistant = json!([
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "assistant", "content": "Sure,"}
+    ]);
+    let alone = json!([{"role": "assistant", "content": "Sure,"}]);
+    // (messages, thinking, prompt ending, header before the text, table in thought)
+    for (messages, thinking, ending, header, thought) in [
+        (
+            &after_an_assistant,
+            "enabled",
+            "<｜Assistant｜><think></think>a1<｜end▁of▁sentence｜>Sure,",
+            false,
+            true,
+        ),
+        (
+            &after_an_assistant,
+            "disabled",
+            "<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜Assistant｜></think>Sure,",
+            true,
+            false,
+        ),
+        (
+            &alone,
+            "enabled",
+            "<｜begin▁of▁sentence｜>Sure,",
+            false,
+            true,
+        ),
+        (
+            &alone,
+            "disabled",
+            "<｜begin▁of▁sentence｜><｜Assistant｜></think>Sure,",
+            true,
+            false,
+        ),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": messages,
+            "thinking": {"type": thinking},
+            "continue_final_message": true
+        }))
+        .unwrap();
+        let processed = process_chat_messages(&request, tok.as_ref(), None).unwrap();
+        assert!(
+            processed.text.ends_with(ending),
+            "thinking {thinking}: {:?}",
+            processed.text
+        );
+        assert_eq!(processed.generation_prompt, header, "thinking {thinking}");
+        assert!(!processed.continued_final_message);
+        assert!(
+            !chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                processed.generation_prompt,
+                processed.continued_final_message,
+                tok.as_ref(),
+            ),
+            "the tokenizer's thinking switch starts in content, thinking {thinking}"
+        );
+        assert_eq!(
+            table.reasoning_open(&processed.text),
+            thought,
+            "where the DeepSeek V4 table starts the reader, thinking {thinking}"
+        );
+    }
 }
