@@ -5758,7 +5758,7 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
     assert_eq!(lines.len(), 2, "{healthy_retire}");
     for word in [
         "WARN",
-        "an admission's load limit counts no worker: no worker has capacity under it",
+        "an admission's load limit counts no worker: it measures no capacity",
         "admission=batch",
         "model=model-a",
         room2.as_str(),
