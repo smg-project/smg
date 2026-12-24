@@ -2694,96 +2694,6 @@ pub(crate) mod avx2 {
         }};
     }
 
-    #[inline(always)]
-    fn load_tail16(src: &[u8]) -> [u8; 16] {
-        let mut buf = [0u8; 16];
-        let len = src.len().min(16);
-        if len >= 8 {
-            let tail = len - 8;
-            if let (Some(s), Ok(d)) = (
-                src.first_chunk::<8>(),
-                <&mut [u8; 8]>::try_from(&mut buf[..8]),
-            ) {
-                *d = *s;
-            }
-            if let (Some(s), Ok(d)) = (
-                src[tail..len].first_chunk::<8>(),
-                <&mut [u8; 8]>::try_from(&mut buf[tail..len]),
-            ) {
-                *d = *s;
-            }
-        } else if len >= 4 {
-            let tail = len - 4;
-            if let (Some(s), Ok(d)) = (
-                src.first_chunk::<4>(),
-                <&mut [u8; 4]>::try_from(&mut buf[..4]),
-            ) {
-                *d = *s;
-            }
-            if let (Some(s), Ok(d)) = (
-                src[tail..len].first_chunk::<4>(),
-                <&mut [u8; 4]>::try_from(&mut buf[tail..len]),
-            ) {
-                *d = *s;
-            }
-        } else if len >= 2 {
-            if let (Some(s), Ok(d)) = (
-                src.first_chunk::<2>(),
-                <&mut [u8; 2]>::try_from(&mut buf[..2]),
-            ) {
-                *d = *s;
-            }
-            buf[len - 1] = src[len - 1];
-        } else if len == 1 {
-            buf[0] = src[0];
-        }
-        buf
-    }
-
-    #[inline(always)]
-    fn copy_tail_words<const W: usize>(dst: &mut [[u8; W]], src: &[[u8; W]; 16]) {
-        let len = dst.len().min(16);
-        if len >= 8 {
-            let tail = len - 8;
-            if let (Some(s), Ok(d)) = (
-                src.first_chunk::<8>(),
-                <&mut [[u8; W]; 8]>::try_from(&mut dst[..8]),
-            ) {
-                *d = *s;
-            }
-            if let (Some(s), Ok(d)) = (
-                src[tail..len].first_chunk::<8>(),
-                <&mut [[u8; W]; 8]>::try_from(&mut dst[tail..len]),
-            ) {
-                *d = *s;
-            }
-        } else if len >= 4 {
-            let tail = len - 4;
-            if let (Some(s), Ok(d)) = (
-                src.first_chunk::<4>(),
-                <&mut [[u8; W]; 4]>::try_from(&mut dst[..4]),
-            ) {
-                *d = *s;
-            }
-            if let (Some(s), Ok(d)) = (
-                src[tail..len].first_chunk::<4>(),
-                <&mut [[u8; W]; 4]>::try_from(&mut dst[tail..len]),
-            ) {
-                *d = *s;
-            }
-        } else if len >= 2 {
-            if let (Some(s), Ok(d)) = (
-                src.first_chunk::<2>(),
-                <&mut [[u8; W]; 2]>::try_from(&mut dst[..2]),
-            ) {
-                *d = *s;
-            }
-            dst[len - 1] = src[len - 1];
-        } else if len == 1 {
-            dst[0] = src[0];
-        }
-    }
-
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     macro_rules! write_f16_affine_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
@@ -2791,7 +2701,7 @@ pub(crate) mod avx2 {
             let n = $src.len().min(dst_words.len());
             let (src, dst_words) = (&$src[..n], &mut dst_words[..n]);
             let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
-            // Indexed over word chunks: without LTO, `Zip::new` and `as_flattened_mut` stay out of line.
+            // Indexed over word chunks: avoids `Zip::new` loop overhead.
             let (chunks32, rest32) = src.as_chunks::<32>();
             let (out32_w, out_rest32_w) = dst_words.as_chunks_mut::<32>();
             let n32 = chunks32.len().min(out32_w.len());
@@ -2809,8 +2719,8 @@ pub(crate) mod avx2 {
                 *out = bytemuck::must_cast(f16_words!(*chunk, sl, ic, $mul_add));
             }
             if !rest.is_empty() {
-                let tail_in = load_tail16(rest);
-                let words: [[u8; 2]; 16] = if rest.len() <= 8 {
+                let tail_in = load_head::<16>(rest);
+                let words: [u8; 32] = if rest.len() <= 8 {
                     let raw: __m128i = bytemuck::must_cast(tail_in);
                     let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
                     let h0: [u8; 16] =
@@ -2819,9 +2729,9 @@ pub(crate) mod avx2 {
                         ));
                     bytemuck::must_cast([h0, [0u8; 16]])
                 } else {
-                    bytemuck::must_cast(f16_words!(tail_in, sl, ic, $mul_add))
+                    f16_words!(tail_in, sl, ic, $mul_add)
                 };
-                copy_tail_words(out_rest_w, &words);
+                store_head(out_rest_w.as_flattened_mut(), &words);
             }
         }};
     }
@@ -3844,7 +3754,7 @@ pub(crate) mod avx2 {
                     ])
                 }};
             }
-            // Indexed over word chunks: without LTO, `Zip::new` and `as_flattened_mut` stay out of line.
+            // Indexed over word chunks: avoids `Zip::new` loop overhead.
             let ((c32, r32), (o32_w, or32_w)) =
                 (src.as_chunks::<32>(), dst_words.as_chunks_mut::<32>());
             let n32 = c32.len().min(o32_w.len());
@@ -3853,13 +3763,14 @@ pub(crate) mod avx2 {
                 let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(c32[i]);
                 o32_w[i] = bytemuck::must_cast([run16!(c0), run16!(c1)]);
             }
-            let ((c16, rest), (o16_w, or_w)) = (r32.as_chunks::<16>(), or32_w.as_chunks_mut::<16>());
+            let ((c16, rest), (o16_w, or_w)) =
+                (r32.as_chunks::<16>(), or32_w.as_chunks_mut::<16>());
             if let (Some(c), Some(o)) = (c16.first(), o16_w.first_mut()) {
                 *o = bytemuck::must_cast(run16!(*c));
             }
             if !rest.is_empty() {
-                let words: [[u8; 4]; 16] = bytemuck::must_cast(run16!(load_tail16(rest)));
-                copy_tail_words(or_w, &words);
+                let words = run16!(load_head::<16>(rest));
+                store_f32_head(or_w.as_flattened_mut(), &words);
             }
         }};
     }
@@ -6662,6 +6573,42 @@ pub(crate) mod tests {
                 nofma_counts, want_nofma_counts,
                 "write_f16_affine_nofma_for_test road counts mismatch"
             );
+            let edge_cases = [
+                ("nan", f32::NAN, 0.0_f32),
+                ("pos_inf", f32::INFINITY, 1.0_f32),
+                ("neg_inf", f32::NEG_INFINITY, -1.0_f32),
+                ("subnormal", f32::from_bits(0x3380_0000), 0.0_f32),
+                ("f16_tie_norm", f32::from_bits(0x3a00_0000), 1.0_f32),
+                ("f16_tie_sub", f32::from_bits(0x3300_0000), 0.0_f32),
+                ("overflow_inf", 1024.0_f32, 65_500.0_f32),
+            ];
+            for (ename, slope, intercept) in edge_cases {
+                for n in 0..=47_usize {
+                    let src: Vec<u8> = (0..n).map(|i| ((i * 37 + 1) % 256) as u8).collect();
+                    let want: Vec<u8> = src
+                        .iter()
+                        .flat_map(|&b| {
+                            let val = if use_fma {
+                                f32::from(b).mul_add(slope, intercept)
+                            } else {
+                                f32::from(b) * slope + intercept
+                            };
+                            f32_to_f16_bits(val).to_le_bytes()
+                        })
+                        .collect();
+                    let mut got = vec![0x5a_u8; n * 2 + 16];
+                    avx2::write_f16_affine(&mut got[..n * 2], &src, slope, intercept);
+                    assert_eq!(
+                        &got[..n * 2],
+                        want.as_slice(),
+                        "write_f16_affine edge {ename} len={n}"
+                    );
+                    assert!(
+                        got[n * 2..].iter().all(|&b| b == 0x5a),
+                        "write_f16_affine edge guard {ename} len={n}"
+                    );
+                }
+            }
         }
     }
 
@@ -6885,6 +6832,41 @@ pub(crate) mod tests {
                     nofma_counts, want_nofma_counts,
                     "write_f32_broadcast_run_nofma_for_test road counts mismatch"
                 );
+            }
+            let edge_cases = [
+                ("nan", f32::NAN, 0.0_f32),
+                ("pos_inf", f32::INFINITY, 1.0_f32),
+                ("neg_inf", f32::NEG_INFINITY, -1.0_f32),
+                ("subnormal", f32::from_bits(1), f32::from_bits(1)),
+                ("neg_zero", -0.0_f32, -0.0_f32),
+            ];
+            for (ename, slope, intercept) in edge_cases {
+                for n in 0..=47_usize {
+                    let src: Vec<u8> = (0..n).map(|i| ((i * 37 + 1) % 256) as u8).collect();
+                    let want: Vec<u8> = src
+                        .iter()
+                        .flat_map(|&b| {
+                            let f = (((u32::from(b) * 0x0101_0101) >> 2) + 1) as f32;
+                            let val = if use_fma {
+                                f.mul_add(slope, intercept)
+                            } else {
+                                f * slope + intercept
+                            };
+                            val.to_le_bytes()
+                        })
+                        .collect();
+                    let mut got = vec![0x5a_u8; n * 4 + 16];
+                    avx2::write_f32_broadcast_run(&mut got[..n * 4], &src, slope, intercept);
+                    assert_eq!(
+                        &got[..n * 4],
+                        want.as_slice(),
+                        "write_f32_broadcast_run edge {ename} len={n}"
+                    );
+                    assert!(
+                        got[n * 4..].iter().all(|&b| b == 0x5a),
+                        "write_f32_broadcast_run edge guard {ename} len={n}"
+                    );
+                }
             }
         }
     }
