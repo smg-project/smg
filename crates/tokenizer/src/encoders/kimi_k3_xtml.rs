@@ -472,49 +472,33 @@ fn render_xtml_cow(
         )?;
     }
 
-    // Tracks the most recent assistant `tool_calls` so tool messages can resolve
-    // a missing name by position, mirroring the Python module-local state.
-    let mut cursor = ToolCallCursor::default();
-
-    #[cfg(test)]
-    if matches!(messages, Cow::Borrowed(_)) {
-        tests::BORROWED_EMIT_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    for idx in 0..messages.len() {
-        let (prev, fields) = match &mut messages {
-            Cow::Owned(msgs) => {
-                let (prev, rest) = msgs.split_at_mut(idx);
-                let Some(obj) = rest[0].as_object_mut() else {
+    match &mut messages {
+        Cow::Owned(msgs) => emit_messages_owned(&mut out, msgs, thinking)?,
+        Cow::Borrowed(msgs) => {
+            #[cfg(test)]
+            tests::BORROWED_EMIT_CALLS.with(|c| c.set(c.get() + 1));
+            // Tracks the most recent assistant `tool_calls` so tool messages can resolve
+            // a missing name by position, mirroring the Python module-local state.
+            let mut cursor = ToolCallCursor::default();
+            for (idx, message) in msgs.iter().enumerate() {
+                let Some(obj) = message.as_object() else {
                     continue;
                 };
-                let fields = if obj.len() > SMALL_OBJECT_MAX {
-                    MessageFields::read_wide(obj, thinking)
-                } else {
-                    MessageFields::read_small_owned(obj, thinking)
-                };
-                (&*prev, fields)
+                match MessageFields::read(obj, thinking) {
+                    MessageFields::Role(role, name, content) => {
+                        push_role_message(&mut out, role, name, content);
+                    }
+                    MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
+                    MessageFields::Tool(name, content) => {
+                        push_tool_message(&mut out, &msgs[..idx], name, content, &mut cursor)?;
+                    }
+                    MessageFields::Assistant(name, content, tool_calls, think) => {
+                        cursor.start_turn(idx);
+                        push_assistant_message(&mut out, name, content, tool_calls, think)?;
+                    }
+                    MessageFields::Other => {}
+                }
             }
-            Cow::Borrowed(msgs) => {
-                let Some(obj) = msgs[idx].as_object() else {
-                    continue;
-                };
-                (&msgs[..idx], MessageFields::read(obj, thinking))
-            }
-        };
-        match fields {
-            MessageFields::Role(role, name, content) => {
-                push_role_message(&mut out, role, name, content);
-            }
-            MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
-            MessageFields::Tool(name, content) => {
-                push_tool_message(&mut out, prev, name, content, &mut cursor)?;
-            }
-            MessageFields::Assistant(name, content, tool_calls, think) => {
-                cursor.start_turn(idx);
-                push_assistant_message(&mut out, name, content, tool_calls, think)?;
-            }
-            MessageFields::Other => {}
         }
     }
 
@@ -601,14 +585,14 @@ enum ContentRef<'a> {
 /// fields for every variant. `think` is `Some(reasoning)` when `<think>`
 /// is emitted and `None` when thinking is off.
 enum MessageFields<'a> {
-    Role(StaticAttr, Option<&'a str>, Option<ContentRef<'a>>),
+    Role(StaticAttr, Option<&'a str>, Option<&'a Value>),
     SystemTools(&'a [Value]),
-    Tool(Option<&'a str>, Option<ContentRef<'a>>),
+    Tool(Option<&'a str>, Option<&'a Value>),
     Assistant(
         Option<&'a str>,
-        Option<ContentRef<'a>>,
+        Option<&'a Value>,
         Option<&'a Vec<Value>>,
-        Option<Option<ContentRef<'a>>>,
+        Option<Option<&'a Value>>,
     ),
     Other,
 }
@@ -617,11 +601,11 @@ impl<'a> MessageFields<'a> {
     fn build(
         role: &str,
         name: Option<&'a str>,
-        content: Option<ContentRef<'a>>,
+        content: Option<&'a Value>,
         tools: Option<&'a Vec<Value>>,
         tool: Option<&'a str>,
         tool_calls: Option<&'a Vec<Value>>,
-        think: Option<Option<ContentRef<'a>>>,
+        think: Option<Option<&'a Value>>,
     ) -> Self {
         match role {
             "user" => Self::Role(static_attr!("user"), name, content),
@@ -647,7 +631,7 @@ impl<'a> MessageFields<'a> {
             match k.as_str() {
                 "role" => role = v.as_str().unwrap_or(""),
                 "name" => name = v.as_str(),
-                "content" => content = Some(ContentRef::Borrowed(v)),
+                "content" => content = Some(v),
                 "tools" => tools = v.as_array(),
                 "tool" => tool = v.as_str(),
                 "tool_calls" => tool_calls = v.as_array(),
@@ -657,37 +641,7 @@ impl<'a> MessageFields<'a> {
             }
         }
         // Mirrors Python's `reasoning_content or reasoning`: fall back only when falsy.
-        let think = thinking.then(|| {
-            rc.filter(|v| is_truthy(v))
-                .or(reasoning)
-                .map(ContentRef::Borrowed)
-        });
-        Self::build(role, name, content, tools, tool, tool_calls, think)
-    }
-
-    fn read_small_owned(obj: &'a mut Map<String, Value>, thinking: bool) -> Self {
-        #[cfg(test)]
-        small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
-        let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
-        let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
-        for (k, v) in obj.iter_mut() {
-            match k.as_str() {
-                "role" => role = v.as_str().unwrap_or(""),
-                "name" => name = v.as_str(),
-                "content" => content = Some(ContentRef::Owned(v)),
-                "tools" => tools = v.as_array(),
-                "tool" => tool = v.as_str(),
-                "tool_calls" => tool_calls = v.as_array(),
-                "reasoning_content" => rc = Some(v),
-                "reasoning" => reasoning = Some(v),
-                _ => {}
-            }
-        }
-        let think = thinking.then(|| {
-            rc.filter(|v| is_truthy(v))
-                .or(reasoning)
-                .map(ContentRef::Owned)
-        });
+        let think = thinking.then(|| rc.filter(|v| is_truthy(v)).or(reasoning));
         Self::build(role, name, content, tools, tool, tool_calls, think)
     }
 
@@ -695,11 +649,7 @@ impl<'a> MessageFields<'a> {
     fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
         let str_field = |k| obj.get(k).and_then(Value::as_str);
         match str_field("role").unwrap_or("") {
-            "user" => Self::Role(
-                static_attr!("user"),
-                str_field("name"),
-                obj.get("content").map(ContentRef::Borrowed),
-            ),
+            "user" => Self::Role(static_attr!("user"), str_field("name"), obj.get("content")),
             "system" => match obj
                 .get("tools")
                 .and_then(Value::as_array)
@@ -709,27 +659,144 @@ impl<'a> MessageFields<'a> {
                 None => Self::Role(
                     static_attr!("system"),
                     str_field("name"),
-                    obj.get("content").map(ContentRef::Borrowed),
+                    obj.get("content"),
                 ),
             },
             "tool" => Self::Tool(
                 str_field("tool").or_else(|| str_field("name")),
-                obj.get("content").map(ContentRef::Borrowed),
+                obj.get("content"),
             ),
             "assistant" => Self::Assistant(
                 str_field("name"),
-                obj.get("content").map(ContentRef::Borrowed),
+                obj.get("content"),
                 obj.get("tool_calls").and_then(Value::as_array),
                 thinking.then(|| {
                     obj.get("reasoning_content")
                         .filter(|v| is_truthy(v))
                         .or_else(|| obj.get("reasoning"))
-                        .map(ContentRef::Borrowed)
                 }),
             ),
             _ => Self::Other,
         }
     }
+}
+
+enum OwnedFields<'a> {
+    Role(StaticAttr, Option<&'a str>, Option<ContentRef<'a>>),
+    SystemTools(&'a [Value]),
+    Tool(Option<&'a str>, Option<ContentRef<'a>>),
+    Assistant(
+        Option<&'a str>,
+        Option<ContentRef<'a>>,
+        Option<&'a Vec<Value>>,
+        Option<Option<ContentRef<'a>>>,
+    ),
+    Other,
+}
+
+#[inline(never)]
+fn emit_messages_owned(
+    out: &mut Vec<PromptSegment>,
+    msgs: &mut [Value],
+    thinking: bool,
+) -> Result<()> {
+    #[cfg(test)]
+    tests::OWNED_EMIT_CALLS.with(|c| c.set(c.get() + 1));
+    let mut cursor = ToolCallCursor::default();
+    for idx in 0..msgs.len() {
+        let (prev, rest) = msgs.split_at_mut(idx);
+        let Some(obj) = rest[0].as_object_mut() else {
+            continue;
+        };
+        let fields = if obj.len() > SMALL_OBJECT_MAX {
+            match MessageFields::read_wide(obj, thinking) {
+                MessageFields::Role(r, n, c) => {
+                    OwnedFields::Role(r, n, c.map(ContentRef::Borrowed))
+                }
+                MessageFields::SystemTools(t) => OwnedFields::SystemTools(t),
+                MessageFields::Tool(n, c) => OwnedFields::Tool(n, c.map(ContentRef::Borrowed)),
+                MessageFields::Assistant(n, c, tc, th) => OwnedFields::Assistant(
+                    n,
+                    c.map(ContentRef::Borrowed),
+                    tc,
+                    th.map(|v| v.map(ContentRef::Borrowed)),
+                ),
+                MessageFields::Other => OwnedFields::Other,
+            }
+        } else {
+            #[cfg(test)]
+            small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
+            let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
+            let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
+            for (k, v) in obj.iter_mut() {
+                match k.as_str() {
+                    "role" => role = v.as_str().unwrap_or(""),
+                    "name" => name = v.as_str(),
+                    "content" => content = Some(ContentRef::Owned(v)),
+                    "tools" => tools = v.as_array(),
+                    "tool" => tool = v.as_str(),
+                    "tool_calls" => tool_calls = v.as_array(),
+                    "reasoning_content" => rc = Some(v),
+                    "reasoning" => reasoning = Some(v),
+                    _ => {}
+                }
+            }
+            match role {
+                "user" => OwnedFields::Role(static_attr!("user"), name, content),
+                "system" => match tools.filter(|t| !t.is_empty()) {
+                    Some(tools) => OwnedFields::SystemTools(tools),
+                    None => OwnedFields::Role(static_attr!("system"), name, content),
+                },
+                "tool" => OwnedFields::Tool(tool.or(name), content),
+                "assistant" => OwnedFields::Assistant(
+                    name,
+                    content,
+                    tool_calls,
+                    thinking.then(|| {
+                        rc.filter(|v| is_truthy(v))
+                            .or(reasoning)
+                            .map(ContentRef::Owned)
+                    }),
+                ),
+                _ => OwnedFields::Other,
+            }
+        };
+        match fields {
+            OwnedFields::Role(role, name, content) => {
+                push_open_message(out, role, name);
+                push_content_ref(out, content);
+            }
+            OwnedFields::SystemTools(tools) => {
+                push_tool_declare(out, tools, true)?;
+                continue;
+            }
+            OwnedFields::Tool(name, content) => {
+                push_tool_open(out, prev, name, &mut cursor)?;
+                push_content_ref(out, content);
+            }
+            OwnedFields::Assistant(name, content, tool_calls, think) => {
+                cursor.start_turn(idx);
+                push_open_message(out, static_attr!("assistant"), name);
+                if let Some(reasoning) = think {
+                    push_open_tag(out, "think", &[]);
+                    if let Some(rc) = reasoning {
+                        push_plain_ref(out, rc);
+                    }
+                    push_close_tag(out, "think");
+                }
+                push_open_tag(out, "response", &[]);
+                push_content_ref(out, content);
+                push_close_tag(out, "response");
+                if let Some(calls) = tool_calls.filter(|a| !a.is_empty()) {
+                    push_assistant_tool_calls(out, calls)?;
+                }
+            }
+            OwnedFields::Other => continue,
+        }
+        push_close_tag(out, "message");
+        push_end_of_msg(out);
+    }
+    Ok(())
 }
 
 /// Opens a `message` tag with its role and optional non-empty `name` attribute.
@@ -753,23 +820,10 @@ fn push_role_message(
     out: &mut Vec<PromptSegment>,
     role: StaticAttr,
     name: Option<&str>,
-    content: Option<ContentRef<'_>>,
+    content: Option<&Value>,
 ) {
     push_open_message(out, role, name);
-    push_content_ref(out, content);
-    push_close_tag(out, "message");
-    push_end_of_msg(out);
-}
-
-/// A whole `message` element: the open tag with `attrs`, the content, the
-/// close tag and the end-of-message marker.
-fn push_message(
-    out: &mut Vec<PromptSegment>,
-    attrs: &[(&str, AttrVal<'_>)],
-    content: Option<ContentRef<'_>>,
-) {
-    push_open_tag(out, "message", attrs);
-    push_content_ref(out, content);
+    push_content(out, content);
     push_close_tag(out, "message");
     push_end_of_msg(out);
 }
@@ -842,14 +896,10 @@ fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
         .map_or_else(|| AttrVal::Dynamic(format_usize(n, buf)), AttrVal::Static)
 }
 
-/// A tool message: a `message` element with the tool's name (its own `tool`
-/// or `name`, else the call it answers by position) and its index among the
-/// turn's results.
-fn push_tool_message(
+fn push_tool_open(
     out: &mut Vec<PromptSegment>,
     prev: &[Value],
     name: Option<&str>,
-    content: Option<ContentRef<'_>>,
     cursor: &mut ToolCallCursor,
 ) -> Result<()> {
     let tool_index = cursor.next_index();
@@ -863,15 +913,32 @@ fn push_tool_message(
         })?;
     let mut buf = [0u8; 20];
     let idx = attr_index(tool_index, &mut buf);
-    push_message(
+    push_open_tag(
         out,
+        "message",
         &[
             ("role", AttrVal::Static(static_attr!("tool"))),
             ("tool", AttrVal::Dynamic(tool_name)),
             ("index", idx),
         ],
-        content,
     );
+    Ok(())
+}
+
+/// A tool message: a `message` element with the tool's name (its own `tool`
+/// or `name`, else the call it answers by position) and its index among the
+/// turn's results.
+fn push_tool_message(
+    out: &mut Vec<PromptSegment>,
+    prev: &[Value],
+    name: Option<&str>,
+    content: Option<&Value>,
+    cursor: &mut ToolCallCursor,
+) -> Result<()> {
+    push_tool_open(out, prev, name, cursor)?;
+    push_content(out, content);
+    push_close_tag(out, "message");
+    push_end_of_msg(out);
     Ok(())
 }
 
@@ -880,9 +947,9 @@ fn push_tool_message(
 fn push_assistant_message(
     out: &mut Vec<PromptSegment>,
     name: Option<&str>,
-    content: Option<ContentRef<'_>>,
+    content: Option<&Value>,
     tool_calls: Option<&Vec<Value>>,
-    think: Option<Option<ContentRef<'_>>>,
+    think: Option<Option<&Value>>,
 ) -> Result<()> {
     push_open_message(out, static_attr!("assistant"), name);
     render_assistant_segments(out, content, tool_calls, think)?;
@@ -1092,6 +1159,7 @@ fn is_image_part_type(ty: Option<&Value>) -> bool {
     matches!(ty.and_then(Value::as_str), Some("image" | "image_url"))
 }
 
+#[inline(always)]
 fn push_content_ref(out: &mut Vec<PromptSegment>, content: Option<ContentRef<'_>>) {
     match content {
         Some(ContentRef::Borrowed(v)) => push_content(out, Some(v)),
@@ -1101,6 +1169,8 @@ fn push_content_ref(out: &mut Vec<PromptSegment>, content: Option<ContentRef<'_>
 }
 
 fn push_content_owned(out: &mut Vec<PromptSegment>, content: Option<&mut Value>) {
+    #[cfg(test)]
+    tests::OWNED_HELPER_CALLS.with(|c| c.set(c.get() + 1));
     match content {
         Some(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
         Some(Value::Array(parts)) => {
@@ -1260,17 +1330,25 @@ fn push_response_format(
 
 fn push_plain_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
     match value {
-        ContentRef::Owned(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
-        ContentRef::Owned(other) => push_text_cow(out, plain_string(other)),
+        ContentRef::Owned(Value::String(s)) => {
+            #[cfg(test)]
+            tests::OWNED_HELPER_CALLS.with(|c| c.set(c.get() + 1));
+            push_message_text_owned(out, std::mem::take(s));
+        }
+        ContentRef::Owned(other) => {
+            #[cfg(test)]
+            tests::OWNED_HELPER_CALLS.with(|c| c.set(c.get() + 1));
+            push_text_cow(out, plain_string(other));
+        }
         ContentRef::Borrowed(v) => push_text_cow(out, plain_string(v)),
     }
 }
 
 fn render_assistant_segments(
     out: &mut Vec<PromptSegment>,
-    content: Option<ContentRef<'_>>,
+    content: Option<&Value>,
     tool_calls: Option<&Vec<Value>>,
-    think: Option<Option<ContentRef<'_>>>,
+    think: Option<Option<&Value>>,
 ) -> Result<()> {
     // The `<think>` channel is structural: in thinking mode every assistant
     // message carries the open/close tags even when there is no reasoning content
@@ -1279,63 +1357,68 @@ fn render_assistant_segments(
     if let Some(reasoning) = think {
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
-            push_plain_ref(out, rc);
+            push_text_cow(out, plain_string(rc));
         }
         push_close_tag(out, "think");
     }
 
     push_open_tag(out, "response", &[]);
-    push_content_ref(out, content);
+    push_content(out, content);
     push_close_tag(out, "response");
 
     if let Some(tool_calls) = tool_calls.filter(|a| !a.is_empty()) {
-        push_open_tag(out, "tools", &[]);
-        for (idx, tool_call) in tool_calls.iter().enumerate() {
-            let fnobj = function_or_self(tool_call);
-            let (name, arguments) = match fnobj.as_object() {
-                Some(obj) => small_map::get_pair(obj, "name", "arguments", SMALL_OBJECT_MAX, |n| {
-                    n.and_then(Value::as_str).is_some()
-                }),
-                None => (None, None),
-            };
-            let name = name
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
-            let mut buf = [0u8; 20];
-            let idx = attr_index(idx + 1, &mut buf);
+        push_assistant_tool_calls(out, tool_calls)?;
+    }
+
+    Ok(())
+}
+
+fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value]) -> Result<()> {
+    push_open_tag(out, "tools", &[]);
+    for (idx, tool_call) in tool_calls.iter().enumerate() {
+        let fnobj = function_or_self(tool_call);
+        let (name, arguments) = match fnobj.as_object() {
+            Some(obj) => small_map::get_pair(obj, "name", "arguments", SMALL_OBJECT_MAX, |n| {
+                n.and_then(Value::as_str).is_some()
+            }),
+            None => (None, None),
+        };
+        let name = name
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
+        let mut buf = [0u8; 20];
+        let idx = attr_index(idx + 1, &mut buf);
+        push_open_tag(
+            out,
+            "call",
+            &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
+        );
+        let resolved = resolve_tool_arguments(arguments);
+        if let NormalizedArgs::JsonBlock(block) = resolved {
             push_open_tag(
                 out,
-                "call",
-                &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
+                "json",
+                &[("type", AttrVal::Static(static_attr!("object")))],
             );
-            let resolved = resolve_tool_arguments(arguments);
-            if let NormalizedArgs::JsonBlock(block) = resolved {
-                push_open_tag(
-                    out,
-                    "json",
-                    &[("type", AttrVal::Static(static_attr!("object")))],
-                );
-                push_message_text(out, block);
-                push_close_tag(out, "json");
-            } else if let NormalizedArgs::Args(mut args) = resolved {
-                match &mut args {
-                    Cow::Owned(map) => {
-                        for (key, value) in map.iter_mut() {
-                            push_tool_argument(out, key, ContentRef::Owned(value));
-                        }
+            push_message_text(out, block);
+            push_close_tag(out, "json");
+        } else if let NormalizedArgs::Args(mut args) = resolved {
+            match &mut args {
+                Cow::Owned(map) => {
+                    for (key, value) in map.iter_mut() {
+                        push_tool_argument(out, key, ContentRef::Owned(value));
                     }
-                    Cow::Borrowed(map) => {
-                        for (key, value) in *map {
-                            push_tool_argument(out, key, ContentRef::Borrowed(value));
-                        }
+                }
+                Cow::Borrowed(map) => {
+                    for (key, value) in *map {
+                        push_tool_argument(out, key, ContentRef::Borrowed(value));
                     }
                 }
             }
-            push_close_tag(out, "call");
         }
-        push_close_tag(out, "tools");
+        push_close_tag(out, "call");
     }
-
+    push_close_tag(out, "tools");
     Ok(())
 }
 
@@ -1385,6 +1468,7 @@ fn push_tool_argument(out: &mut Vec<PromptSegment>, key: &str, value: ContentRef
     push_close_tag(out, "argument");
 }
 
+#[inline(always)]
 fn push_xtml_value_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
     match value {
         ContentRef::Owned(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
@@ -1784,6 +1868,73 @@ mod tests {
 
     thread_local! {
         pub(super) static BORROWED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static OWNED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static OWNED_HELPER_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn borrowed_and_owned_roads_stay_isolated_across_narrow_and_wide_messages() {
+        let p = params(Some(true), None);
+        let narrow = vec![
+            json!({"role": "system", "name": "sys", "content": "rules"}),
+            json!({
+                "role": "user",
+                "name": "u",
+                "content": [{"type": "text", "text": "hi"}, {"type": "image"}]
+            }),
+            json!({
+                "role": "assistant",
+                "name": "bot",
+                "reasoning_content": "plan",
+                "content": "calling",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "tool": "lookup", "content": "res"}),
+        ];
+        let wide: Vec<Value> = narrow
+            .iter()
+            .map(|m| pad_object(m.clone(), SMALL_OBJECT_MAX + 1, false))
+            .collect();
+
+        let reset = || {
+            BORROWED_EMIT_CALLS.with(|c| c.set(0));
+            OWNED_EMIT_CALLS.with(|c| c.set(0));
+            OWNED_HELPER_CALLS.with(|c| c.set(0));
+        };
+        let counts = || {
+            (
+                BORROWED_EMIT_CALLS.with(Cell::get),
+                OWNED_EMIT_CALLS.with(Cell::get),
+                OWNED_HELPER_CALLS.with(Cell::get),
+            )
+        };
+
+        // Borrowed narrow and wide renders never enter the owned loop or any owned helper.
+        reset();
+        let b_narrow =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&narrow), &p, None).unwrap();
+        assert_eq!(counts(), (1, 0, 0), "borrowed narrow");
+
+        reset();
+        let b_wide =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&wide), &p, None).unwrap();
+        assert_eq!(counts(), (1, 0, 0), "borrowed wide");
+
+        // Owned narrow render enters only the owned loop and calls owned helpers for all 4 bodies + think.
+        reset();
+        let o_narrow =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(narrow), &p, None).unwrap();
+        assert_eq!(counts(), (0, 1, 5), "owned narrow");
+        assert_eq!(o_narrow.segments, b_narrow.segments);
+        assert_eq!(o_narrow.pending, b_narrow.pending);
+
+        // Owned wide render enters the owned loop but routes wide messages through borrowed helpers.
+        reset();
+        let o_wide =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(wide), &p, None).unwrap();
+        assert_eq!(counts(), (0, 1, 0), "owned wide");
+        assert_eq!(o_wide.segments, b_wide.segments);
+        assert_eq!(o_wide.pending, b_wide.pending);
     }
 
     use super::*;
