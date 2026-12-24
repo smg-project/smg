@@ -760,6 +760,134 @@ async fn a_placement_handed_back_by_a_second_model_is_reused_without_double_char
 }
 
 #[tokio::test]
+async fn issue_9777_selection_reregistration_on_a_pending_ticket_binds_the_resumed_turn() {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::test_support::tracked_http_gate;
+
+    let url = "http://127.0.0.1:9";
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(url, "m")],
+    );
+    holding_rpm_on(&router, 1).await;
+    let registry = &router.worker_registry;
+    let before = registry.get_routing_snapshot("m");
+    let worker = &before.pool(RoutingPool::HttpRegular)[0];
+    let original = tracked_http_gate(before.routing(), worker);
+    let (caller, _, _) = wait_and_hand_back(
+        &router,
+        streamed_chat(),
+        "/v1/chat/completions",
+        "auth:caller",
+        || {
+            registry
+                .remove_by_url(url)
+                .expect("the original registration");
+            worker.set_status(WorkerStatus::Ready);
+            registry
+                .register(Arc::clone(worker))
+                .expect("a fresh registration");
+            registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        },
+    )
+    .await;
+
+    let after = registry.get_routing_snapshot("m");
+    let fresh = tracked_http_gate(after.routing(), worker);
+    let carried = caller.extension::<HandedBack>().expect("a handback");
+    let (Some(HandedBackOutcome::Placed(selected)), wait) = carried.take_outcome() else {
+        panic!("the resumed turn should place before handing back");
+    };
+    assert!(Arc::ptr_eq(selected.target.worker(), worker));
+    assert!(!Arc::ptr_eq(original, fresh));
+    assert!(Arc::ptr_eq(selection::gate(&selected), fresh));
+    assert!(Arc::clone(original).try_reserve().is_none());
+    assert!(Arc::clone(fresh).try_reserve().is_some());
+    assert_eq!(
+        counted(&router),
+        (1, 1),
+        "the ticket paid for the resumed turn"
+    );
+    drop((selected, wait));
+    until("the unsent booking is released", || {
+        line(&router) == [(0.0, 1.0)]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn issue_9777_selection_handback_keeps_the_original_gate_after_reregistration() {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::test_support::tracked_http_gate;
+
+    let url = "http://127.0.0.1:9";
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(url, "m")],
+    );
+    holding_rpm_on(&router, 1).await;
+    let registry = &router.worker_registry;
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed_chat(),
+        "/v1/chat/completions",
+        "auth:caller",
+        || {
+            registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        },
+    )
+    .await;
+
+    let worker = registry.get_by_url(url).expect("the original worker");
+    let before = registry.get_routing_snapshot("m");
+    let original = tracked_http_gate(before.routing(), &worker);
+    assert!(registry.remove_by_url(url).is_some());
+    worker.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::clone(&worker));
+    let after = registry.get_routing_snapshot("m");
+    let fresh = tracked_http_gate(after.routing(), &worker);
+    assert!(!Arc::ptr_eq(original, fresh));
+    assert!(Arc::clone(fresh).try_reserve().is_some());
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let routing = router.routing_derivatives(None, &chat);
+    let lease = RequestLease::new(
+        Arc::new(chat),
+        routing,
+        ReleasePoint::from_retry_config(&router.retry_config),
+    );
+    let tried = parking_lot::Mutex::new(Vec::new());
+    let ledger = AttemptLedger::default();
+    let attempt = TypedAttempt {
+        headers: None,
+        caller: Some(&caller),
+        lease: &lease,
+        route: "/v1/chat/completions",
+        model_id: "m",
+        canonical_model: None,
+        is_stream: false,
+        ledger: &ledger,
+        tried: &tried,
+        usage_target: None,
+        body_tokens: None,
+        samples: 1,
+        scope: None,
+    };
+    let Some(Carried::Placed(selection)) = router.carried_handback(&attempt, "m") else {
+        panic!("the same ready worker is still eligible for handback");
+    };
+    assert!(Arc::ptr_eq(selection.target.worker(), &worker));
+    let HttpDispatch::Tracked(gate) = selection.dispatch else {
+        panic!("a regular worker must carry its gate");
+    };
+    assert!(Arc::ptr_eq(&gate, original));
+    assert!(gate.try_reserve().is_none());
+    assert!(router.carried_handback(&attempt, "m").is_none());
+}
+
+#[tokio::test]
 async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_body() {
     let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
     let plain_url = "http://127.0.0.1:9";
