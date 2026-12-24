@@ -41,6 +41,7 @@ use crate::{
         explain::{DecisionRecord, SampleCount, Samples},
         framework::{release, Engine},
         in_process::{self, Asker},
+        selection::{CacheAwareBranch, SelectionClass, SelectionOutcome},
         view::{fingerprint, Phase},
     },
     service::{
@@ -61,6 +62,15 @@ pub(crate) struct Part {
     pub(crate) hashes_cut: AtomicU64,
     answer_times: [AnswerTimes; 2],
     match_ratios: MatchRatios,
+    selection_branches: [AtomicU64; CacheAwareBranch::ALL.len()],
+    selection_outcomes: [AtomicU64; SelectionOutcome::ALL.len()],
+}
+
+impl Part {
+    fn record_selection(&self, class: SelectionClass) {
+        self.selection_branches[class.branch as usize].fetch_add(1, Ordering::Relaxed);
+        self.selection_outcomes[class.outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Inclusive upper bounds. The last bucket holds times beyond them all.
@@ -412,6 +422,14 @@ impl DecideStats {
             totals.collect(index, &part.match_ratios.0);
         }
         (totals.buckets, totals.sum)
+    }
+
+    pub(crate) fn selection_branches(&self) -> [u64; CacheAwareBranch::ALL.len()] {
+        array::from_fn(|at| self.whole(|part| &part.selection_branches[at]))
+    }
+
+    pub(crate) fn selection_outcomes(&self) -> [u64; SelectionOutcome::ALL.len()] {
+        array::from_fn(|at| self.whole(|part| &part.selection_outcomes[at]))
     }
 }
 
@@ -809,13 +827,16 @@ impl Deciding {
         // Taken behind every frame, so the next frame finds none; for a `Busy` or a panic it ends
         // here.
         let would_refuse = in_process::take_would_refuse();
+        let refusal = in_process::take_asked_refusal();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
+        let mut selection = None;
         let answer = match decided {
             Ok(Ok((term, decision, lease))) => {
                 if let Decision::Pick(pick) = &decision {
                     overlap = pick.overlap();
+                    selection = pick.selection();
                 }
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
                     self.marked = Some(term);
@@ -826,6 +847,7 @@ impl Deciding {
                 } else {
                     (request.into_id(), None)
                 };
+                let refusal = refusal.filter(|_| decision.pick().is_none());
                 wire::Decided::Decision {
                     id,
                     term,
@@ -834,6 +856,7 @@ impl Deciding {
                     encode,
                     minted,
                     would_refuse,
+                    refusal,
                 }
             }
             Ok(Err(reason)) => {
@@ -863,6 +886,9 @@ impl Deciding {
         part.answer_times[outcome].record(took);
         if overlap.of != 0 && overlap.source != OverlapSource::Map {
             part.match_ratios.record(overlap.blocks, overlap.of);
+        }
+        if let Some(class) = selection {
+            part.record_selection(class);
         }
         answer
     }
@@ -1026,6 +1052,7 @@ impl Deciding {
                             }
                             world.front().count_answered(&decision);
                         }
+                        world.spec().refusals().note_asked_overload(&decision);
                         Ok((term, decision, None))
                     }
                     Ok(Some(lease)) => Ok((

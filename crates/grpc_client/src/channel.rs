@@ -33,12 +33,13 @@ mod tests;
 #[cfg(feature = "test-util")]
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
+    collections::VecDeque,
     fmt,
     future::{poll_fn, Future},
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex, PoisonError, TryLockError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -461,27 +462,17 @@ type CustomDial = Arc<
 /// Grace beyond `connect_timeout` so a live dial delivers its own error before waiters evict it.
 const DIAL_SLOT_GRACE: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Debug)]
-struct SharedDialError(Arc<dyn std::error::Error + Send + Sync>);
-
-impl fmt::Display for SharedDialError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.0.as_ref(), f)
-    }
-}
-
-impl std::error::Error for SharedDialError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
+/// Where a dial task writes its outcome. The waiters share a failure as `Arc<ConnectError>`: it
+/// reads as the dial's error, and that error is its source.
+type DialTx = watch::Sender<Option<Result<Connection, Arc<ConnectError>>>>;
 
 struct DialSlot {
     id: u64,
     live_gen: u64,
     dial_deadline: Instant,
     evict_at: Instant,
-    rx: watch::Receiver<Option<Result<Connection, SharedDialError>>>,
+    /// `None` until the dial task ends the slot: it writes the outcome under `slots`.
+    rx: watch::Receiver<Option<Result<Connection, Arc<ConnectError>>>>,
     task: tokio::task::JoinHandle<()>,
     pinned: Option<tokio::runtime::Id>,
     runtime: tokio::runtime::Id,
@@ -511,17 +502,21 @@ pub(crate) struct Shared {
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
-    /// Bumped under `live` each time `live` is replaced: it wakes waiters on every slot and is the
-    /// generation `notify_dial_failed` compares.
+    /// The generation of `live`, counted under `live` each time `live` is replaced: the one a
+    /// failed dial compares in `notify`. A send after the unlock wakes waiters on every slot.
     published: watch::Sender<u64>,
-    /// Active single-flight dial slots; never held across `.await`, transport hooks, or `tx.send`,
-    /// so neither a parked runtime nor a reentrant hook deadlocks. Order: `slots` -> `live`.
+    /// The dials under way. A slot leaves under this lock with its outcome or `timed_out`
+    /// written, and a dial task makes its connection `live` in that same step. Never held across
+    /// `.await`, a send that wakes waiters, or a transport hook. Order: `slots` -> `live`.
     slots: Mutex<Vec<Arc<DialSlot>>>,
-    /// Dial slot ids, incremented on each spawn. A finishing dial task publishes to `live` only
-    /// while `slots` still holds its id, so an evicted dial never overwrites `live`.
+    /// Dial slot ids, incremented on each spawn. A dial task publishes to `live` only under
+    /// `slots` with its id still there, so an evicted dial never overwrites `live`.
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
+    /// The turn of the one thread that delivers `events` to the hook, holding no other lock.
     notify_lock: Mutex<()>,
+    /// Transport states in the order `notify` decided them, until the hook has heard them.
+    events: Mutex<VecDeque<TransportState>>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
     #[cfg(test)]
@@ -564,6 +559,7 @@ impl Channel {
             dials: AtomicU64::new(0),
             transport_hook: None,
             notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             custom_dial: Some(custom_dial),
             #[cfg(test)]
             dial: Arc::default(),
@@ -748,6 +744,7 @@ impl Shared {
             dials: AtomicU64::new(0),
             transport_hook,
             notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             #[cfg(feature = "test-util")]
             custom_dial: None,
             #[cfg(test)]
@@ -755,14 +752,18 @@ impl Shared {
         }))
     }
 
-    fn notify(&self, end: &Arc<End>, confirm: Option<u64>) {
+    /// Decides one transport state and queues it, both under `events`, then delivers the queue
+    /// under `notify_lock` alone, one thread at a time: the hook hears the states in the order
+    /// they were decided, and one raised inside the hook waits for the hook to return. `g` is
+    /// the `confirm_gen` a `Connected` was read at or, with no `end`, the generation of `live`
+    /// at which the failed dial started.
+    fn notify(&self, end: Option<&Arc<End>>, state: TransportState, g: u64) {
         if let Some(hook) = &self.transport_hook {
-            let _g = self.notify_lock.lock();
-            let state = confirm.map_or(TransportState::Failed, |_| TransportState::Connected);
+            let mut q = unpoison(&self.events);
             match end {
-                e if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match confirm {
-                    None if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
-                    Some(g)
+                Some(e) if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match state {
+                    TransportState::Failed if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
+                    TransportState::Connected
                         if !e.closed.load(Ordering::Acquire)
                             && !e.failed_reported.load(Ordering::Acquire)
                             && e.confirm_gen
@@ -770,23 +771,29 @@ impl Shared {
                                 .is_ok() => {}
                     _ => return,
                 },
-                _ => return,
+                Some(_) => return,
+                None => {
+                    if let Some(l) = unpoison(&self.live).as_mut() {
+                        if *self.published.borrow() != g && !is_dead(l) {
+                            return;
+                        }
+                        let next = (l.end.confirm_gen.load(Ordering::Acquire) + 2) & !1;
+                        l.end.confirm_gen.store(next, Ordering::Release);
+                    }
+                }
             }
-            hook(state);
-        }
-    }
-
-    fn notify_dial_failed(&self, started_gen: u64) {
-        if let Some(hook) = &self.transport_hook {
-            let _g = unpoison(&self.notify_lock);
-            if let Some(l) = unpoison(&self.live).as_mut() {
-                if *self.published.borrow() != started_gen && !is_dead(l) {
+            q.push_back(state);
+            drop(q);
+            let pop = || unpoison(&self.events).pop_front();
+            while !unpoison(&self.events).is_empty() {
+                let turn = self.notify_lock.try_lock();
+                if matches!(turn, Err(TryLockError::WouldBlock)) {
                     return;
                 }
-                let g = (l.end.confirm_gen.load(Ordering::Acquire) + 2) & !1;
-                l.end.confirm_gen.store(g, Ordering::Release);
+                while let Some(next) = pop() {
+                    hook(next);
+                }
             }
-            hook(TransportState::Failed);
         }
     }
 
@@ -797,11 +804,12 @@ impl Shared {
         active
     }
 
-    fn take_slot(&self, id: u64, evict: bool) -> Option<bool> {
+    /// Claims slot `id`: `end` runs on it under `slots` as it leaves, so whoever finds the slot
+    /// gone can read how it ended.
+    fn take_slot<T>(&self, id: u64, end: impl FnOnce(&DialSlot) -> T) -> Option<T> {
         let mut cur = unpoison(&self.slots);
         let p = cur.iter().position(|e| e.id == id)?;
-        let slot = cur.swap_remove(p);
-        Some(evict && Self::evict_slot(&slot))
+        Some(end(&cur.swap_remove(p)))
     }
 
     fn live(&self) -> Option<Connection> {
@@ -848,13 +856,8 @@ impl Shared {
                     return Ok(live);
                 }
                 let now = Instant::now();
-                cur.retain(|e| {
-                    let keep = e.rx.has_changed().is_ok() && now < e.evict_at;
-                    if !keep && Self::evict_slot(e) {
-                        ev.push(e.live_gen);
-                    }
-                    keep
-                });
+                let gone = |e: &mut Arc<DialSlot>| e.rx.has_changed().is_err() || now >= e.evict_at;
+                ev.extend(cur.extract_if(.., gone).filter(|e| Self::evict_slot(e)));
                 if let Some(err) = self.retained_failure(&retained, rt) {
                     Err(err)
                 } else if let Some(s) = cur
@@ -874,7 +877,9 @@ impl Shared {
                     Ok(s)
                 }
             };
-            ev.into_iter().for_each(|g| self.notify_dial_failed(g));
+            for e in ev {
+                self.notify(None, TransportState::Failed, e.live_gen);
+            }
             let slot = step?;
             migrating = false;
             let mut rx = slot.rx.clone();
@@ -915,15 +920,10 @@ impl Shared {
                     break;
                 }
             }
-            let mut outcome = rx.borrow().clone();
-            match outcome.is_none().then(|| self.take_slot(slot.id, true)) {
-                Some(Some(true)) => self.notify_dial_failed(slot.live_gen),
-                Some(None) if !timed_out(&slot) => {
-                    let _ = rx.wait_for(Option::is_some).await;
-                    outcome.clone_from(&rx.borrow());
-                }
-                _ => {}
+            if self.take_slot(slot.id, Self::evict_slot) == Some(true) {
+                self.notify(None, TransportState::Failed, slot.live_gen);
             }
+            let outcome = rx.borrow().clone();
             if let Some(res) = self.live_or_retained(&retained).map(Ok).or(outcome) {
                 return res.map_err(|f| ConnectError(Box::new(f)).into());
             }
@@ -959,12 +959,8 @@ impl Shared {
             };
             #[cfg(not(feature = "test-util"))]
             let outcome = connection::connect(&origin, deadline, tls.as_ref(), owner).await;
-            if let Some(shared) = weak.upgrade().filter(|s| s.take_slot(id, false).is_some()) {
-                let res = outcome
-                    .inspect_err(|_| shared.notify_dial_failed(live_gen))
-                    .map(|c| shared.publish_live(c))
-                    .map_err(|e| SharedDialError(Arc::from(e)));
-                let _ = tx.send(Some(res));
+            if let Some(shared) = weak.upgrade() {
+                shared.finish_dial(id, outcome, &tx);
             }
         });
         DialSlot {
@@ -980,6 +976,25 @@ impl Shared {
         }
     }
 
+    /// A dial task's last step. Under `slots` its slot leaves, the outcome becomes readable and
+    /// a connection becomes `live`, all at once. After the unlock comes the hook, then the
+    /// wakeup; a waiter that its own deadline wakes first reads the outcome and goes.
+    fn finish_dial(&self, id: u64, outcome: Result<Connection, BoxError>, tx: &DialTx) {
+        let done = self.take_slot(id, |slot| {
+            let res = outcome.map(|c| self.commit_live(c));
+            let res = res.map_err(|e| Arc::new(ConnectError(e)));
+            // `false`: readable at once, no wakeup under the lock.
+            tx.send_if_modified(|o| o.replace(res.clone()).is_some());
+            res.map_err(|_| slot.live_gen)
+        });
+        match done {
+            Some(Ok(c)) => self.after_publish(&c),
+            Some(Err(g)) => self.notify(None, TransportState::Failed, g),
+            None => {}
+        }
+        tx.send_modify(|_| ());
+    }
+
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
@@ -993,28 +1008,39 @@ impl Shared {
         #[cfg(not(feature = "test-util"))]
         let dialled =
             connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), owner).await;
-        let connection = dialled.inspect_err(|_| self.notify_dial_failed(0))?;
-        Ok(self.publish_live(connection))
+        let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed, 0))?;
+        let connection = self.commit_live(connection);
+        self.after_publish(&connection);
+        Ok(connection)
     }
 
-    fn publish_live(&self, connection: Connection) -> Connection {
+    /// After `commit_live` and outside every lock: reports a connection that closed before it
+    /// was live, then wakes the waiters on every slot.
+    fn after_publish(&self, connection: &Connection) {
+        fence(Ordering::SeqCst);
+        if connection.end.closed.load(Ordering::Acquire) {
+            self.notify(Some(&connection.end), TransportState::Failed, 0);
+        }
+        self.published.send_modify(|_| ());
+    }
+
+    /// Makes `connection` live unless a usable one is, and counts the generation with it; no
+    /// wakeup. A dial task calls it under `slots`.
+    fn commit_live(&self, connection: Connection) -> Connection {
         let mut live = unpoison(&self.live);
         if let Some(existing) = Self::usable(live.as_ref()) {
             return existing;
         }
-        let previous = live.replace(connection.clone());
-        self.published.send_modify(|n| *n = n.wrapping_add(1));
-        drop(live);
-        fence(Ordering::SeqCst);
-        if connection.end.closed.load(Ordering::Acquire) {
-            self.notify(&connection.end, None);
-        }
-        if previous.is_some() {
+        if live.replace(connection.clone()).is_some() {
             info!(
                 "re-dialled {} after its connection ended",
                 peer_of(&self.origin)
             );
         }
+        self.published.send_if_modified(|n| {
+            *n = n.wrapping_add(1);
+            false
+        });
         connection
     }
 
@@ -1263,7 +1289,7 @@ impl http_body::Body for RecvBody {
                 {
                     if let Some((w, g)) = this.confirm.take() {
                         if let Some(shared) = w.upgrade() {
-                            shared.notify(&this.end, Some(g));
+                            shared.notify(Some(&this.end), TransportState::Connected, g);
                         }
                     }
                 }

@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod debts;
+mod deltas;
 mod other_documents;
 mod sync_with_copies;
 
@@ -69,11 +70,11 @@ pub(super) fn follows_from(
 }
 
 pub(super) fn redial(source: &Replication, leader: &Leader, follower: &Follower) -> Feed {
-    let place = follower.place();
+    let (place, take) = follower.place_with_take();
     let mut headers = MetadataMap::new();
     follower.report_spending(place, &mut headers);
     let report = headers.get_bin(RATE_LIMIT_THROUGH);
-    feed_from(source, leader, place, true, report)
+    feed_from_take(source, leader, place, take.as_ref(), true, report)
 }
 
 pub(super) fn standby() -> (Arc<MemoryStore>, Follower) {
@@ -133,9 +134,14 @@ pub(super) fn receive_baseline(
                 .expect("a part")
         })
         .expect("the whole snapshot");
-    follower
+    let at = cut.at;
+    let restored = follower
         .restore(cut, told.as_ref(), spending)
-        .map_err(Halt::Unread)
+        .map_err(Halt::Unread)?;
+    if restored {
+        follower.note_restored(at, &first);
+    }
+    Ok(restored)
 }
 
 #[test]
@@ -1556,6 +1562,8 @@ fn a_standby_that_takes_copies_stands_at_nothing_before_the_joins_sample() {
         last_applied_seq: place.seq,
         last_applied_term: place.term,
         rate_limit_copies: true,
+        last_applied_acquired_at_micros: take.stamp,
+        last_applied_acquired_by: take.holder.clone(),
         ..proto::ReplicaHello::default()
     };
     let _feed = Feed::join(&source, STANDBY, leader.term, take, &hello, leader.at);
@@ -2035,9 +2043,14 @@ fn receive_single_baseline(
                 .expect("a part")
         })
         .expect("the whole snapshot");
-    follower
+    let at = cut.at;
+    let restored = follower
         .restore(cut, told.as_ref(), spending)
-        .map_err(Halt::Unread)
+        .map_err(Halt::Unread)?;
+    if restored {
+        follower.note_restored(at, &first);
+    }
+    Ok(restored)
 }
 
 #[test]
@@ -2154,5 +2167,63 @@ async fn copies_require_matching_named_tenant_budgets() {
                 assert_eq!(refused.path, expected);
             }
         }
+    }
+}
+
+#[test]
+fn a_promoted_standby_enforces_the_leaders_no_tenant_and_past_bound_fallback_spending() {
+    for snapshot in [false, true] {
+        let leader = Leader::leading();
+        let source = source(&leader);
+        let (store, follower) = standby();
+        assert!(passes(&leader.store, 0, 0, leader.at));
+        assert!(!passes(&leader.store, 0, 0, leader.at));
+        for n in 1..=TENANTS as u64 {
+            assert!(passes(
+                &leader.store,
+                n.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                0,
+                leader.at
+            ));
+        }
+        let overflow_a = (TENANTS as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let overflow_b = (TENANTS as u64 + 2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        assert!(passes(&leader.store, overflow_a, 0, leader.at));
+        assert!(!passes(&leader.store, overflow_b, 0, leader.at));
+
+        let mut feed = follows_from(
+            &source,
+            &leader,
+            if snapshot {
+                past_the_head(&leader)
+            } else {
+                START
+            },
+            true,
+        );
+        feed.rate_limit_fallbacks = true;
+        if snapshot {
+            assert!(batch(feed.look(leader.at)).resync_required);
+            let mut staged = follower.staging();
+            let (cut, told, spending) = (0..5)
+                .find_map(|_| {
+                    staged
+                        .take(&batch(feed.look(leader.at)), leader.at)
+                        .expect("a snapshot part")
+                })
+                .expect("the whole snapshot");
+            assert!(follower
+                .restore(cut, told.as_ref(), spending)
+                .expect("restored"));
+        } else {
+            let live = batch(feed.look(leader.at));
+            follower.apply(&live, leader.at).expect("live copy");
+        }
+        assert!(election::taken(&store, leader.term + 1, true));
+        assert!(!passes(&store, 0, 0, leader.at), "snapshot {snapshot}");
+        assert!(
+            !passes(&store, overflow_b, 0, leader.at),
+            "snapshot {snapshot}"
+        );
     }
 }

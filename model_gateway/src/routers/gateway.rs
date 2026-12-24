@@ -1026,6 +1026,13 @@ impl RouterTrait for Gateway {
             Ok(model) => model,
             Err(response) => return response,
         };
+        let normalized_meta;
+        let tenant_meta = if lora_model.is_some() {
+            normalized_meta = tenant_meta.clone().with_extension(lora::NormalizedChatBase);
+            &normalized_meta
+        } else {
+            tenant_meta
+        };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         let route = "/v1/chat/completions";
         let hb = |r| self.handback(Some(r), tenant_meta, model_id, route, body.stream);

@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use super::{
     super::{one_switch, Generations, NOT_ABOVE, NUMBER},
-    applied, election, followed, generations, generations_under, sent, stored, switched, yaml,
+    applied, election, followed, generations, generations_under, sent, switched, yaml,
 };
 use crate::{
     document::{
@@ -296,21 +296,6 @@ fn a_hand_waits_for_the_lock_a_generation_enters_under() {
 }
 
 #[test]
-fn a_door_beside_a_spec_store_follows_no_document() {
-    let (_, leader) = generations();
-    yaml(&leader, RANDOM).expect("a valid document");
-    let (_dir, store, standby) = stored();
-    let own = standing(&store);
-    let refused = followed(&standby, &sent(&leader)).expect_err("a store is bound here");
-    assert_eq!(refused.path, "generation.document");
-    assert_eq!(
-        refused.why,
-        "a spec store is bound here, and no standby follows beside one"
-    );
-    assert_eq!(standing(&store), own);
-}
-
-#[test]
 fn a_refused_generation_sent_again_is_refused_from_memory() {
     thread_local! {
         static PASSES: Cell<u32> = const { Cell::new(0) };
@@ -387,19 +372,6 @@ fn a_file_differs_by_its_generation_line_alone() {
     assert!(differs(&door), "the leader runs it under 1");
     door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);
     assert!(!differs(&door));
-}
-
-#[test]
-fn an_audits_base_differs_only_under_a_line_above_the_audits() {
-    let (_, leader) = generations();
-    yaml(&leader, LEAST_LOAD).expect("the file's document");
-    assert_eq!(leader.audit_now(RANDOM).map(|ran| ran.0), Ok(2));
-    let door = following_with(&election(), &leader, LEAST_LOAD.as_bytes());
-    assert!(!differs(&door), "the base, under no line");
-    door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);
-    assert!(!differs(&door), "the base, under a lower line");
-    door.shown(Some(&with_line(LEAST_LOAD, 9)), Format::Yaml);
-    assert!(differs(&door), "the base, under a higher line");
 }
 
 #[test]
@@ -565,6 +537,40 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
         [0, 1],
         "silent behind the take, once at term 5's frame"
     );
+}
+
+#[test]
+fn a_same_term_replacement_reports_file_drift_while_stale_frames_stay_silent() {
+    let (journal, door, lag) = synced_door();
+    lag.of_one_take();
+    let (said, _kept) = warnings();
+    let warned = |compare: &dyn Fn()| {
+        let before = said();
+        compare();
+        said() - before
+    };
+    journal.led.store(4, Ordering::Relaxed);
+    lag.applied(Instant::now());
+
+    // Without a confirmed replacement, a stale same-term sync stays silent.
+    assert_eq!(warned(&|| synced(&door, 4)), 0);
+    assert!(!door.file_differs(true));
+
+    // A same-term replacement restore without a generation also stays silent until a policy lands.
+    door.lead_replaced(4);
+    door.restored_without_generation(4);
+    assert_eq!(warned(&|| synced(&door, 4)), 0);
+    assert!(!door.file_differs(true));
+
+    // Once the replacement supplies a policy, both the warning and file_differs fire under term 4.
+    door.restored_without_generation(0);
+    assert_eq!(warned(&|| synced(&door, 4)), 1);
+    assert!(door.file_differs(true));
+
+    // Taking a higher term silences term 4's sync again.
+    journal.led.store(5, Ordering::Relaxed);
+    assert!(!door.file_differs(true));
+    assert_eq!(warned(&|| door.compare_now()), 0);
 }
 
 #[test]
@@ -1007,5 +1013,107 @@ impl Standby {
                 .read(Instant::now())
                 .is_some_and(|(_, lapse)| lapse.synced());
         u8::from(self.door.file_differs(synced))
+    }
+}
+
+#[test]
+fn a_file_is_held_to_the_base_of_the_audit_its_replica_follows() {
+    const AUDITED: &str = "\
+apiVersion: smg.policy/v1
+generation: 2
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+  audit/default:
+    filter: [healthy]
+    pick: random
+bindings:
+  - profile: default
+    shadow: audit/default
+";
+    let spec: PolicySpec = serde_yaml::from_str(AUDITED).expect("valid audit fixture");
+    let digest = spec.digest().expect("digest").to_string();
+    let told = proto::GenerationEvent {
+        status: Some(proto::SpecStatus {
+            generation: 2,
+            digest: digest.clone(),
+            applied_unix_micros: 1_700_000_000_000_000,
+            mode: proto::ApplyMode::Audit.into(),
+            ..proto::SpecStatus::default()
+        }),
+        document: Some(proto::SpecPush {
+            generation: 2,
+            digest,
+            document: AUDITED.as_bytes().to_vec(),
+            format: Format::Yaml.as_str().to_owned(),
+            needs: None,
+        }),
+    };
+    let written = format!("{LEAST_LOAD}bindings:\n  - profile: default\n");
+    let files: [(Vec<u8>, bool, &str); 6] = [
+        (LEAST_LOAD.into(), true, "the base, under no line"),
+        (
+            written.into(),
+            true,
+            "the base, its one binding written out",
+        ),
+        (
+            with_line(LEAST_LOAD, 1),
+            true,
+            "the base, under a lower number",
+        ),
+        (
+            with_line(LEAST_LOAD, 2),
+            false,
+            "the base, under the audit's own",
+        ),
+        (
+            with_line(LEAST_LOAD, 9),
+            false,
+            "the base, under a higher number",
+        ),
+        (RANDOM.into(), false, "another document"),
+    ];
+    for (file, stood, what) in files {
+        let (store, door) = generations_under(election().fence());
+        door.defer(file.clone(), Format::Yaml)
+            .expect("a file that runs");
+        assert!(!door.source_stood(), "passed, never applied: {what}");
+        followed(&door, &told).expect("above no generation");
+        synced(&door, 9);
+        assert_eq!(door.source_stood(), stood, "at the entry: {what}");
+        assert_eq!(differs(&door), !stood, "file_differs at the entry: {what}");
+        assert_eq!(standing(&store).0, 2);
+        assert!(door.status().expect("a source").audit, "a standby says it");
+        assert_eq!(
+            wire::spec_status(door.status().expect("a source")).mode,
+            proto::ApplyMode::Audit as i32
+        );
+        assert_eq!(
+            door.read(0).expect("held").mode,
+            proto::ApplyMode::Audit as i32
+        );
+        assert_eq!(
+            door.standing_sent()
+                .expect("held")
+                .status
+                .expect("status")
+                .mode,
+            proto::ApplyMode::Audit as i32
+        );
+
+        let (store, door) = generations_under(election().fence());
+        followed(&door, &told).expect("above no generation");
+        synced(&door, 9);
+        door.shown(None, Format::Yaml);
+        assert!(!door.source_stood(), "a file no look could read");
+        let before = (door.status(), door.apply_counts());
+        door.shown(Some(file.as_slice()), Format::Yaml);
+        assert_eq!(door.source_stood(), stood, "at a showing: {what}");
+        assert_eq!(differs(&door), !stood, "file_differs at a showing: {what}");
+        assert_eq!((door.status(), door.apply_counts()), before, "{what}");
+        assert_eq!(standing(&store).0, 2, "a hand applies nothing");
     }
 }

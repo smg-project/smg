@@ -24,6 +24,7 @@ use h2::{
     Ping, PingPong,
 };
 use rustls::pki_types::ServerName;
+use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -83,9 +84,9 @@ pub(super) const HEADER_TABLE_SIZE: u32 = 1024;
 /// right after a dial could exceed the peer's limit and have streams refused.
 pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 
-/// An open HTTP/2 connection. A connection dialled on a current-thread runtime records
-/// `current_thread_runtime` and serves only that runtime (other runtimes dial their own), while
-/// production multi-thread runtimes keep `None`.
+/// An open HTTP/2 connection. A connection dialled on a current-thread runtime records that
+/// runtime in `pinned` and serves only it (other runtimes dial their own), while production
+/// multi-thread runtimes keep `None`.
 #[derive(Clone, Debug)]
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
@@ -399,7 +400,7 @@ where
         ended.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(shared) = owner.and_then(|w| w.upgrade()) {
-            shared.notify(&ended, None);
+            shared.notify(Some(&ended), TransportState::Failed, 0);
         }
     });
     Ok(Connection {

@@ -11,7 +11,7 @@ use std::{
 
 use prost::Message as _;
 use smg_worker::load::state::LoadReceiver;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tonic::{
     codegen::http,
     metadata::AsciiMetadataValue,
@@ -32,9 +32,7 @@ use super::{
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned, RestoreCounts},
     lifecycle::{self, OwnFailed},
     metrics::Metrics,
-    policy::generations::{
-        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
-    },
+    policy::generations::{Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING},
     principal::{self, names_a_standby, Layer, Principal, ReplicaIdentity},
     replication::{
         election::{
@@ -57,7 +55,7 @@ use super::{
 };
 use crate::{
     document::{
-        operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
+        operator::{EnforceRefused, NeedsRow},
         spec::Digest,
     },
     engine::{explain::DecisionRecord, framework::Engine, in_process::Turned, view::WorkerId},
@@ -71,7 +69,7 @@ use crate::{
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
-    store::{GatewayId, Hand, MemoryStore},
+    store::{membership::blank, GatewayId, Hand, MemoryStore, WorkerFacts},
     tracking::lease::ReleaseReason,
     worker_host::{Members, Objects},
 };
@@ -83,8 +81,6 @@ const NO_TERM_LED: &str =
 
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
-
-const LEAD_ENDED: &str = "this replica's lead ended under this call and nothing was entered: retry";
 
 const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
 
@@ -101,6 +97,8 @@ pub(super) const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
 const SUCCESSOR_FORM: &str = "successor: a standby's controller id holds letters, digits, '.', '_' and '-' alone, in 253 bytes at most";
 
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
+
+const FLUSHES_WAITING: usize = 32;
 
 #[derive(Clone)]
 struct ByCall<S> {
@@ -142,7 +140,7 @@ pub(crate) struct Shared {
     pub(crate) restores: RestoreCounts,
     replica_flags: Vec<u8>,
     pub(crate) controller_id: String,
-    lead: Leadership,
+    pub(super) lead: Leadership,
     store: Arc<MemoryStore>,
     pub(crate) gateways: Arc<Gateways>,
     pub(crate) generations: Arc<Generations>,
@@ -163,6 +161,7 @@ pub(crate) struct Shared {
     pub(crate) regimes: Seats,
     follows: Arc<Follows>,
     election: OnceLock<ElectionNotifier>,
+    flushes: Arc<Semaphore>,
 }
 
 impl Shared {
@@ -271,6 +270,7 @@ impl Shared {
             loads,
             regimes: Seats::new(session::PRESENT_MAX),
             election: OnceLock::new(),
+            flushes: Arc::new(Semaphore::new(FLUSHES_WAITING)),
         })
     }
 
@@ -355,7 +355,11 @@ impl Shared {
         self.feed.start(self.role.clone(), Arc::clone(&self.store));
         let documents = Arc::clone(&self.generations);
         elector.at_take(move || documents.at_take());
-        let election = election::start(elector, Arc::clone(&self.store), standing)?;
+        if let Some(trees) = self.objects.sent_trees() {
+            elector.before_stamp(move || trees.reset());
+        }
+        let (store, log) = (Arc::clone(&self.store), Some(Arc::clone(&self.log)));
+        let election = election::start(elector, store, log, standing)?;
         let door = election.door();
         self.floors.open(door.clone());
         // Set once, when the election runs: a second start changes nothing.
@@ -689,6 +693,7 @@ pub(crate) enum Call {
     RegisterWorker,
     PatchWorker,
     DeregisterWorker,
+    FlushWorkerCache,
     GetSnapshot,
     Explain,
     ApplyPolicySpec,
@@ -708,6 +713,7 @@ impl Call {
             Call::RegisterWorker => "RegisterWorker",
             Call::PatchWorker => "PatchWorker",
             Call::DeregisterWorker => "DeregisterWorker",
+            Call::FlushWorkerCache => "FlushWorkerCache",
             Call::GetSnapshot => "GetSnapshot",
             Call::Explain => "Explain",
             Call::ApplyPolicySpec => "ApplyPolicySpec",
@@ -722,6 +728,7 @@ impl Call {
     pub(crate) const fn scopes(self) -> &'static [Scope] {
         match self {
             Call::Session | Call::Decide | Call::WatchWorkers => &[Scope::Gateway],
+            Call::FlushWorkerCache => &[Scope::Gateway, Scope::Control],
             Call::GetSnapshot
             | Call::RegisterWorker
             | Call::PatchWorker
@@ -1015,17 +1022,6 @@ fn explained(
     answer
 }
 
-fn read_only(generations: &Generations) -> proto::ApplyResult {
-    let (generation, digest) = generations.standing();
-    proto::ApplyResult {
-        accepted: false,
-        generation,
-        digest: digest.map(|digest| digest.to_string()).unwrap_or_default(),
-        read_only: true,
-        ..proto::ApplyResult::default()
-    }
-}
-
 fn verdict(
     (standing, standing_digest): (u64, Option<Digest>),
     outcome: Result<(u64, Digest), SpecRejected>,
@@ -1067,17 +1063,9 @@ fn unanswered(unanswered: Unanswered) -> Status {
             "{DRY_RUNS_WAITING} dry runs wait their turn: ask again later"
         )),
         Unanswered::Unended(join) => Status::internal(format!("the dry run did not end: {join}")),
-        Unanswered::Waiting => Status::resource_exhausted(format!(
-            "{WRITES_WAITING} applies wait their turn: ask again later"
-        )),
-        Unanswered::Unwritten(join) => Status::internal(format!("the apply did not end: {join}")),
-        Unanswered::Unled => Status::unavailable(LEAD_ENDED),
         Unanswered::Manager(EnforceRefused::NotHeld(not_held)) => {
             Status::not_found(not_held.to_string())
         }
-        Unanswered::Unread { generation, why } => Status::internal(format!(
-            "generation {generation} was not read from its file: {why}"
-        )),
     }
 }
 
@@ -1153,6 +1141,66 @@ impl GrandCentral for Service {
         removed.map(Response::new)
     }
 
+    async fn flush_worker_cache(
+        &self,
+        request: Request<proto::FlushWorkerCacheRequest>,
+    ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
+        use crate::service::protocol::MAX_FLUSH_WORKERS;
+        let admitted = self.admit(Call::FlushWorkerCache, &request)?;
+        let by = admitted.subject.clone();
+        let term = self.leading(Instant::now())?;
+        let asked = request.into_inner();
+        let (urls, model) = (asked.worker_urls, asked.model);
+        let bad = |s: &str, max| s.is_empty() || s.len() > max || blank(s);
+        let (max_url, max_name) = (WorkerFacts::URL_BYTES, WorkerFacts::NAME_BYTES);
+        let bad_arg = |m| Err(Status::invalid_argument(m));
+        if urls.len() > MAX_FLUSH_WORKERS {
+            return bad_arg(format!(
+                "worker_urls: at most {MAX_FLUSH_WORKERS} worker URLs per call"
+            ));
+        }
+        if urls.iter().any(|u| bad(u, max_url)) {
+            return bad_arg(format!(
+                "worker_urls: each URL is 1 to {max_url} bytes with no blank or control character"
+            ));
+        }
+        if !model.is_empty() && bad(&model, max_name) {
+            return bad_arg(format!(
+                "model: a model id is 1 to {max_name} bytes with no blank or control character"
+            ));
+        }
+        let permit = Arc::clone(&self.shared.flushes)
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("too many cache flushes waiting"))?;
+        let (shared, logged) = (Arc::clone(&self.shared), model.clone());
+        let workers_flushed = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let m = (!model.is_empty()).then_some(model.as_str());
+            let (target_urls, ids) = shared.objects.flush_targets(&urls, m);
+            if !ids.is_empty() {
+                shared
+                    .store
+                    .with_snapshot(|w| w.front().affinity().forget_prefixes_for_model(m, &ids));
+            }
+            if let Some(trees) = shared.objects.sent_trees() {
+                if urls.is_empty() {
+                    trees.forget_all(m);
+                } else {
+                    trees.forget_workers(&target_urls, m);
+                }
+            }
+            u32::try_from(ids.len()).unwrap_or(u32::MAX)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("the cache flush did not end: {e}")))?;
+        if self.leading(Instant::now())? != term {
+            return Err(Status::unavailable(TAKE_OVER));
+        }
+        info!(call = Call::FlushWorkerCache.name(), %by, term, model = %logged, workers_flushed, "controller worker cache flushed");
+        let resp = proto::FlushWorkerCacheResponse { workers_flushed };
+        Ok(Response::new(resp))
+    }
+
     async fn get_snapshot(
         &self,
         request: Request<proto::SnapshotRequest>,
@@ -1226,21 +1274,19 @@ impl GrandCentral for Service {
             return self.sourceless(Call::ApplyPolicySpec, &request);
         }
         self.admit(Call::ApplyPolicySpec, &request)?;
-        self.leading(Instant::now())?;
         let apply = request.into_inner();
-        let mode = match proto::ApplyMode::try_from(apply.mode) {
-            Ok(proto::ApplyMode::DryRun) => proto::ApplyMode::DryRun,
-            Ok(proto::ApplyMode::Audit) if generations.takes_audits() => proto::ApplyMode::Audit,
-            Ok(proto::ApplyMode::Enforce) if generations.writable() => proto::ApplyMode::Enforce,
+        match proto::ApplyMode::try_from(apply.mode) {
+            Ok(proto::ApplyMode::DryRun) => {}
             Ok(proto::ApplyMode::Enforce | proto::ApplyMode::Audit) => {
-                return Ok(Response::new(read_only(generations)));
-            }
-            Ok(proto::ApplyMode::Unspecified) | Err(_) => {
-                return Err(Status::invalid_argument(
-                    "mode: a write states its mode, enforce, audit or dry-run",
+                return Err(Status::unimplemented(
+                    "mode: only APPLY_MODE_DRY_RUN is supported; edit --spec-file to change the policy spec",
                 ));
             }
-        };
+            Ok(proto::ApplyMode::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("mode: state APPLY_MODE_DRY_RUN"));
+            }
+        }
+        self.leading(Instant::now())?;
         let Some(format) = Format::named(&apply.format) else {
             // A form no one names takes no pass and no turn: the guard, then the form.
             generations
@@ -1250,31 +1296,11 @@ impl GrandCentral for Service {
         };
         // The guard is the door's to read, behind the turn its pass waits.
         let (expected, document) = (apply.expected_digest, apply.document);
-        let answer = if mode == proto::ApplyMode::DryRun {
-            let DryRun {
-                standing,
-                would_run,
-                needs,
-            } = generations
-                .dry_run_in_turn(expected, document, format)
-                .await
-                .map_err(unanswered)?;
-            verdict(standing, would_run, needs, !generations.writable())
-        } else {
-            let written = if mode == proto::ApplyMode::Audit {
-                generations.audit_in_turn(expected, document, format).await
-            } else {
-                generations
-                    .enforce_in_turn(expected, document, format)
-                    .await
-            };
-            let EnforceOutcome {
-                standing,
-                ran,
-                needs,
-            } = written.map_err(unanswered)?;
-            verdict(standing, ran, needs, !generations.writable())
-        };
+        let dry = generations
+            .dry_run_in_turn(expected, document, format)
+            .await
+            .map_err(unanswered)?;
+        let answer = verdict(dry.standing, dry.would_run, dry.needs, true);
         Ok(Response::new(answer))
     }
 
@@ -1288,7 +1314,7 @@ impl GrandCentral for Service {
         }
         self.admit(Call::GetPolicySpec, &request)?;
         let wanted = request.get_ref().generation;
-        let mut document = generations.read(wanted).await.map_err(unanswered)?;
+        let mut document = generations.read(wanted).map_err(unanswered)?;
         document.acks = self.shared.spec_acks();
         Ok(Response::new(document))
     }
@@ -1297,30 +1323,10 @@ impl GrandCentral for Service {
         &self,
         request: Request<proto::RollbackRequest>,
     ) -> Result<Response<proto::ApplyResult>, Status> {
-        let generations = &self.shared.generations;
-        if !generations.bound() {
-            return self.sourceless(Call::RollbackPolicySpec, &request);
-        }
         self.admit(Call::RollbackPolicySpec, &request)?;
-        self.leading(Instant::now())?;
-        if !generations.writable() {
-            return Ok(Response::new(read_only(generations)));
-        }
-        let wanted = request.get_ref().generation;
-        if wanted == 0 {
-            return Err(Status::invalid_argument(
-                "generation: a rollback names a generation on file",
-            ));
-        }
-        let EnforceOutcome {
-            standing,
-            ran,
-            needs,
-        } = generations
-            .roll_back_in_turn(wanted)
-            .await
-            .map_err(unanswered)?;
-        Ok(Response::new(verdict(standing, ran, needs, false)))
+        Err(Status::unimplemented(
+            "RollbackPolicySpec is not supported; edit --spec-file to change the policy spec",
+        ))
     }
 
     /// No principal is read, since the answer tells a caller where to go before it holds a session.

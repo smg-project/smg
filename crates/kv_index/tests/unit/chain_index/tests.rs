@@ -3565,7 +3565,7 @@ fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
-    for list in &index.arena.free_tables {
+    for list in &*index.arena.free_tables {
         while list.pop().is_some() {}
     }
 }
@@ -4640,3 +4640,548 @@ fn drop_worker_wraps_low_version_and_reincarnate_inits_coverage_in_step() {
     assert_eq!(run.generation(), 4);
     assert!(has(slab.coverage(id), 0));
 }
+
+fn arena_fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let (_, after) = source
+        .split_once(signature)
+        .unwrap_or_else(|| panic!("{signature} missing from arena.rs"));
+    let open = after.find('{').expect("opening brace");
+    let mut depth = 0usize;
+    for (offset, ch) in after[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &after[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed brace in {signature}");
+}
+
+#[test]
+fn in_place_table_shape_loads_use_acquire_ordering() {
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/chain_index/arena.rs"
+    ));
+    for (reader, writer) in [
+        ("fn partials_shape(", "fn partial_put("),
+        ("fn forwards_shape(", "fn forwards_push("),
+    ] {
+        let reader_body = arena_fn_body(source, reader);
+        assert!(
+            reader_body.contains(".load(Ordering::Acquire)"),
+            "{reader} must load its header with Ordering::Acquire:\n{reader_body}"
+        );
+        assert!(
+            !reader_body.contains(".load(Ordering::Relaxed)"),
+            "{reader} must not load its header with Ordering::Relaxed:\n{reader_body}"
+        );
+        let writer_body = arena_fn_body(source, writer);
+        assert!(
+            writer_body.contains("Ordering::Release"),
+            "{writer} must publish its header with Ordering::Release:\n{writer_body}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
+    use std::sync::{atomic::AtomicBool, Barrier};
+
+    struct DoneGuard<'a>(&'a AtomicBool);
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(16);
+    let chain: Vec<ContentHash> = (0..12).map(|p| content(91, p)).collect();
+    let blocks = blocks_of(&chain);
+    let hashes: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
+
+    let anchor = index.intern_worker("anchor").expect("id");
+    let mut anchor_map = ChainBlockMap::default();
+    index
+        .apply_stored(anchor, &blocks, None, &mut anchor_map)
+        .expect("anchor");
+
+    let pinned_cutoffs = [3usize, 4, 5, 6];
+    let mut pinned = Vec::with_capacity(pinned_cutoffs.len());
+    let mut pinned_maps = Vec::with_capacity(pinned_cutoffs.len());
+    for (i, &cutoff) in pinned_cutoffs.iter().enumerate() {
+        let id = index.intern_worker(&format!("pinned-{i}")).expect("id");
+        let mut map = ChainBlockMap::default();
+        index
+            .apply_stored(id, &blocks[..cutoff], None, &mut map)
+            .expect("pinned");
+        pinned.push((id, cutoff as u32));
+        pinned_maps.push(map);
+    }
+
+    let churn0 = index.intern_worker("churn-0").expect("id");
+    let churn1 = index.intern_worker("churn-1").expect("id");
+    let mut map0 = ChainBlockMap::default();
+    let mut map1 = ChainBlockMap::default();
+    index
+        .apply_stored(churn0, &blocks[..2], None, &mut map0)
+        .expect("churn0 init");
+
+    let run_id = anchor_map.get(blocks[0].seq_hash).expect("mapped").run;
+    let run = index.slab.run(run_id);
+    let table_before = run.partials.load(Ordering::Acquire);
+    let version_before = run.version.load(Ordering::Acquire);
+    let (slots_before, used_before) = index.arena.partials_shape(table_before);
+    assert!(used_before < slots_before, "expected in-place partial room");
+
+    index.apply_removed(churn0, &hashes[..2], &mut map0);
+    index
+        .apply_stored(churn0, &blocks[..8], None, &mut map0)
+        .expect("churn0 re-store");
+    assert_eq!(run.version.load(Ordering::Acquire), version_before);
+    assert_eq!(run.partials.load(Ordering::Acquire), table_before);
+    assert_eq!(index.arena.partials_shape(table_before).1, used_before + 1);
+
+    let mut steady_mask = 1u64 << anchor;
+    for &(id, _) in &pinned {
+        steady_mask |= 1u64 << id;
+    }
+    let done = AtomicBool::new(false);
+    let lookups = AtomicUsize::new(0);
+    let gate = Barrier::new(4);
+
+    std::thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for reader in 0..2u64 {
+            let (index, chain, pinned, done, lookups, gate) =
+                (&index, &chain, &pinned, &done, &lookups, &gate);
+            readers.push(scope.spawn(move || {
+                gate.wait();
+                let mut round = reader + 1;
+                loop {
+                    let ended = done.load(Ordering::Acquire);
+                    let mut seen = 0u64;
+                    index.score_into(
+                        chain,
+                        |c| c.0,
+                        false,
+                        |worker, score| {
+                            let bit = 1u64 << worker;
+                            assert_eq!(seen & bit, 0, "duplicate worker {worker} in score_into");
+                            seen |= bit;
+                            if worker == anchor {
+                                assert_eq!(score, 12);
+                            } else if let Some(&(_, expected)) =
+                                pinned.iter().find(|&&(id, _)| id == worker)
+                            {
+                                assert_eq!(score, expected);
+                            } else {
+                                assert!(
+                                    worker == churn0 || worker == churn1,
+                                    "unexpected worker {worker}"
+                                );
+                                assert!(score == 2 || score == 8, "unexpected cutoff {score}");
+                            }
+                        },
+                    );
+                    assert_eq!(seen & steady_mask, steady_mask, "missed a steady holder");
+
+                    let mut early_seen = 0u64;
+                    index.score_into(
+                        chain,
+                        |c| c.0,
+                        true,
+                        |worker, score| {
+                            let bit = 1u64 << worker;
+                            assert_eq!(early_seen & bit, 0, "duplicate worker {worker} early_exit");
+                            early_seen |= bit;
+                            assert_eq!(score, 1);
+                        },
+                    );
+                    assert_eq!(early_seen & steady_mask, steady_mask);
+
+                    let (kept, _) = deepest(index, chain, &EVERY, 16, round);
+                    assert!(
+                        kept.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                        "duplicate worker in deepest_into: {kept:?}"
+                    );
+                    assert!(kept.contains(&(anchor, 12)));
+                    for &entry in pinned {
+                        assert!(kept.contains(&entry), "missing {entry:?} in {kept:?}");
+                    }
+
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                    round += 2;
+                    if ended {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for (worker, map, initial) in [(churn0, &mut map0, 8usize), (churn1, &mut map1, 0usize)] {
+            let (index, blocks, hashes, gate) = (&index, &blocks, &hashes, &gate);
+            writers.push(scope.spawn(move || {
+                gate.wait();
+                let mut held = initial;
+                for round in 0..2_000usize {
+                    if held > 0 {
+                        index.apply_removed(worker, &hashes[..held], map);
+                    }
+                    let next = if round % 2 == 0 { 2 } else { 8 };
+                    index
+                        .apply_stored(worker, &blocks[..next], None, map)
+                        .expect("churn store");
+                    held = next;
+                }
+            }));
+        }
+
+        {
+            let _guard = DoneGuard(&done);
+            for handle in writers {
+                handle.join().expect("writer thread");
+            }
+        }
+        for handle in readers {
+            handle.join().expect("reader thread");
+        }
+    });
+
+    assert!(lookups.load(Ordering::Relaxed) > 0);
+    assert_eq!(index.stats().splits_by_prefix_holders, 0);
+    assert_eq!(index.stats().moved_hashes, 0);
+
+    let mut reference = ReferenceIndexer::new();
+    reference.apply_stored(anchor, &blocks, None).expect("ref");
+    for &(id, cutoff) in &pinned {
+        reference
+            .apply_stored(id, &blocks[..cutoff as usize], None)
+            .expect("ref pinned");
+    }
+    for worker in [churn0, churn1] {
+        reference
+            .apply_stored(worker, &blocks[..8], None)
+            .expect("ref churn");
+    }
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    let mut expected_scores: Vec<(u32, u32)> = reference.find_matches(&chain).into_iter().collect();
+    expected_scores.sort_unstable();
+    assert_eq!(scores(&index, &chain), expected_scores);
+}
+
+#[test]
+fn root_nonempty_tracks_every_root_shard_and_bit() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+
+    let mut per_shard: Vec<Option<StoredBlock>> = vec![None; ROOT_SHARDS as usize];
+    let mut found = 0usize;
+    for attempt in 0..10_000u64 {
+        let hash = content(10_000 + attempt, 0);
+        let shard = index.root_for(hash.0) as usize;
+        if per_shard[shard].is_none() {
+            per_shard[shard] = Some(blocks_of(&[hash])[0]);
+            found += 1;
+            if found == ROOT_SHARDS as usize {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        found, ROOT_SHARDS as usize,
+        "root sharding did not reach all {ROOT_SHARDS} shards within 10_000 attempts"
+    );
+    let blocks: Vec<StoredBlock> = per_shard.into_iter().map(Option::unwrap).collect();
+
+    assert!(index.is_empty());
+    assert_eq!(index.root_nonempty.load(Ordering::Acquire), 0);
+    for (shard, &block) in blocks.iter().enumerate() {
+        index
+            .apply_stored(w, &[block], None, &mut map)
+            .expect("store");
+        assert!(!index.is_empty());
+        assert_eq!(index.root_nonempty.load(Ordering::Acquire), 1u64 << shard);
+        index.apply_removed(w, &[block.seq_hash], &mut map);
+        assert!(index.is_empty());
+        assert_eq!(index.root_nonempty.load(Ordering::Acquire), 0);
+    }
+
+    for &block in &blocks {
+        index
+            .apply_stored(w, &[block], None, &mut map)
+            .expect("store all");
+    }
+    assert!(!index.is_empty());
+    assert_eq!(index.root_nonempty.load(Ordering::Acquire), u64::MAX);
+    for (idx, &block) in blocks.iter().enumerate() {
+        index.apply_removed(w, &[block.seq_hash], &mut map);
+        assert_eq!(index.is_empty(), idx + 1 == blocks.len());
+    }
+
+    for &block in &blocks {
+        index
+            .apply_stored(w, &[block], None, &mut map)
+            .expect("store all again");
+    }
+    for (idx, &block) in blocks.iter().rev().enumerate() {
+        index.apply_removed(w, &[block.seq_hash], &mut map);
+        assert_eq!(index.is_empty(), idx + 1 == blocks.len());
+    }
+}
+
+#[test]
+fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
+    use std::sync::{atomic::AtomicBool, Barrier};
+
+    struct SetFlag<'a>(&'a AtomicBool);
+    impl Drop for SetFlag<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(4);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut root_0 = None;
+    let mut root_63 = None;
+    for attempt in 0..10_000u64 {
+        let hash = content(20_000 + attempt, 0);
+        match index.root_for(hash.0) {
+            0 if root_0.is_none() => root_0 = Some(blocks_of(&[hash])[0]),
+            id if id == ROOT_SHARDS - 1 && root_63.is_none() => {
+                root_63 = Some(blocks_of(&[hash])[0]);
+            }
+            _ => {}
+        }
+        if root_0.is_some() && root_63.is_some() {
+            break;
+        }
+    }
+    let block_0 = root_0.expect("root 0 not reached within 10_000 attempts");
+    let block_63 = root_63.expect("root 63 not reached within 10_000 attempts");
+
+    index
+        .apply_stored(w, &[block_63], None, &mut map)
+        .expect("initial root 63 store");
+    assert_eq!(
+        index.root_nonempty.load(Ordering::Acquire),
+        1u64 << (ROOT_SHARDS - 1)
+    );
+
+    let done = AtomicBool::new(false);
+    let first_on_root_0 = AtomicBool::new(false);
+    let reader_ack = AtomicBool::new(false);
+    let reader_done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _exit = SetFlag(&reader_done);
+            gate.wait();
+            let mut local = 0usize;
+            let mut acked = false;
+            while !done.load(Ordering::Acquire) {
+                let on_root_0 = !acked && first_on_root_0.load(Ordering::Acquire);
+                assert!(!index.is_empty());
+                local += 1;
+                if on_root_0 {
+                    reader_ack.store(true, Ordering::Release);
+                    acked = true;
+                }
+            }
+            reads.store(local, Ordering::Release);
+        });
+        gate.wait();
+        let _finish = SetFlag(&done);
+        for round in 0..=2_000 {
+            index
+                .apply_stored(w, &[block_0], None, &mut map)
+                .expect("store root 0");
+            index.apply_removed(w, &[block_63.seq_hash], &mut map);
+            if round == 0 {
+                assert_eq!(index.root_nonempty.load(Ordering::Acquire), 1u64);
+                first_on_root_0.store(true, Ordering::Release);
+                while !reader_ack.load(Ordering::Acquire) && !reader_done.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                if reader_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            index
+                .apply_stored(w, &[block_63], None, &mut map)
+                .expect("store root 63");
+            index.apply_removed(w, &[block_0.seq_hash], &mut map);
+        }
+    });
+
+    assert!(reader_ack.load(Ordering::Acquire));
+    assert!(reads.load(Ordering::Acquire) > 0);
+    assert_eq!(
+        index.root_nonempty.load(Ordering::Acquire),
+        1u64 << (ROOT_SHARDS - 1)
+    );
+    index.apply_removed(w, &[block_63.seq_hash], &mut map);
+    assert!(index.is_empty());
+}
+
+#[test]
+fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
+    let index = ChainIndex::with_max_workers(4);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    assert_eq!([w0, w1, w2], [0, 1, 2]);
+    let mut m0 = ChainBlockMap::default();
+    let mut m1 = ChainBlockMap::default();
+    let mut m2 = ChainBlockMap::default();
+    let runs_died_slots = || {
+        [
+            index.worker_counters[w0 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[w1 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[w2 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[3].runs_died.load(Ordering::Relaxed),
+        ]
+    };
+
+    let mut distinct = Vec::with_capacity(4);
+    let mut shards = FxHashSet::default();
+    for attempt in 0..10_000u64 {
+        let head = content(200 + attempt, 0);
+        if shards.insert(index.root_for(head.0)) {
+            distinct.push(blocks_of(&[head, content(200 + attempt, 1)]));
+            if distinct.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        distinct.len(),
+        4,
+        "root sharding did not yield 4 distinct shards within 10_000 attempts"
+    );
+    let [c0, c1, c2, c3]: [Vec<StoredBlock>; 4] = distinct.try_into().expect("4 chains");
+
+    index.apply_stored(w0, &c0, None, &mut m0).expect("s0");
+    index.apply_stored(w1, &c1, None, &mut m1).expect("s1");
+    index.apply_stored(w2, &c2, None, &mut m2).expect("s2");
+    assert_eq!(index.current_size(), 6);
+    assert_eq!(index.entry_count(), 6);
+    assert_eq!(index.worker_block_count(w1), 2);
+    assert_eq!(index.stats().runs_died, 0);
+    assert_eq!(runs_died_slots(), [0, 0, 0, 0]);
+
+    let seqs1: Vec<SequenceHash> = c1.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &seqs1, &mut m1);
+    assert_eq!(index.worker_block_count(w1), 0);
+    assert_eq!(index.stats().runs_died, 1);
+    assert_eq!(runs_died_slots(), [0, 1, 0, 0]);
+
+    index.apply_cleared(w2, &mut m2);
+    assert_eq!(index.worker_block_count(w2), 0);
+    assert_eq!(index.stats().runs_died, 2);
+    assert_eq!(runs_died_slots(), [0, 1, 1, 0]);
+
+    index.remove_worker(w0, m0);
+    assert_eq!(index.stats().runs_died, 3);
+    assert_eq!(runs_died_slots(), [1, 1, 1, 0]);
+    assert!(index.is_empty());
+
+    let reused = index.intern_worker("w3").expect("w3");
+    assert_eq!(reused, w0);
+    let mut m3 = ChainBlockMap::default();
+    index.apply_stored(reused, &c3, None, &mut m3).expect("s3");
+    assert_eq!(index.stats().runs_died, 3);
+    assert_eq!(runs_died_slots(), [1, 1, 1, 0]);
+    index.apply_cleared(reused, &mut m3);
+    assert_eq!(index.stats().runs_died, 4);
+    assert_eq!(runs_died_slots(), [2, 1, 1, 0]);
+    assert_eq!(index.current_size(), 0);
+    assert_eq!(index.entry_count(), 0);
+    assert!(index.is_empty());
+}
+
+#[test]
+fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
+    let pad = align_of::<CachePadded<u64>>();
+    assert!(pad >= 64);
+    assert_eq!(align_of::<ChainIndex>() % pad, 0);
+    assert_eq!(size_of::<ChainIndex>() % pad, 0);
+    assert_eq!(align_of::<WordArena>() % pad, 0);
+    assert_eq!(align_of::<RunSlab>() % pad, 0);
+
+    let arena_base = std::mem::offset_of!(ChainIndex, arena);
+    let slab_base = std::mem::offset_of!(ChainIndex, slab);
+    let root_base = std::mem::offset_of!(ChainIndex, root_nonempty);
+    assert_eq!(arena_base % pad, 0);
+    assert_eq!(slab_base % pad, 0);
+    assert_eq!(root_base % pad, 0);
+    assert!(std::mem::offset_of!(WordArena, cap_words) <= 64);
+
+    let read_blocks = [
+        std::mem::offset_of!(ChainIndex, child_key_xor) / pad,
+        std::mem::offset_of!(ChainIndex, words) / pad,
+        std::mem::offset_of!(ChainIndex, worker_counters) / pad,
+        std::mem::offset_of!(ChainIndex, max_workers) / pad,
+        std::mem::offset_of!(ChainIndex, worker_to_id) / pad,
+        std::mem::offset_of!(ChainIndex, ids_reused) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, dir)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, free_arrays)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, free_tables)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, free_partials)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, cap_words)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, first)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, dir)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, words)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, live_words)) / pad,
+    ];
+    let free_off = slab_base + std::mem::offset_of!(RunSlab, free);
+    let write_blocks = [
+        (arena_base + std::mem::offset_of!(WordArena, next)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, next)) / pad,
+        free_off / pad,
+        (free_off + size_of::<SegQueue<u32>>() - 1) / pad,
+        root_base / pad,
+        std::mem::offset_of!(ChainIndex, registry) / pad,
+        std::mem::offset_of!(ChainIndex, cap_refusals) / pad,
+        std::mem::offset_of!(ChainIndex, splits_prefix_holders) / pad,
+    ];
+    for (r_idx, &r_block) in read_blocks.iter().enumerate() {
+        for (w_idx, &w_block) in write_blocks.iter().enumerate() {
+            assert_ne!(
+                r_block, w_block,
+                "read field {r_idx} shares a {pad}-byte block with mutable field {w_idx}"
+            );
+        }
+    }
+    assert_ne!(
+        root_base / pad,
+        std::mem::offset_of!(ChainIndex, registry) / pad
+    );
+    assert_ne!(
+        (slab_base + std::mem::offset_of!(RunSlab, next)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, free)) / pad
+    );
+    assert_eq!(size_of::<CachePadded<WorkerCounters>>(), pad);
+    assert_eq!(align_of::<CachePadded<WorkerCounters>>(), pad);
+    assert_eq!(size_of::<CachePadded<AtomicU64>>(), pad);
+    assert_eq!(align_of::<CachePadded<AtomicU64>>(), pad);
+}
+
+mod arena_and_slab_invariants;
+mod internal_invariants;

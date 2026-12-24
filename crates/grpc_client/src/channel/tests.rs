@@ -2625,7 +2625,7 @@ async fn delayed_failed_dial_waiter_adopts_newer_live_connection() {
             if let Some(pos) = current.iter().position(|entry| entry.id == 1) {
                 current.swap_remove(pos);
                 let err = super::DialFailure::timed_out(&"127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT);
-                let _ = tx.send(Some(Err(super::SharedDialError(Arc::new(err)))));
+                let _ = tx.send(Some(Err(Arc::new(tonic::ConnectError(err.into())))));
             }
         }
     });
@@ -5044,21 +5044,24 @@ async fn transport_hook_does_not_report_connected_after_failed_for_dead_connecti
     }
     assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
 
-    ch.shared.notify(&dead_end, Some(0));
+    ch.shared
+        .notify(Some(&dead_end), TransportState::Connected, 0);
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
         "delayed Connected for a closed/failed connection must not undo Failed"
     );
-    ch.shared.notify(&dead_end, None);
+    ch.shared.notify(Some(&dead_end), TransportState::Failed, 0);
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
         "duplicate Failed for the same live connection must fire once"
     );
     let stale_end = Arc::new(End::default());
-    ch.shared.notify(&stale_end, Some(0));
-    ch.shared.notify(&stale_end, None);
+    ch.shared
+        .notify(Some(&stale_end), TransportState::Connected, 0);
+    ch.shared
+        .notify(Some(&stale_end), TransportState::Failed, 0);
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
@@ -5881,13 +5884,7 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
             Some(Arc::downgrade(&shared1)),
         )
         .await;
-        if shared1.take_slot(1, false).is_some() {
-            let res = outcome
-                .inspect_err(|_| shared1.notify_dial_failed(live_gen_1))
-                .map(|c| shared1.publish_live(c))
-                .map_err(|e| super::SharedDialError(Arc::from(e)));
-            let _ = tx1.send(Some(res));
-        }
+        shared1.finish_dial(1, outcome, &tx1);
     });
     ch.shared.dials.store(1, Ordering::Release);
     ch.shared
@@ -5957,7 +5954,7 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
         "stale overlapping dial failure must not emit Failed while conn_2 is ready"
     );
     assert_eq!(
-        conn_2.end.confirm_gen.load(Ordering::Acquire) & 1,
+        conn_2.end.confirm_gen.load(Ordering::Acquire),
         0,
         "stale overlapping dial failure must not poison conn_2 confirmation"
     );
@@ -6039,7 +6036,7 @@ fn multi_thread_eviction_and_late_publication_never_deadlock() {
             .build()
             .expect("multi-thread runtime");
         rt.block_on(async {
-            let refused = testing::refused_endpoint();
+            #[cfg(feature = "test-util")]
             for _ in 0..4 {
                 let (in_hook_tx, in_hook_rx) = mpsc::channel::<()>();
                 let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -6054,10 +6051,23 @@ fn multi_thread_eviction_and_late_publication_never_deadlock() {
                                 .recv_timeout(Duration::from_secs(5));
                         }
                     })));
-                let ch =
-                    Channel::unconnected_with(&refused.url, Duration::from_millis(15), &slow_hook)
-                        .expect("channel");
-                let held = Arc::clone(&ch.shared.dial).lock_owned().await;
+                let mut ch = Channel::unconnected_with(
+                    "http://127.0.0.1:1",
+                    DEFAULT_CONNECT_TIMEOUT,
+                    &slow_hook,
+                )
+                .expect("channel");
+                // The dial opens no socket: it is refused when this test says so.
+                let (fail_tx, fail_rx) = watch::channel(false);
+                Arc::get_mut(&mut ch.shared)
+                    .expect("no clone yet")
+                    .custom_dial = Some(Arc::new(move |_, _| {
+                    let mut fail_rx = fail_rx.clone();
+                    Box::pin(async move {
+                        let _ = fail_rx.wait_for(|fail| *fail).await;
+                        Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused").into())
+                    })
+                }));
                 let mut futs = Vec::new();
                 for _ in 0..4 {
                     let mut clone = ch.clone();
@@ -6073,7 +6083,7 @@ fn multi_thread_eviction_and_late_publication_never_deadlock() {
                     #[expect(clippy::disallowed_methods, reason = "test-only concurrent caller")]
                     handles.push(tokio::spawn(fut));
                 }
-                drop(held);
+                let _ = fail_tx.send(true);
                 tokio::task::spawn_blocking(move || {
                     in_hook_rx
                         .recv_timeout(Duration::from_secs(5))
@@ -6081,23 +6091,18 @@ fn multi_thread_eviction_and_late_publication_never_deadlock() {
                 })
                 .await
                 .expect("hook wait task joined");
-                #[expect(clippy::disallowed_methods, reason = "test-only timer driver wake")]
-                tokio::spawn(async {}).await.expect("wake timer worker");
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(60), std::future::pending::<()>())
-                        .await;
-                let dials_during_hook = ch.shared.dials.load(Ordering::Acquire);
-                drop(release_tx);
                 assert_eq!(
-                    dials_during_hook, 1,
-                    "waiters passing evict_at during publisher hook must wait for claimed outcome"
+                    ch.shared.dials.load(Ordering::Acquire),
+                    1,
+                    "no waiter dials again while the hook runs"
                 );
+                drop(release_tx);
                 for handle in handles {
                     let err = tokio::time::timeout(Duration::from_secs(2), handle)
                         .await
                         .expect("waiter completed promptly after hook released")
                         .expect("waiter task joined")
-                        .expect_err("refused endpoint fails");
+                        .expect_err("the dial failed");
                     let status = tonic::Status::from_error(err);
                     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
                     assert_eq!(
@@ -6156,6 +6161,176 @@ fn multi_thread_eviction_and_late_publication_never_deadlock() {
         .recv_timeout(Duration::from_secs(10))
         .expect("multi-thread eviction and late publication must not deadlock");
     worker.join().expect("helper thread finished cleanly");
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiter_at_its_deadline_reads_the_failure_a_slow_transport_hook_still_holds() {
+    let (in_hook_tx, in_hook_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    // The hook holds only the thread the dial fails on, never this test's own.
+    let test_thread = std::thread::current().id();
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        if state == TransportState::Failed {
+            let _ = in_hook_tx.send(());
+            if std::thread::current().id() != test_thread {
+                let _ = release_rx.lock().expect("release_rx").recv();
+            }
+        }
+    })));
+    let connect_timeout = Duration::from_millis(300);
+    let ch =
+        Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial).expect("channel");
+    let (tx, rx) = watch::channel(None);
+    let dial_deadline = tokio::time::Instant::now() + connect_timeout;
+    #[expect(clippy::disallowed_methods, reason = "test-only dial task")]
+    let task = tokio::spawn(std::future::pending());
+    ch.shared.dials.store(1, Ordering::Release);
+    ch.shared
+        .slots
+        .lock()
+        .unwrap()
+        .push(Arc::new(super::DialSlot {
+            id: 1,
+            live_gen: 0,
+            dial_deadline,
+            evict_at: dial_deadline + super::DIAL_SLOT_GRACE,
+            rx,
+            task,
+            pinned: super::connection::current_thread_runtime_id(),
+            runtime: tokio::runtime::Handle::current().id(),
+            timed_out: AtomicBool::new(false),
+        }));
+    let mut waiting = ch.clone();
+    let mut waiter = Box::pin(call(
+        &mut waiting,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    // The dial fails on a thread of its own, which then stays inside the hook.
+    let shared = Arc::clone(&ch.shared);
+    let finisher = std::thread::spawn(move || {
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        shared.finish_dial(1, Err(refused.into()), &tx);
+    });
+    in_hook_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the failed dial reaches the hook");
+    assert!(ch.shared.slots.lock().unwrap().is_empty());
+
+    let started = tokio::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(3600), waiter)
+        .await
+        .expect("the waiter does not wait for the hook to return")
+        .expect_err("the dial failed");
+    assert_eq!(started.elapsed(), connect_timeout + super::DIAL_SLOT_GRACE);
+    let status = tonic::Status::from_error(err);
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::ConnectionRefused),
+        "{status:?}"
+    );
+    assert_eq!(
+        ch.shared.dials.load(Ordering::Acquire),
+        1,
+        "the waiter did not dial again"
+    );
+    drop(release_tx);
+    finisher.join().expect("the dial task's last step");
+    drop(waiting);
+    drop(ch);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dial_task_makes_its_connection_live_in_the_step_that_removes_its_slot() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only in-memory peer")]
+    let peer = tokio::spawn(serve_grpc_ok(server, |_| {}));
+    let ch = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("channel");
+    let dialled = super::connection::connect_io(
+        client,
+        "in-memory".to_owned(),
+        crate::RequestDeadline::after(DEFAULT_CONNECT_TIMEOUT),
+        false,
+        None,
+    )
+    .await
+    .expect("in-memory connection");
+    let dialled_end = Arc::clone(&dialled.end);
+    let (tx, rx) = watch::channel(None);
+    let dial_deadline = tokio::time::Instant::now() + DEFAULT_CONNECT_TIMEOUT;
+    #[expect(clippy::disallowed_methods, reason = "test-only dial task")]
+    let task = tokio::spawn(std::future::pending());
+    ch.shared.dials.store(1, Ordering::Release);
+    ch.shared
+        .slots
+        .lock()
+        .unwrap()
+        .push(Arc::new(super::DialSlot {
+            id: 1,
+            live_gen: 0,
+            dial_deadline,
+            evict_at: dial_deadline + super::DIAL_SLOT_GRACE,
+            rx,
+            task,
+            pinned: super::connection::current_thread_runtime_id(),
+            runtime: tokio::runtime::Handle::current().id(),
+            timed_out: AtomicBool::new(false),
+        }));
+    let mut waiting = ch.clone();
+    let mut waiter = Box::pin(call(
+        &mut waiting,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    // The commit waits for `live`, which this test holds. A caller reads `slots` before it
+    // dials: whenever it can, the slot must still be there.
+    let finisher = {
+        let live = ch.shared.live.lock().unwrap();
+        let shared = Arc::clone(&ch.shared);
+        let finisher = std::thread::spawn(move || shared.finish_dial(1, Ok(dialled), &tx));
+        let mut held = 0;
+        while held < 10_000 && !finisher.is_finished() {
+            match ch.shared.slots.try_lock() {
+                Ok(slots) => assert_eq!(
+                    (slots.len(), held),
+                    (1, 0),
+                    "the slot left `slots` before its connection was live"
+                ),
+                Err(std::sync::TryLockError::WouldBlock) => held += 1,
+                Err(poisoned) => panic!("{poisoned}"),
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(held, 10_000, "the dial task commits while it holds `slots`");
+        assert!(live.is_none());
+        finisher
+    };
+    finisher.join().expect("the dial task's last step");
+    assert!(ch.shared.slots.lock().unwrap().is_empty());
+    assert!(Arc::ptr_eq(
+        &ch.shared
+            .live()
+            .expect("the dialled connection is live")
+            .end,
+        &dialled_end,
+    ));
+    let response = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the waiter is woken")
+        .expect("the waiter uses the dialled connection");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        ch.shared.dials.load(Ordering::Acquire),
+        1,
+        "no caller dialled again"
+    );
+    drop(response);
+    drop(waiting);
+    drop(ch);
+    peer.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -6591,6 +6766,82 @@ fn reentrant_transport_hook_never_deadlocks_channel() {
             *slot3.lock().expect("slot3") = None;
             drop(ch3);
             drop(held3);
+
+            // A dial fails while another slot has expired: the call its hook makes evicts that
+            // slot, which raises a second `Failed` from inside the hook of the first.
+            let cell4: Arc<Mutex<Option<Channel>>> = Arc::new(Mutex::new(None));
+            let depth4 = Arc::new(AtomicUsize::new(0));
+            let deepest4 = Arc::new(AtomicUsize::new(0));
+            let heard4 = Arc::new(AtomicUsize::new(0));
+            let dial4 = EngineDial::default().with_transport_hook(Some(Arc::new({
+                let (cell, depth) = (Arc::clone(&cell4), Arc::clone(&depth4));
+                let (deepest, heard) = (Arc::clone(&deepest4), Arc::clone(&heard4));
+                move |state| {
+                    let nested = depth.fetch_add(1, Ordering::AcqRel) + 1;
+                    deepest.fetch_max(nested, Ordering::AcqRel);
+                    if state == TransportState::Failed {
+                        if let Some(mut clone) = cell.lock().expect("cell").clone() {
+                            let mut fut = Box::pin(call(
+                                &mut clone,
+                                request("/health", tonic::body::Body::empty()),
+                            ));
+                            let _ = fut.as_mut().now_or_never();
+                        }
+                        heard.fetch_add(1, Ordering::AcqRel);
+                    }
+                    depth.fetch_sub(1, Ordering::AcqRel);
+                }
+            })));
+            let ch4 = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial4)
+                .expect("ch4");
+            *cell4.lock().expect("cell4") = Some(ch4.clone());
+            let held4 = Arc::clone(&ch4.shared.dial).lock_owned().await;
+            let mut c4 = ch4.clone();
+            let mut parked = Box::pin(call(
+                &mut c4,
+                request("/health", tonic::body::Body::empty()),
+            ));
+            assert!(futures::poll!(&mut parked).is_pending());
+            let (tx_b, rx_b) = watch::channel(None);
+            let later = tokio::time::Instant::now() + Duration::from_secs(60);
+            #[expect(clippy::disallowed_methods, reason = "test-only dial task")]
+            let task_b = tokio::spawn(std::future::pending());
+            ch4.shared.dials.store(2, Ordering::Release);
+            ch4.shared
+                .slots
+                .lock()
+                .unwrap()
+                .push(Arc::new(super::DialSlot {
+                    id: 2,
+                    live_gen: 0,
+                    dial_deadline: later,
+                    evict_at: later,
+                    rx: rx_b,
+                    task: task_b,
+                    pinned: super::connection::current_thread_runtime_id(),
+                    runtime: tokio::runtime::Handle::current().id(),
+                    timed_out: AtomicBool::new(false),
+                }));
+            tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+            assert_eq!(ch4.shared.slots.lock().unwrap().len(), 2);
+            let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+            ch4.shared.finish_dial(2, Err(refused.into()), &tx_b);
+            assert_eq!(
+                heard4.load(Ordering::Acquire),
+                2,
+                "the failed dial and the evicted slot each report Failed"
+            );
+            assert_eq!(
+                deepest4.load(Ordering::Acquire),
+                1,
+                "the second Failed waits for the hook of the first to return"
+            );
+            assert_eq!(ch4.shared.dials.load(Ordering::Acquire), 3);
+            *cell4.lock().expect("cell4") = None;
+            drop(parked);
+            drop(c4);
+            drop(ch4);
+            drop(held4);
         });
         let _ = done_tx.send(());
     });

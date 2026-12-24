@@ -174,7 +174,7 @@ fn a_long_answer_leaves_a_debt_that_refuses_the_next_frame() {
 }
 
 #[test]
-fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
+fn an_uncounted_unclean_end_and_a_release_keep_the_charge_and_take_the_word() {
     let after = |says: &dyn Fn(&MemoryStore, &Hand, &Lease)| {
         let bed = bed(&sixty());
         let store = &bed.0;
@@ -189,13 +189,13 @@ fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
         say_sent(store, hand, lease);
         let end = proto::Completed {
             status: 500,
-            ..ending(lease, Class::ServerError, (10, 5))
+            ..ending(lease, Class::ServerError, (0, 0))
         };
         say_ended(store, hand, &end);
     });
     let cancelled = after(&|store, hand, lease| {
         say_sent(store, hand, lease);
-        say_ended(store, hand, &ending(lease, Class::Cancelled, (10, 5)));
+        say_ended(store, hand, &ending(lease, Class::Cancelled, (0, 0)));
     });
     let given_up = after(&|store, hand, lease| say_given_up(store, hand, lease));
     let given_up_sent = after(&|store, hand, lease| {
@@ -479,13 +479,17 @@ fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     let one = kept(store);
     about(spent("acme"), 15.0);
     about(spent("zeta"), 40.0);
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    let of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
     let unnamed = kept(store);
     assert_eq!(
         [both, one, unnamed],
-        [2, 1, 1],
-        "a word a tenant's frame, and none for a frame of no tenant"
+        [2, 1, 2],
+        "a word a tenant's frame, and one for a frame of no tenant"
     );
+    say_ended(store, &hand, &good(&of_no_tenant, 10, 5));
+    about(spent_of(store, 0), 15.0);
+    about(spent("acme"), 15.0);
+    about(spent("zeta"), 40.0);
 }
 
 #[test]
@@ -599,8 +603,8 @@ fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
     let (decision, _unfiled) = decided.expect("the engine decides");
     assert!(decision.pick().is_some(), "{decision:?}");
     faulted();
-    // Use a tenantless frame so a leaked record cannot hide behind a fresh one.
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    // Use an uncharged retry so a leaked record cannot hide behind a fresh one.
+    let _uncharged = leased(&bed, sized(frame_for(MODEL, 3, 3), 0, 1), GATEWAY);
     assert_eq!(kept(store), 0, "the fault took the word");
     about(spent_of(store, fingerprint(b"acme")), 40.0);
 }
@@ -717,4 +721,33 @@ fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
         say_sent(store, &hand, &lease);
         say_ended(store, &hand, &good(&lease, 0, 0));
     }
+}
+
+#[test]
+fn cancelled_and_failed_frames_carrying_counts_true_up_at_the_controller() {
+    let run = |class: Class, status: u32, counts: (u32, u32)| {
+        let bed = bed(&sixty());
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let lease = leased(&bed, asking(1, 40), GATEWAY);
+        say_sent(store, &hand, &lease);
+        let frame = proto::Completed {
+            status,
+            ..ending(&lease, class, counts)
+        };
+        say_ended(store, &hand, &frame);
+        stands(store)
+    };
+    let (spent, left) = run(Class::Cancelled, 0, (40, 12));
+    about(spent, 52.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (10, 5));
+    about(spent, 45.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (55, 8));
+    about(spent, 63.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::Cancelled, 0, (0, 0));
+    about(spent, 40.0);
+    assert_eq!(left, 0);
 }
