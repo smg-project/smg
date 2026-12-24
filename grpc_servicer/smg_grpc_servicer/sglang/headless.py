@@ -96,12 +96,14 @@ def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) 
     (:func:`smg_grpc_servicer.sglang.rust.launch_scheduler_ranks`); this
     standalone form keeps a supervisor of its own. When ``handshake_address``
     is ``None`` (a multi-node follower with no rank-zero schedulers), the ZMQ
-    plugin stays inactive and only grammar attribution is enabled."""
-    from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV
+    plugin stays inactive: the ranks get grammar attribution and the marker of
+    a servicer's rank, under which they close their unread metrics socket."""
+    from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, SERVICER_RANK_ENV
 
     if handshake_address is None:
         os.environ.pop(HANDSHAKE_ENV, None)
         os.environ.setdefault(GRAMMAR_ATTRIBUTION_ENV, "1")
+        os.environ[SERVICER_RANK_ENV] = "1"
     else:
         os.environ[HANDSHAKE_ENV] = handshake_address
         os.environ[ENGINE_INDEX_ENV] = str(engine_index)
