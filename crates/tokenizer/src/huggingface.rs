@@ -4216,7 +4216,7 @@ impl HuggingFaceTokenizer {
     }
 
     /// Direct-span path for DeepSeek V4.1 with single-pass marked fallback when
-    /// `render_v41` encounters an image or `content_blocks`; kept out of line
+    /// `render_v41_with_prepared` encounters an image or `content_blocks`; kept out of line
     /// so `apply_with_encoding`'s prologue stays small for other renderers.
     #[inline(never)]
     fn apply_deepseek_v41_with_encoding(

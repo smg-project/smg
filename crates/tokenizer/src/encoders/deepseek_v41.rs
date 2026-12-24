@@ -410,7 +410,7 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
 /// list content, rejects placeholder text, runs the `content_blocks` image
 /// pass, and fills missing string content from text blocks. The returned flag
 /// is set when any message carries `content_blocks` or an image became `IMAGE`;
-/// `render_v41` takes direct spans only when `false`, so every `IMAGE` write must set it.
+/// `render_v41_with_prepared` takes direct spans only when `false`, so every `IMAGE` write must set it.
 fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool), DsEncodingError> {
     let mut needs_marked = false;
     for msg in &mut messages {
