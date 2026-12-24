@@ -923,8 +923,15 @@ async fn probe_instance_id_stays_pinned_across_reconnect_and_new_probe_sees_new_
     // Start an in-flight probe on conn 1, held on peer 1.
     let ch_for_probe = ch.clone();
     #[expect(clippy::disallowed_methods, reason = "test-only in-flight probe")]
-    let in_flight = tokio::spawn(async move { ch_for_probe.probe_instance_id().await });
-    probe_entered_rx.await.expect("probe reached peer 1");
+    let mut in_flight = tokio::spawn(async move { ch_for_probe.probe_instance_id().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = probe_entered_rx => res.expect("probe reached peer 1"),
+            res = &mut in_flight => panic!("probe exited before reaching peer 1: {res:?}"),
+        }
+    })
+    .await
+    .expect("probe reached peer 1 within deadline");
 
     // Reconnect the channel to peer 2 while the first probe is still in flight on conn 1.
     override_host.set(vec![addr2]);
@@ -1561,8 +1568,8 @@ fn stalled_hook_queue_stays_bounded_at_two_failure_entries_across_drainer_and_fo
         t3.join().expect("T3 joined");
         assert_eq!(
             ch.shared.events.lock().expect("events").entries.len(),
-            2,
-            "interleaved drainer + multiple foreign failures must stay bounded at 2 entries"
+            4,
+            "consecutive compaction keeps 4 FIFO origin bursts (not 50 entries) while preserving origin order"
         );
 
         drop(release_tx);

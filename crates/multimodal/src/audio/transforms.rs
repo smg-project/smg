@@ -1403,8 +1403,12 @@ thread_local! {
     static EXACT_LIMBS_STRIDE2_8_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Stride-2 4-output AVX2 tail iterations on this thread.
     static EXACT_LIMBS_STRIDE2_4_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// General-stride 4-output AVX2 loop iterations on this thread.
-    static EXACT_LIMBS_GENERAL_4_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// General-stride 4-output AVX2 fast (`chunks_exact`) loop iterations on this thread.
+    static EXACT_LIMBS_GENERAL_4_FAST_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// General-stride 4-output AVX2 fallback loop iterations on this thread.
+    static EXACT_LIMBS_GENERAL_4_FALLBACK_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// General-stride 4-output AVX2 empty-taps loop iterations on this thread.
+    static EXACT_LIMBS_GENERAL_4_EMPTY_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 1..=3 block remainder epilogue calls on this thread.
     static EXACT_LIMBS_REM_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Fast (`hi >= 4 || hi <= -5`, i.e. `x >= 2^66 || x < -2^66`) AVX2 `i128 -> f64` entries.
@@ -1879,7 +1883,10 @@ fn convolve_exact_phase_stride2_avx2(
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "phase loop geometry")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "out-of-line general AVX2 phase kernel takes explicit strip slices and strides"
+)]
 fn convolve_exact_phase_general_avx2(
     q_phase: &[i64],
     phase_taps: &[i64],
@@ -1890,31 +1897,99 @@ fn convolve_exact_phase_general_avx2(
     output_scale: f64,
     out: &mut [f32],
 ) -> usize {
-    let len = phase_taps.len();
+    // Macro keeps one shared 4-output dot/recombine body without target_feature outlining.
+    macro_rules! dot_4_avx2 {
+        ($tc:expr, $s0:expr, $s1:expr, $s2:expr, $s3:expr, $scale:expr) => {{
+            let (r0, r1) = dot_pair_4tap_avx2($tc, $s0, $s1);
+            let (r2, r3) = dot_pair_4tap_avx2($tc, $s2, $s3);
+            let [p00, p01, p10, p11] = transpose_4x4_vecs(r0, r1, r2, r3);
+            limbs_to_f32x4_avx2(p00, p01, p10, p11, $scale)
+        }};
+    }
+
+    let quads = phase_blocks / 4;
+    if quads == 0 {
+        return 0;
+    }
     let (tc, _) = phase_taps.as_chunks::<4>();
-    let (mut b, mut base, mut out_idx) = (0_usize, 0_usize, phase_idx);
+    let tap_len = tc.len() * 4;
+    let need_q = (quads * 4 - 1) * orig_freq + tap_len;
+    let need_out = phase_idx + (quads * 4 - 1) * new_freq + 1;
+    assert!(
+        orig_freq > 0 && new_freq > 0 && q_phase.len() >= need_q && out.len() >= need_out,
+        "general phase slice too short: phase_blocks={phase_blocks} orig_freq={orig_freq} new_freq={new_freq} phase_idx={phase_idx} q_len={} need_q={need_q} out_len={} need_out={need_out}",
+        q_phase.len(),
+        out.len(),
+    );
+    if tc.is_empty() {
+        #[cfg(test)]
+        EXACT_LIMBS_GENERAL_4_EMPTY_ENTRIES.with(|c| c.set(c.get() + quads));
+        let z = (0.0 * output_scale) as f32;
+        for q in 0..quads {
+            store_strided_4(out, phase_idx + q * 4 * new_freq, new_freq, [z; 4]);
+        }
+        return quads * 4;
+    }
+    let mut b = 0_usize;
+    if orig_freq >= tap_len {
+        let out_tail = &mut out[phase_idx..];
+        let (q_step, out_stride) = (4 * orig_freq, 4 * new_freq);
+        let fast_quads = quads
+            .min(q_phase.len() / q_step)
+            .min(out_tail.len() / out_stride);
+        for (qw, oc) in q_phase
+            .chunks_exact(q_step)
+            .take(fast_quads)
+            .zip(out_tail.chunks_exact_mut(out_stride))
+        {
+            #[cfg(test)]
+            EXACT_LIMBS_GENERAL_4_FAST_ENTRIES.with(|c| c.set(c.get() + 1));
+            let (b0, r) = qw.split_at(orig_freq);
+            let (b1, r) = r.split_at(orig_freq);
+            let (b2, b3) = r.split_at(orig_freq);
+            let vals = dot_4_avx2!(
+                tc,
+                b0[..tap_len].as_chunks::<4>().0,
+                b1[..tap_len].as_chunks::<4>().0,
+                b2[..tap_len].as_chunks::<4>().0,
+                b3[..tap_len].as_chunks::<4>().0,
+                output_scale
+            );
+            let (c0, r) = oc.split_at_mut(new_freq);
+            let (c1, r) = r.split_at_mut(new_freq);
+            let (c2, c3) = r.split_at_mut(new_freq);
+            c0[0] = vals[0];
+            c1[0] = vals[1];
+            c2[0] = vals[2];
+            c3[0] = vals[3];
+        }
+        b = fast_quads * 4;
+    }
     while b + 4 <= phase_blocks {
         #[cfg(test)]
-        EXACT_LIMBS_GENERAL_4_ENTRIES.with(|c| c.set(c.get() + 1));
+        EXACT_LIMBS_GENERAL_4_FALLBACK_ENTRIES.with(|c| c.set(c.get() + 1));
+        let base = b * orig_freq;
         let s = |k: usize| {
-            q_phase[base + k * orig_freq..base + k * orig_freq + len]
+            q_phase[base + k * orig_freq..base + k * orig_freq + tap_len]
                 .as_chunks::<4>()
                 .0
         };
-        let (r0, r1) = dot_pair_4tap_avx2(tc, s(0), s(1));
-        let (r2, r3) = dot_pair_4tap_avx2(tc, s(2), s(3));
-        let [p00, p01, p10, p11] = transpose_4x4_vecs(r0, r1, r2, r3);
-        store_strided_4(
-            out,
-            out_idx,
-            new_freq,
-            limbs_to_f32x4_avx2(p00, p01, p10, p11, output_scale),
-        );
+        let vals = dot_4_avx2!(tc, s(0), s(1), s(2), s(3), output_scale);
+        store_strided_4(out, phase_idx + b * new_freq, new_freq, vals);
         b += 4;
-        base += 4 * orig_freq;
-        out_idx += 4 * new_freq;
     }
     b
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn exact_phase_remainder_blocks(phase_blocks: usize, done: usize) -> usize {
+    let rem = phase_blocks - done;
+    assert!(
+        rem <= 3,
+        "phase kernel left rem={rem} blocks (done={done}, phase_blocks={phase_blocks})"
+    );
+    rem
 }
 
 /// Exact AVX2 `4x2` `vpmuldq` limb convolution emitting 4 outputs per AVX2 vector epilogue.
@@ -2001,7 +2076,7 @@ fn convolve_exact_strip_limbs_avx2(
             )
         };
 
-        let rem = phase_blocks - b;
+        let rem = exact_phase_remainder_blocks(phase_blocks, b);
         if rem > 0 {
             #[cfg(test)]
             EXACT_LIMBS_REM_ENTRIES.with(|c| c.set(c.get() + 1));
@@ -3468,13 +3543,31 @@ mod tests {
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn general_road_counts() -> (usize, usize, usize) {
+            (
+                super::super::EXACT_LIMBS_GENERAL_4_FAST_ENTRIES.with(std::cell::Cell::get),
+                super::super::EXACT_LIMBS_GENERAL_4_FALLBACK_ENTRIES.with(std::cell::Cell::get),
+                super::super::EXACT_LIMBS_GENERAL_4_EMPTY_ENTRIES.with(std::cell::Cell::get),
+            )
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn general_road_delta(
+            before: (usize, usize, usize),
+            after: (usize, usize, usize),
+        ) -> (usize, usize, usize) {
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         fn road_counts() -> (usize, usize, usize, usize, usize, usize) {
+            let (g_fast, g_fallback, g_empty) = general_road_counts();
             (
                 super::super::EXACT_LIMBS_STRIDE1_8_ENTRIES.with(std::cell::Cell::get),
                 super::super::EXACT_LIMBS_STRIDE1_4_ENTRIES.with(std::cell::Cell::get),
                 super::super::EXACT_LIMBS_STRIDE2_8_ENTRIES.with(std::cell::Cell::get),
                 super::super::EXACT_LIMBS_STRIDE2_4_ENTRIES.with(std::cell::Cell::get),
-                super::super::EXACT_LIMBS_GENERAL_4_ENTRIES.with(std::cell::Cell::get),
+                g_fast + g_fallback + g_empty,
                 super::super::EXACT_LIMBS_REM_ENTRIES.with(std::cell::Cell::get),
             )
         }
@@ -5160,6 +5253,521 @@ mod tests {
             assert!(entries
                 .iter()
                 .all(|k| k.byte_size() <= MAX_CACHED_KERNEL_BYTES));
+        }
+
+        #[test]
+        fn exact_limbs_general_phase_hoisted_bounds_and_hostile_shapes() {
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let output_scale = 2f64.powi(-102);
+
+            // Asymmetric taps & samples across orig_freq in [3, 5, 147] and contiguous blocks 1..=13.
+            for (orig_freq, new_freq, tap_len) in [
+                (3_usize, 1_usize, 4_usize),
+                (3, 5, 8),
+                (5, 3, 16),
+                (147, 80, 32),
+            ] {
+                let taps: Vec<i64> = (0..tap_len)
+                    .map(|t| {
+                        let v = ((t as i64 + 1) * 73_123_456_789) << 16;
+                        if t % 2 == 0 {
+                            v
+                        } else {
+                            -(v / 3 + 19)
+                        }
+                    })
+                    .collect();
+                let mk = |use_limbs: bool| {
+                    pack_exact_kernel_limbs(
+                        PolyphaseKernel {
+                            key: (orig_freq, new_freq),
+                            kernel_len: tap_len,
+                            taps: taps.clone(),
+                            phases: vec![PhaseSpan {
+                                tap_start: 0,
+                                window_offset: 0,
+                                tap_len: tap_len as u16,
+                            }],
+                            limbs: false,
+                        },
+                        use_limbs,
+                    )
+                    .unwrap()
+                };
+                let k_ref = mk(false);
+                let k_limbs = mk(exact_limbs_supported());
+                for blocks in 1_usize..=13 {
+                    let q_len = (blocks - 1) * orig_freq + tap_len;
+                    let mut raw_q: Vec<i64> = (0..q_len)
+                        .map(|i| {
+                            let v = ((i as i64 * 17_389 + 503) % (1 << 30)) + 1;
+                            if i % 3 == 0 {
+                                -v
+                            } else {
+                                v
+                            }
+                        })
+                        .collect();
+                    #[cfg(target_arch = "x86_64")]
+                    let mut packed_q: Vec<i64> = if k_limbs.limbs {
+                        raw_q
+                            .iter()
+                            .map(|&v| super::super::pack_sample_limbs(v))
+                            .collect()
+                    } else {
+                        raw_q.clone()
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let mut packed_q = raw_q.clone();
+                    let pad = if k_limbs.limbs { 3 } else { 0 };
+                    raw_q.resize(q_len + pad, 0);
+                    packed_q.resize(q_len + pad, 0);
+
+                    // Tight output buffer: exactly (blocks - 1) * new_freq + 1 elements.
+                    let out_len = (blocks - 1) * new_freq + 1;
+                    let sentinel = f32::from_bits(0x7fc0_1234);
+                    let mut out_ref = vec![sentinel; out_len];
+                    let mut out_got = vec![sentinel; out_len];
+                    convolve_exact_strip(
+                        &raw_q,
+                        &k_ref,
+                        orig_freq,
+                        new_freq,
+                        blocks,
+                        output_scale,
+                        &mut out_ref,
+                    );
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    let g_before = general_road_counts();
+                    convolve_exact_strip(
+                        &packed_q,
+                        &k_limbs,
+                        orig_freq,
+                        new_freq,
+                        blocks,
+                        output_scale,
+                        &mut out_got,
+                    );
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    if exact_limbs_supported() {
+                        let (fast, fallback, empty) =
+                            general_road_delta(g_before, general_road_counts());
+                        let quads = blocks / 4;
+                        let exp_fast = if orig_freq >= tap_len {
+                            quads
+                                .min(packed_q.len() / (4 * orig_freq))
+                                .min(out_len / (4 * new_freq))
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            (fast, fallback, empty),
+                            (exp_fast, quads - exp_fast, 0),
+                            "general loop counts mismatch of={orig_freq} nf={new_freq} tl={tap_len} blocks={blocks}"
+                        );
+                    }
+                    assert_eq!(
+                        bits(&out_got),
+                        bits(&out_ref),
+                        "parity mismatch of={orig_freq} nf={new_freq} tl={tap_len} blocks={blocks}"
+                    );
+                }
+            }
+
+            // Direct contract, per-loop road, empty-taps, and short-slice panic checks on default AVX2 host.
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            if exact_limbs_supported() {
+                #[multiversion::multiversion(targets("x86_64+avx2"))]
+                #[expect(clippy::too_many_arguments, reason = "direct test wrapper")]
+                fn call_general(
+                    q_phase: &[i64],
+                    phase_taps: &[i64],
+                    phase_blocks: usize,
+                    orig_freq: usize,
+                    new_freq: usize,
+                    phase_idx: usize,
+                    output_scale: f64,
+                    out: &mut [f32],
+                ) -> usize {
+                    multiversion::target::match_target! {
+                        "x86_64+avx2" => super::super::convolve_exact_phase_general_avx2(
+                            q_phase,
+                            phase_taps,
+                            phase_blocks,
+                            orig_freq,
+                            new_freq,
+                            phase_idx,
+                            output_scale,
+                            out,
+                        ),
+                        _ => {
+                            let _ = (q_phase, phase_taps, phase_blocks, orig_freq, new_freq, phase_idx, output_scale, out);
+                            panic!("AVX2 host asserted");
+                        }
+                    }
+                }
+
+                fn assert_panics_short<F: FnOnce() + std::panic::UnwindSafe>(label: &str, f: F) {
+                    let err = std::panic::catch_unwind(f)
+                        .expect_err(&format!("{label}: expected entry-contract panic"));
+                    let msg = err
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| err.downcast_ref::<&str>().copied())
+                        .unwrap_or("");
+                    assert!(
+                        msg.contains("general phase slice too short"),
+                        "{label}: unexpected panic message: {msg:?}"
+                    );
+                }
+
+                // Empty-taps road: non-zero sentinel, new_freq > 1, first and last phase.
+                for phase_idx in [0_usize, 2] {
+                    let new_freq = 3_usize;
+                    let blocks = 8_usize;
+                    let exact_out_len = phase_idx + (blocks - 1) * new_freq + 1;
+                    let sentinel = f32::from_bits(0x7fc0_9abc);
+                    let mut out_empty = vec![sentinel; exact_out_len];
+                    let q_empty = vec![1_i64; (blocks - 1) * 5];
+                    let g0 = general_road_counts();
+                    let done = call_general(
+                        &q_empty,
+                        &[],
+                        blocks,
+                        5,
+                        new_freq,
+                        phase_idx,
+                        output_scale,
+                        &mut out_empty,
+                    );
+                    assert_eq!(done, blocks, "empty taps done p={phase_idx}");
+                    assert_eq!(
+                        general_road_delta(g0, general_road_counts()),
+                        (0, 0, blocks / 4),
+                        "empty taps road delta p={phase_idx}"
+                    );
+                    for (idx, &val) in out_empty.iter().enumerate() {
+                        let is_phase =
+                            idx >= phase_idx && (idx - phase_idx).is_multiple_of(new_freq);
+                        let want = if is_phase {
+                            0.0_f32.to_bits()
+                        } else {
+                            sentinel.to_bits()
+                        };
+                        assert_eq!(
+                            val.to_bits(),
+                            want,
+                            "empty taps slot idx={idx} p={phase_idx} nf={new_freq}"
+                        );
+                    }
+                }
+
+                // Shapes spanning orig_freq < tap_len, == tap_len, and > tap_len; first & last phase.
+                for (orig_freq, tap_len) in [(5_usize, 8_usize), (8, 8), (12, 8)] {
+                    let taps_raw: Vec<i64> = (0..tap_len)
+                        .map(|t| {
+                            ((t as i64 + 1) * 51_000_000_000) * if t % 2 == 0 { 1 } else { -1 }
+                        })
+                        .collect();
+                    let k_ref = pack_exact_kernel_limbs(
+                        PolyphaseKernel {
+                            key: (orig_freq, 3),
+                            kernel_len: tap_len,
+                            taps: taps_raw.clone(),
+                            phases: vec![PhaseSpan {
+                                tap_start: 0,
+                                window_offset: 0,
+                                tap_len: tap_len as u16,
+                            }],
+                            limbs: false,
+                        },
+                        false,
+                    )
+                    .unwrap();
+                    let k_limbs = pack_exact_kernel_limbs(
+                        PolyphaseKernel {
+                            key: (orig_freq, 3),
+                            kernel_len: tap_len,
+                            taps: taps_raw,
+                            phases: vec![PhaseSpan {
+                                tap_start: 0,
+                                window_offset: 0,
+                                tap_len: tap_len as u16,
+                            }],
+                            limbs: false,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                    for new_freq in [3_usize, 7] {
+                        for phase_idx in [0_usize, new_freq - 1] {
+                            for blocks in [4_usize, 8] {
+                                let exact_q_len = (blocks - 1) * orig_freq + tap_len;
+                                let raw_q: Vec<i64> = (0..exact_q_len)
+                                    .map(|i| ((i as i64 * 9_973 + 101) % (1 << 29)) + 1)
+                                    .collect();
+                                let packed_q: Vec<i64> = raw_q
+                                    .iter()
+                                    .map(|&v| super::super::pack_sample_limbs(v))
+                                    .collect();
+                                let exact_out_len = phase_idx + (blocks - 1) * new_freq + 1;
+                                let sentinel = f32::from_bits(0x7fc0_5678);
+
+                                let mut ref_full = vec![sentinel; exact_out_len];
+                                let mut raw_pad = raw_q.clone();
+                                raw_pad.resize(exact_q_len + 3, 0);
+                                let k_ref_nf = PolyphaseKernel {
+                                    key: (orig_freq, new_freq),
+                                    kernel_len: tap_len,
+                                    taps: k_ref.taps.clone(),
+                                    phases: (0..=phase_idx)
+                                        .map(|_| PhaseSpan {
+                                            tap_start: 0,
+                                            window_offset: 0,
+                                            tap_len: tap_len as u16,
+                                        })
+                                        .collect(),
+                                    limbs: false,
+                                };
+                                convolve_exact_strip(
+                                    &raw_pad,
+                                    &k_ref_nf,
+                                    orig_freq,
+                                    new_freq,
+                                    blocks,
+                                    output_scale,
+                                    &mut ref_full,
+                                );
+
+                                // (a) Tight output + tight q_phase AND (b) generous output + tight q_phase
+                                // (the generous-output case pins `.min(q_phase.len() / q_step)` on orig_freq >= tap_len).
+                                for extra_out in [0_usize, new_freq] {
+                                    let out_len = exact_out_len + extra_out;
+                                    let mut out_ok = vec![sentinel; out_len];
+                                    let g0 = general_road_counts();
+                                    let done = call_general(
+                                        &packed_q,
+                                        &k_limbs.taps,
+                                        blocks,
+                                        orig_freq,
+                                        new_freq,
+                                        phase_idx,
+                                        output_scale,
+                                        &mut out_ok,
+                                    );
+                                    assert_eq!(
+                                        done, blocks,
+                                        "done mismatch of={orig_freq} tl={tap_len} nf={new_freq} p={phase_idx} b={blocks} extra={extra_out}"
+                                    );
+                                    let quads = blocks / 4;
+                                    let exp_fast = if orig_freq >= tap_len {
+                                        quads
+                                            .min(packed_q.len() / (4 * orig_freq))
+                                            .min((out_len - phase_idx) / (4 * new_freq))
+                                    } else {
+                                        0
+                                    };
+                                    assert_eq!(
+                                        general_road_delta(g0, general_road_counts()),
+                                        (exp_fast, quads - exp_fast, 0),
+                                        "road delta of={orig_freq} tl={tap_len} nf={new_freq} p={phase_idx} b={blocks} extra={extra_out}"
+                                    );
+                                    for (idx, &val) in out_ok.iter().enumerate() {
+                                        let is_phase = idx >= phase_idx
+                                            && idx < exact_out_len
+                                            && (idx - phase_idx).is_multiple_of(new_freq);
+                                        if is_phase {
+                                            assert_eq!(
+                                                val.to_bits(),
+                                                ref_full[idx].to_bits(),
+                                                "parity mismatch idx={idx} of={orig_freq} tl={tap_len} nf={new_freq} p={phase_idx} b={blocks} extra={extra_out}"
+                                            );
+                                        } else {
+                                            assert_eq!(
+                                                val.to_bits(),
+                                                sentinel.to_bits(),
+                                                "strided store wrote wrong slot idx={idx} of={orig_freq} tl={tap_len} nf={new_freq} p={phase_idx} b={blocks} extra={extra_out}"
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // Output one element short: must panic on entry contract without writing output.
+                                let mut out_short = vec![sentinel; exact_out_len - 1];
+                                assert_panics_short(
+                                    &format!("short_out of={orig_freq} tl={tap_len} nf={new_freq} p={phase_idx} b={blocks}"),
+                                    std::panic::AssertUnwindSafe(|| {
+                                        let _ = call_general(
+                                            &packed_q,
+                                            &k_limbs.taps,
+                                            blocks,
+                                            orig_freq,
+                                            new_freq,
+                                            phase_idx,
+                                            output_scale,
+                                            &mut out_short,
+                                        );
+                                    }),
+                                );
+                                assert!(
+                                    out_short.iter().all(|v| v.to_bits() == sentinel.to_bits()),
+                                    "short_out mutated output of={orig_freq} nf={new_freq} p={phase_idx} b={blocks}"
+                                );
+
+                                // Phase slice one sample short: must panic on entry contract without writing output.
+                                let mut out_qshort = vec![sentinel; exact_out_len];
+                                assert_panics_short(
+                                    &format!("short_q of={orig_freq} tl={tap_len} nf={new_freq} p={phase_idx} b={blocks}"),
+                                    std::panic::AssertUnwindSafe(|| {
+                                        let _ = call_general(
+                                            &packed_q[..exact_q_len - 1],
+                                            &k_limbs.taps,
+                                            blocks,
+                                            orig_freq,
+                                            new_freq,
+                                            phase_idx,
+                                            output_scale,
+                                            &mut out_qshort,
+                                        );
+                                    }),
+                                );
+                                assert!(
+                                    out_qshort.iter().all(|v| v.to_bits() == sentinel.to_bits()),
+                                    "short_q mutated output of={orig_freq} nf={new_freq} p={phase_idx} b={blocks}"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Short q_phase through convolve_exact_strip (and tap_len > q_phase.len(), phase_idx >= out.len()):
+                // must fail the entry contract, not a slice index deeper in the fallback loop.
+                let k_short = pack_exact_kernel_limbs(
+                    PolyphaseKernel {
+                        key: (5, 3),
+                        kernel_len: 8,
+                        taps: vec![1_i64 << 20; 8],
+                        phases: vec![PhaseSpan {
+                            tap_start: 0,
+                            window_offset: 0,
+                            tap_len: 8,
+                        }],
+                        limbs: false,
+                    },
+                    true,
+                )
+                .unwrap();
+                let mut out_strip = vec![0.0_f32; 7 * 3 + 1];
+                let q_strip = vec![0_i64; 7 * 5 + 7];
+                assert_panics_short(
+                    "convolve_exact_strip short q_phase",
+                    std::panic::AssertUnwindSafe(|| {
+                        convolve_exact_strip(
+                            &q_strip,
+                            &k_short,
+                            5,
+                            3,
+                            8,
+                            output_scale,
+                            &mut out_strip,
+                        );
+                    }),
+                );
+                let t_edge = vec![0_i64; 8];
+                let q_edge = vec![0_i64; 7];
+                let mut out_edge = vec![0.0_f32; 32];
+                assert_panics_short(
+                    "tap_len > q_phase.len()",
+                    std::panic::AssertUnwindSafe(|| {
+                        let _ =
+                            call_general(&q_edge, &t_edge, 4, 5, 3, 0, output_scale, &mut out_edge);
+                    }),
+                );
+                let t_edge2 = vec![0_i64; 8];
+                let q_edge2 = vec![0_i64; 64];
+                let mut out_edge2 = vec![0.0_f32; 1];
+                assert_panics_short(
+                    "phase_idx >= out.len()",
+                    std::panic::AssertUnwindSafe(|| {
+                        let _ = call_general(
+                            &q_edge2,
+                            &t_edge2,
+                            4,
+                            5,
+                            3,
+                            1,
+                            output_scale,
+                            &mut out_edge2,
+                        );
+                    }),
+                );
+            }
+
+            // Multi-strip boundaries (including a partial final strip at 32,769) through
+            // bandlimited_resample_exact:
+            for (src, dst, kind) in [
+                (36_000_usize, 24_000_usize, "gen_fallback"),
+                (44_100, 24_000, "gen_fast"),
+                (22_050, 24_000, "gen_fast"),
+            ] {
+                #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+                let _ = kind;
+                for len in [64_usize, 32_769, 44_100] {
+                    let input: Vec<f32> = (0..len)
+                        .map(|i| {
+                            (((i * 53 + 11) % 997) as f32 / 997.0)
+                                * if i % 2 == 0 { 1.0 } else { -1.0 }
+                        })
+                        .collect();
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    let (r0, g0) = (road_counts(), general_road_counts());
+                    let got = bandlimited_resample_exact(&input, src, dst).unwrap();
+                    let want = super::exact_resample_scalar_ref(&input, src, dst);
+                    assert_eq!(bits(&got), bits(&want), "{src}->{dst} len={len}");
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    if exact_limbs_supported() && len >= 32_769 {
+                        let (s1_8, s1_4, s2_8, s2_4, _, _) = road_delta(r0, road_counts());
+                        let (g_fast, g_fallback, g_empty) =
+                            general_road_delta(g0, general_road_counts());
+                        let (s1, s2) = (s1_8 + s1_4, s2_8 + s2_4);
+                        match kind {
+                            "gen_fallback" => assert!(
+                                g_fallback > 0 && g_fast == 0 && g_empty == 0 && s1 == 0 && s2 == 0,
+                                "{src}->{dst} len={len}: ({g_fast}, {g_fallback}, {g_empty})"
+                            ),
+                            "gen_fast" => assert!(
+                                g_fast > 0 && g_empty == 0 && s1 == 0 && s2 == 0,
+                                "{src}->{dst} len={len}: ({g_fast}, {g_fallback}, {g_empty})"
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        fn exact_phase_remainder_blocks_accepts_zero_to_three() {
+            for rem in 0_usize..=3 {
+                assert_eq!(
+                    super::super::exact_phase_remainder_blocks(rem, 0),
+                    rem,
+                    "done=0 rem={rem}"
+                );
+                assert_eq!(
+                    super::super::exact_phase_remainder_blocks(4 + rem, 4),
+                    rem,
+                    "done=4 rem={rem}"
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        #[should_panic(expected = "phase kernel left rem=4 blocks")]
+        fn exact_phase_remainder_blocks_rejects_four_remaining() {
+            let _ = super::super::exact_phase_remainder_blocks(8, 4);
         }
     }
 
