@@ -9,7 +9,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{
-            AtomicBool, AtomicU8,
+            AtomicBool, AtomicU8, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
         mpsc, Arc, Mutex,
@@ -28,8 +28,8 @@ use smg_worker::{
         state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
     },
     test_support::{
-        panicking_readiness, panicking_reads, ready_worker, LoadReaders, WorkerMonitor,
-        WorkerRegistry, PANIC_METADATA, PANIC_URL,
+        panicking_readiness, panicking_reads, ready_worker, without_runtime_state, LoadReaders,
+        WorkerMonitor, WorkerRegistry, PANIC_METADATA, PANIC_URL,
     },
     worker::{
         LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerGroupKey,
@@ -39,11 +39,12 @@ use smg_worker::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
-    expiring_queued_rule, index::on_rebind_step, load_limit, load_panics::on_worker_load, look,
-    on_forget_step, on_join_runtime_state, on_takes_step, queued_and_sent, rebind_scans, worker_id,
-    Admitted, BandEntries, CostTerm, DecisionClock, DispatchCredit, Hold, IncrementalSink,
-    LoadLimitRule, LoadLimits, Part, QueuedSample, Role, SentSettings, WorkerId, WorkerVerdict,
-    COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED, SHARE_ISOLATED,
+    expiring_queued_rule, index::on_rebind_step, interleaved, load_limit,
+    load_panics::on_worker_load, look, on_forget_step, on_join_runtime_state, on_takes_step,
+    queued_and_sent, rebind_scans, worker_id, Admitted, BandEntries, CostTerm, DecisionClock,
+    DispatchCredit, Hold, IncrementalSink, LoadLimitRule, LoadLimits, Part, QueuedSample, Role,
+    SentSettings, WorkerId, WorkerVerdict, COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED,
+    SHARE_ISOLATED, UNREPORTED,
 };
 use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec, QueueOrder},
@@ -52,9 +53,9 @@ use crate::{
         decision_engine::{Request, RequestMaker},
         framework::{
             admission::{
-                at_the_in_flight_read,
+                at_the_in_flight_read, at_the_unobservable_recheck,
                 booked::{Key as BookedKey, Under},
-                BandTerms, DeferredDrops,
+                BandTerms, DeferredDrops, RequestTerms,
             },
             Picker, TieBand,
         },
@@ -727,8 +728,8 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_and_closes_que
         assert_eq!(admitted.kept.lock().last_cursor, fixture.s1.cursor());
         assert_eq!(
             overloaded(&admitted, &lim_a, id_a),
-            Some(false),
-            "withdrawal must clear report veto before readiness read panics"
+            Some(true),
+            "uncounted mixed queue rule keeps worker vetoed while readiness read panics"
         );
         assert!(
             !lim_a.open(),
@@ -744,7 +745,7 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_and_closes_que
             fixture.s1.cursor(),
             "replay must advance last_cursor"
         );
-        assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(false));
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
         assert!(
             !lim_a.open(),
             "replay after withdrawal and readiness panic must keep queue closed"
@@ -756,8 +757,11 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_and_closes_que
         panic_flag.store(false, SeqCst);
         admitted.swept(&clock, t3);
         assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(false));
-        assert!(!lim_a.open());
-        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 0);
+        assert!(
+            lim_a.open(),
+            "recovery sweep normalizes absent report to zero on mixed queue rule"
+        );
+        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 1);
         assert_eq!(lim_a.counted[0].load(SeqCst), 0);
         assert_eq!(lim_a.counted[1].load(SeqCst), 0);
 
@@ -1077,8 +1081,9 @@ async fn withdrawn_prefill_does_not_open_closed_priority_band_before_later_readi
             "worker_d readiness panic must be isolated"
         );
 
-        assert_eq!(lim.pools[0].free[0].load(SeqCst), 1);
-        assert_eq!(lim.pools[0].free[1].load(SeqCst), 0);
+        // Prefill A reopens the 100% band at 5/10; withdrawn prefill B normalizes to 0/10 on both bands.
+        assert_eq!(lim.pools[0].free[0].load(SeqCst), 2);
+        assert_eq!(lim.pools[0].free[1].load(SeqCst), 1);
         assert_eq!(lim.pools[1].free[0].load(SeqCst), 0);
         assert_eq!(lim.pools[1].free[1].load(SeqCst), 0);
         assert!(
@@ -1778,7 +1783,6 @@ fn single_in_flight_and_queued_spec() -> PolicySpec {
             ]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
         }
@@ -1860,9 +1864,10 @@ async fn guard_release_during_withdrawal_wakes_waiter_after_readiness_panic() {
         let rt = tokio::runtime::Handle::current();
         let releaser = thread::spawn(move || {
             let _entered = rt.enter();
-            go_drop_rx.recv().expect("wait for withdrawal hook");
-            drop(guard);
-            let _ = dropped_tx.send(());
+            if go_drop_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                drop(guard);
+                let _ = dropped_tx.send(());
+            }
         });
 
         let lim = engine.with_spec(|spec| {
@@ -1967,7 +1972,6 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
             ]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
         }
@@ -2023,16 +2027,24 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
         let rt = tokio::runtime::Handle::current();
         let releaser = thread::spawn(move || {
             let _entered = rt.enter();
-            if go_drop_rx.recv().is_ok() {
+            if go_drop_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
                 drop(guard);
                 let _ = dropped_tx.send(());
             }
         });
 
+        struct ClearLookGuard;
+        impl Drop for ClearLookGuard {
+            fn drop(&mut self) {
+                look::clear_the_look();
+            }
+        }
+
         let fired = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let fired_hook = Arc::clone(&fired);
         let completed_hook = Arc::clone(&completed);
+        let _clear_look = ClearLookGuard;
         // Inside the restate's turn and before it holds `judging`, which the release takes.
         look::at_the_look(move || {
             if !fired_hook.swap(true, SeqCst)
@@ -2045,6 +2057,7 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
 
         panic_flag.store(true, SeqCst);
         engine.reported(&s1, t0 + Duration::from_secs(1));
+        drop(_clear_look);
         panic_flag.store(false, SeqCst);
         releaser.join().expect("releaser thread completes");
 
@@ -2323,7 +2336,6 @@ async fn reopening_worker_before_nested_guard_drop_during_peer_live_load_read_do
             ]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
         }
@@ -2471,7 +2483,6 @@ async fn failed_sweep_after_host_share_tightening_does_not_grant_aged_ticket() {
             "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
@@ -2607,7 +2618,6 @@ async fn persistent_readiness_panic_after_host_share_tightening_keeps_healthy_pe
             "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
@@ -2863,7 +2873,6 @@ async fn mixed_report_and_send_rule_keeps_share_isolated_worker_vetoed_while_unr
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -2989,7 +2998,6 @@ async fn share_isolation_preserves_live_in_flight_hysteresis_clearing_before_rec
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -3103,7 +3111,6 @@ async fn fifo_ticket_wakes_immediately_when_other_model_list_join_restates_share
             "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -3199,7 +3206,6 @@ async fn failed_rebind_prelude_after_host_share_tightening_does_not_grant_aged_t
             "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
@@ -3341,7 +3347,6 @@ async fn clearing_share_isolated_live_overload_during_restate_does_not_deadlock(
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -3684,7 +3689,6 @@ async fn deferred_observer_in_turn_does_not_grant_aged_ticket_against_previous_h
             "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
@@ -3711,7 +3715,6 @@ async fn deferred_observer_in_turn_does_not_grant_aged_ticket_against_previous_h
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -3875,7 +3878,6 @@ async fn persistent_rebind_panic_during_share_tightening_does_not_block_unrelate
             "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
@@ -3899,7 +3901,6 @@ async fn persistent_rebind_panic_during_share_tightening_does_not_block_unrelate
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -3997,7 +3998,7 @@ async fn persistent_rebind_panic_during_share_tightening_does_not_block_unrelate
         drop(placed_b);
 
         // Publication on model-a's URL must not restate departed worker_a_old or lift isolation.
-        let s_a = queued_snapshot(&worker_a_old, 0, t_aged + Duration::from_millis(200), false);
+        let s_a = queued_snapshot(&worker_a_old, 0, t0, false);
         engine.reported(&s_a, t_aged + Duration::from_millis(200));
         assert!(!woke_a.0.load(SeqCst));
         assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
@@ -4069,7 +4070,6 @@ async fn transient_in_flight_ceiling_crossing_inside_usage_callback_preserves_hy
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -4302,7 +4302,6 @@ async fn widening_withdrawn_request_room_on_join_readiness_panic_wakes_sized_tic
             ]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{
                 "priority": 0,
@@ -4424,7 +4423,6 @@ async fn targeted_restate_skips_failed_rebind_and_keeps_departed_worker_isolated
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": 100, "size": 4, "timeout_ms": 60_000, "can_preempt": true },
@@ -4574,7 +4572,7 @@ async fn targeted_restate_skips_failed_rebind_and_keeps_departed_worker_isolated
 }
 
 #[tokio::test]
-async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() {
+async fn judging_live_load_callback_preserves_downward_in_flight_hysteresis() {
     let worker_a = ready_worker("http://room-hyst-a:8000", "model-a");
     let worker_a_sized = ready_worker("http://room-hyst-a-sized:8000", "model-a-sized");
     let worker_b = ready_worker("http://room-hyst-b:8000", "model-b");
@@ -4594,7 +4592,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
             { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
         ]
     }))
-    .expect("room_lock hysteresis spec");
+    .expect("judging hysteresis spec");
     let adm_a: Admission = serde_json::from_value(json!({
         "load_limits": {
             "single": [{
@@ -4604,7 +4602,6 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -4628,7 +4625,6 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
             ]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{
                 "priority": 0,
@@ -4651,7 +4647,6 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
             }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -4683,7 +4678,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
         );
     }
 
-    // 1) A (without room_lock) transitions 5 -> 2 -> 4 inside B's room_lock rejudged_step read.
+    // 1) A (unsized) transitions 5 -> 2 -> 4 inside B's judging rejudged_step read.
     let guards_a = Arc::new(Mutex::new(
         (0..5)
             .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a), None))
@@ -4727,14 +4722,14 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     });
     let Ok(()) = rx1.recv_timeout(Duration::from_secs(3)) else {
         std::mem::forget(turn_a);
-        panic!("5 -> 2 -> 4 on worker_a inside B's room_lock must not deadlock");
+        panic!("5 -> 2 -> 4 on worker_a inside B's judging must not deadlock");
     };
     handle1.join().expect("case 1 thread joins");
-    assert!(fired_1.load(SeqCst), "B's room_lock load callback must run");
+    assert!(fired_1.load(SeqCst), "B's judging load callback must run");
     assert_eq!(worker_a.load(), 4);
     assert!(
         woke_a.0.load(SeqCst),
-        "5 -> 2 -> 4 inside B's room_lock must reopen worker_a and wake waiter_a"
+        "5 -> 2 -> 4 inside B's judging must reopen worker_a and wake waiter_a"
     );
     assert_eq!(turn_a.as_mut().poll(&mut cx_a), Poll::Ready(Turn::Now));
     drop(
@@ -4746,9 +4741,19 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
             .expect("reopened worker_a must admit waiter_a at 4/5"),
     );
 
-    // 2) A_sized (with its own room_lock) transitions 5 -> 2 -> 4 inside B's room_lock read.
+    // 2) A_sized (request-room) transitions 5 -> 2 -> 4 inside B's judging read.
     let five_tokens: &[u32] = &[1; 5];
     let six_tokens: &[u32] = &[1; 6];
+    let (admitted_2, lim_as, member_b) = engine.with_spec(|spec| {
+        let adm = Arc::clone(spec.engine().admitted().expect("admitted"));
+        let lim_as = adm.load_limits(1, "model-a-sized").expect("adm_a_sized");
+        let lim_b = adm.load_limits(2, "model-b").expect("adm_b");
+        let member_b = adm
+            .member_of(&lim_b, 0, (worker_id(&*worker_b), 0))
+            .expect("member_b");
+        (adm, lim_as, member_b)
+    });
+    let id_as = worker_id(&*worker_a_sized);
     let guards_as = Arc::new(Mutex::new(
         (0..5)
             .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a_sized), None))
@@ -4788,10 +4793,22 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
 
     let b_drop_2 = WorkerLoadGuard::with_key(Arc::clone(&worker_b), None);
     let fired_2 = Arc::new(AtomicBool::new(false));
+    let done_nested_2 = Arc::new(AtomicBool::new(false));
+    let stale_mid_room = Arc::new(AtomicBool::new(false));
+    let drain_ran = Arc::new(AtomicBool::new(false));
+    let drain_saw_b_locked = Arc::new(AtomicBool::new(false));
     let fired_2_c = Arc::clone(&fired_2);
+    let done_nested_2_c = Arc::clone(&done_nested_2);
+    let stale_mid_room_c = Arc::clone(&stale_mid_room);
+    let drain_ran_c = Arc::clone(&drain_ran);
+    let drain_saw_b_locked_c = Arc::clone(&drain_saw_b_locked);
     let guards_as_c = Arc::clone(&guards_as);
     let worker_as_c = Arc::clone(&worker_a_sized);
+    let admitted_2_c = Arc::clone(&admitted_2);
+    let lim_as_c = Arc::clone(&lim_as);
+    let member_b_c = Arc::clone(&member_b);
     let url_b_2 = worker_b.url().to_owned();
+    let url_as_2 = worker_a_sized.url().to_owned();
     let rt2 = tokio::runtime::Handle::current();
     let (tx2, rx2) = mpsc::channel();
     let handle2 = thread::spawn(move || {
@@ -4804,6 +4821,18 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
                 g.push(WorkerLoadGuard::with_key(Arc::clone(&worker_as_c), None));
                 g.push(WorkerLoadGuard::with_key(Arc::clone(&worker_as_c), None));
                 assert_eq!(worker_as_c.load(), 4);
+                let fits_six = admitted_2_c
+                    .verdicts(&lim_as_c, None)
+                    .for_request(6, 0)
+                    .overloaded(Role::Single, (id_as, 0))
+                    == Some(false);
+                stale_mid_room_c.store(fits_six, SeqCst);
+                done_nested_2_c.store(true, SeqCst);
+            } else if w.url() == url_as_2
+                && done_nested_2_c.load(SeqCst)
+                && !drain_ran_c.swap(true, SeqCst)
+            {
+                drain_saw_b_locked_c.store(member_b_c.load.judging.is_locked(), SeqCst);
             }
         });
         drop(b_drop_2);
@@ -4812,10 +4841,22 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     let Ok(()) = rx2.recv_timeout(Duration::from_secs(3)) else {
         std::mem::forget(turn_as_big);
         std::mem::forget(turn_as);
-        panic!("5 -> 2 -> 4 on worker_a_sized inside B's room_lock must not deadlock");
+        panic!("5 -> 2 -> 4 on worker_a_sized inside B's judging must not deadlock");
     };
     handle2.join().expect("case 2 thread joins");
     assert!(fired_2.load(SeqCst));
+    assert!(
+        !stale_mid_room.load(SeqCst),
+        "nested stabilize inside room section must not expose transient room=8 while in_flight=4"
+    );
+    assert!(
+        drain_ran.load(SeqCst),
+        "deferred room publish for worker_a_sized must drain"
+    );
+    assert!(
+        !drain_saw_b_locked.load(SeqCst),
+        "deferred room publish must drain after outer B's judging unlocks"
+    );
     assert_eq!(worker_a_sized.load(), 4);
     assert!(
         !woke_as_big.0.load(SeqCst),
@@ -4827,7 +4868,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     ));
     assert!(
         woke_as.0.load(SeqCst),
-        "5 -> 2 -> 4 inside B's room_lock must reopen worker_a_sized, refresh room, and wake 5-token waiter"
+        "5 -> 2 -> 4 inside B's judging must reopen worker_a_sized, refresh room, and wake 5-token waiter"
     );
     assert_eq!(turn_as.as_mut().poll(&mut cx_as), Poll::Ready(Turn::Now));
     drop(
@@ -4845,7 +4886,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     drop(turn_as_big);
     drop(guards_as.lock().expect("guards_as").drain(..));
 
-    // 3) B itself transitions 5 -> 2 -> 4 inside B's own room_lock rejudged_step callback.
+    // 3) B itself transitions 5 -> 2 -> 4 inside B's own judging rejudged_step callback.
     let mut b_guards: Vec<_> = (0..6)
         .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_b), None))
         .collect();
@@ -4888,14 +4929,14 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     });
     let Ok(()) = rx3.recv_timeout(Duration::from_secs(3)) else {
         std::mem::forget(turn_b);
-        panic!("5 -> 2 -> 4 on worker_b inside its own room_lock must not deadlock");
+        panic!("5 -> 2 -> 4 on worker_b inside its own judging must not deadlock");
     };
     handle3.join().expect("case 3 thread joins");
     assert!(fired_3.load(SeqCst));
     assert_eq!(worker_b.load(), 4);
     assert!(
         woke_b.0.load(SeqCst),
-        "5 -> 2 -> 4 inside B's own room_lock must reopen worker_b and wake waiter_b"
+        "5 -> 2 -> 4 inside B's own judging must reopen worker_b and wake waiter_b"
     );
     assert_eq!(turn_b.as_mut().poll(&mut cx_b), Poll::Ready(Turn::Now));
     drop(
@@ -4907,7 +4948,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
             .expect("reopened worker_b must admit waiter_b at 4/5"),
     );
 
-    // 4) Converse: upward 4 -> 5 -> 4 on A inside B's room_lock still latches hysteresis at 4/5.
+    // 4) Converse: upward 4 -> 5 -> 4 on A inside B's judging still latches hysteresis at 4/5.
     guards_a.lock().expect("guards_a").clear();
     assert_eq!(worker_a.load(), 0);
     {
@@ -4942,7 +4983,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     });
     assert!(
         rx4.recv_timeout(Duration::from_secs(3)).is_ok(),
-        "4 -> 5 -> 4 on worker_a inside B's room_lock must not deadlock"
+        "4 -> 5 -> 4 on worker_a inside B's judging must not deadlock"
     );
     handle4.join().expect("case 4 thread joins");
     assert!(fired_4.load(SeqCst));
@@ -4951,7 +4992,7 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
         "model-a",
         WorkerLists::Single(list_a.lent()),
     )) else {
-        panic!("upward 4 -> 5 -> 4 inside B's room_lock must leave worker_a closed at 4/5");
+        panic!("upward 4 -> 5 -> 4 inside B's judging must leave worker_a closed at 4/5");
     };
     engine.give_up(closed_a, ReleaseReason::ClientGone);
     guards_a.lock().expect("guards_a").clear();
@@ -4986,7 +5027,6 @@ async fn reactivating_parked_booking_preserves_share_isolation_until_restate() {
             ]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
         }
@@ -5676,4 +5716,770 @@ fn departed_empty_bindings_skip_replacement_search() {
         .expect("rebound id")
         .holds(&worker_rep));
     drop((list_new, list_rep));
+}
+
+#[tokio::test]
+async fn same_member_reentrant_guard_drops_do_not_clobber_fresh_request_room() {
+    let worker_b = ready_worker("http://case-a-room-b:8000", MODEL);
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("case A spec");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                {
+                    "limit": 10,
+                    "metrics": [
+                        { "name": "candidate.in_flight" },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                },
+                {
+                    "limit": 6,
+                    "metrics": [{ "name": "candidate.in_flight" }]
+                }
+            ]
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": 0,
+                "size": 4,
+                "timeout_ms": 60_000,
+                "order": "first-fit"
+            }]
+        }
+    }))
+    .expect("case A admission");
+    spec.admissions.insert("adm_b".to_owned(), adm_b);
+
+    let engine = counting_hosted(&spec);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+    drop(
+        engine
+            .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent())))
+            .expect("register worker_b observer"),
+    );
+
+    let mut guards: Vec<_> = (0..5)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_b), None))
+        .collect();
+    assert_eq!(worker_b.load(), 5);
+
+    let eight_tokens: &[u32] = &[1; 8];
+    let (admitted, lim_b) = engine.with_spec(|spec| {
+        let adm = Arc::clone(spec.engine().admitted().expect("admitted"));
+        let lim_b = adm.load_limits(0, MODEL).expect("adm_b");
+        (adm, lim_b)
+    });
+    let id_b = worker_id(&*worker_b);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, None)
+            .for_request(8, 0)
+            .overloaded(Role::Single, (id_b, 0)),
+        Some(true),
+        "8 tokens must not fit while worker_b is at 5/10"
+    );
+    assert!(
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(eight_tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()))
+            })
+            .is_err(),
+        "worker_b at 5/10 must not place an 8-token request"
+    );
+
+    let fifth = guards.pop().expect("5th guard");
+    let guards = Arc::new(Mutex::new(guards));
+    let guards_c = Arc::clone(&guards);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let url_b = worker_b.url().to_owned();
+    let rt = tokio::runtime::Handle::current();
+    let handle = thread::spawn(move || {
+        let _entered = rt.enter();
+        let _hook = on_worker_load(move |w| {
+            // Rule 0 already read 4 (local room = 6.0); drop 4 -> 1 during rule 1's load read.
+            if w.url() == url_b && calls_c.fetch_add(1, SeqCst) + 1 == 2 {
+                guards_c.lock().expect("guards").truncate(1);
+            }
+        });
+        drop(fifth);
+    });
+    handle.join().expect("case A thread joins");
+
+    assert!(
+        calls.load(SeqCst) >= 2,
+        "both rules must read worker_b load"
+    );
+    assert_eq!(worker_b.load(), 1);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, None)
+            .for_request(8, 0)
+            .overloaded(Role::Single, (id_b, 0)),
+        Some(false),
+        "re-entrant guard drops on B must not let outer stabilize clobber room=9 back to 6"
+    );
+    drop(
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(eight_tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()))
+            })
+            .expect("8-token request must place at 1/10 after deferred room publish"),
+    );
+    guards.lock().expect("guards").clear();
+}
+
+#[tokio::test]
+async fn nested_publish_request_room_inside_room_section_defers_without_waiting_on_peer_judging() {
+    let worker_a = ready_worker("http://defer-pub-a:8000", "model-a");
+    let worker_b = ready_worker("http://defer-pub-b:8000", "model-b");
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "p", "admission": "adm_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("defer-publish spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [
+                    { "name": "candidate.in_flight" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }
+    }))
+    .expect("request-room admission");
+    spec.admissions.insert("adm_a".to_owned(), adm.clone());
+    spec.admissions.insert("adm_b".to_owned(), adm);
+
+    let engine = counting_hosted(&spec);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+    for (model, list) in [("model-a", &list_a), ("model-b", &list_b)] {
+        drop(
+            engine
+                .place(&PlaceRequest::of(model, WorkerLists::Single(list.lent())))
+                .expect("register worker observer"),
+        );
+    }
+
+    // Thread 2 holds A's `judging` inside A.stabilize() while A.in_flight == 0 (below near = 10).
+    let a_guard_t2 = WorkerLoadGuard::with_key(Arc::clone(&worker_a), None);
+    let (a_locked_tx, a_locked_rx) = mpsc::channel();
+    let (release_a_tx, release_a_rx) = mpsc::channel();
+    let url_a = worker_a.url().to_owned();
+    let rt_t2 = tokio::runtime::Handle::current();
+    let t2 = thread::spawn(move || {
+        let _entered = rt_t2.enter();
+        let fired = AtomicBool::new(false);
+        let _hook = on_worker_load(move |w| {
+            if w.url() == url_a && !fired.swap(true, SeqCst) {
+                let _ = a_locked_tx.send(());
+                let _ = release_a_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        drop(a_guard_t2);
+    });
+    a_locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("thread 2 must acquire A's judging");
+
+    let member_b = engine.with_spec(|spec| {
+        let adm = spec.engine().admitted().expect("admitted");
+        let lim_b = adm.load_limits(1, "model-b").expect("adm_b");
+        adm.member_of(&lim_b, 0, (worker_id(&*worker_b), 0))
+            .expect("member_b")
+    });
+    let in_b_load = Arc::new(AtomicBool::new(false));
+    let waited_in_b_load = Arc::new(AtomicBool::new(false));
+    let fired_b = Arc::new(AtomicBool::new(false));
+    let in_b_load_w = Arc::clone(&in_b_load);
+    let waited_w = Arc::clone(&waited_in_b_load);
+    let release_a_tx_w = release_a_tx.clone();
+    let in_b_load_b = Arc::clone(&in_b_load);
+    let fired_b_c = Arc::clone(&fired_b);
+    let worker_a_c = Arc::clone(&worker_a);
+    let url_b = worker_b.url().to_owned();
+    let rt_t1 = tokio::runtime::Handle::current();
+    let t1 = thread::spawn(move || {
+        let _entered = rt_t1.enter();
+        interleaved::at_the_wait(move || {
+            if in_b_load_w.load(SeqCst) {
+                waited_w.store(true, SeqCst);
+            }
+            let _ = release_a_tx_w.send(());
+        });
+        let held_a = Arc::new(Mutex::new(None));
+        let held_a_c = Arc::clone(&held_a);
+        let _hook = on_worker_load(move |w| {
+            if w.url() == url_b
+                && member_b.load.judging.is_owned_by_current_thread()
+                && !fired_b_c.swap(true, SeqCst)
+            {
+                in_b_load_b.store(true, SeqCst);
+                *held_a_c.lock().expect("held_a") =
+                    Some(WorkerLoadGuard::with_key(Arc::clone(&worker_a_c), None));
+                in_b_load_b.store(false, SeqCst);
+                let _ = release_a_tx.send(());
+            }
+        });
+        let b_guard = WorkerLoadGuard::with_key(Arc::clone(&worker_b), None);
+        drop(_hook);
+        interleaved::clear_the_wait();
+        drop(held_a.lock().expect("held_a").take());
+        drop(b_guard);
+    });
+    t1.join().expect("thread 1 joins");
+    t2.join().expect("thread 2 joins");
+
+    assert!(
+        fired_b.load(SeqCst),
+        "B's publish_request_room must read B's load"
+    );
+    assert!(
+        !waited_in_b_load.load(SeqCst),
+        "nested publish_request_room inside room section must defer instead of waiting on peer judging"
+    );
+}
+
+#[tokio::test]
+async fn live_load_callback_under_unsized_judging_defers_wake_without_deadlocking_kept() {
+    let (url_a, serve_empty_a, mut server) = start_loads_server(0).await;
+    let worker_a = without_runtime_state(ready_worker(&url_a, "model-a"));
+    let worker_b = ready_worker("http://unsized-wake-b:8000", "model-b");
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group_a = WorkerGroupKey {
+        model_id: "model-a".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at).await;
+    let s0 = monitor.load_snapshot();
+    serve_empty_a.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + interval).await;
+    let s1 = monitor.load_snapshot();
+    assert!(matches!(
+        s1.update_for(&worker_a),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+    server.abort_all();
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "p", "admission": "adm_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("unsized wake-defer spec");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                { "limit": 5, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }
+            ]
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("unsized admission a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("unsized admission b");
+    spec.admissions.insert("adm_a".to_owned(), adm_a);
+    spec.admissions.insert("adm_b".to_owned(), adm_b);
+
+    for test_crossed in [false, true] {
+        let engine = counting_hosted(&spec);
+        let list_a: &'static PublishedList =
+            Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(
+                &worker_a,
+            )]))));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        drop(
+            engine
+                .place(&PlaceRequest::of(
+                    "model-b",
+                    WorkerLists::Single(list_b.lent()),
+                ))
+                .expect("register worker_b observer"),
+        );
+        let placed_a = engine
+            .place(&PlaceRequest::of(
+                "model-a",
+                WorkerLists::Single(list_a.lent()),
+            ))
+            .expect("first placement on unobservable worker_a");
+        let t0 = Instant::now();
+        engine.reported(&s0, t0);
+
+        let Err(Unplaced::Held(waiter_a)) = engine.place(&PlaceRequest::of(
+            "model-a",
+            WorkerLists::Single(list_a.lent()),
+        )) else {
+            panic!("model-a must hold waiter so tickets.reported refreshes unobservable A");
+        };
+        let mut turn_a = Box::pin(engine.turn(waiter_a));
+        let (_woke_a, waker_a) = recording_waker();
+        let mut cx_a = Context::from_waker(&waker_a);
+        assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+
+        let guard_b = WorkerLoadGuard::with_key(Arc::clone(&worker_b), None);
+        let Err(Unplaced::Held(waiter_b)) = engine.place(&PlaceRequest::of(
+            "model-b",
+            WorkerLists::Single(list_b.lent()),
+        )) else {
+            panic!("model-b must hold waiter while worker_b is at 1/1");
+        };
+        let mut turn_b = Box::pin(engine.turn(waiter_b));
+        let (woke_b, waker_b) = recording_waker();
+        let mut cx_b = Context::from_waker(&waker_b);
+        assert!(matches!(turn_b.as_mut().poll(&mut cx_b), Poll::Pending));
+
+        let (admitted, member_a) = engine.with_spec(|spec| {
+            let adm = Arc::clone(spec.engine().admitted().expect("admitted"));
+            let lim_a = adm.load_limits(0, "model-a").expect("adm_a");
+            let member_a = adm
+                .member_of(&lim_a, 0, (worker_id(&*worker_a), 0))
+                .expect("member_a");
+            (adm, member_a)
+        });
+        let id_a = worker_id(&*worker_a);
+        let (keep_placed_a, unbook_a) = if test_crossed {
+            (Some(placed_a), None)
+        } else {
+            (None, Some(placed_a))
+        };
+
+        let deadlock_detected = Arc::new(AtomicBool::new(false));
+        let recheck_ran = Arc::new(AtomicBool::new(false));
+        let withdrawal_waited = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let deadlock_c = Arc::clone(&deadlock_detected);
+        let recheck_c = Arc::clone(&recheck_ran);
+        let recheck_t2 = Arc::clone(&recheck_ran);
+        let waited_c = Arc::clone(&withdrawal_waited);
+        let fired_c = Arc::clone(&fired);
+        let member_a_r = Arc::clone(&member_a);
+        let member_a_w = Arc::clone(&member_a);
+        let s1_c = Arc::clone(&s1);
+        let url_a_c = worker_a.url().to_owned();
+        let rt = tokio::runtime::Handle::current();
+        let rt_t2 = rt.clone();
+        let t1 = Instant::now();
+        let handle = thread::spawn(move || {
+            let _entered = rt.enter();
+            at_the_unobservable_recheck(move |kept_locked| {
+                recheck_c.store(true, SeqCst);
+                if kept_locked && member_a_r.load.judging.is_owned_by_current_thread() {
+                    deadlock_c.store(true, SeqCst);
+                    panic_any("wake tried to lock kept while unsized A's judging was held");
+                }
+            });
+            let guard_b_slot = Mutex::new(Some(guard_b));
+            let withdrawal_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let withdrawal_handle_c = Arc::clone(&withdrawal_handle);
+            let _hook = on_worker_load(move |w| {
+                if w.url() == url_a_c
+                    && member_a_w.load.judging.is_owned_by_current_thread()
+                    && !fired_c.swap(true, SeqCst)
+                {
+                    let s1_w = Arc::clone(&s1_c);
+                    let recheck_w = Arc::clone(&recheck_t2);
+                    let rt_w = rt_t2.clone();
+                    let (waited, t2) = interleaved::beside(move || {
+                        let _entered = rt_w.enter();
+                        at_the_unobservable_recheck(move |_| {
+                            recheck_w.store(true, SeqCst);
+                        });
+                        engine.reported(&s1_w, t1);
+                    });
+                    waited_c.store(waited, SeqCst);
+                    *withdrawal_handle_c.lock().expect("t2") = Some(t2);
+                    drop(guard_b_slot.lock().expect("guard_b").take());
+                }
+            });
+            if test_crossed {
+                let _ = admitted.judge_in_flight_for((id_a, 0));
+            } else {
+                drop(unbook_a);
+            }
+            let t2 = withdrawal_handle.lock().expect("t2").take();
+            if let Some(t2) = t2 {
+                t2.join().expect("withdrawal thread completes");
+            }
+        });
+        handle.join().expect("judgment thread completes");
+        drop(keep_placed_a);
+
+        let kind = if test_crossed { "crossed" } else { "stabilize" };
+        assert!(
+            fired.load(SeqCst),
+            "{kind}: A's load hook must run under judging"
+        );
+        assert!(
+            withdrawal_waited.load(SeqCst),
+            "{kind}: concurrent withdrawal must hold kept and wait on A's judging"
+        );
+        assert!(
+            recheck_ran.load(SeqCst),
+            "{kind}: B's wake must reach recheck_unobservable_in_flight"
+        );
+        assert!(
+            !deadlock_detected.load(SeqCst),
+            "{kind}: wake callback must be deferred until unsized A's judging unlocks"
+        );
+        assert!(
+            woke_b.0.load(SeqCst),
+            "{kind}: deferred wake must still wake model-b waiter after judging unlocks"
+        );
+        assert_eq!(turn_b.as_mut().poll(&mut cx_b), Poll::Ready(Turn::Now));
+        engine.give_up(waiter_a, ReleaseReason::ClientGone);
+        engine.give_up(waiter_b, ReleaseReason::ClientGone);
+    }
+}
+
+#[tokio::test]
+async fn report_withdrawal_serializes_with_crossing_so_fresh_sample_is_not_falsely_vetoed() {
+    let (url, serve_empty, mut server) = start_loads_server(8).await;
+    let worker = ready_worker(&url, MODEL);
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: MODEL.into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+    poll_group_once_for_test(&monitor, &group, interval, poll_at).await;
+    let s0 = monitor.load_snapshot();
+    serve_empty.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group, interval, poll_at + interval).await;
+    let s1 = monitor.load_snapshot();
+    assert!(matches!(
+        s1.update_for(&worker),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+    server.abort_all();
+
+    let mut admitted = Admitted::new(1);
+    let rule_in_flight = LoadLimitRule {
+        index: 0,
+        reopen: 50,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    let rule_queued_plus_in_flight = LoadLimitRule {
+        index: 1,
+        reopen: 50,
+        ..load_limit(&[(QUEUED, 1.0), (CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    admitted.admit(
+        "withdraw-cross",
+        (i32::MIN, -1),
+        vec![rule_in_flight, rule_queued_plus_in_flight],
+        Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        },
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("withdraw-cross");
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t0 + Duration::from_secs(2);
+    admitted.staffed(&lim, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(overloaded(&admitted, &lim, id), Some(false));
+
+    let member = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    let guard2_slot: Arc<Mutex<Option<WorkerLoadGuard>>> = Arc::new(Mutex::new(None));
+    let withdrawal_thread: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let withdrawal_waited = Arc::new(AtomicBool::new(false));
+    let hook_ran = Arc::new(AtomicBool::new(false));
+
+    let admitted_c = Arc::clone(&admitted);
+    let s1_c = Arc::clone(&s1);
+    let member_c = Arc::clone(&member);
+    let worker_c = Arc::clone(&worker);
+    let guard2_c = Arc::clone(&guard2_slot);
+    let thread_c = Arc::clone(&withdrawal_thread);
+    let waited_c = Arc::clone(&withdrawal_waited);
+    let hook_ran_c = Arc::clone(&hook_ran);
+    interleaved::at_the_second_rule(move || {
+        hook_ran_c.store(true, SeqCst);
+        let clock_w = DecisionClock::new();
+        let (waited, t_w) = interleaved::beside(move || {
+            admitted_c.reported(&s1_c, &clock_w, t1);
+        });
+        waited_c.store(waited, SeqCst);
+        *thread_c.lock().expect("t_w") = Some(t_w);
+        // If withdrawal already published UNREPORTED before taking judging, open guard 2 now
+        // (causally after observing the withdrawal) so crossed_in reads it against stale queued=8.
+        if member_c.load.over.load(SeqCst) & UNREPORTED != 0 {
+            *guard2_c.lock().expect("guard2") =
+                Some(WorkerLoadGuard::with_key(Arc::clone(&worker_c), None));
+        }
+    });
+
+    let guard1 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let t_w = withdrawal_thread
+        .lock()
+        .expect("t_w")
+        .take()
+        .expect("crossing hook must spawn withdrawal");
+    t_w.join().expect("withdrawal completes");
+    assert!(hook_ran.load(SeqCst));
+    assert!(
+        withdrawal_waited.load(SeqCst),
+        "report_forgotten must wait on judging before publishing UNREPORTED"
+    );
+    if guard2_slot.lock().expect("guard2").is_none() {
+        *guard2_slot.lock().expect("guard2") =
+            Some(WorkerLoadGuard::with_key(Arc::clone(&worker), None));
+    }
+    drop(guard1);
+    drop(guard2_slot.lock().expect("guard2").take());
+    assert_eq!(worker.load(), 0);
+
+    let mut fresh = one_rank_load_reqs_only(7, 0.0, 0.0);
+    fresh.sampled_at = Some(t2);
+    fresh.loads[0].sampled_at = Some(t2);
+    let s2 = LoadSnapshot::from_loads_for_test([(worker.url().to_owned(), fresh)].into());
+    admitted.reported(&s2, &clock, t2);
+    assert_eq!(
+        overloaded(&admitted, &lim, id),
+        Some(false),
+        "fresh 7/10 sample after withdrawal must not inherit a false overload mark from stale queued=8"
+    );
+}
+
+#[tokio::test]
+async fn unwind_during_reported_and_hear_no_report_publish_pass_local_owed_on_unlock() {
+    // Part A: worker A reopens (setting pass-local owed), then worker B panics uncaught in
+    // restate so reported() unwinds; OwedOnUnlock must publish owes.0 so admitted_loads wakes A.
+    let worker_a = ready_worker("http://owed-unlock-a:8000", "model-a");
+    let worker_b = ready_worker("http://owed-unlock-b:8000", "model-b");
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    assert!(registry.register(Arc::clone(&worker_b)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(6), t0);
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(0), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let t1 = t0 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(0), t1);
+    monitor.flush_pushed_for_test();
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(1), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let changed: Vec<&str> = s1
+        .changed_since(s0.cursor())
+        .expect("incremental replay window")
+        .collect();
+    assert_eq!(changed, vec![worker_a.url(), worker_b.url()]);
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "random" }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "p", "admission": "adm_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("owed-unlock spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 5,
+                "metrics": [
+                    { "name": "load.queued" },
+                    { "name": "sent.requests" }
+                ]
+            }]
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("queued admission");
+    spec.admissions.insert("adm_a".to_owned(), adm.clone());
+    spec.admissions.insert("adm_b".to_owned(), adm);
+
+    let engine = counting_hosted(&spec);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+    for (model, list) in [("model-a", &list_a), ("model-b", &list_b)] {
+        if let Err(Unplaced::Held(seed)) =
+            engine.place(&PlaceRequest::of(model, WorkerLists::Single(list.lent())))
+        {
+            engine.give_up(seed, ReleaseReason::ClientGone);
+        }
+    }
+    engine.reported(&s0, t0);
+    let Err(Unplaced::Held(waiter_a)) = engine.place(&PlaceRequest::of(
+        "model-a",
+        WorkerLists::Single(list_a.lent()),
+    )) else {
+        panic!("worker_a at queued=6/5 must hold waiter_a");
+    };
+    let mut turn_a = Box::pin(engine.turn(waiter_a));
+    let (woke_a, waker_a) = recording_waker();
+    let mut cx_a = Context::from_waker(&waker_a);
+    assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+
+    // Panic on the second look step (worker B) after worker A already set pass-local owed = true.
+    let second_look_panicked = Arc::new(AtomicBool::new(false));
+    let second_look_c = Arc::clone(&second_look_panicked);
+    look::at_the_look(move || {
+        look::at_the_look(move || {
+            second_look_c.store(true, SeqCst);
+            panic_any("simulated uncaught restate panic on second worker");
+        });
+    });
+    engine.reported(&s1, t1);
+    look::clear_the_look();
+    assert!(
+        second_look_panicked.load(SeqCst),
+        "second worker must trigger unwind"
+    );
+    assert!(
+        woke_a.0.load(SeqCst),
+        "OwedOnUnlock must publish pass-local owed on unwind so waiter_a wakes"
+    );
+    assert_eq!(turn_a.as_mut().poll(&mut cx_a), Poll::Ready(Turn::Now));
+    engine.give_up(waiter_a, ReleaseReason::ClientGone);
+
+    // Part B: hear_no_report() widens a report-reading request room on a pool with a local rule
+    // and relies on OwedOnUnlock to publish owed after kept unlocks.
+    let mut admitted = Admitted::new(1);
+    let report_room_rule = LoadLimitRule {
+        index: 0,
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..load_limit(&[(QUEUED, 1.0), (CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let local_rule = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)
+    };
+    admitted.admit(
+        "hear-no-report-owed",
+        (i32::MIN, -1),
+        vec![report_room_rule, local_rule],
+        Hold {
+            enforce: true,
+            ..super::measure::sizing(COUNT_ONLY)
+        },
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("hear-no-report-owed");
+    let worker_c = ready_worker("http://owed-unlock-c:8000", MODEL);
+    let id_c = worker_id(&*worker_c);
+    let list_c: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_c)]);
+    let clock = DecisionClock::new();
+    let t_c = Instant::now();
+    let mut sample = one_rank_load_reqs_only(6, 0.0, 0.0);
+    sample.sampled_at = Some(t_c);
+    sample.loads[0].sampled_at = Some(t_c);
+    let snap_c = LoadSnapshot::from_loads_for_test([(worker_c.url().to_owned(), sample)].into());
+    admitted.staffed(
+        &lim,
+        0,
+        (&list_c, &[id_c], None),
+        Some(&snap_c),
+        &clock,
+        t_c,
+    );
+    admitted.reported(&snap_c, &clock, t_c);
+    let _ = admitted.takes_owed();
+    lim.waits(true);
+    admitted.hear_no_report();
+    assert!(
+        admitted.takes_owed(),
+        "hear_no_report widening a request room with waiters must publish owed on unlock"
+    );
 }

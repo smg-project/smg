@@ -780,9 +780,14 @@ impl Since {
             self.mark_sizing_dirty();
             return false;
         }
+        #[cfg(test)]
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
+        let reads_live = self.load.live_worker.is_some();
         let mut payloads = DeferredPayloads::default();
-        let _load_defer = LoadDefer::enter(&mut payloads);
-        let _wakes = super::defer_in_flight_wakes();
+        let _load_defer = reads_live.then(|| LoadDefer::enter(&mut payloads));
+        let _wakes = reads_live.then(super::defer_in_flight_wakes);
         let mut deferred = DeferredPanics::default();
         let _room_section = super::enter_room_section();
         let guard = self.load.judging.lock();
@@ -855,7 +860,13 @@ impl Since {
         super::tests::run_the_wait_step(
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
         );
+        let reads_live = self.load.live_worker.is_some();
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = reads_live.then(|| LoadDefer::enter(&mut payloads));
+        let _wakes = reads_live.then(super::defer_in_flight_wakes);
         let mut deferred = DeferredPanics::default();
+        let _room_section =
+            (reads_live && !super::in_room_section()).then(super::enter_room_section);
         let _judging = self.load.judging.lock();
         self.crossed_in(None, &mut deferred)
     }
@@ -978,12 +989,15 @@ impl Since {
         super::tests::run_the_wait_step(
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
         );
-        let stores_rooms = self.load_limits.reads_request() && !super::in_room_section();
+        let reads_live = self.load.live_worker.is_some();
+        let reads_request = self.load_limits.reads_request();
+        let enter_section = (reads_request || reads_live) && !super::in_room_section();
+        let stores_rooms = reads_request && enter_section;
         let mut payloads = DeferredPayloads::default();
-        let _load_defer = stores_rooms.then(|| LoadDefer::enter(&mut payloads));
-        let _wakes = stores_rooms.then(super::defer_in_flight_wakes);
+        let _load_defer = reads_live.then(|| LoadDefer::enter(&mut payloads));
+        let _wakes = reads_live.then(super::defer_in_flight_wakes);
         let mut deferred = DeferredPanics::default();
-        let _room_section = stores_rooms.then(super::enter_room_section);
+        let _room_section = enter_section.then(super::enter_room_section);
         let _judging = self.load.judging.lock();
         let mut pending = PendingFree::new(&self.load_limits, self.pool, owed);
         let mut net_cleared = 0u64;
@@ -1039,7 +1053,7 @@ impl Since {
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    if stores_rooms {
+                    if load_limits.reads_request() {
                         self.invalidate_rooms();
                     }
                     self.mark_sizing_dirty();
@@ -1252,18 +1266,20 @@ impl Since {
         if marks == 0 {
             return false;
         }
+        let mut reset_room = false;
+        let mut grew_usable = false;
+        let entries = &load_limits.hold.entries;
+        #[cfg(test)]
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
+        let judging = self.load.judging.lock();
         let was = self.load.over.fetch_or(marks, SeqCst);
         let is = was | marks;
         if is != was && load_limits.moved(self.pool, was, is).0 {
             load_limits.close_only();
         }
         self.load.caps.fetch_add(1, SeqCst);
-        #[cfg(test)]
-        super::tests::run_the_forget_step(self.worker.0);
-        let mut reset_room = false;
-        let mut grew_usable = false;
-        let entries = &load_limits.hold.entries;
-        let judging = self.load.judging.lock();
         let over = self.load.over.load(SeqCst);
         for ((rule, stated), part) in load_limits.readings(&self.load).zip(parts) {
             if rule.pool == self.pool && rule.reads_report() {
@@ -1286,6 +1302,8 @@ impl Since {
             }
         }
         drop(judging);
+        #[cfg(test)]
+        super::tests::run_the_forget_step(self.worker.0);
         if reset_room {
             self.mark_sizing_dirty();
         }

@@ -1192,8 +1192,11 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
-    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    /// Leaf lock across `crossed`, `stabilize`, `publish_request_room`, `Held::restate`,
+    /// `report_forgotten`, and `reactivate` (after `kept` or a booking shard; never takes locks).
+    /// Reentrant for same-member judgments (`Held::restate`, nested `Worker::load` observers);
+    /// inside `RoomSectionGuard`, nested judgments skip room stores and defer `publish_request_room`.
+    /// Live-load judgments defer wakes (`defer_in_flight_wakes`) and payloads (`LoadDefer`) until unlock.
     judging: ReentrantMutex<()>,
 }
 
@@ -1316,8 +1319,9 @@ impl Drop for WakeDeferGuard {
     }
 }
 
-/// Defer only wake callbacks until `Admitted::kept` or `judging` unlocks so inline load
-/// judgments preserve `candidate.in_flight` hysteresis.
+/// Defer only wake callbacks across `Admitted::kept`, booking-shard records, and every live-load
+/// judgment under `judging` (`crossed`, `stabilize`, `publish_request_room`) so inline load
+/// judgments preserve `candidate.in_flight` hysteresis and never acquire `kept` under `judging`.
 #[inline(always)]
 pub(super) fn defer_in_flight_wakes() -> WakeDeferGuard {
     WAKE_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
@@ -2317,6 +2321,12 @@ impl Held {
                     rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
                 }
             }
+            let _room_section = (load_limits.reads_request() || load.live_worker.is_some())
+                .then(enter_room_section);
+            #[cfg(test)]
+            tests::run_the_wait_step(
+                load.judging.is_locked() && !load.judging.is_owned_by_current_thread(),
+            );
             let judging = load.judging.lock();
             for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
                 if rule.pool != pool {
@@ -2452,6 +2462,7 @@ impl Held {
             let (mut cleared, mut gained) = since.restated(was, is, owed);
             drop(judging);
             drop(turn);
+            drop(_room_section);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck

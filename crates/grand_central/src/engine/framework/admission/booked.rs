@@ -1114,6 +1114,7 @@ impl Admitted {
     ) -> bool {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _wakes = self.reads_in_flight.then(super::defer_in_flight_wakes);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1405,6 +1406,7 @@ impl Admitted {
     ) -> (bool, bool) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _wakes = self.reads_in_flight.then(super::defer_in_flight_wakes);
         self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
     }
 

@@ -58,6 +58,10 @@ pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
     });
 }
 
+pub(crate) fn clear_the_look() {
+    AT_THE_LOOK.with(|slot| *slot.borrow_mut() = None);
+}
+
 pub(super) fn putting_out() -> Hold {
     let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
         bands,

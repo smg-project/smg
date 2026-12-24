@@ -57,7 +57,15 @@ pub(crate) fn run_the_wait_step(held: bool) {
     }
 }
 
-fn at_the_second_rule(step: impl FnOnce() + 'static) {
+pub(super) fn at_the_wait(step: impl FnOnce() + 'static) {
+    AT_THE_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn clear_the_wait() {
+    AT_THE_WAIT.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub(super) fn at_the_second_rule(step: impl FnOnce() + 'static) {
     let mut step = Some(step);
     let mut second: Option<Box<dyn FnMut()>> = Some(Box::new(move || {
         if let Some(step) = step.take() {
@@ -68,10 +76,10 @@ fn at_the_second_rule(step: impl FnOnce() + 'static) {
     AT_THE_CROSSING.with(|at| *at.borrow_mut() = Some(Box::new(first)));
 }
 
-type Other = (bool, thread::JoinHandle<()>);
+pub(super) type Other = (bool, thread::JoinHandle<()>);
 
 /// Runs `other` on a second thread; returns once it ends or blocks on the lock.
-fn beside(other: impl FnOnce() + Send + 'static) -> Other {
+pub(super) fn beside(other: impl FnOnce() + Send + 'static) -> Other {
     let (said, heard) = mpsc::channel();
     let waits = said.clone();
     let other = thread::spawn(move || {

@@ -25,6 +25,7 @@ use smg_worker::{
 use super::{
     booked::Key, percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
     LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST, SHARE_ISOLATED,
+    UNREPORTED,
 };
 use crate::{
     engine::{
