@@ -11,7 +11,7 @@ use super::{
 };
 use crate::engine::view::WorkerId;
 
-fn stub_load(id: u64) -> Arc<WorkerLoad> {
+pub(in super::super) fn stub_load(id: u64) -> Arc<WorkerLoad> {
     Arc::new(WorkerLoad {
         on: Tally::default(),
         sent: Tally::default(),

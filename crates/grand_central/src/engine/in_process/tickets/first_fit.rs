@@ -104,7 +104,10 @@ impl Chooses for FirstFit {
                 return Look::Past;
             }
         }
-        if room.candidate(ticket.part, ticket.pools, band) {
+        let Some(fits) = room.try_band(ticket.part, ticket.pools, band, false) else {
+            return Look::Deferred;
+        };
+        if fits {
             Look::Take(at, ticket)
         } else {
             Look::Past

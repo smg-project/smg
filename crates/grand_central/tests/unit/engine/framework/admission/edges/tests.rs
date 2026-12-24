@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 
 use super::{
     super::{
-        over_bit, Admitted, BandEntries, DeferredPayloads, Hold, LoadLimitRule, LoadLimits,
-        UNCOUNTED, UNLISTED,
+        over_bit, tests::move_pool, Admitted, BandEntries, DeferredPayloads, Hold, LoadLimitRule,
+        LoadLimits, UNCOUNTED, UNLISTED,
     },
     Edge, Said,
 };
@@ -60,9 +60,9 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
     (admitted, load_limits)
 }
 
-fn counted(load_limits: &LoadLimits, pool: usize, counts: bool) {
+fn counted(load_limits: &Arc<LoadLimits>, pool: usize, counts: bool) {
     let word = |counts: bool| if counts { 0 } else { UNCOUNTED };
-    load_limits.moved(pool, word(!counts), word(counts));
+    move_pool(load_limits, pool, word(!counts), word(counts));
     load_limits.latched();
 }
 
@@ -102,10 +102,10 @@ fn a_worker_over_its_mark_tells_nothing() {
     let (_, load_limits) = admitted();
     let mut said = [Said::default()];
     counted(&load_limits, 0, true);
-    load_limits.moved(0, 0, over_bit(0, 0));
+    move_pool(&load_limits, 0, 0, over_bit(0, 0));
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), []);
-    load_limits.moved(0, over_bit(0, 0), 0);
+    move_pool(&load_limits, 0, over_bit(0, 0), 0);
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), []);
 }

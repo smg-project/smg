@@ -516,6 +516,7 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    staged: [AtomicI32; BandEntries::LEVELS],
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
@@ -666,6 +667,12 @@ pub(crate) struct LoadLimits {
     unobservable_stale: AtomicU64,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
+    /// Odd while a restate pass spans several pools of this sized room; each restate moves it.
+    sizing_restating: AtomicU32,
+    free_gen: AtomicU32,
+    /// Guards staging: a `Since::staged` slot counts only under this generation.
+    staging: Mutex<u64>,
+    restate_flags: AtomicU8,
 }
 
 impl LoadLimits {
@@ -747,6 +754,10 @@ impl LoadLimits {
             unobservable_stale: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
+            sizing_restating: AtomicU32::new(0),
+            free_gen: AtomicU32::new(0),
+            staging: Mutex::new(1),
+            restate_flags: AtomicU8::new(0),
         }
     }
 
@@ -793,7 +804,9 @@ impl LoadLimits {
 
     #[inline(always)]
     pub(crate) fn unbooking_closed(&self) -> bool {
-        self.unbooking.load(SeqCst) != 0 || self.unobservable_stale.load(SeqCst) != 0
+        self.unbooking.load(SeqCst) != 0
+            || self.unobservable_stale.load(SeqCst) != 0
+            || self.restate_flags.load(SeqCst) & RESTATE_CLOSED != 0
     }
 
     #[inline(always)]
@@ -825,6 +838,23 @@ impl LoadLimits {
 
     fn unobservable_left(&self) {
         self.unobservable_in_flight.fetch_sub(1, Release);
+    }
+
+    fn multi_pool_sized(&self) -> bool {
+        self.enforced_queue_pools().count_ones() > 1
+            && self.pools.iter().any(|p| p.sizing.is_some())
+    }
+
+    /// An eviction seek waits while a pass holds staged gains; that pass's end owes its wake.
+    pub(crate) fn seek_deferred_hold(&self) -> bool {
+        let flags = &self.restate_flags;
+        let staged = flags.load(SeqCst) & RESTATE_STAGED != 0;
+        self.unbooking_closed()
+            || (staged && flags.fetch_or(RESTATE_RECHECK, SeqCst) & RESTATE_STAGED != 0)
+    }
+
+    pub(super) fn staging_here(&self) -> bool {
+        STAGING.get().0 == Arc::as_ptr(&self.owes) as usize
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -929,7 +959,7 @@ impl LoadLimits {
     /// also reports the hold so eviction defers.
     pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool) {
         let mut lacking = 0;
-        let mut saw_unbooking = false;
+        let mut saw_unbooking = self.restate_flags.load(SeqCst) & RESTATE_STAGED != 0;
         for (pool, room) in self.pools.iter().enumerate() {
             if self.enforced_queue_pools() & (1 << pool) == 0 {
                 continue;
@@ -1121,6 +1151,8 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    /// Per level: the staging generation (upper 48 bits) and the gains this member staged in it.
+    staged: [AtomicU64; BandEntries::LEVELS],
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1166,6 +1198,7 @@ thread_local! {
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static STAGING: Cell<(usize, bool)> = const { Cell::new((0, false)) };
 }
 
 pub(crate) struct DecrementObserverGuard(usize);
@@ -2231,6 +2264,9 @@ impl Held {
             let (mut cleared, mut gained) = since.restated(was, is);
             drop(judging);
             drop(turn);
+            if load_limits.multi_pool_sized() {
+                load_limits.sizing_restating.fetch_add(2, SeqCst);
+            }
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
@@ -2281,6 +2317,8 @@ impl Held {
                 }
             }
         }
+        #[cfg(test)]
+        tests::run_the_restate_step((id, first));
         Some(reopened_for_waiters)
     }
 
@@ -2290,7 +2328,7 @@ impl Held {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
-                m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                m.since.load_limits.moved(&m.since, was, was | NOT_READY);
             }
         }
     }
@@ -2406,6 +2444,7 @@ impl Held {
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
+                        staged: [const { AtomicU64::new(0) }; BandEntries::LEVELS],
                     });
                     (since, None)
                 }
@@ -2576,6 +2615,15 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
+// Bits of `LoadLimits::restate_flags`. RECHECK: a reader gave way to the pass, whose end wakes it.
+// STAGED: gains await publication. CLOSED, ABORTED: an unwound pass left the room torn until a
+// whole pass restates it. POOL and up: the pools that the pass under way restates.
+const RESTATE_RECHECK: u8 = 1;
+const RESTATE_STAGED: u8 = 2;
+const RESTATE_CLOSED: u8 = 4;
+const RESTATE_ABORTED: u8 = 8;
+const RESTATE_POOL: u8 = 16;
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -2585,12 +2633,120 @@ struct Known {
     said: Box<[edges::Said]>,
 }
 
+/// One restate pass. It stages every gain of free room until its end, when no pool of the pass
+/// is left to shrink, and holds the sizing turn of a sized room it restates in several pools.
+struct RestateFree<'a> {
+    known: &'a [Known],
+    prev: (usize, bool),
+    /// A whole pass that finds a room an unwound pass left aborted: it rereads every worker.
+    aborted: bool,
+    sizing: bool,
+    /// The rooms of the workers this pass could not restate, by number.
+    failed: Vec<u64>,
+}
+
+impl<'a> RestateFree<'a> {
+    fn enter(admitted: &Admitted, known: &'a [Known], whole: bool) -> Self {
+        let left = |k: &Known| k.load_limits.restate_flags.load(SeqCst) & RESTATE_ABORTED != 0;
+        let prev = STAGING.replace((Arc::as_ptr(&admitted.owes) as usize, false));
+        Self {
+            known,
+            prev,
+            aborted: whole && known.iter().any(left),
+            sizing: false,
+            failed: Vec::new(),
+        }
+    }
+
+    /// Takes the sizing turn of each sized room where `helds`, the workers this pass restates,
+    /// stand in several pools.
+    fn begin_sizing<'h>(&mut self, sized: bool, helds: impl IntoIterator<Item = &'h Held>) {
+        if !sized {
+            return;
+        }
+        for m in helds.into_iter().flat_map(|held| &held.of) {
+            let flags = &m.load_limits.restate_flags;
+            flags.fetch_or(RESTATE_POOL << m.pool, SeqCst);
+        }
+        for limits in self.known.iter().map(|room| &room.load_limits) {
+            let pools = limits.restate_flags.load(SeqCst) / RESTATE_POOL;
+            if pools != 0 {
+                limits.restate_flags.fetch_and(RESTATE_POOL - 1, SeqCst);
+            }
+            let pools = pools & limits.enforced_queue_pools();
+            if pools.count_ones() > 1 && limits.multi_pool_sized() {
+                limits.sizing_restating.fetch_add(1, SeqCst);
+                self.sizing = true;
+            }
+        }
+    }
+
+    fn mark_failed(&mut self, held: &Held) {
+        let rooms = held.of.iter().filter(|_| self.aborted);
+        self.failed.extend(rooms.map(|m| m.load_limits.number()));
+    }
+
+    /// Ends the pass once: the call from `Drop` that follows finds no room left.
+    fn end(&mut self, unwinding: bool) -> bool {
+        let dirty = STAGING.replace(self.prev).1;
+        let known = std::mem::take(&mut self.known);
+        if !unwinding && !dirty && !self.aborted && !self.sizing {
+            return false;
+        }
+        let mut reopened = false;
+        for limits in known.iter().map(|room| &room.load_limits) {
+            let (flags, bits) = (&limits.restate_flags, limits.restate_flags.load(SeqCst));
+            let sizing = limits.sizing_restating.load(SeqCst) & 1 != 0;
+            let (staged, aborted) = (bits & RESTATE_STAGED != 0, bits & RESTATE_ABORTED != 0);
+            let reconciled = self.aborted && !self.failed.contains(&limits.number());
+            let publish = !unwinding && if aborted { reconciled } else { staged };
+            let mut gained = publish && aborted;
+            if unwinding && (staged || sizing) {
+                flags.fetch_or(RESTATE_ABORTED, SeqCst);
+                if limits.enforced_queue_pools().count_ones() > 1 {
+                    flags.fetch_or(RESTATE_CLOSED, SeqCst);
+                    limits.latched();
+                }
+            } else if publish {
+                let mut generation = limits.staging.lock();
+                limits.free_gen.fetch_add(1, SeqCst);
+                for pool in &limits.pools {
+                    for (staged, free) in pool.staged.iter().zip(&pool.free) {
+                        let by = staged.swap(0, SeqCst);
+                        if by > 0 {
+                            let prev = i64::from(free.fetch_add(by, SeqCst));
+                            gained |= prev <= i64::from(pool.turns_out.load(SeqCst));
+                        }
+                    }
+                }
+                flags.fetch_and(!(RESTATE_STAGED | RESTATE_ABORTED | RESTATE_CLOSED), SeqCst);
+                *generation += 1;
+            }
+            if sizing {
+                limits.sizing_restating.fetch_add(1, SeqCst);
+            }
+            if publish || (!unwinding && sizing && !aborted) {
+                let owed = flags.fetch_and(!RESTATE_RECHECK, SeqCst) & RESTATE_RECHECK != 0;
+                reopened |= (gained || owed) && limits.has_waiters();
+            }
+        }
+        reopened
+    }
+}
+
+impl Drop for RestateFree<'_> {
+    fn drop(&mut self) {
+        self.end(true);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
     last_cursor: LoadCursor,
     known: Vec<Known>,
     known_by_number: FxHashMap<u64, usize>,
+    has_multi_pool_sized: bool,
     workers: FxHashMap<Key, Held>,
     /// Keys whose senders entries the next whole pass republishes, with the widest rank span each
     /// stood for; kept across an unwind so that pass catches up.
@@ -3503,6 +3659,7 @@ impl Admitted {
         let said = vec![edges::Said::default(); of.rules.len()].into();
         let idx = kept.known.len();
         kept.known_by_number.insert(load_limits.number(), idx);
+        kept.has_multi_pool_sized |= load_limits.multi_pool_sized();
         kept.known.push(Known {
             admission,
             model,
@@ -3896,6 +4053,7 @@ impl Admitted {
             last_cursor,
             known,
             known_by_number,
+            has_multi_pool_sized,
             workers,
             dirty,
             by_url,
@@ -4068,7 +4226,17 @@ impl Admitted {
         };
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
+        let sized = *has_multi_pool_sized;
+        let mut pass = RestateFree::enter(self, known, whole);
+        let is_due = |at: u64| at == 0 || now_micros > at;
+        let due = expiries.iter().take_while(|&&(at, _)| is_due(at));
+        let due = due.map(|&(_, key)| key);
         let through = if let Some(changed_urls) = incremental {
+            let changed = published.and_then(|loads| loads.changed_since(*last_cursor));
+            let urls = changed.into_iter().flatten();
+            let keys = urls.filter_map(|url| by_url.get(url)).flatten();
+            let keys = keys.chain(retry.keys()).copied().chain(due);
+            pass.begin_sizing(sized, keys.filter_map(|key| workers.get(&key)));
             let mut pending = if retry.is_empty() {
                 FxHashMap::default()
             } else {
@@ -4108,13 +4276,18 @@ impl Admitted {
             reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
+            pass.begin_sizing(sized, due.filter_map(|key| workers.get(&key)));
             reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
             next_live_expiry(workers, expiries)
         } else {
+            // A refresh restates only the workers whose reading ran out.
+            let restates = |held: &&Held| !refresh || is_due(held.valid_through);
+            pass.begin_sizing(sized, workers.values().filter(restates));
             let force_all = whole
                 && (!is_sweep
                     || *share_changed
                     || !stale_gens.is_empty()
+                    || pass.aborted
                     || self.reads_sends
                     || self.reads_window);
             if force_all {
@@ -4129,7 +4302,7 @@ impl Admitted {
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
                     .flatten()
                     .filter(|_| !no_report);
-                let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
+                let pub_snap = published.or_else(|| latest_heard.filter(|_| pend || pass.aborted));
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
                     let out = (&mut *retry, &mut cleared, &mut *payloads);
@@ -4145,6 +4318,7 @@ impl Admitted {
                                 payloads.payloads.push(panic);
                             }
                             keep_stale(&mut stale_gens, known, held);
+                            pass.mark_failed(held);
                             let keep = if old == 0 { prev_through } else { old };
                             through = through.min(keep);
                             continue;
@@ -4154,6 +4328,7 @@ impl Admitted {
                 };
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
+                    pass.mark_failed(held);
                 }
                 if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
@@ -4171,6 +4346,8 @@ impl Admitted {
             }
             through
         };
+        reopened |= pass.end(false);
+        drop(pass);
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;
@@ -4390,11 +4567,14 @@ impl Admitted {
         let mut kept = self.kept.lock();
         let Kept {
             known,
+            has_multi_pool_sized,
             workers,
             retry,
             ..
         } = &mut *kept;
         let mut reopened_for_waiters = false;
+        let mut pass = RestateFree::enter(self, known, false);
+        let (mut found, mut more) = ([None; 4], Vec::new());
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -4402,17 +4582,30 @@ impl Admitted {
             // The rank can belong to an object keyed by an earlier first rank of this worker.
             for first in 0..=rank {
                 let key = (id, first);
-                let covers = |held: &&mut Held| rank - first < held.ranks;
-                if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
-                        Some(reopened) => reopened_for_waiters |= reopened,
-                        None => {
-                            retry.entry(key).or_insert(None);
-                        }
+                let covers = |held: &Held| rank - first < held.ranks;
+                if workers.get(&key).is_some_and(covers) {
+                    match found.iter_mut().find(|slot| slot.is_none()) {
+                        Some(slot) => *slot = Some(key),
+                        None => more.push(key),
                     }
                 }
             }
         }
+        let keys = found.iter().flatten().chain(&more);
+        let helds = keys.clone().filter_map(|key| workers.get(key));
+        pass.begin_sizing(*has_multi_pool_sized, helds);
+        for &key in keys {
+            if let Some(held) = workers.get_mut(&key) {
+                match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
+                    Some(reopened) => reopened_for_waiters |= reopened,
+                    None => {
+                        retry.entry(key).or_insert(None);
+                    }
+                }
+            }
+        }
+        reopened_for_waiters |= pass.end(false);
+        drop(pass);
         self.latched(known, defer.sink());
         let faults = defer.sink().faults;
         drop(kept);
@@ -5027,7 +5220,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
-    on_set_step,
+    on_restate_worker, on_set_step,
 };
 
 #[cfg(test)]

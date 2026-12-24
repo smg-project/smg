@@ -391,18 +391,22 @@ impl LoadLimits {
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Returns whether an enforced queue pool gained free room past its turns out.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+    pub(super) fn moved(&self, since: &Since, was: u64, is: u64) -> bool {
+        let pool = since.pool;
         let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
-            for (level, free) in free.take(self.hold.entries.levels()) {
+            for (level, _) in free.take(self.hold.entries.levels()) {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    let prev = self.add_free(since, level, i32::from(has) - i32::from(had));
+                    let Some(prev) = prev else { continue };
                     if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
                         gained = true;
+                    } else if !has && self.staging_here() {
+                        self.close(pool);
                     }
                 }
             }
@@ -421,8 +425,30 @@ impl LoadLimits {
         }
     }
 
-    fn add_free(&self, pool: usize, level: usize, by: i32) {
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
+    /// Adds `by` to the member's free count at `level`. A restate pass stages its gains until
+    /// it ends, and so does a member with a staged gain; a loss first takes back the member's
+    /// own. Returns the published count before the change, when it changed.
+    fn add_free(&self, since: &Since, level: usize, by: i32) -> Option<i32> {
+        let (room, slot) = (&self.pools[since.pool], &since.staged[level]);
+        let stage = by > 0 && self.staging_here();
+        if !stage && self.restate_flags.load(SeqCst) & super::RESTATE_STAGED == 0 {
+            return Some(room.free[level].fetch_add(by, SeqCst));
+        }
+        let generation = self.staging.lock();
+        let word = slot.load(SeqCst);
+        let pending = word >> 16 == *generation;
+        let credit = if pending { (word & 0xFFFF) as i32 } else { 0 };
+        let gain = if stage || pending { by } else { 0 };
+        let held = if by > 0 { gain } else { -credit.min(-by) };
+        if held != 0 {
+            slot.store((*generation << 16) | (credit + held) as u64, SeqCst);
+            room.staged[level].fetch_add(held, SeqCst);
+        }
+        if stage {
+            self.restate_flags.fetch_or(super::RESTATE_STAGED, SeqCst);
+            super::STAGING.set((super::STAGING.get().0, true));
+        }
+        (held != by).then(|| room.free[level].fetch_add(by - held, SeqCst))
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -451,6 +477,7 @@ impl LoadLimits {
 /// `free` or close the latch, while guaranteeing every remaining delta is flushed on
 /// drop.
 struct PendingFree<'a> {
+    since: &'a Since,
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
@@ -459,8 +486,9 @@ struct PendingFree<'a> {
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(since: &'a Since, load_limits: &'a LoadLimits, pool: usize) -> Self {
         Self {
+            since,
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
@@ -506,8 +534,7 @@ impl<'a> PendingFree<'a> {
                     *deferred -= cancel;
                     let rem = delta + cancel;
                     if rem != 0 {
-                        self.load_limits.add_free(self.pool, level, rem);
-                        decreased = true;
+                        decreased |= self.load_limits.add_free(self.since, level, rem).is_some();
                     }
                 } else if delta > 0 {
                     *deferred += delta;
@@ -537,8 +564,8 @@ impl<'a> PendingFree<'a> {
         {
             let amount = std::mem::replace(delta, 0);
             if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
-                if amount > 0 {
+                let applied = self.load_limits.add_free(self.since, level, amount);
+                if applied.is_some() && amount > 0 {
                     restored = true;
                 }
             }
@@ -881,7 +908,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                load_limits.moved(self, was, was | marks);
                 true
             }
         };
@@ -939,7 +966,7 @@ impl Since {
         );
         let mut deferred = DeferredPanics::default();
         let _judging = self.load.judging.lock();
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        let mut pending = PendingFree::new(self, &self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
@@ -966,6 +993,10 @@ impl Since {
         };
         let flushed = pending.flush();
         let enforced = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
+        if self.load_limits.staging_here() {
+            return net_cleared != 0
+                && (!enforced || (!reads_full && self.load_limits.sized_pool(self.pool)));
+        }
         if flushed || (net_cleared != 0 && !enforced) {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -1123,7 +1154,7 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
-                        gained = self.load_limits.moved(self.pool, was, next);
+                        gained = self.load_limits.moved(self, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
@@ -1172,7 +1203,7 @@ impl Since {
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        self.load_limits.moved(self, was, was | UNCOUNTED);
     }
 }
 

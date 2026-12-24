@@ -1012,8 +1012,9 @@ impl LoadLimits {
             return PutOut::None;
         }
         let level = self.hold.entries.level_of(band);
+        let gen = self.free_gen.load(SeqCst);
         let (lacking, saw_unbooking) = self.lacking_checked(level);
-        if saw_unbooking {
+        if saw_unbooking || self.free_gen.load(SeqCst) != gen {
             return PutOut::Deferred;
         }
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
@@ -1045,7 +1046,8 @@ impl LoadLimits {
             now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
-            return if deferred.get() {
+            let moved = self.free_gen.load(SeqCst) != gen;
+            return if deferred.get() || self.seek_deferred_hold() || moved {
                 PutOut::Deferred
             } else {
                 PutOut::None

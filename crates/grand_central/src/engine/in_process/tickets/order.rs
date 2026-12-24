@@ -358,6 +358,7 @@ pub(super) enum Look<'t> {
     Past,
     Gone(Key),
     End,
+    Deferred,
 }
 
 pub(super) trait Chooses: Sized {

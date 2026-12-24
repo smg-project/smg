@@ -55,9 +55,12 @@ mod restate_panics;
 mod shared;
 mod signals;
 mod starting;
+mod torn_restate;
 mod window;
 pub(super) use index::run_the_rebind_step;
 pub(super) use interleaved::{run_the_crossing_step, run_the_stated_step, run_the_wait_step};
+pub(crate) use torn_restate::on_restate_worker;
+pub(super) use torn_restate::run_the_restate_step;
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
@@ -1251,6 +1254,26 @@ pub(crate) fn on_set_step(step: impl FnMut() + 'static) {
 
 pub(crate) fn clear_set_step() {
     BETWEEN.with(|between| *between.borrow_mut() = None);
+}
+
+/// Moves a member that stands for no worker from `was` to `is`: the room's counts alone follow.
+pub(super) fn move_pool(load_limits: &Arc<LoadLimits>, pool: usize, was: u64, is: u64) {
+    use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
+
+    use super::{sizing, Since};
+
+    let since = Since {
+        load_limits: Arc::clone(load_limits),
+        pool,
+        worker: (WorkerId::default(), 0, 1),
+        memberships: AtomicUsize::new(1),
+        load: sizing::tests::stub_load(0),
+        unobservable: false,
+        sizing_slot: AtomicU32::new(sizing::NO_SLOT),
+        last_unobservable_in_flight: AtomicI64::new(0),
+        staged: [const { AtomicU64::new(0) }; BandEntries::LEVELS],
+    };
+    load_limits.moved(&since, was, is);
 }
 
 thread_local! {
