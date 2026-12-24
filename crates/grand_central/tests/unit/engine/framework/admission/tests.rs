@@ -51,6 +51,7 @@ pub(super) mod look;
 mod measure;
 mod own_ceiling;
 mod ranks;
+pub(super) mod refresh_scope;
 mod restate_panics;
 mod shared;
 mod signals;

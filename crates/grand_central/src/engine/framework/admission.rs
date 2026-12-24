@@ -1952,6 +1952,8 @@ impl Held {
         (force, check_ready, was_pending): (bool, bool, bool),
         (retry, cleared, payloads): (&mut RetryMap, &mut Vec<Key>, &mut DeferredPayloads),
     ) -> (u64, bool, bool) {
+        #[cfg(test)]
+        tests::refresh_scope::count_step_update();
         let read = self.read(
             [given.map(Arc::as_ref), published, retained],
             clock,
@@ -2600,13 +2602,34 @@ struct Kept {
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
+    /// Finite `Held::valid_through` deadlines; kept in lockstep with `workers` by `track_deadline`.
+    live_deadlines: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
     /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
     /// snapshot; publications and sweeps force them, never `Update::Refresh`. A continuing key
     /// leaves only when a pass that reread and restated it ends, so an unwind keeps it (retire
     /// and a join's rebind remove it).
     retry: RetryMap,
+    /// Room numbers (`LoadLimits::number`) needing a latch pass; drained on refresh, cleared on full latch.
+    pending_latches: FxHashSet<u64>,
     share_changed: bool,
+}
+
+fn track_deadline(live: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
+    if old == new {
+        return;
+    }
+    if old != u64::MAX {
+        let removed = live.remove(&(old, key));
+        debug_assert!(removed, "live_deadlines missing ({old}, {key:?})");
+    }
+    if new != u64::MAX {
+        live.insert((new, key));
+    }
+}
+
+fn min_live_deadline(live: &BTreeSet<(u64, Key)>) -> u64 {
+    live.first().map_or(u64::MAX, |&(at, _)| at)
 }
 
 fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
@@ -2772,6 +2795,7 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
+    live_deadlines: &mut BTreeSet<(u64, Key)>,
 ) -> (Arc<dyn Worker>, bool) {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
@@ -2784,6 +2808,7 @@ fn rebind_held(
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
+    track_deadline(live_deadlines, key, old_valid, 0);
     held.stand_as(incoming, key, wake)
 }
 
@@ -3434,14 +3459,17 @@ impl Admitted {
         let Kept {
             workers,
             expiries,
+            live_deadlines,
             last_cursor,
             ..
         } = &mut *kept;
         expiries.clear();
+        live_deadlines.clear();
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
             held.valid_through = 0;
             expiries.insert((0, key));
+            live_deadlines.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
         self.valid_through.store(0, Release);
@@ -3621,6 +3649,7 @@ impl Admitted {
             by_url,
             unobservable,
             expiries,
+            live_deadlines,
             parked,
             retry,
             ..
@@ -3644,7 +3673,8 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let (old, woke) =
+                            rebind_held(held, worker, key, wake, by_url, expiries, live_deadlines);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3901,8 +3931,10 @@ impl Admitted {
             by_url,
             unobservable,
             expiries,
+            live_deadlines,
             parked,
             retry,
+            pending_latches,
             share_changed,
         } = kept;
         let latest = latest.as_deref();
@@ -4003,6 +4035,7 @@ impl Admitted {
                             self.in_flight_wake.get(),
                             by_url,
                             expiries,
+                            live_deadlines,
                         );
                         if is_sweep {
                             retry.insert(*key, None);
@@ -4023,6 +4056,7 @@ impl Admitted {
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
+                track_deadline(live_deadlines, key, held.valid_through, u64::MAX);
                 retry.remove(&key);
                 deferred_workers.push(held.worker);
             }
@@ -4089,6 +4123,7 @@ impl Admitted {
                     (was_pending, false, was_pending),
                     out,
                 );
+                track_deadline(live_deadlines, key, old, until);
                 update_expiry(expiries, key, old, until);
                 reopened |= woke;
             };
@@ -4105,11 +4140,49 @@ impl Admitted {
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            reopened |= self.restate_expired(
+                workers,
+                expiries,
+                live_deadlines,
+                retry,
+                now_micros,
+                payloads,
+            );
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            reopened |= self.restate_expired(
+                workers,
+                expiries,
+                live_deadlines,
+                retry,
+                now_micros,
+                payloads,
+            );
             next_live_expiry(workers, expiries)
+        } else if refresh {
+            let due: Vec<Key> = live_deadlines
+                .iter()
+                .take_while(|&&(at, _)| at == 0 || now_micros > at)
+                .map(|&(_, key)| key)
+                .collect();
+            for key in due {
+                let Some(held) = workers.get_mut(&key) else {
+                    continue;
+                };
+                for m in &held.of {
+                    pending_latches.insert(m.load_limits.number());
+                }
+                let old = held.valid_through;
+                let out = (&mut *retry, &mut cleared, &mut *payloads);
+                let (until, woke, ok) =
+                    held.step_update(key, (None, None, None), ctx, (false, false, false), out);
+                track_deadline(live_deadlines, key, old, until);
+                if !ok {
+                    update_expiry(expiries, key, old, until);
+                }
+                reopened |= woke;
+            }
+            min_live_deadline(live_deadlines)
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -4124,7 +4197,7 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let pend = !refresh && retry.contains_key(&key);
+                let pend = retry.contains_key(&key);
                 let retained = pend
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
                     .flatten()
@@ -4155,6 +4228,7 @@ impl Admitted {
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
                 }
+                track_deadline(live_deadlines, key, old, until);
                 if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
@@ -4181,7 +4255,16 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
-        self.latched(known, payloads);
+        if refresh {
+            for num in pending_latches.drain() {
+                if let Some(&idx) = known_by_number.get(&num) {
+                    self.latched(&mut known[idx..=idx], payloads);
+                }
+            }
+        } else {
+            self.latched(known, payloads);
+            pending_latches.clear();
+        }
         if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
         }
@@ -4307,6 +4390,7 @@ impl Admitted {
         &self,
         workers: &mut FxHashMap<Key, Held>,
         expiries: &mut BTreeSet<(u64, Key)>,
+        live_deadlines: &mut BTreeSet<(u64, Key)>,
         retry: &mut RetryMap,
         now_micros: u64,
         payloads: &mut DeferredPayloads,
@@ -4319,13 +4403,16 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
+                let old = held.valid_through;
                 let Some((until, woke)) =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
-                    park_due(held, now_micros);
+                    let until = park_due(held, now_micros);
+                    track_deadline(live_deadlines, key, old, until);
                     retry.entry(key).or_insert(None);
                     continue;
                 };
+                track_deadline(live_deadlines, key, old, until);
                 if until == 0 {
                     reinsert_zero.push(key);
                 } else if until != u64::MAX {
