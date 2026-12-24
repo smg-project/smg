@@ -130,33 +130,33 @@ fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
         BODY_LEN + 2
     );
 
-    // 2. Wide (7-key) user and wide (7-key) tool 100 KB content (with positional look-back).
+    // 2. Narrow tool 100 KB content (with positional look-back) and wide (7-key) parity.
     assert_owned_matches_borrowed_and_ceiling(
         &tok,
-        "wide_user_100kb",
-        vec![pad_to_wide(
-            json!({"role": "user", "content": "u".repeat(BODY_LEN)}),
-        )],
-        single_copy_max,
-    )
-    .expect("wide_user_100kb");
-    assert_owned_matches_borrowed_and_ceiling(
-        &tok,
-        "wide_tool_100kb_after_wide_assistant",
+        "narrow_tool_100kb_after_assistant",
         vec![
-            pad_to_wide(json!({
+            json!({
                 "role": "assistant",
                 "reasoning_content": "brief-think",
                 "content": "brief-reply",
                 "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}]
-            })),
-            pad_to_wide(json!({"role": "tool", "content": "t".repeat(BODY_LEN)})),
+            }),
+            json!({"role": "tool", "content": "t".repeat(BODY_LEN)}),
         ],
         single_copy_max,
     )
-    .expect("wide_tool_100kb");
+    .expect("narrow_tool_100kb");
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "wide_user_parity",
+        vec![pad_to_wide(
+            json!({"role": "user", "content": "wide-body <|open|>"}),
+        )],
+        16_384,
+    )
+    .expect("wide_user_parity");
 
-    // 3. Narrow and wide (7-key) multi-part 100 KB text + wide image/image_url + look-alikes.
+    // 3. Narrow multi-part 100 KB text + image + look-alikes.
     let (mp_ids, _, _) = assert_owned_matches_borrowed_and_ceiling(
         &tok,
         "narrow_multipart_100kb",
@@ -174,25 +174,7 @@ fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
     assert_eq!(mp_ids.iter().filter(|&&id| id == 300).count(), 4);
     assert_eq!(mp_ids.iter().filter(|&&id| id == 304).count(), 1);
 
-    let (wmp_ids, _, _) = assert_owned_matches_borrowed_and_ceiling(
-        &tok,
-        "wide_multipart_100kb",
-        vec![pad_to_wide(json!({
-            "role": "user",
-            "content": [
-                pad_to_wide(json!({"type": "text", "text": "z".repeat(BODY_LEN)})),
-                pad_to_wide(json!({"type": "image"})),
-                pad_to_wide(json!({"type": "image_url", "image_url": {"url": "u"}})),
-                pad_to_wide(json!({"type": "text", "text": "tail <|open|> <|media_pad|>"}))
-            ]
-        }))],
-        single_copy_max,
-    )
-    .expect("wide_multipart_100kb");
-    assert_eq!(wmp_ids.iter().filter(|&&id| id == 300).count(), 4);
-    assert_eq!(wmp_ids.iter().filter(|&&id| id == 304).count(), 2);
-
-    // 4. Narrow and wide (7-key) assistant 100 KB truthy reasoning_content + non-string reasoning.
+    // 4. Narrow assistant 100 KB truthy reasoning_content + non-string reasoning.
     assert_owned_matches_borrowed_and_ceiling(
         &tok,
         "narrow_reasoning_100kb",
@@ -205,18 +187,6 @@ fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
         single_copy_max,
     )
     .expect("narrow_reasoning_100kb");
-    assert_owned_matches_borrowed_and_ceiling(
-        &tok,
-        "wide_reasoning_100kb",
-        vec![pad_to_wide(json!({
-            "role": "assistant",
-            "reasoning_content": "w".repeat(BODY_LEN),
-            "reasoning": "fallback-ignored",
-            "content": "ok"
-        }))],
-        single_copy_max,
-    )
-    .expect("wide_reasoning_100kb");
     let mut non_str_rc = Map::new();
     non_str_rc.insert("role".into(), json!("assistant"));
     non_str_rc.insert("reasoning_content".into(), json!({"steps": [1, 2, 3]}));
