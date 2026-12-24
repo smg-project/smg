@@ -5238,7 +5238,19 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         "4-image batch allocated {batch_allocs} frame-sized buffers, expected at most 1"
     );
 
-    let _refuse = common::counting_alloc::refuse(frame_bytes);
+    let spacer = DynamicImage::ImageRgb8(RgbImage::from_raw(28, 28, vec![7; 28 * 28 * 3]).unwrap());
+    let aba_refs = [&images[0], &spacer, &images[1]];
+    let aba_allocs = count_frame_allocs(&|| {
+        processor
+            .preprocess(&aba_refs)
+            .expect("default [A, B, A] batch succeeds");
+    });
+    assert_eq!(
+        aba_allocs, 2,
+        "[A, B, A] must allocate exactly 2 frame-sized buffers (leading A, trailing A)"
+    );
+
+    let refuse_first = common::counting_alloc::refuse(frame_bytes);
     let clip_err = processor
         .preprocess_video_rgb(&rgb_frames, &clip)
         .expect_err("refused resized frame buffer must fail clip");
@@ -5252,6 +5264,23 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
     assert!(
         matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "batch frame OOM must name resized frame, got {batch_err:?}"
+    );
+    let one_frame_err = processor
+        .preprocess_video_rgb(&rgb_frames[..1], &clip)
+        .expect_err("refused resized frame buffer must fail a one-frame clip");
+    assert!(
+        matches!(one_frame_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "one-frame clip OOM must name resized frame, got {one_frame_err:?}"
+    );
+    drop(refuse_first);
+
+    let _refuse_trailing = common::counting_alloc::refuse_nth(frame_bytes, 2);
+    let aba_err = processor
+        .preprocess(&aba_refs)
+        .expect_err("refused trailing resized frame buffer must fail non-adjacent [A, B, A]");
+    assert!(
+        matches!(aba_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "[A, B, A] trailing frame OOM must name resized frame, got {aba_err:?}"
     );
 }
 

@@ -26,6 +26,7 @@
 )]
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs,
     io::Write,
@@ -214,6 +215,7 @@ struct ReqResult {
     worker: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    completion_tokens_stated: bool,
     cached_tokens: u32,
     oracle_tokens: Option<u32>,
     queued_ms: Option<f64>,
@@ -683,13 +685,32 @@ struct StreamObserver {
     tokens_seen: u32,
     reasoning_tokens: u32,
     prompt_tokens: u32,
-    completion_tokens: u32,
+    stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
-    saw_usage: bool,
+    sse_error: Option<String>,
+}
+
+fn sse_error_status(err: &Value) -> String {
+    let detail = ["code", "type"].into_iter().find_map(|key| {
+        err.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    });
+    match detail {
+        Some(detail) => format!("sse-error: {detail}"),
+        None => "sse-error".to_string(),
+    }
 }
 
 impl StreamObserver {
     fn observe(&mut self, v: &Value, now: Instant) {
+        if self.sse_error.is_some() {
+            return;
+        }
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            self.sse_error = Some(sse_error_status(err));
+            return;
+        }
         if self.request_id.is_empty() {
             if let Some(id) = v.get("id").and_then(Value::as_str) {
                 self.request_id = id.to_string();
@@ -729,19 +750,23 @@ impl StreamObserver {
             }
             self.first_signal.get_or_insert(now);
             self.last_token = Some(now);
+            // A count that output follows is a running count, not the answer's.
+            self.stated_completion_tokens = None;
         } else if finished {
             self.first_signal.get_or_insert(now);
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
-            self.saw_usage = true;
             self.prompt_tokens = usage
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32;
-            self.completion_tokens = usage
+            if let Some(n) = usage
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                self.stated_completion_tokens = Some(n);
+            }
             self.cached_tokens = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
@@ -751,15 +776,14 @@ impl StreamObserver {
         }
     }
 
-    /// Fold the observations into the result. A stream that showed neither
-    /// text nor reasoning but finished with a counted output token is a
-    /// served request whose token was invisible; one with no token at all is
-    /// `no-tokens`.
+    /// Fold the observations into the result. An SSE error frame marks an `ok`
+    /// stream `sse-error` ahead of `no-tokens` while keeping everything seen
+    /// before it; otherwise a finish-only stream with a counted token is
+    /// served with invisible output and one with no token at all is `no-tokens`.
     fn finish(self, started: Instant, result: &mut ReqResult) {
         result.request_id = self.request_id;
         result.worker = self.worker;
         result.prompt_tokens = self.prompt_tokens;
-        result.completion_tokens = self.completion_tokens;
         result.cached_tokens = self.cached_tokens;
         result.tokens_seen = self.tokens_seen;
         result.reasoning_tokens = self.reasoning_tokens;
@@ -773,14 +797,25 @@ impl StreamObserver {
             result.itl_mean_ms = Some(mean(&self.itls));
             result.itl_p99_ms = Some(percentile(&sorted, 0.99));
         }
-        if result.completion_tokens < shown {
-            result.completion_tokens = shown;
+        match self.stated_completion_tokens {
+            Some(n) => {
+                result.completion_tokens = n;
+                result.completion_tokens_stated = true;
+            }
+            None => {
+                result.completion_tokens = shown;
+                result.completion_tokens_stated = false;
+            }
         }
-        if shown == 0 && self.completion_tokens > 0 && result.ttft_ms.is_some() {
-            result.invisible_tokens = self.completion_tokens;
+        if shown == 0 && result.completion_tokens > 0 && result.ttft_ms.is_some() {
+            result.invisible_tokens = result.completion_tokens;
         }
-        if result.status == "ok" && (result.ttft_ms.is_none() || result.completion_tokens == 0) {
-            result.status = "no-tokens".to_string();
+        if result.status == "ok" {
+            if let Some(status) = self.sse_error {
+                result.status = status;
+            } else if result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0) {
+                result.status = "no-tokens".to_string();
+            }
         }
     }
 }
@@ -926,10 +961,85 @@ fn decision_summary(ok: &[&ReqResult], decisions: usize) -> Value {
     })
 }
 
+/// Replaces `,` with `;`, CR/LF with a space and `"` with `'` so plain CSV rows never shift or split.
+fn csv_cell<'a>(raw: &'a str, altered: &mut usize) -> Cow<'a, str> {
+    if !raw
+        .bytes()
+        .any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'))
+    {
+        return Cow::Borrowed(raw);
+    }
+    *altered += 1;
+    Cow::Owned(
+        raw.chars()
+            .map(|c| match c {
+                ',' => ';',
+                '"' => '\'',
+                '\r' | '\n' => ' ',
+                c => c,
+            })
+            .collect(),
+    )
+}
+
+/// Escapes `|` as `\|` (doubling preceding `\`) and replaces CR/LF with a space for Markdown cells.
+fn md_cell<'a>(raw: &'a str, altered: &mut usize) -> Cow<'a, str> {
+    if !raw.bytes().any(|b| matches!(b, b'|' | b'\r' | b'\n')) {
+        return Cow::Borrowed(raw);
+    }
+    *altered += 1;
+    let mut out = String::with_capacity(raw.len() + 2);
+    let mut slashes = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => slashes += 1,
+            '|' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('|');
+                slashes = 0;
+            }
+            '\r' | '\n' => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(' ');
+                slashes = 0;
+            }
+            other => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(other);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes));
+    Cow::Owned(out)
+}
+
+fn warn_sanitized(file: &str, altered: usize) {
+    if altered > 0 {
+        let noun = if altered == 1 { "cell" } else { "cells" };
+        eprintln!("{file}: sanitized {altered} text {noun} to keep columns aligned");
+    }
+}
+
+fn unstated_completion_token_requests<'a>(rows: impl IntoIterator<Item = &'a ReqResult>) -> usize {
+    rows.into_iter()
+        .filter(|r| r.status == "ok" && !r.completion_tokens_stated)
+        .count()
+}
+
+fn warn_unstated_completion_tokens(count: usize) {
+    if count > 0 {
+        let noun = if count == 1 { "request" } else { "requests" };
+        eprintln!(
+            "requests.csv: {count} ok {noun} stated no final usage.completion_tokens; wrote the count of chunks seen"
+        );
+    }
+}
+
 /// The per-request decision table (`t4.md`): `implied overlap` is the
 /// gateway's stated credit when its log carries one, `-` otherwise (then
 /// `agree` compares the branch's claim of an overlap with the engine).
-fn decision_table(results: &[ReqResult], rows: usize) -> String {
+fn decision_table(results: &[ReqResult], rows: usize) -> (String, usize) {
     let mut out = String::from(
         "| phase | idx | worker | branch | prompt_tokens | engine cached_tokens | implied overlap | agree |
 |---|---|---|---|---|---|---|---|
@@ -939,13 +1049,15 @@ fn decision_table(results: &[ReqResult], rows: usize) -> String {
         .iter()
         .filter(|r| r.status == "ok" && !r.branch.is_empty())
         .collect();
+    let mut altered = 0usize;
     for r in joined.iter().take(rows) {
+        let worker = r.worker.rsplit(':').next().unwrap_or(&r.worker);
         out.push_str(&format!(
             "| replay | {} | {} | {} | {} | {} | {} | {} |
 ",
             r.row,
-            r.worker.rsplit(':').next().unwrap_or(&r.worker),
-            r.branch,
+            md_cell(worker, &mut altered),
+            md_cell(&r.branch, &mut altered),
             r.prompt_tokens,
             r.cached_tokens,
             r.credit_tokens
@@ -962,7 +1074,7 @@ agreement: {agree}/{} (gateway credit vs engine truth; {} rows shown)
         joined.len(),
         joined.len().min(rows)
     ));
-    out
+    (out, altered)
 }
 
 fn find_double_newline(buf: &[u8]) -> Option<usize> {
@@ -1040,14 +1152,14 @@ const FLEET_CSV_HEADER: &str =
 /// one row per worker per tick, seconds since `start`) until `stop` turns
 /// true. The header is written before the first poll, so the file exists
 /// with a header even when the admin API never answers; a failed poll is
-/// skipped, not fatal. Returns the number of rows written.
+/// skipped, not fatal. Returns `(rows, altered_cells)`.
 async fn sample_fleet(
     client: reqwest::Client,
     admin: String,
     path: PathBuf,
     start: Instant,
     mut stop: watch::Receiver<bool>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -1058,7 +1170,7 @@ async fn sample_fleet(
     let url = format!("{}/admin/fleet", admin.trim_end_matches('/'));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut rows = 0usize;
+    let (mut rows, mut altered) = (0usize, 0usize);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -1081,7 +1193,7 @@ async fn sample_fleet(
         for w in &snapshot.workers {
             chunk.push_str(&format!(
                 "{t_s:.1},{},{},{},{},{:.4},{},{},{}\n",
-                w.worker,
+                csv_cell(&w.worker, &mut altered),
                 w.num_running_reqs,
                 w.num_waiting_reqs,
                 w.num_waiting_uncached_tokens,
@@ -1095,11 +1207,12 @@ async fn sample_fleet(
         file.write_all(chunk.as_bytes())?;
     }
     file.flush()?;
-    Ok(rows)
+    Ok((rows, altered))
 }
 
-fn requests_csv(results: &[ReqResult]) -> String {
+fn requests_csv(results: &[ReqResult]) -> (String, usize) {
     let mut csv = String::from("row,trace_ts_ms,trace_input_length,sent_at_ms,status,request_id,worker,prompt_tokens,completion_tokens,cached_tokens,oracle_tokens,queued_ms,ttft_ms,latency_ms,itl_mean_ms,itl_p99_ms,tokens_seen,reasoning_tokens,invisible_tokens,gateway_request_id,branch,credit_tokens,agree,trace_row\n");
+    let mut altered = 0usize;
     for r in results {
         csv.push_str(&format!(
             "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{}\n",
@@ -1107,9 +1220,9 @@ fn requests_csv(results: &[ReqResult]) -> String {
             r.trace_ts_ms,
             r.trace_input_length,
             r.sent_at_ms,
-            r.status.replace(',', ";"),
-            r.request_id,
-            r.worker,
+            csv_cell(&r.status, &mut altered),
+            csv_cell(&r.request_id, &mut altered),
+            csv_cell(&r.worker, &mut altered),
             r.prompt_tokens,
             r.completion_tokens,
             r.cached_tokens,
@@ -1122,14 +1235,14 @@ fn requests_csv(results: &[ReqResult]) -> String {
             r.tokens_seen,
             r.reasoning_tokens,
             r.invisible_tokens,
-            r.gateway_request_id,
-            r.branch,
+            csv_cell(&r.gateway_request_id, &mut altered),
+            csv_cell(&r.branch, &mut altered),
             r.credit_tokens.map(|v| v.to_string()).unwrap_or_default(),
             r.agree.map(|v| v.to_string()).unwrap_or_default(),
             r.trace_row,
         ));
     }
-    csv
+    (csv, altered)
 }
 
 #[tokio::main]
@@ -1165,7 +1278,7 @@ async fn main() -> Result<()> {
     let mut set: JoinSet<ReqResult> = JoinSet::new();
     let start = Instant::now();
     let (stop_fleet, fleet_stop_rx) = watch::channel(false);
-    let mut fleet_set: JoinSet<Result<usize>> = JoinSet::new();
+    let mut fleet_set: JoinSet<Result<(usize, usize)>> = JoinSet::new();
     if let Some(admin) = &args.admin {
         fleet_set.spawn(sample_fleet(
             client.clone(),
@@ -1228,7 +1341,10 @@ async fn main() -> Result<()> {
     if !fleet_set.is_empty() {
         let _ = stop_fleet.send(true);
         match fleet_set.join_next().await {
-            Some(Ok(Ok(rows))) => eprintln!("fleet series: {rows} rows in fleet.csv"),
+            Some(Ok(Ok((rows, altered)))) => {
+                eprintln!("fleet series: {rows} rows in fleet.csv");
+                warn_sanitized("fleet.csv", altered);
+            }
             Some(Ok(Err(e))) => eprintln!("fleet series not written: {e}"),
             Some(Err(e)) => eprintln!("fleet series task failed: {e}"),
             None => {}
@@ -1354,6 +1470,7 @@ async fn main() -> Result<()> {
         "ok": ok.len(),
         "errors": scored.len() - ok.len(),
         "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
+        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
         "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
         "speedup": args.speedup,
         "wall_s": wall_s,
@@ -1380,11 +1497,13 @@ async fn main() -> Result<()> {
         args.out.join("summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
-    fs::write(args.out.join("requests.csv"), requests_csv(&results))?;
-    fs::write(
-        args.out.join("t4.md"),
-        decision_table(&results, args.t4_rows),
-    )?;
+    let (csv, altered_csv) = requests_csv(&results);
+    fs::write(args.out.join("requests.csv"), csv)?;
+    warn_sanitized("requests.csv", altered_csv);
+    warn_unstated_completion_tokens(unstated_completion_token_requests(&results));
+    let (table, altered_t4) = decision_table(&results, args.t4_rows);
+    fs::write(args.out.join("t4.md"), table)?;
+    warn_sanitized("t4.md", altered_t4);
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -1446,7 +1565,7 @@ mod tests {
         let path = dir.join("fleet.csv");
         let (stop, rx) = watch::channel(false);
         let client = http_client_builder().no_proxy().build().expect("client");
-        let mut sampler: JoinSet<Result<usize>> = JoinSet::new();
+        let mut sampler: JoinSet<Result<(usize, usize)>> = JoinSet::new();
         sampler.spawn(sample_fleet(
             client,
             admin,
@@ -1456,12 +1575,13 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(2600)).await;
         let _ = stop.send(true);
-        let rows = sampler
+        let (rows, altered) = sampler
             .join_next()
             .await
             .expect("a task")
             .expect("join")
             .expect("sampler");
+        assert_eq!(altered, 0);
         let text = fs::read_to_string(&path).expect("fleet.csv");
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some(FLEET_CSV_HEADER));
@@ -1482,6 +1602,49 @@ mod tests {
                 "one tick per second: {t:?}"
             );
         }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_series_sanitizes_worker_names() {
+        let (admin, _server) = serve_json(
+            r#"{"workers":[{"worker":"w,1\"a\r\nb","num_running_reqs":2,"num_waiting_reqs":1,"num_waiting_uncached_tokens":300,"token_usage":0.25,"num_cached_blocks":40,"num_preemptions":0,"num_kv_batches":9}]}"#,
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("replay-fleet-san-{}", std::process::id()));
+        let path = dir.join("fleet.csv");
+        let _ = fs::remove_file(&path);
+        let (stop, rx) = watch::channel(false);
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let mut sampler: JoinSet<Result<(usize, usize)>> = JoinSet::new();
+        sampler.spawn(sample_fleet(
+            client,
+            admin,
+            path.clone(),
+            Instant::now(),
+            rx,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && !fs::read_to_string(&path).is_ok_and(|t| t.lines().count() >= 2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = stop.send(true);
+        let (rows, altered) = sampler.join_next().await.unwrap().unwrap().unwrap();
+        assert!(rows >= 1);
+        let text = fs::read_to_string(&path).expect("fleet.csv");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(FLEET_CSV_HEADER));
+        let data: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+        assert_eq!(data.len(), rows);
+        for row in &data {
+            assert_eq!(row.len(), FLEET_CSV_HEADER.split(',').count(), "{row:?}");
+            assert_eq!(row[1], "w;1'a  b");
+            assert_eq!(&row[2..], &["2", "1", "300", "0.2500", "40", "0", "9"]);
+        }
+        assert_eq!(altered, rows);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
     }
@@ -1570,6 +1733,148 @@ mod tests {
         observer.finish(started, &mut result);
         assert_eq!(result.status, "no-tokens");
         assert!(result.ttft_ms.is_none());
+    }
+
+    #[test]
+    fn sse_error_after_output_marks_status_and_keeps_seen_columns() {
+        let started = Instant::now();
+        let mut observer = StreamObserver::default();
+        let first = json!({
+            "id": "chatcmpl-err",
+            "system_fingerprint": "grpc:19600",
+            "choices": [{"index": 0, "delta": {"reasoning_content": "think"}, "finish_reason": null}]
+        });
+        let err =
+            json!({"error": {"message": "Stream error: broken pipe", "type": "stream_error"}});
+        observer.observe(&first, started + Duration::from_millis(40));
+        observer.observe(
+            &delta_chunk("content", "hi"),
+            started + Duration::from_millis(60),
+        );
+        observer.observe(
+            &delta_chunk("content", "!"),
+            started + Duration::from_millis(90),
+        );
+        observer.observe(&err, started + Duration::from_millis(95));
+        observer.observe(
+            &delta_chunk("content", "ignored"),
+            started + Duration::from_millis(120),
+        );
+        let mut result = ReqResult {
+            status: "ok".to_string(),
+            ..Default::default()
+        };
+        observer.finish(started, &mut result);
+        assert_eq!(result.status, "sse-error: stream_error");
+        assert_eq!(result.request_id, "chatcmpl-err");
+        assert_eq!(result.worker, "grpc:19600");
+        assert_eq!(result.tokens_seen, 2);
+        assert_eq!(result.reasoning_tokens, 1);
+        assert_eq!(result.completion_tokens, 3);
+        assert!(!result.completion_tokens_stated);
+        assert!((result.ttft_ms.unwrap() - 40.0).abs() < 1.0);
+        assert!((result.itl_mean_ms.unwrap() - 25.0).abs() < 1.0);
+        assert!((result.itl_p99_ms.unwrap() - 30.0).abs() < 1.0);
+
+        let usage = json!({
+            "id": "chatcmpl-err2",
+            "system_fingerprint": "http:8000",
+            "choices": [],
+            "usage": {"prompt_tokens": 32, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 16}}
+        });
+        let with_usage = observe_ok(&[delta_chunk("content", "a"), usage, err]);
+        assert_eq!(with_usage.status, "sse-error: stream_error");
+        assert_eq!(
+            (
+                with_usage.prompt_tokens,
+                with_usage.cached_tokens,
+                with_usage.completion_tokens,
+                with_usage.completion_tokens_stated,
+                with_usage.tokens_seen,
+            ),
+            (32, 16, 5, true, 1)
+        );
+    }
+
+    #[test]
+    fn sse_error_before_output_beats_no_tokens() {
+        let err =
+            json!({"error": {"message": "Stream error: upstream closed", "type": "stream_error"}});
+        let r = observe_ok(&[err]);
+        assert_eq!(r.status, "sse-error: stream_error");
+        assert!(r.ttft_ms.is_none());
+        assert_eq!(
+            token_summary(&r),
+            ("sse-error: stream_error", 0, false, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sse_error_status_prefers_code_then_type_else_bare() {
+        let c = || delta_chunk("content", "a");
+        let cases = [
+            (
+                json!({"error": {"message": "timed out", "type": "stream_error", "code": "call_upstream_timeout"}}),
+                "sse-error: call_upstream_timeout",
+            ),
+            (
+                json!({"error": {"message": "reset", "type": "stream_error"}}),
+                "sse-error: stream_error",
+            ),
+            (json!({"error": "serialization_failed"}), "sse-error"),
+            (
+                json!({"error": {"code": 500, "type": "internal_error", "message": "boom"}}),
+                "sse-error: internal_error",
+            ),
+            (
+                json!({"error": {"code": "", "type": "stream_error", "message": "boom"}}),
+                "sse-error: stream_error",
+            ),
+            (
+                json!({"error": {"code": 500, "message": "boom"}}),
+                "sse-error",
+            ),
+            (
+                json!({"error": {"code": "", "type": "", "message": "boom"}}),
+                "sse-error",
+            ),
+            (json!({"error": {"message": "only message"}}), "sse-error"),
+        ];
+        for (frame, expected) in cases {
+            let r = observe_ok(&[c(), frame.clone()]);
+            assert_eq!(r.status, expected, "frame: {frame}");
+        }
+    }
+
+    #[test]
+    fn sse_error_null_in_ordinary_chunk_stays_ok() {
+        let chunk = json!({
+            "id": "chatcmpl-n",
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}],
+            "error": null
+        });
+        let usage = json!({
+            "id": "chatcmpl-n",
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 4}},
+            "error": null
+        });
+        let r = observe_ok(&[chunk, usage]);
+        assert_eq!(token_summary(&r), ("ok", 1, true, 1, 0, 0));
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (10, 4));
+    }
+
+    #[test]
+    fn sse_error_first_frame_decides_status() {
+        let c = delta_chunk("content", "a");
+        let first = json!({"error": {"code": "call_upstream_timeout", "type": "stream_error"}});
+        let second = json!({"error": {"code": "reader_panicked", "type": "internal_error"}});
+        let r = observe_ok(&[c.clone(), first, second.clone()]);
+        assert_eq!(r.status, "sse-error: call_upstream_timeout");
+
+        let bare_first = json!({"error": "serialization_failed"});
+        let r_bare = observe_ok(&[c, bare_first, second]);
+        assert_eq!(r_bare.status, "sse-error");
     }
 
     #[test]
@@ -1679,6 +1984,171 @@ mod tests {
         assert_eq!(result.reasoning_tokens, 2);
         assert_eq!(result.tokens_seen, 0);
         assert_eq!(result.invisible_tokens, 0);
+    }
+
+    fn observe_stream(chunks: &[Value], status: &str) -> ReqResult {
+        let started = Instant::now();
+        let mut observer = StreamObserver::default();
+        for (i, chunk) in chunks.iter().enumerate() {
+            observer.observe(chunk, started + Duration::from_millis((i as u64 + 1) * 10));
+        }
+        let mut result = ReqResult {
+            status: status.to_string(),
+            ..Default::default()
+        };
+        observer.finish(started, &mut result);
+        result
+    }
+
+    fn observe_ok(chunks: &[Value]) -> ReqResult {
+        observe_stream(chunks, "ok")
+    }
+
+    fn token_summary(r: &ReqResult) -> (&str, u32, bool, u32, u32, u32) {
+        (
+            r.status.as_str(),
+            r.completion_tokens,
+            r.completion_tokens_stated,
+            r.tokens_seen,
+            r.reasoning_tokens,
+            r.invisible_tokens,
+        )
+    }
+
+    fn finish_stop() -> Value {
+        json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    }
+
+    fn usage_ct(n: u32) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": n}})
+    }
+
+    fn content_usage(text: &str, finish: Option<&str>, completion: u32) -> Value {
+        json!({"id": "chatcmpl-t", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}], "usage": {"prompt_tokens": 10, "completion_tokens": completion}})
+    }
+
+    #[test]
+    fn stated_completion_tokens_below_chunk_count_is_not_inflated() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let mixed = observe_ok(&[
+            r("r1"),
+            r("r2"),
+            c("c1"),
+            c("c2"),
+            finish_stop(),
+            usage_ct(2),
+        ]);
+        assert_eq!(token_summary(&mixed), ("ok", 2, true, 2, 2, 0));
+
+        let split = observe_ok(&[c("hel"), c("lo"), finish_stop(), usage_ct(1)]);
+        assert_eq!(token_summary(&split), ("ok", 1, true, 2, 0, 0));
+    }
+
+    #[test]
+    fn stated_completion_tokens_above_chunk_count_is_preserved() {
+        let c = |s| delta_chunk("content", s);
+        let r = observe_ok(&[c("hello world today"), finish_stop(), usage_ct(5)]);
+        assert_eq!(token_summary(&r), ("ok", 5, true, 1, 0, 0));
+    }
+
+    #[test]
+    fn missing_or_partial_usage_falls_back_to_chunk_count() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let no_usage = observe_ok(&[r("r1"), c("c1"), c("c2"), finish_stop()]);
+        assert_eq!(token_summary(&no_usage), ("ok", 3, false, 2, 1, 0));
+
+        let partial_u = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 10}});
+        let partial = observe_ok(&[c("a"), c("b"), finish_stop(), partial_u]);
+        assert_eq!(partial.prompt_tokens, 10);
+        assert_eq!(token_summary(&partial), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn a_usage_block_without_the_count_keeps_an_earlier_stated_count() {
+        let c = |s| delta_chunk("content", s);
+        let partial = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 7}});
+        let kept = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(1), partial.clone()]);
+        assert_eq!(kept.prompt_tokens, 7);
+        assert_eq!(token_summary(&kept), ("ok", 1, true, 2, 0, 0));
+
+        let null_count =
+            json!({"id": "chatcmpl-t", "choices": [], "usage": {"completion_tokens": null}});
+        let kept = observe_ok(&[c("a"), c("b"), usage_ct(1), null_count]);
+        assert_eq!(token_summary(&kept), ("ok", 1, true, 2, 0, 0));
+
+        let dropped = observe_ok(&[c("a"), usage_ct(1), c("b"), partial]);
+        assert_eq!(token_summary(&dropped), ("ok", 2, false, 2, 0, 0));
+    }
+
+    #[test]
+    fn usage_followed_by_output_uses_chunk_count_unless_later_usage_arrives() {
+        let r = |s| delta_chunk("reasoning_content", s);
+        let c = |s| delta_chunk("content", s);
+        let trailing = observe_ok(&[content_usage("a", None, 1), c("b"), c("c"), finish_stop()]);
+        assert_eq!(token_summary(&trailing), ("ok", 3, false, 3, 0, 0));
+
+        let stale = observe_ok(&[content_usage("a", None, 10), r("r"), finish_stop()]);
+        assert_eq!(token_summary(&stale), ("ok", 2, false, 1, 1, 0));
+
+        let with_final = observe_ok(&[
+            content_usage("a", None, 1),
+            c("b"),
+            c("c"),
+            finish_stop(),
+            usage_ct(2),
+        ]);
+        assert_eq!(token_summary(&with_final), ("ok", 2, true, 3, 0, 0));
+    }
+
+    #[test]
+    fn stated_zero_with_shown_output_stays_ok_and_without_output_is_no_tokens() {
+        let c = |s| delta_chunk("content", s);
+        let shown = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(0)]);
+        assert_eq!(token_summary(&shown), ("ok", 0, true, 2, 0, 0));
+
+        let empty = observe_ok(&[finish_stop(), usage_ct(0)]);
+        assert_eq!(token_summary(&empty), ("no-tokens", 0, true, 0, 0, 0));
+    }
+
+    #[test]
+    fn usage_inside_last_content_chunk_matches_separate_usage_chunk() {
+        let c = |s| delta_chunk("content", s);
+        let inline = observe_ok(&[c("a"), content_usage("b", Some("stop"), 1)]);
+        let separate = observe_ok(&[c("a"), c("b"), finish_stop(), usage_ct(1)]);
+        assert_eq!(inline.prompt_tokens, separate.prompt_tokens);
+        assert_eq!(token_summary(&inline), token_summary(&separate));
+        assert_eq!(token_summary(&inline), ("ok", 1, true, 2, 0, 0));
+    }
+
+    #[test]
+    fn unstated_completion_token_requests_counts_only_ok_fallback_rows() {
+        let c = |s| delta_chunk("content", s);
+        let partial = json!({"id": "chatcmpl-t", "choices": [], "usage": {"prompt_tokens": 5}});
+        let rows = [
+            observe_ok(&[c("a"), c("b"), usage_ct(1)]),
+            observe_ok(&[c("a"), usage_ct(0)]),
+            observe_ok(&[c("a"), finish_stop()]),
+            observe_ok(&[c("a"), partial]),
+            observe_ok(&[usage_ct(1), c("a")]),
+            observe_ok(&[finish_stop()]),
+            observe_stream(&[c("a")], "stream-error: eof"),
+        ];
+        assert_eq!(rows[5].status, "no-tokens");
+        assert_eq!(unstated_completion_token_requests(&rows), 3);
+        assert_eq!(unstated_completion_token_requests(&rows[..2]), 0);
+    }
+
+    #[test]
+    fn unstated_completion_token_requests_excludes_sse_error_rows() {
+        let c = |s| delta_chunk("content", s);
+        let err = json!({"error": {"type": "stream_error", "message": "Stream error: cut"}});
+        let row = observe_ok(&[c("a"), c("b"), err]);
+        assert_eq!(row.status, "sse-error: stream_error");
+        assert!(!row.completion_tokens_stated);
+        assert_eq!(row.completion_tokens, 2);
+        assert_eq!(unstated_completion_token_requests(&[row]), 0);
     }
 
     #[test]
@@ -1832,13 +2302,52 @@ mod tests {
             agree: Some(true),
             ..Default::default()
         };
-        let table = decision_table(std::slice::from_ref(&r), 10);
+        let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
+        assert_eq!(altered, 0);
         assert!(table.starts_with("| phase | idx | worker | branch | prompt_tokens | engine cached_tokens | implied overlap | agree |"));
         assert!(table.contains("| replay | 3 | 19500 | event_hit | 640 | 512 | - | true |"));
         assert!(table.contains("agreement: 1/1"));
         r.credit_tokens = Some(512);
-        let table = decision_table(std::slice::from_ref(&r), 10);
+        let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
+        assert_eq!(altered, 0);
         assert!(table.contains("| 640 | 512 | 512 | true |"));
+    }
+
+    #[test]
+    fn decision_table_escapes_pipes_and_line_breaks() {
+        let unescaped_pipes = |s: &str| {
+            let (mut n, mut slashes) = (0usize, 0usize);
+            for ch in s.chars() {
+                if ch == '\\' {
+                    slashes += 1;
+                } else {
+                    if ch == '|' && slashes % 2 == 0 {
+                        n += 1;
+                    }
+                    slashes = 0;
+                }
+            }
+            n
+        };
+        let r = ReqResult {
+            row: 3,
+            status: "ok".to_string(),
+            worker: "grpc:w\\|1\r\nx".to_string(),
+            branch: "hit|a\nb\rc".to_string(),
+            prompt_tokens: 640,
+            cached_tokens: 512,
+            agree: Some(true),
+            ..Default::default()
+        };
+        let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 5, "table:\n{table}");
+        assert_eq!(unescaped_pipes(lines[2]), unescaped_pipes(lines[0]));
+        assert_eq!(
+            lines[2],
+            r"| replay | 3 | w\\\|1  x | hit\|a b c | 640 | 512 | - | true |"
+        );
+        assert_eq!(altered, 2);
     }
 
     #[test]
@@ -1886,7 +2395,8 @@ mod tests {
             completion_tokens: 32,
             ..Default::default()
         };
-        let csv = requests_csv(&[row]);
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 0);
         let mut lines = csv.lines();
         let header = lines.next().expect("header");
         let data = lines.next().expect("data");
@@ -1894,6 +2404,244 @@ mod tests {
         assert!(data.starts_with("0,61285,3584,"), "{data}");
         assert!(data.ends_with(",,1724"), "{data}");
         assert_eq!(header.split(',').count(), data.split(',').count());
+    }
+
+    #[test]
+    fn csv_and_md_cells_replace_delimiter_characters() {
+        let mut n = 0;
+        assert_eq!(csv_cell("grpc:19500", &mut n), "grpc:19500");
+        assert_eq!(n, 0);
+        assert_eq!(csv_cell("a,b", &mut n), "a;b");
+        assert_eq!(csv_cell("a\"b", &mut n), "a'b");
+        assert_eq!(csv_cell("a\rb", &mut n), "a b");
+        assert_eq!(csv_cell("a\nb", &mut n), "a b");
+        assert_eq!(csv_cell("a\r\nb", &mut n), "a  b");
+        assert_eq!(n, 5);
+
+        let mut m = 0;
+        assert_eq!(md_cell("event_hit", &mut m), "event_hit");
+        assert_eq!(md_cell(r"a\b", &mut m), r"a\b");
+        assert_eq!(m, 0);
+        assert_eq!(md_cell("a|b", &mut m), r"a\|b");
+        assert_eq!(md_cell(r"a\|b", &mut m), r"a\\\|b");
+        assert_eq!(md_cell(r"a\\|b", &mut m), r"a\\\\\|b");
+        assert_eq!(md_cell("a\rb", &mut m), "a b");
+        assert_eq!(md_cell("a\nb", &mut m), "a b");
+        assert_eq!(m, 5);
+    }
+
+    #[test]
+    fn requests_csv_sanitizes_text_cells_and_keeps_clean_rows_exact() {
+        let dirty = ReqResult {
+            row: 7,
+            trace_row: 1724,
+            trace_ts_ms: 61_285,
+            trace_input_length: 3_584,
+            sent_at_ms: 12.5,
+            status: "err,1\"a\r\nb".to_string(),
+            request_id: "id,2\"c\r\nd".to_string(),
+            worker: "w,3\"e\r\nf".to_string(),
+            prompt_tokens: 3_584,
+            completion_tokens: 32,
+            cached_tokens: 1_024,
+            ttft_ms: Some(15.2),
+            latency_ms: 88.4,
+            itl_mean_ms: Some(2.35),
+            gateway_request_id: "gw,4\"g\r\nh".to_string(),
+            branch: "br,5\"i\r\nj".to_string(),
+            ..Default::default()
+        };
+        let (csv, altered) = requests_csv(&[dirty]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2, "csv:\n{csv}");
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols.len(), lines[0].split(',').count());
+        assert_eq!(
+            [cols[4], cols[5], cols[6], cols[19], cols[20]],
+            [
+                "err;1'a  b",
+                "id;2'c  d",
+                "w;3'e  f",
+                "gw;4'g  h",
+                "br;5'i  j"
+            ]
+        );
+        assert_eq!(altered, 5);
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv")
+            .expect("sanitized csv parses");
+        let row = &parsed[&7];
+        assert_eq!(
+            (
+                row.trace_row,
+                row.trace_ts_ms,
+                row.trace_input_length,
+                row.ok
+            ),
+            (Some(1724), Some(61_285), Some(3_584), Some(false))
+        );
+        assert_eq!(row.u32s, [Some(3_584), Some(32), Some(1_024)]);
+        assert_eq!(row.f64s, [Some(15.2), Some(88.4), Some(2.35)]);
+
+        let clean = ReqResult {
+            row: 1,
+            trace_row: 99,
+            trace_ts_ms: 500,
+            trace_input_length: 128,
+            sent_at_ms: 3.5,
+            status: "ok".to_string(),
+            request_id: "req-1".to_string(),
+            worker: "grpc:19500".to_string(),
+            prompt_tokens: 128,
+            completion_tokens: 16,
+            cached_tokens: 64,
+            ttft_ms: Some(10.0),
+            latency_ms: 42.5,
+            itl_mean_ms: Some(2.1),
+            gateway_request_id: "gw-1".to_string(),
+            branch: "event_hit".to_string(),
+            ..Default::default()
+        };
+        let (clean_csv, clean_altered) = requests_csv(&[clean]);
+        assert_eq!(clean_altered, 0);
+        assert_eq!(
+            clean_csv.lines().nth(1),
+            Some("1,500,128,3.5,ok,req-1,grpc:19500,128,16,64,,,10.0,42.5,2.10,,0,0,0,gw-1,event_hit,,,99")
+        );
+    }
+
+    #[test]
+    fn requests_csv_sanitizes_sse_error_code_with_comma_or_quote() {
+        let err = json!({"error": {"code": "bad,code\"v1", "type": "stream_error"}});
+        let mut row = observe_ok(&[delta_chunk("content", "a"), err]);
+        row.row = 4;
+        assert_eq!(row.status, "sse-error: bad,code\"v1");
+        let (csv, altered) = requests_csv(&[row]);
+        assert_eq!(altered, 1);
+        let lines: Vec<&str> = csv.lines().collect();
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols.len(), lines[0].split(',').count());
+        assert_eq!(cols[4], "sse-error: bad;code'v1");
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv")
+            .expect("sanitized csv parses");
+        assert_eq!(parsed[&4].ok, Some(false));
+    }
+
+    /// A one-shot HTTP/1.1 listener that drains the request (headers + body)
+    /// and writes raw response bytes before closing the socket.
+    async fn serve_raw_http(response: Vec<u8>) -> (String, JoinSet<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<()> = JoinSet::new();
+        server.spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
+                let Ok(n) = sock.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let head = String::from_utf8_lossy(&req[..pos]);
+                        content_len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| val.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        header_end = Some(end);
+                    }
+                }
+            }
+            let _ = sock.write_all(&response).await;
+            let _ = sock.shutdown().await;
+        });
+        (format!("http://{addr}/v1/chat/completions"), server)
+    }
+
+    #[tokio::test]
+    async fn run_one_marks_sse_error_frame_and_lets_transport_error_win() {
+        let sse_body = concat!(
+            "data: {\"id\":\"chatcmpl-sse\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-sse\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\",\"code\":\"call_upstream_timeout\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let complete_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        )
+        .into_bytes();
+        let (url_ok_end, _srv1) = serve_raw_http(complete_resp).await;
+
+        let cut_body = concat!(
+            "data: {\"id\":\"chatcmpl-cut\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-cut\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"error\":{\"message\":\"Stream error: upstream reset\",\"type\":\"stream_error\"}}\n\n",
+        );
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{}\r\n",
+            cut_body.len(),
+            cut_body
+        )
+        .into_bytes();
+        let (url_cut, _srv2) = serve_raw_http(cut_resp).await;
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let make_job = |url: String, row_index: usize| Job {
+            client: client.clone(),
+            url,
+            model: "mock-model".to_string(),
+            row_index,
+            trace_row: row_index,
+            row: TraceRow {
+                timestamp: 0,
+                input_length: 16,
+                output_length: 4,
+                hash_ids: vec![1],
+            },
+            body_prompt: "hello".to_string(),
+            max_output: 4,
+            sent_at_ms: 0.0,
+            chat_template_kwargs: None,
+        };
+
+        let sse_row = run_one(make_job(url_ok_end, 0)).await;
+        assert_eq!(sse_row.status, "sse-error: call_upstream_timeout");
+        assert_eq!(sse_row.request_id, "chatcmpl-sse");
+        assert_eq!(sse_row.worker, "http:mock");
+        assert_eq!(sse_row.tokens_seen, 2);
+        assert_eq!(sse_row.completion_tokens, 2);
+        assert!(!sse_row.completion_tokens_stated);
+        assert!(sse_row.ttft_ms.is_some());
+        assert!(sse_row.itl_mean_ms.is_some());
+
+        let cut_row = run_one(make_job(url_cut, 1)).await;
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "expected transport failure to win over sse-error, got: {}",
+            cut_row.status
+        );
+        assert_eq!(cut_row.request_id, "chatcmpl-cut");
+        assert_eq!(cut_row.tokens_seen, 2);
+        assert_eq!(cut_row.completion_tokens, 2);
+        assert!(cut_row.ttft_ms.is_some());
     }
 
     #[tokio::test]
