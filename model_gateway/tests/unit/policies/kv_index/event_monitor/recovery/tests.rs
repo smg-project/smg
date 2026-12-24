@@ -477,3 +477,22 @@ fn a_sibling_gap_reset_keeps_incarnation_and_marks_only_counted_ranks_that_store
     rank.reset();
     assert_eq!(rank.incarnation(), 0);
 }
+
+#[test]
+fn clear_holds_retires_held_blocks_without_clearing_degraded() {
+    let mut rank = RankState::default();
+    rank.note_stored();
+    rank.clear_holds();
+    rank.index_emptied(false);
+    assert!(!rank.is_degraded());
+
+    rank.note_stored();
+    rank.clear_holds();
+    rank.reset_after_sibling_gap(true);
+    assert!(!rank.is_degraded());
+
+    rank.mark_degraded();
+    rank.note_stored();
+    rank.clear_holds();
+    assert!(rank.is_degraded());
+}

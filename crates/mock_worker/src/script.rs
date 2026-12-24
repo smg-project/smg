@@ -535,21 +535,36 @@ impl Answer {
             return self;
         }
         self.output_ids.truncate(limit);
-        if let Some(pieces) = &mut self.output_text {
-            if pieces.len() == units {
-                pieces.truncate(limit);
-            }
+        match &mut self.output_text {
+            Some(pieces) if pieces.len() == units => pieces.truncate(limit),
+            _ => self.output_text = None,
         }
-        if let Some(logprobs) = &mut self.logprobs {
-            if logprobs.len() == units {
-                logprobs.truncate(limit);
-            }
+        match &mut self.logprobs {
+            Some(logprobs) if logprobs.len() == units => logprobs.truncate(limit),
+            _ => self.logprobs = None,
         }
         self.finish_reason = "length".to_string();
         self.matched_stop = None;
         self.chunks = None;
         self.completion_tokens = None;
         self
+    }
+
+    pub fn http_cut_refusal(&self, max_new_tokens: Option<u32>) -> Option<String> {
+        let limit = usize::try_from(max_new_tokens?).unwrap_or(usize::MAX);
+        let ids = self.output_ids.len();
+        if limit == 0 || limit >= ids {
+            return None;
+        }
+        let pieces = self.output_text.as_deref()?;
+        if pieces.len() == ids || pieces.iter().all(String::is_empty) {
+            return None;
+        }
+        let noun = if pieces.len() == 1 { "piece" } else { "pieces" };
+        Some(format!(
+            "output_text is {} {noun} for {ids} output_ids; token limit {limit} cuts inside it and an HTTP worker has no tokenizer: give one piece per id",
+            pieces.len(),
+        ))
     }
 
     pub(crate) fn counted_on(mut self, wire: SchedulerWire) -> Self {
@@ -1323,24 +1338,48 @@ fn load_tokenizer(cfg: &Config) -> LoadedTokenizer {
 
 type OutputTable = Option<Arc<[u32]>>;
 
-pub(crate) fn output_table(cfg: &Config) -> OutputTable {
-    static TABLES: OnceLock<Mutex<HashMap<String, OutputTable>>> = OnceLock::new();
-    TABLES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(cfg.tokenizer_path.clone())
-        .or_insert_with(|| {
-            let (table, warning) = build_output_table(cfg);
-            if let Some(warning) = warning {
-                tracing::warn!("{warning}");
-            }
-            table
-        })
-        .clone()
+#[derive(Default)]
+struct OutputTableCache {
+    tables: HashMap<String, OutputTable>,
+    warned: HashSet<String>,
 }
 
+impl OutputTableCache {
+    fn resolve(&mut self, cfg: &Config) -> (OutputTable, Option<String>) {
+        if let Some(cached) = self.tables.get(&cfg.tokenizer_path) {
+            return (cached.clone(), None);
+        }
+        let (table, loaded, warning) = load_output_table(cfg);
+        if loaded {
+            self.tables
+                .insert(cfg.tokenizer_path.clone(), table.clone());
+            return (table, warning);
+        }
+        let warning = warning.filter(|_| self.warned.insert(cfg.tokenizer_path.clone()));
+        (None, warning)
+    }
+}
+
+pub(crate) fn output_table(cfg: &Config) -> OutputTable {
+    static CACHE: OnceLock<Mutex<OutputTableCache>> = OnceLock::new();
+    let (table, warning) = CACHE
+        .get_or_init(|| Mutex::new(OutputTableCache::default()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .resolve(cfg);
+    if let Some(warning) = warning {
+        tracing::warn!("{warning}");
+    }
+    table
+}
+
+#[cfg(test)]
 fn build_output_table(cfg: &Config) -> (OutputTable, Option<String>) {
+    let (table, _, warning) = load_output_table(cfg);
+    (table, warning)
+}
+
+fn load_output_table(cfg: &Config) -> (OutputTable, bool, Option<String>) {
     let mut loaded = TOKENIZERS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -1361,7 +1400,7 @@ fn build_output_table(cfg: &Config) -> (OutputTable, Option<String>) {
         Err(e) => {
             let local = Path::new(&cfg.tokenizer_path).exists();
             let warning = local.then(|| format!("{e}: synthetic output keeps the IDs drawn"));
-            return (None, warning);
+            return (None, false, warning);
         }
     };
     let (table, any_decodes) = output_table_of(tokenizer.as_ref());
@@ -1372,7 +1411,7 @@ fn build_output_table(cfg: &Config) -> (OutputTable, Option<String>) {
             cfg.tokenizer_path
         )
     });
-    (table, warning)
+    (table, true, warning)
 }
 
 fn output_table_of(tokenizer: &dyn Tokenizer) -> (OutputTable, bool) {
@@ -1433,12 +1472,17 @@ fn encode_for_wire(cfg: &Config, worker: &str, mut answer: Answer) -> Result<Ans
         answer.synthesize_logprobs();
         return Ok(answer);
     }
-    tokenizer(cfg)
+    answer = tokenizer(cfg)
         .and_then(|tokenizer| answer.encoded_with(tokenizer.as_ref()))
         .map_err(|e| {
             tracing::error!("{worker}: a scripted text cannot go on this wire: {e}");
             format!("the scripted answer cannot go on this wire: {e}")
-        })
+        })?;
+    // No ids to send: an empty text, or its pieces would be counted as tokens.
+    if answer.output_ids.is_empty() {
+        answer.output_text = Some(Vec::new());
+    }
+    Ok(answer)
 }
 
 pub const CHOICES_LIMIT: usize = 128;
@@ -2240,7 +2284,7 @@ mod tests {
     }
 
     #[test]
-    fn an_http_workers_engine_builds_no_table() {
+    fn an_http_workers_engine_takes_the_table_of_its_local_tokenizer() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = Config {
             tokenizer_path: dir.path().display().to_string(),
@@ -2248,14 +2292,73 @@ mod tests {
         };
         assert!(cfg.engine_for("http:18000").output_table.is_none());
         write_word_tokenizer(&cfg.tokenizer_path, 300);
+        let grpc = cfg
+            .engine_for("grpc:19000")
+            .output_table
+            .expect("late-arriving tokenizer loads for gRPC");
+        let http = cfg
+            .engine_for("http:18001")
+            .output_table
+            .expect("and for a later HTTP worker");
+        assert_eq!(http, grpc);
+
+        let unnamed = Config {
+            tokenizer_path: "no-such-tokenizer".to_string(),
+            ..Config::default()
+        };
+        assert!(unnamed.engine_for("http:18000").output_table.is_none());
+        assert!(unnamed.engine_for("http:18001").output_table.is_none());
+    }
+
+    #[test]
+    fn output_table_cache_retries_failed_loads_and_warns_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let late = Config {
+            tokenizer_path: dir.path().join("late").display().to_string(),
+            ..Config::default()
+        };
+        std::fs::create_dir(&late.tokenizer_path).expect("late dir");
+        let mut cache = OutputTableCache::default();
+
+        let (first, warn1) = cache.resolve(&late);
         assert!(
-            cfg.engine_for("grpc:19000").output_table.is_some(),
-            "the HTTP worker built none"
+            first.is_none() && warn1.is_some(),
+            "first failed local load warns"
         );
+        let (second, warn2) = cache.resolve(&late);
         assert!(
-            cfg.engine_for("http:18000").output_table.is_none(),
-            "the HTTP worker takes none"
+            second.is_none() && warn2.is_none(),
+            "second failed load does not re-warn"
         );
+        assert!(!cache.tables.contains_key(&late.tokenizer_path));
+
+        write_word_tokenizer(&late.tokenizer_path, 300);
+        let (table, warn3) = cache.resolve(&late);
+        assert!(table.is_some() && warn3.is_none());
+        assert!(cache.tables.contains_key(&late.tokenizer_path));
+
+        let small = Config {
+            tokenizer_path: dir.path().join("small").display().to_string(),
+            ..Config::default()
+        };
+        std::fs::create_dir(&small.tokenizer_path).expect("small dir");
+        write_word_tokenizer(&small.tokenizer_path, 50);
+        let (none1, warn_small) = cache.resolve(&small);
+        assert!(none1.is_none() && warn_small.is_some());
+        assert!(
+            cache.tables.get(&small.tokenizer_path) == Some(&None),
+            "definitive None from a loaded tokenizer is cached"
+        );
+        let (none2, warn_small2) = cache.resolve(&small);
+        assert!(none2.is_none() && warn_small2.is_none());
+
+        let non_local = Config {
+            tokenizer_path: "no-such-org/no-such-model".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(cache.resolve(&non_local), (None, None));
+        assert_eq!(cache.resolve(&non_local), (None, None));
+        assert!(!cache.tables.contains_key(&non_local.tokenizer_path));
     }
 
     #[test]
@@ -2410,6 +2513,50 @@ mod tests {
             ids_only.clone().encoded_with(&tokenizer).expect("kept"),
             ids_only
         );
+    }
+
+    #[test]
+    fn encode_for_wire_stores_zero_id_text_as_an_empty_answer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"one":1,"two":2},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+        )
+        .expect("write tokenizer");
+        let cfg = Config {
+            tokenizer_path: dir.path().display().to_string(),
+            ..Config::default()
+        };
+        let try_encode = |raw| encode_for_wire(&cfg, "w", parse(raw).expect("answer").answer);
+        let empty = try_encode(r#"{"output_text": ""}"#).expect("empty");
+        for raw in [
+            r#"{"output_text": "   "}"#,
+            r#"{"output_text": [" ", " "]}"#,
+        ] {
+            let encoded = try_encode(raw).expect("encoded");
+            assert!(encoded.output_ids.is_empty(), "{raw}");
+            assert_eq!(encoded.completion_tokens(), 0, "{raw}");
+            assert_eq!(encoded, empty, "{raw}");
+            for limit in [0, 1] {
+                let cut = encoded.clone().cut_to(Some(limit));
+                assert_eq!(cut.completion_tokens(), 0, "{raw} limit={limit}");
+                assert_eq!(cut.finish_reason, "stop", "{raw} limit={limit}");
+            }
+        }
+        assert!(try_encode(r#"{"output_text": "   ", "logprobs": [-0.5]}"#).is_err());
+        let stated = try_encode(r#"{"output_text": "   ", "completion_tokens": 3}"#).expect("ok");
+        assert_eq!(stated.output_text.as_deref(), Some(&[][..]));
+        assert_eq!(stated.completion_tokens(), 3);
+        let ids = try_encode(r#"{"output_text": "one two"}"#).expect("encoded");
+        assert_eq!(ids.output_ids, [1, 2]);
+        assert_eq!(ids.text(), "one two");
+        let kept = parse(r#"{"output_text": "   "}"#)
+            .expect("answer")
+            .answer
+            .encoded_with(tokenizer(&cfg).expect("tokenizer").as_ref())
+            .expect("encoded");
+        assert!(kept.output_ids.is_empty());
+        assert_eq!(kept.text(), "   ");
     }
 
     #[test]
@@ -2750,6 +2897,160 @@ mod tests {
             .answer
             .cut_to(Some(2));
         assert_eq!(cut.completion_tokens(), 2);
+    }
+
+    #[test]
+    fn cut_to_drops_text_pieces_and_logprobs_that_are_not_one_per_unit() {
+        let answer = |raw: &str| parse(raw).expect("answer").answer;
+        let ids_pieces = answer(r#"{"output_ids":[10,11,12],"output_text":["a","b","c"]}"#);
+        let mut two_lp = ids_pieces.clone();
+        two_lp.logprobs = Some(vec![-0.1, -0.2]);
+        let rows = [
+            (
+                "ids only",
+                answer(r#"{"output_ids":[10,11,12],"matched_stop":12,"token_id_logprobs":[-0.4]}"#),
+                true,
+                0,
+                0,
+            ),
+            (
+                "pieces only",
+                answer(r#"{"output_text":["a","b","c"],"matched_stop":"\n"}"#),
+                false,
+                3,
+                0,
+            ),
+            ("3 ids + 3 pieces", ids_pieces, true, 3, 0),
+            (
+                "3 ids + 1 piece",
+                answer(
+                    r#"{"output_ids":[10,11,12],"output_text":"abc","token_id_logprobs":[-0.4]}"#,
+                ),
+                true,
+                1,
+                0,
+            ),
+            (
+                "3 ids + 1 piece + 3 logprobs",
+                answer(
+                    r#"{"output_ids":[10,11,12],"output_text":"abc","logprobs":[-0.1,-0.2,-0.3]}"#,
+                ),
+                true,
+                1,
+                3,
+            ),
+            ("3 ids + 3 pieces + 2 logprobs", two_lp, true, 3, 2),
+        ];
+        for (name, base, has_ids, piece_len, lp_len) in rows {
+            for limit in [Some(0), Some(1), Some(2), Some(3), None] {
+                let cut = base.clone().cut_to(limit);
+                let Some(n) = limit.filter(|&n| n < 3) else {
+                    assert_eq!(cut, base, "{name} uncut at {limit:?}");
+                    assert_eq!(
+                        (cut.completion_tokens(), cut.finish_reason.as_str()),
+                        (3, "stop")
+                    );
+                    continue;
+                };
+                let n = n as usize;
+                let exp_ids = if has_ids {
+                    vec![10, 11, 12][..n].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let exp_text = (piece_len == 3).then(|| {
+                    ["a", "b", "c"][..n]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                });
+                let exp_lp = (lp_len == 3).then(|| vec![-0.1, -0.2, -0.3][..n].to_vec());
+                assert_eq!(cut.output_ids, exp_ids, "{name} ids at {n}");
+                assert_eq!(cut.output_text, exp_text, "{name} pieces at {n}");
+                assert_eq!(cut.logprobs, exp_lp, "{name} logprobs at {n}");
+                assert_eq!(cut.completion_tokens(), n as u32, "{name} count at {n}");
+                assert_eq!(
+                    (cut.finish_reason.as_str(), cut.matched_stop),
+                    ("length", None)
+                );
+                assert_eq!(
+                    cut.token_id_logprobs, base.token_id_logprobs,
+                    "{name} at {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cut_to_after_encoded_with_drops_unmatched_text_and_reports_zero_at_limit_zero() {
+        let encoded = parse(r#"{"output_text": "Hello world test"}"#)
+            .expect("answer")
+            .answer
+            .encoded_with(&llm_tokenizer::MockTokenizer::new())
+            .expect("encoded");
+        assert!(
+            encoded.output_ids.len() > 1,
+            "ids: {:?}",
+            encoded.output_ids
+        );
+        let zero = encoded.clone().cut_to(Some(0));
+        assert_eq!(
+            (
+                zero.output_ids.len(),
+                zero.output_text.as_ref(),
+                zero.completion_tokens(),
+                zero.finish_reason.as_str(),
+            ),
+            (0, None, 0, "length")
+        );
+        let one = encoded.cut_to(Some(1));
+        assert_eq!(
+            (
+                one.output_ids.len(),
+                one.output_text.as_ref(),
+                one.completion_tokens(),
+                one.finish_reason.as_str(),
+            ),
+            (1, None, 1, "length")
+        );
+    }
+
+    #[test]
+    fn http_cut_refusal_refuses_only_positive_cuts_inside_unmatched_non_empty_text() {
+        let answer = |raw: &str| parse(raw).expect("answer").answer;
+        let unmatched = answer(r#"{"output_ids":[10,11,12],"output_text":"one two three"}"#);
+        for limit in [Some(1), Some(2)] {
+            let why = unmatched
+                .http_cut_refusal(limit)
+                .expect("positive cut inside unmatched text is refused");
+            assert!(why.contains("1 piece for 3 output_ids"), "{why}");
+            assert!(why.contains(&format!("limit {}", limit.unwrap())), "{why}");
+            assert!(why.contains("give one piece per id"), "{why}");
+        }
+        for limit in [Some(0), Some(3), Some(5), None] {
+            assert_eq!(unmatched.http_cut_refusal(limit), None, "{limit:?}");
+        }
+        let mut two_pieces = unmatched.clone();
+        two_pieces.output_text = Some(vec!["one".to_string(), " two three".to_string()]);
+        let why = two_pieces
+            .http_cut_refusal(Some(2))
+            .expect("2 pieces for 3 ids is refused");
+        assert!(why.contains("2 pieces for 3 output_ids"), "{why}");
+
+        let mut two_empty = unmatched;
+        two_empty.output_text = Some(vec![String::new(), String::new()]);
+        let allowed = [
+            answer(r#"{"output_ids":[10,11,12]}"#),
+            answer(r#"{"output_text":["a","b","c"]}"#),
+            answer(r#"{"output_text":"abc"}"#),
+            answer(r#"{"output_ids":[10,11,12],"output_text":["a","b","c"]}"#),
+            answer(r#"{"output_ids":[10,11,12],"output_text":""}"#),
+            two_empty,
+        ];
+        for item in &allowed {
+            assert_eq!(item.http_cut_refusal(Some(1)), None, "{item:?}");
+            assert_eq!(item.http_cut_refusal(Some(2)), None, "{item:?}");
+        }
     }
 
     #[test]

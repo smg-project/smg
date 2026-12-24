@@ -1769,10 +1769,7 @@ impl ChainIndex {
             .arena
             .table_find(window.children, self.child_key(offset, head))
         {
-            Some((child, generation)) => {
-                prefetch_read(std::ptr::from_ref(self.slab.run(child)));
-                Plan::Descend(child, generation)
-            }
+            Some((child, generation)) => Plan::Descend(child, generation),
             None => Plan::InsertAt(offset),
         }
     }

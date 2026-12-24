@@ -42,7 +42,7 @@ pub(crate) struct RankState {
     replay: Option<PendingReplay>,
     degraded: bool,
     fresh: bool,
-    /// The rank may have stored blocks in its worker's index since that index was last emptied.
+    /// The rank placed blocks in its worker's index since that index was last empty.
     holds: bool,
 }
 
@@ -75,6 +75,10 @@ impl RankState {
 
     pub(crate) fn note_stored(&mut self) {
         self.holds = true;
+    }
+
+    pub(crate) fn clear_holds(&mut self) {
+        self.holds = false;
     }
 
     /// The index this rank stores into was emptied. Unless the rank's `own` batch did it, a rank

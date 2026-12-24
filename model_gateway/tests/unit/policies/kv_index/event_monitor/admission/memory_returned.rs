@@ -2032,3 +2032,2074 @@ fn a_large_gap_dropping_a_siblings_pending_replay_marks_it_degraded() {
         assert_eq!(gauge(), Some(0.0));
     });
 }
+
+fn stored_ev(stored: KvBlocksStored) -> KvCacheEvent {
+    KvCacheEvent {
+        event_id: 0,
+        data: Some(kv_cache_event::Data::Stored(stored)),
+    }
+}
+
+fn removed_ev(ids: &[i64], group_idx: Option<u32>, tier: Option<KvCacheTier>) -> KvCacheEvent {
+    KvCacheEvent {
+        event_id: 0,
+        data: Some(kv_cache_event::Data::Removed(KvBlocksRemoved {
+            block_hashes: ids.to_vec(),
+            group_idx,
+            tier: tier.map(|t| t as i32),
+            ..Default::default()
+        })),
+    }
+}
+
+fn sized_block(id: i64, width: i32, has_tokens: bool) -> KvBlock {
+    KvBlock {
+        block_hash: id,
+        token_ids: if has_tokens {
+            (0..width as u32).map(|i| (id as u32) * 64 + i).collect()
+        } else {
+            vec![]
+        },
+        block_size: width,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn runtime_rejected_and_colliding_stores_do_not_set_holds_on_live_or_snapshot_batches() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_grpc_client::common_proto::KvCacheLocality;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = "worker=\"grpc://w1:9000\"";
+    let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        let (mut r0, mut r1) = (0u64, 0u64);
+        let next = |seq: &mut u64| {
+            *seq += 1;
+            *seq
+        };
+
+        for events in [
+            vec![stored_width(None, 2, 4)],
+            vec![stored_width(None, 1, 4)],
+        ] {
+            assert_eq!(
+                sim.feed(&batch(
+                    next(&mut r1),
+                    Some(1),
+                    vec![stored_width(None, 1, 32)]
+                )),
+                BatchOutcome::Applied
+            );
+            assert_eq!(
+                sim.feed(&batch(next(&mut r0), Some(0), events)),
+                BatchOutcome::Applied
+            );
+            assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+            assert_eq!(
+                sim.feed(&batch(
+                    next(&mut r1),
+                    Some(1),
+                    vec![cleared_owned(Some("engine"))]
+                )),
+                BatchOutcome::Applied
+            );
+            assert!(!sim.state.ranks[&0].is_degraded());
+            assert_eq!(gauge(), Some(0.0));
+        }
+
+        for chunk1_event in [stored_width(None, 2, 4), stored_width(None, 1, 4)] {
+            let mut chunks = snapshot_chunks(
+                next(&mut r1) + 10,
+                Some(1),
+                &[vec![stored_width(None, 1, 32)], vec![chunk1_event]],
+                2,
+            );
+            chunks[1].dp_rank = Some(0);
+            for chunk in &chunks {
+                assert_eq!(sim.feed(chunk), BatchOutcome::Applied);
+            }
+            r1 = chunks[0].sequence_number;
+            r0 = chunks[1].sequence_number;
+            assert_eq!(
+                sim.feed(&batch(
+                    next(&mut r1),
+                    Some(1),
+                    vec![cleared_owned(Some("engine"))]
+                )),
+                BatchOutcome::Applied
+            );
+            assert!(!sim.state.ranks[&0].is_degraded());
+            assert_eq!(gauge(), Some(0.0));
+        }
+
+        let mut snap_clear_reject = snapshot_chunks(
+            next(&mut r0) + 10,
+            Some(0),
+            &[
+                vec![stored(None, &[1])],
+                vec![
+                    cleared_owned(Some("engine")),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(2)],
+                        ownership: Some("kvcr".into()),
+                        ..Default::default()
+                    }),
+                ],
+            ],
+            2,
+        );
+        snap_clear_reject[1].dp_rank = Some(1);
+        for chunk in &snap_clear_reject {
+            assert_eq!(sim.feed(chunk), BatchOutcome::Applied);
+        }
+        r0 = snap_clear_reject[0].sequence_number;
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert!(!sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert!(!sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut snap_clear_store = snapshot_chunks(
+            next(&mut r0) + 10,
+            Some(0),
+            &[
+                vec![stored(None, &[1])],
+                vec![cleared_owned(Some("engine")), stored(None, &[2])],
+            ],
+            2,
+        );
+        snap_clear_store[1].dp_rank = Some(1);
+        for chunk in &snap_clear_store {
+            assert_eq!(sim.feed(chunk), BatchOutcome::Applied);
+        }
+        r0 = snap_clear_store[0].sequence_number;
+        r1 = snap_clear_store[1].sequence_number;
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert!(sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r1), Some(1), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        let colliding_rejected = vec![
+            vec![stored(Some(999), &[50])],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                ownership: Some("kvcr".into()),
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                locality: Some(KvCacheLocality::Remote as i32),
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                tier: Some(KvCacheTier::Disk as i32),
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                tier: Some(KvCacheTier::External as i32),
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    cache_level: Some(2),
+                    ..sized_block(1, 16, true)
+                }],
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, false)],
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(16),
+                ..Default::default()
+            })],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, true)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(17),
+                ..Default::default()
+            })],
+            vec![stored_width(Some(999), 80, 32), stored_width(None, 1, 16)],
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(81, 32, false)],
+                    ..Default::default()
+                }),
+                stored_width(None, 1, 16),
+            ],
+            vec![stored_width(None, 82, 16), removed(&[82])],
+        ];
+
+        for events in colliding_rejected {
+            assert_eq!(
+                sim.feed(&batch(
+                    next(&mut r1),
+                    Some(1),
+                    vec![stored_width(None, 1, 16)]
+                )),
+                BatchOutcome::Applied
+            );
+            assert_eq!(
+                sim.feed(&batch(next(&mut r0), Some(0), events)),
+                BatchOutcome::Applied
+            );
+            assert_eq!(
+                sim.feed(&batch(
+                    next(&mut r1),
+                    Some(1),
+                    vec![cleared_owned(Some("engine"))]
+                )),
+                BatchOutcome::Applied
+            );
+            assert!(!sim.state.ranks[&0].is_degraded());
+            assert_eq!(gauge(), Some(0.0));
+        }
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![stored_width(None, 1, 16)]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored_width(Some(999), 1, 16)]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut window_sim = Sim::new();
+        assert_eq!(
+            window_sim.feed(&batch(
+                1,
+                Some(1),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(9)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            window_sim.feed(&batch(
+                1,
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(1)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    removed_ev(&[1], Some(1), None),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            window_sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(!window_sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+    });
+}
+
+#[test]
+fn pooled_batch_placed_tracks_duplicates_swaps_deferred_clears_and_group_rules() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = "worker=\"grpc://w1:9000\"";
+    let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        let (mut r0, mut r1) = (0u64, 0u64);
+        let next = |seq: &mut u64| {
+            *seq += 1;
+            *seq
+        };
+
+        let non_growing_placed = vec![
+            vec![stored(None, &[1])],
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![kv_block(1)],
+                tier: Some(KvCacheTier::Host as i32),
+                ..Default::default()
+            })],
+            vec![removed(&[1]), stored(None, &[2])],
+        ];
+        for events in non_growing_placed {
+            assert_eq!(
+                sim.feed(&batch(next(&mut r1), Some(1), vec![stored(None, &[1])])),
+                BatchOutcome::Applied
+            );
+            assert_eq!(
+                sim.feed(&batch(next(&mut r0), Some(0), events)),
+                BatchOutcome::Applied
+            );
+            assert_eq!(
+                sim.feed(&batch(
+                    next(&mut r1),
+                    Some(1),
+                    vec![cleared_owned(Some("engine"))]
+                )),
+                BatchOutcome::Applied
+            );
+            assert!(sim.state.ranks[&0].is_degraded());
+            assert_eq!(gauge(), Some(1.0));
+            assert_eq!(
+                sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+                BatchOutcome::Applied
+            );
+            assert_eq!(gauge(), Some(0.0));
+        }
+
+        assert_eq!(
+            sim.feed(&batch(next(&mut r1), Some(1), vec![stored(None, &[1, 2])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![removed(&[1]), stored(Some(999), &[3])]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(next(&mut r1), Some(1), vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(30, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    cleared_owned(Some("engine")),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&1].is_degraded());
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&1].is_degraded());
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored(None, &[40]), removed(&[40])]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![
+                    stored(None, &[2]),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(1, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored(None, &[1]),
+                    removed(&[1]),
+                    removed_ev(&[1], Some(1), None)
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(2)],
+                        kv_cache_spec_kind: Some("full_attention".into()),
+                        group_idx: Some(0),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(90, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(99)],
+                    ownership: Some("kvcr".into()),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(2)],
+                        kv_cache_spec_kind: Some("full_attention".into()),
+                        group_idx: Some(0),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(2, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(99)],
+                    ownership: Some("kvcr".into()),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(2, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(1)],
+                        kv_cache_spec_kind: Some("full_attention".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(1)],
+                        kv_cache_spec_kind: Some("full_attention".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut g_sim = Sim::new();
+        assert_eq!(
+            g_sim.feed(&batch(1, Some(1), vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            g_sim.feed(&batch(
+                1,
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(99, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(16),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(1)],
+                        group_idx: Some(2),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            g_sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(g_sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            g_sim.feed(&batch(2, Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut mask0_sim = Sim::new();
+        assert_eq!(
+            mask0_sim.feed(&batch(
+                1,
+                Some(1),
+                vec![
+                    stored(None, &[1]),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(98, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(17),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            mask0_sim.feed(&batch(
+                1,
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(1)],
+                        group_idx: Some(16),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            mask0_sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(mask0_sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+
+        let mut win_grow = Sim::new();
+        assert_eq!(
+            win_grow.feed(&batch(
+                1,
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(5)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            win_grow.feed(&batch(1, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(win_grow.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+
+        let mut win_dup = Sim::new();
+        assert_eq!(
+            win_dup.feed(&batch(
+                1,
+                Some(1),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(1)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            win_dup.feed(&batch(
+                1,
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            win_dup.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(win_dup.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+#[test]
+fn pending_cap_and_arena_cap_refusals_keep_holds_exact() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = "worker=\"grpc://w1:9000\"";
+    let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut pending_sim = Sim::new();
+        assert_eq!(
+            pending_sim.feed(&batch(1, Some(1), vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            pending_sim.feed(&batch(
+                2,
+                Some(1),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        let view = pending_sim
+            .state
+            .index
+            .groups
+            .clone()
+            .expect("hybrid group view");
+        let cap = 1usize << 20;
+        let filler: Vec<SequenceHash> = (10_000..10_000 + cap as u64).map(SequenceHash).collect();
+        assert_eq!(view.waiting(1u16 << 1, &filler), cap);
+        assert_eq!(view.dropped_blocks(), 0);
+
+        assert_eq!(
+            pending_sim.feed(&batch(
+                1,
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(view.dropped_blocks(), 1);
+        assert_eq!(
+            pending_sim.feed(&batch(
+                1,
+                Some(2),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(10_000, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(view.dropped_blocks(), 1);
+        assert_eq!(
+            pending_sim.feed(&batch(3, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(!pending_sim.state.ranks[&0].is_degraded());
+        assert!(pending_sim.state.ranks[&2].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+
+        const CHAINS: i64 = 196_609;
+        let mut cap_sim = Sim::new();
+        let fill: Vec<KvCacheEvent> = (0..CHAINS)
+            .map(|chain| stored(None, &[1, 1_000 + chain]))
+            .collect();
+        assert_eq!(
+            cap_sim.feed(&batch(1, Some(1), fill)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            cap_sim.feed(&batch(1, Some(0), vec![stored(Some(1), &[2_000_001])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(cap_sim.state.index.counters.cap_refused_stores, 1);
+        assert_eq!(cap_sim.state.index.counters.cap_refused_blocks, 1);
+        assert_eq!(
+            cap_sim.feed(&batch(1, Some(2), vec![stored(None, &[1, 2_000_000])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(cap_sim.state.index.counters.cap_refused_stores, 2);
+        assert_eq!(cap_sim.state.index.counters.cap_refused_blocks, 2);
+        assert_eq!(
+            cap_sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+            BatchOutcome::Applied
+        );
+        assert!(!cap_sim.state.ranks[&0].is_degraded());
+        assert!(cap_sim.state.ranks[&2].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+#[test]
+fn removals_emptying_the_index_retire_holds_without_clearing_degraded() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = "worker=\"grpc://w1:9000\"";
+    let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        let (mut r0, mut r1) = (0u64, 0u64);
+        let next = |seq: &mut u64| {
+            *seq += 1;
+            *seq
+        };
+
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![removed(&[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![stored(None, &[2])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![removed(&[2])])),
+            BatchOutcome::Applied
+        );
+        let far = r1 + 1 + GAP_CLEAR_THRESHOLD + 1;
+        let gap = batch(far, Some(1), vec![stored(None, &[3])]);
+        assert_eq!(
+            sim.feed(&gap),
+            BatchOutcome::Gap {
+                expected: r1 + 1,
+                received: far,
+            }
+        );
+        assert_eq!(sim.feed(&gap), BatchOutcome::Applied);
+        r1 = far;
+        assert!(sim.state.ranks[&1].is_degraded());
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r1), Some(1), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(10)],
+                        kv_cache_spec_kind: Some("full_attention".into()),
+                        group_idx: Some(0),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(10, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![removed(&[10])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(11)],
+                        kv_cache_spec_kind: Some("full_attention".into()),
+                        group_idx: Some(0),
+                        ..Default::default()
+                    }),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![sized_block(11, 4, false)],
+                        kv_cache_spec_kind: Some("sliding_window".into()),
+                        group_idx: Some(1),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![removed(&[11])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![removed_ev(&[11], Some(1), None)]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(20, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(21, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                })]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![removed_ev(&[21], Some(1), None)]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored(None, &[30]),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(30)],
+                        tier: Some(KvCacheTier::Host as i32),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![removed_ev(&[30], None, Some(KvCacheTier::Device))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![
+                    stored(None, &[31]),
+                    stored_ev(KvBlocksStored {
+                        blocks: vec![kv_block(31)],
+                        tier: Some(KvCacheTier::Host as i32),
+                        ..Default::default()
+                    }),
+                ]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![removed_ev(&[31], None, Some(KvCacheTier::Device))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r0),
+                Some(0),
+                vec![removed_ev(&[31], None, Some(KvCacheTier::Host))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(
+                next(&mut r1),
+                Some(1),
+                vec![cleared_owned(Some("engine"))]
+            )),
+            BatchOutcome::Applied
+        );
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        let small_gap_seq = r0 + 5;
+        let small_gap = batch(small_gap_seq, Some(0), vec![stored(None, &[50])]);
+        assert_eq!(
+            sim.feed(&small_gap),
+            BatchOutcome::Gap {
+                expected: r0 + 1,
+                received: small_gap_seq,
+            }
+        );
+        assert_eq!(sim.feed(&small_gap), BatchOutcome::Applied);
+        r0 = small_gap_seq;
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(next(&mut r0), Some(0), vec![removed(&[50])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+#[test]
+fn pooled_main_signal_store_with_empty_group_store_sets_holds() {
+    let mut sim = Sim::new();
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert!(sim
+        .state
+        .index
+        .groups
+        .as_deref()
+        .is_some_and(|v| v.knows(1)));
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                removed(&[1]),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+    assert!(sim
+        .state
+        .index
+        .blocks
+        .contains_key(SequenceHash::from(2i64)));
+
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sim.state.ranks[&0].is_degraded(),
+        "rank 0 held sole live block 2 via MainSignal"
+    );
+
+    assert_eq!(
+        sim.feed(&batch(2, Some(0), vec![kv_cache_cleared()])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(
+            3,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![kv_block(10)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(1),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(
+            3,
+            Some(0),
+            vec![
+                removed(&[10]),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(11)],
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(12)],
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(4, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sim.state.ranks[&0].is_degraded(),
+        "kindless MainAndGroup stores placed live blocks 11 and 12"
+    );
+}
+
+#[test]
+fn pooled_unshown_group_kindless_store_in_later_batch_sets_holds() {
+    let mut sim = Sim::new();
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(
+            2,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![],
+                kv_cache_spec_kind: Some("full_attention".into()),
+                group_idx: Some(1),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                removed(&[1]),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(2),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert!(sim
+        .state
+        .index
+        .blocks
+        .contains_key(SequenceHash::from(2i64)));
+
+    assert_eq!(
+        sim.feed(&batch(3, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sim.state.ranks[&0].is_degraded(),
+        "unshown group 1 kindless store routed to Main and placed block 2"
+    );
+}
+
+#[test]
+fn pooled_unlearned_overflow_group_store_routes_to_main_and_sets_holds() {
+    let mut sim = Sim::new();
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![kv_block(1)],
+                kv_cache_spec_kind: Some("full_attention".into()),
+                group_idx: Some(0),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(99, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(17),
+                    ..Default::default()
+                }),
+                removed(&[1]),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    group_idx: Some(16),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert!(sim
+        .state
+        .index
+        .blocks
+        .contains_key(SequenceHash::from(2i64)));
+
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sim.state.ranks[&0].is_degraded(),
+        "unlearned group 16 routed to Main and placed sole live block 2"
+    );
+}
+
+#[test]
+fn pooled_main_group_shown_drop_does_not_hide_group_pending_placement() {
+    let cap = 1usize << 20;
+    let filler: Vec<SequenceHash> = (10_000..10_000 + cap as u64).map(SequenceHash).collect();
+
+    let mut sim = Sim::new();
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(15),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(15),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    let view = sim.state.index.groups.clone().expect("group view");
+    assert_eq!(view.waiting(1u16 << 15, &filler), cap);
+    assert_eq!(view.dropped_blocks(), 0);
+
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(50)],
+                    parent_block_hash: Some(999),
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(10_000, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(3),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.index.counters.main_signal_dropped, 1);
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sim.state.ranks[&0].is_degraded(),
+        "rank 0 placed group-3 bit on existing pending block 10_000"
+    );
+
+    let mut overflow_sim = Sim::new();
+    assert_eq!(
+        overflow_sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(16),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    let view = overflow_sim.state.index.groups.clone().expect("group view");
+    assert_eq!(view.waiting(1u16 << 1, &filler), cap);
+    assert_eq!(
+        overflow_sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(50)],
+                    parent_block_hash: Some(999),
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(9_000_000, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(3),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        overflow_sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !overflow_sim.state.ranks[&0].is_degraded(),
+        "signal group 16 skipped waiting, so the single drop was rank 0's store"
+    );
+
+    let mut multi_sim = Sim::new();
+    assert_eq!(
+        multi_sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(2),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    let view = multi_sim.state.index.groups.clone().expect("group view");
+    assert_eq!(view.waiting(1u16 << 1, &filler), cap);
+    assert_eq!(
+        multi_sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(50)],
+                    parent_block_hash: Some(999),
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(9_000_000, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(3),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        multi_sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !multi_sim.state.ranks[&0].is_degraded(),
+        "two signal groups skipped waiting, so the single drop was rank 0's store"
+    );
+
+    let mut named_unretained_sim = Sim::new();
+    assert_eq!(
+        named_unretained_sim.feed(&batch(
+            1,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(1),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        named_unretained_sim.feed(&batch(
+            2,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![kv_block(1)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(1),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    let view = named_unretained_sim
+        .state
+        .index
+        .groups
+        .clone()
+        .expect("group view");
+    assert_eq!((view.retained_blocks(), view.named_blocks()), (0, 1));
+    assert_eq!(view.waiting(1u16 << 1, &filler), cap);
+    assert_eq!(
+        named_unretained_sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(50)],
+                    parent_block_hash: Some(999),
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(9_000_000, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(3),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(view.dropped_blocks(), 2);
+    assert_eq!(
+        named_unretained_sim.feed(&batch(3, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !named_unretained_sim.state.ranks[&0].is_degraded(),
+        "unretained named block adds zero restarted drops, so rank 0's store was dropped"
+    );
+
+    let mut retained_sim = Sim::new();
+    assert_eq!(
+        retained_sim.feed(&batch(
+            1,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 4, false)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(1),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        retained_sim.feed(&batch(
+            2,
+            Some(1),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![kv_block(1)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(1),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    let view = retained_sim.state.index.groups.clone().expect("group view");
+    assert_eq!((view.retained_blocks(), view.named_blocks()), (1, 1));
+    assert_eq!(view.waiting(1u16 << 1, &filler), cap);
+    assert_eq!(
+        retained_sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(50)],
+                    parent_block_hash: Some(999),
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(10_000, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(3),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(view.dropped_blocks(), 2);
+    assert_eq!(
+        retained_sim.feed(&batch(3, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        retained_sim.state.ranks[&0].is_degraded(),
+        "restarted + waiting accounted for both drops; rank 0 placed on pending 10_000"
+    );
+}
+
+#[test]
+fn pooled_main_stored_promotion_removed_in_same_batch_does_not_set_holds() {
+    let mut sim = Sim::new();
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(2, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(1, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    let view = sim.state.index.groups.clone().expect("group view");
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.pending_blocks(), 1);
+
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(1)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                removed(&[1]),
+                removed_ev(&[1], Some(1), None),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.pending_blocks(), 0);
+
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !sim.state.ranks[&0].is_degraded(),
+        "rank 0 removed both main and group 1 before batch end"
+    );
+
+    assert_eq!(
+        sim.feed(&batch(
+            3,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(2)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(2, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(3, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(
+            2,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(3)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                removed(&[3]),
+                removed_ev(&[3], Some(1), None),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(4, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !sim.state.ranks[&0].is_degraded(),
+        "empty group store beside removed main_stored promotion must not set holds"
+    );
+
+    assert_eq!(
+        sim.feed(&batch(
+            5,
+            Some(1),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(4)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(5, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(
+            3,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![kv_block(5)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                removed(&[5]),
+                removed_ev(&[5], Some(1), None),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(4, 4, false)],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(15),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(6, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sim.state.ranks[&0].is_degraded(),
+        "group 15 store placed on named block 4 beside removed promotion"
+    );
+}
+
+#[test]
+fn pooled_deferred_store_uses_post_pass1_block_of_record() {
+    let mut sim = Sim::new();
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(1),
+            vec![
+                cleared_owned(Some("engine")),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(1, 16, true)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![],
+                    kv_cache_spec_kind: Some("sliding_window".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.index.block_of_record(), Some(16));
+
+    assert_eq!(
+        sim.feed(&batch(
+            1,
+            Some(0),
+            vec![
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(1, 16, true)],
+                    group_idx: Some(1),
+                    tier: Some(KvCacheTier::Host as i32),
+                    ..Default::default()
+                }),
+                stored_ev(KvBlocksStored {
+                    blocks: vec![sized_block(99, 32, false)],
+                    kv_cache_spec_kind: Some("full_attention".into()),
+                    group_idx: Some(1),
+                    ..Default::default()
+                }),
+            ]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.index.block_of_record(), Some(32));
+    assert_eq!(sim.state.index.counters.sub_block_stores, 1);
+
+    assert_eq!(
+        sim.feed(&batch(
+            2,
+            Some(0),
+            vec![stored_ev(KvBlocksStored {
+                blocks: vec![sized_block(1, 16, false)],
+                kv_cache_spec_kind: Some("sliding_window".into()),
+                group_idx: Some(2),
+                ..Default::default()
+            })]
+        )),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.index.counters.sub_block_stores, 2);
+
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![cleared_owned(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !sim.state.ranks[&0].is_degraded(),
+        "both deferred kindless main store and group store were rejected as sub-block"
+    );
+}
