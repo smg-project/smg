@@ -516,6 +516,19 @@ struct SelectionInputs<'a> {
     wire: Option<WireConstraint>,
     model_id: &'a str,
     paid_admission: Option<Arc<str>>,
+    one_decode_room: bool,
+}
+
+fn posts_one_decode_room(request_type: &RequestType, prep: &PreparationOutput) -> bool {
+    let one_prompt = match prep {
+        PreparationOutput::Chat { .. }
+        | PreparationOutput::Messages { .. }
+        | PreparationOutput::Transcription { .. }
+        | PreparationOutput::Generate { .. } => true,
+        PreparationOutput::Completion { items, .. } => items.len() == 1,
+        PreparationOutput::Decisions { .. } | PreparationOutput::Embedding { .. } => false,
+    };
+    one_prompt && request_type.sampling_n() <= 1
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -619,6 +632,7 @@ impl<'a> SelectionInputs<'a> {
             .tenant_request_meta
             .as_ref()
             .and_then(take_paid_admission);
+        let one_decode_room = posts_one_decode_room(&input.request_type, prep);
         Self {
             intermediate,
             media_refs,
@@ -638,6 +652,7 @@ impl<'a> SelectionInputs<'a> {
             wire,
             model_id,
             paid_admission,
+            one_decode_room,
         }
     }
 
@@ -693,6 +708,7 @@ impl<'a> SelectionInputs<'a> {
             missed: None,
             paid_admission: self.paid_admission.as_ref(),
             paid_admission_kept: None,
+            one_decode_room: self.one_decode_room,
         }
     }
 }
@@ -1275,6 +1291,12 @@ impl WorkerSelectionStage {
                     None
                 };
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
+                let one_decode_room = matches!(
+                    plan,
+                    ExecutionPlan::PrefillDecode(req)
+                        | ExecutionPlan::EncodePrefillDecode { request: req }
+                        if req.sampling_n() <= 1
+                );
                 let inputs = PlacementInputs {
                     text,
                     tokens,
@@ -1288,6 +1310,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    one_decode_room,
                     ..Default::default()
                 };
                 let pd_stated = ctx.pd_stated;
@@ -3045,6 +3068,7 @@ impl WorkerSelectionStage {
                 missed: None,
                 paid_admission,
                 paid_admission_kept: None,
+                one_decode_room: false,
             },
             stated,
             answer,
@@ -7489,12 +7513,14 @@ mod tests {
             GatewayId(fingerprint(name.as_bytes()))
         }
 
+        const TEST_ANSWER_WAIT: Duration = Duration::from_secs(5);
+
         async fn execute_recorded(
             stage: &WorkerSelectionStage,
             ctx: &mut RequestContext,
         ) -> Result<(u64, u64), Response> {
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-            let turn = stage.execute(ctx);
+            let turn = placement::controller_answers_within(TEST_ANSWER_WAIT, stage.execute(ctx));
             let mut turn = std::pin::pin!(turn);
             let outcome = std::future::poll_fn(|cx| {
                 metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), cx))
@@ -7818,7 +7844,12 @@ mod tests {
                     trip_local(&second);
                     let tripped_at = Instant::now();
                     let mut ctx = generate_ctx(&app);
-                    assert!(stage.execute(&mut ctx).await.is_err());
+                    assert!(placement::controller_answers_within(
+                        TEST_ANSWER_WAIT,
+                        stage.execute(&mut ctx)
+                    )
+                    .await
+                    .is_err());
                     drop(ctx);
                     released_before_ttl("tripped decode lease released", &store, gw, tripped_at)
                         .await;
@@ -7827,7 +7858,12 @@ mod tests {
                     let _ = app.worker_registry.remove_by_url(SECOND);
                     let removed_at = Instant::now();
                     let mut ctx = generate_ctx(&app);
-                    assert!(stage.execute(&mut ctx).await.is_err());
+                    assert!(placement::controller_answers_within(
+                        TEST_ANSWER_WAIT,
+                        stage.execute(&mut ctx)
+                    )
+                    .await
+                    .is_err());
                     drop(ctx);
                     released_before_ttl("removed decode lease released", &store, gw, removed_at)
                         .await;
@@ -8099,6 +8135,210 @@ mod tests {
                 let (served, ()) = tokio::join!(served, gateway);
                 served.expect("the controller stops clean");
             });
+        }
+
+        #[test]
+        fn a_multi_sample_grpc_pair_gives_up_full_one_slot_targets_and_spills_to_wider_decode() {
+            counted_alone(|counted| async move {
+                const PREFILL: &str = "grpc://127.0.0.1:8490";
+                const DECODES: [&str; 5] = [
+                    "grpc://127.0.0.1:8491",
+                    "grpc://127.0.0.1:8492",
+                    "grpc://127.0.0.1:8493",
+                    "grpc://127.0.0.1:8494",
+                    "grpc://127.0.0.1:8495",
+                ];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PREFILL, Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, DECODES[0], "1");
+                    let app = gateway_following_a_pair(address, [PREFILL, DECODES[0]]).await;
+                    for url in &DECODES[1..4] {
+                        tell_decode_window(&holder, &store, url, "1");
+                    }
+                    tell_decode_window(&holder, &store, DECODES[4], "2");
+                    until("all six workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 6 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let _occupied: Vec<_> = DECODES[..4]
+                        .iter()
+                        .map(|url| {
+                            let worker = app.worker_registry.get_by_url(url).expect("decode");
+                            let Tried::Claimed(claim) = pd_admission::try_admit_decode(&worker, 1)
+                            else {
+                                panic!("occupying {url}");
+                            };
+                            claim
+                        })
+                        .collect();
+
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    let mut no_target_fallbacks = 0usize;
+                    let started = Instant::now();
+                    for turn in 0..DECODES.len() {
+                        let turn_no_target =
+                            placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        assert_eq!(ctx.input.request_type.sampling_n(), 2);
+                        let (_, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("placed on wider decode");
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!(prefill, PREFILL);
+                        let admitted =
+                            pd_admission::admit_decode(decode.worker(), || None, MODEL, 2).await;
+                        assert!(
+                            admitted.is_ok(),
+                            "turn {turn}: 2-room admission on {} failed with status {:?}",
+                            decode.url(),
+                            admitted.as_ref().err().map(Response::status)
+                        );
+                        let claim = admitted.expect("admitted").expect("claim");
+                        assert_eq!(
+                            decode.url(),
+                            DECODES[4],
+                            "turn {turn}: multi-sample must spill to the 2-slot decode"
+                        );
+                        let decode_guard = decode.guard(None);
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        if placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            > turn_no_target
+                        {
+                            assert!(
+                                own > 0,
+                                "turn {turn}: no-target-held must fall back locally"
+                            );
+                            no_target_fallbacks += 1;
+                        }
+                        drop((prefill_guard, decode_guard, ctx, decode, claim));
+                    }
+                    assert_eq!(no_target_fallbacks, 1);
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+                    released_before_ttl("multi-sample leases released", &store, gw, started).await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn posts_one_decode_room_checks_prompt_count_and_sampling_n() {
+            use openai_protocol::completion::CompletionRequest;
+
+            use crate::routers::grpc::context::{CompletionItem, EmbeddingInput};
+
+            let gen_one: GenerateRequest =
+                serde_json::from_value(serde_json::json!({"model": MODEL, "text": "Hi"})).unwrap();
+            let gen_two: GenerateRequest = serde_json::from_value(serde_json::json!({
+                "model": MODEL,
+                "text": "Hi",
+                "sampling_params": { "n": 2 }
+            }))
+            .unwrap();
+            let gen_prep = PreparationOutput::Generate {
+                original_text: Some("Hi".to_owned()),
+                token_ids: vec![1],
+            };
+            assert!(posts_one_decode_room(
+                &RequestType::Generate(Arc::new(gen_one)),
+                &gen_prep
+            ));
+            assert!(!posts_one_decode_room(
+                &RequestType::Generate(Arc::new(gen_two)),
+                &gen_prep
+            ));
+
+            let cmpl_one: CompletionRequest =
+                serde_json::from_value(serde_json::json!({"model": MODEL, "prompt": "Hi"}))
+                    .unwrap();
+            let cmpl_two: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": MODEL,
+                "prompt": "Hi",
+                "n": 2
+            }))
+            .unwrap();
+            let item = || CompletionItem {
+                text: "Hi".to_owned(),
+                token_ids: vec![1],
+            };
+            let single_cmpl = PreparationOutput::Completion {
+                items: vec![item()],
+                joined_routing_text: None,
+            };
+            let batch_cmpl = PreparationOutput::Completion {
+                items: vec![item(), item()],
+                joined_routing_text: None,
+            };
+            let empty_cmpl = PreparationOutput::Completion {
+                items: Vec::new(),
+                joined_routing_text: None,
+            };
+            assert!(posts_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &single_cmpl
+            ));
+            assert!(!posts_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_two)),
+                &single_cmpl
+            ));
+            assert!(!posts_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &batch_cmpl
+            ));
+            assert!(!posts_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &empty_cmpl
+            ));
+            let embed = PreparationOutput::Embedding {
+                inputs: vec![EmbeddingInput {
+                    text: Some("Hi".to_owned()),
+                    token_ids: vec![1],
+                }],
+            };
+            assert!(!posts_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one)),
+                &embed
+            ));
         }
     }
 

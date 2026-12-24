@@ -1127,7 +1127,7 @@ async fn a_decode_call_still_refuses_a_decode_with_no_room() {
             decode != 1
         }
 
-        fn waits_for_room(&self) -> bool {
+        fn waits_for_room(&self, _: usize) -> bool {
             true
         }
     }

@@ -237,7 +237,7 @@ impl PairAdmission for WaitingGate {
         decode != self.no_room
     }
 
-    fn waits_for_room(&self) -> bool {
+    fn waits_for_room(&self, _: usize) -> bool {
         true
     }
 }
@@ -256,7 +256,7 @@ impl PairAdmission for AllDecodesFull {
         false
     }
 
-    fn waits_for_room(&self) -> bool {
+    fn waits_for_room(&self, _: usize) -> bool {
         self.waits
     }
 }
@@ -316,7 +316,15 @@ async fn a_full_primary_takes_an_open_alternate_under_the_controller_lease() {
         full: 9,
         no_room: 1,
     };
-    let stated = PairHost::request("\u{1}", pair.lists(&gate));
+    let checked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        checked.borrow_mut().push(worker.url().to_owned());
+        true
+    };
+    let stated = PlaceRequest {
+        admits: Some(&admits),
+        ..PairHost::request("\u{1}", pair.lists(&gate))
+    };
     let told = pairs_of(&[(pair.rows(0).0, pair.rows(1).1), pair.rows(0)]);
     let (_, asked) = pair.host.asked(&mut peer, &stated, told).await;
     let (placed, gave_up) = asked.place_saying(&stated);
@@ -328,6 +336,8 @@ async fn a_full_primary_takes_an_open_alternate_under_the_controller_lease() {
         .decode
         .as_ref()
         .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(0).1)));
+    let expected = [pair.workers(0).0, pair.workers(0).1].map(|w| w.url().to_owned());
+    assert_eq!(*checked.borrow(), expected);
     placement.sent(Side::Prefill);
     let Frame::Dispatched(sent) = report(&mut peer).await else {
         panic!("alternate dispatch");
@@ -631,4 +641,58 @@ async fn a_zero_wait_full_target_is_given_up_for_pairs_and_epd() {
         released_whole(Reason::Abandoned)
     );
     assert!(silent(&mut epd_peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_target_whose_decode_cannot_wait_is_skipped_for_a_waiting_alternate() {
+    #[derive(Debug)]
+    struct OnlyDecodeWaits(usize);
+
+    impl PairAdmission for OnlyDecodeWaits {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            false
+        }
+
+        fn waits_for_room(&self, decode: usize) -> bool {
+            decode == self.0
+        }
+    }
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 2, 0, &peer).paired_with_all();
+    let gate = OnlyDecodeWaits(0);
+    let checked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        checked.borrow_mut().push(worker.url().to_owned());
+        true
+    };
+    let stated = PlaceRequest {
+        admits: Some(&admits),
+        ..PairHost::request("\u{1}", pair.lists(&gate))
+    };
+    let told = pairs_of(&[(pair.rows(0).0, pair.rows(1).1), pair.rows(0)]);
+    let (_, asked) = pair.host.asked(&mut peer, &stated, told).await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let mut placement = placed.expect("waiting full alternate kept");
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(0).1)));
+    let expected = [pair.workers(0).0, pair.workers(0).1].map(|w| w.url().to_owned());
+    assert_eq!(*checked.borrow(), expected);
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("waiting alternate dispatch");
+    };
+    assert_eq!(sent.target_index, 1);
+    drop(placement);
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+    assert!(matches!(report(&mut peer).await, Frame::Released(_)));
+    assert!(silent(&mut peer));
 }
