@@ -24,7 +24,7 @@ impl<E: Error + 'static> Error for SplitError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::LineTooLong { .. } => None,
-            Self::Callback(err) => Some(err),
+            Self::Callback(err) => err.source(),
         }
     }
 }
@@ -48,6 +48,13 @@ impl LineSplitter {
     }
 
     /// Feeds a chunk of bytes and hands each completed line to `on_line`.
+    ///
+    /// # Errors
+    ///
+    /// `LineTooLong` is sticky: every later `try_feed` and `finish` returns it
+    /// again without calling `on_line`, and the over-long line is never handed
+    /// over. After `Callback`, the failed line is dropped and the rest of
+    /// `bytes` is not read, so the caller stops feeding.
     pub fn try_feed<E>(
         &mut self,
         bytes: &[u8],
@@ -77,6 +84,11 @@ impl LineSplitter {
     }
 
     /// Hands any pending non-empty trailing line to `on_line` at end of stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LineTooLong` if a prior `try_feed` exceeded the limit, or
+    /// `Callback` if `on_line` fails.
     pub fn finish<E>(
         &mut self,
         mut on_line: impl FnMut(&[u8]) -> Result<(), E>,
@@ -332,6 +344,47 @@ mod tests {
         );
         assert!(cr_stop.skip_lf);
         assert!(cr_stop.line_buf.is_empty());
+    }
+
+    #[test]
+    fn split_error_source_forwards_inner_source() {
+        #[derive(Debug)]
+        struct Leaf;
+        impl fmt::Display for Leaf {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("leaf")
+            }
+        }
+        impl Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Outer(Leaf);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl Error for Outer {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let chained = SplitError::Callback(Outer(Leaf));
+        let mut msgs = vec![chained.to_string()];
+        let mut cur: Option<&dyn Error> = chained.source();
+        while let Some(err) = cur {
+            msgs.push(err.to_string());
+            cur = err.source();
+        }
+        assert_eq!(msgs, vec!["outer", "leaf"]);
+
+        let leaf_only = SplitError::Callback(Leaf);
+        assert_eq!(leaf_only.to_string(), "leaf");
+        assert!(leaf_only.source().is_none());
+
+        let too_long: SplitError<Leaf> = SplitError::LineTooLong { limit: 4 };
+        assert!(too_long.source().is_none());
     }
 
     #[test]

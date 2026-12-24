@@ -1081,6 +1081,7 @@ impl SseReader {
         });
         self.lines = lines;
         match res {
+            // SseReader uses the unbounded Default splitter, so LineTooLong cannot occur.
             Ok(()) | Err(SplitError::LineTooLong { .. }) => {}
             Err(SplitError::Callback(never)) => match never {},
         }
