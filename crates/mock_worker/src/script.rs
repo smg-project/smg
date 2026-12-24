@@ -1448,12 +1448,17 @@ fn encode_for_wire(cfg: &Config, worker: &str, mut answer: Answer) -> Result<Ans
         answer.synthesize_logprobs();
         return Ok(answer);
     }
-    tokenizer(cfg)
+    answer = tokenizer(cfg)
         .and_then(|tokenizer| answer.encoded_with(tokenizer.as_ref()))
         .map_err(|e| {
             tracing::error!("{worker}: a scripted text cannot go on this wire: {e}");
             format!("the scripted answer cannot go on this wire: {e}")
-        })
+        })?;
+    // No ids to send: an empty text, or its pieces would be counted as tokens.
+    if answer.output_ids.is_empty() {
+        answer.output_text = Some(Vec::new());
+    }
+    Ok(answer)
 }
 
 pub const CHOICES_LIMIT: usize = 128;
@@ -2425,6 +2430,50 @@ mod tests {
             ids_only.clone().encoded_with(&tokenizer).expect("kept"),
             ids_only
         );
+    }
+
+    #[test]
+    fn encode_for_wire_stores_zero_id_text_as_an_empty_answer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"one":1,"two":2},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+        )
+        .expect("write tokenizer");
+        let cfg = Config {
+            tokenizer_path: dir.path().display().to_string(),
+            ..Config::default()
+        };
+        let try_encode = |raw| encode_for_wire(&cfg, "w", parse(raw).expect("answer").answer);
+        let empty = try_encode(r#"{"output_text": ""}"#).expect("empty");
+        for raw in [
+            r#"{"output_text": "   "}"#,
+            r#"{"output_text": [" ", " "]}"#,
+        ] {
+            let encoded = try_encode(raw).expect("encoded");
+            assert!(encoded.output_ids.is_empty(), "{raw}");
+            assert_eq!(encoded.completion_tokens(), 0, "{raw}");
+            assert_eq!(encoded, empty, "{raw}");
+            for limit in [0, 1] {
+                let cut = encoded.clone().cut_to(Some(limit));
+                assert_eq!(cut.completion_tokens(), 0, "{raw} limit={limit}");
+                assert_eq!(cut.finish_reason, "stop", "{raw} limit={limit}");
+            }
+        }
+        assert!(try_encode(r#"{"output_text": "   ", "logprobs": [-0.5]}"#).is_err());
+        let stated = try_encode(r#"{"output_text": "   ", "completion_tokens": 3}"#).expect("ok");
+        assert_eq!(stated.output_text.as_deref(), Some(&[][..]));
+        assert_eq!(stated.completion_tokens(), 3);
+        let ids = try_encode(r#"{"output_text": "one two"}"#).expect("encoded");
+        assert_eq!(ids.output_ids, [1, 2]);
+        assert_eq!(ids.text(), "one two");
+        let kept = parse(r#"{"output_text": "   "}"#)
+            .expect("answer")
+            .answer
+            .encoded_with(tokenizer(&cfg).expect("tokenizer").as_ref())
+            .expect("encoded");
+        assert!(kept.output_ids.is_empty());
+        assert_eq!(kept.text(), "   ");
     }
 
     #[test]
