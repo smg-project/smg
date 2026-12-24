@@ -252,17 +252,28 @@ pub fn parse_reasoning_effort(value: &Value) -> Result<Option<ReasoningEffort>, 
     }
 }
 
-const REASONING_EFFORT_PREFIX: &str = "Reasoning Effort: ";
-const REASONING_EFFORT_SUFFIX: &str =
-    " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-const REASONING_EFFORT_25: &str =
-    "Reasoning Effort: 25 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-const REASONING_EFFORT_50: &str =
-    "Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-const REASONING_EFFORT_75: &str =
-    "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-const REASONING_EFFORT_100: &str =
-    "Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+macro_rules! effort_prefix {
+    () => {
+        "Reasoning Effort: "
+    };
+}
+macro_rules! effort_suffix {
+    () => {
+        " (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+    };
+}
+macro_rules! effort_line {
+    ($budget:expr) => {
+        concat!(effort_prefix!(), $budget, effort_suffix!())
+    };
+}
+
+const REASONING_EFFORT_PREFIX: &str = effort_prefix!();
+const REASONING_EFFORT_SUFFIX: &str = effort_suffix!();
+const REASONING_EFFORT_25: &str = effort_line!("25");
+const REASONING_EFFORT_50: &str = effort_line!("50");
+const REASONING_EFFORT_75: &str = effort_line!("75");
+const REASONING_EFFORT_100: &str = effort_line!("100");
 const DECIMAL_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// Writes `REASONING_EFFORT_TEMPLATE` with `{budget}` filled in without heap allocation.
@@ -459,6 +470,8 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool)
             continue;
         };
         let (content_is_text, has_content_array, has_content_blocks) = {
+            // Separate from `image_messages_need_rewrite` to skip `"role"` on every turn;
+            // `image_rewrite_and_process_scans_match_keys_and_cutoff` pins key/cutoff parity.
             let (content, reasoning, blocks) = if obj.len() <= SMALL_OBJECT_MAX {
                 #[cfg(test)]
                 super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
@@ -491,7 +504,11 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool)
                 if let Value::Array(parts) = slot {
                     let text = flatten_content_parts_owned(parts, &mut needs_marked)?;
                     *slot = text;
+                } else {
+                    debug_assert!(false, "verified content array changed type");
                 }
+            } else {
+                debug_assert!(false, "verified content key missing");
             }
         }
         if has_content_blocks {
@@ -503,7 +520,10 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool)
                     needs_marked = true;
                     Some(process_content_blocks(role, blocks, &mut needs_marked)?)
                 }
-                _ => None,
+                _ => {
+                    debug_assert!(false, "verified content_blocks array missing");
+                    None
+                }
             };
             if let Some(blocks) = processed {
                 if !content_is_text && !blocks.is_empty() {
@@ -519,6 +539,8 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool)
                     crate::small_map::get_mut(obj, "content_blocks", SMALL_OBJECT_MAX)
                 {
                     *slot = Value::Array(blocks);
+                } else {
+                    debug_assert!(false, "verified content_blocks key missing at write-back");
                 }
             }
         }
