@@ -367,8 +367,8 @@ fn append_planar_with<S: Sample>(
 
 /// Caller must ensure `channels >= 1`, `interleaved_samples == audio_buf.samples_interleaved()`,
 /// `additional_samples == interleaved_samples / channels`, and `mono` has `additional_samples`
-/// reserved via `try_reserve`. Only `F32`, `S32`, and `S16` take the direct road (exact
-/// power-of-two scale without `i24` clamping or unsigned `-1.0` bias).
+/// reserved via `try_reserve`. Only `F32`, `S32`, and `S16`, the variants the common decoders
+/// emit, take the direct road; rarer variants keep Symphonia's own conversion.
 fn append_symphonia_mono(
     audio_buf: &GenericAudioBufferRef<'_>,
     channels: usize,
