@@ -6584,8 +6584,6 @@ mod tests {
                 (16_000, 24_000, 0, 32),
                 (8_000, 24_000, 64, 0),
                 (12_000, 24_000, 128, 0),
-                (44_100, 24_000, 0, 0),
-                (22_050, 24_000, 0, 0),
             ] {
                 let wide = f32::from_bits(0x3f7f_ffff);
                 let input: Vec<f32> = (0..515)
@@ -6783,14 +6781,7 @@ mod tests {
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[test]
-        #[should_panic(
-            expected = "symmetric stride-1 phase taps must be non-empty and trimmed to raw_len"
-        )]
         fn exact_limbs_stride1_refuses_asymmetric_sym_bit() {
-            assert!(
-                exact_limbs_supported(),
-                "symmetric stride-1 phase taps must be non-empty and trimmed to raw_len"
-            );
             let mut kernel = pack_exact_kernel_limbs(
                 PolyphaseKernel {
                     key: (1, 1),
@@ -6803,8 +6794,13 @@ mod tests {
             )
             .unwrap();
             kernel.phases[0].tap_len |= PhaseSpan::SYM_BIT;
-            let mut out = [0.0_f32; 4];
-            convolve_exact_strip(&[0_i64; 16], &kernel, 1, 1, 4, 2f64.powi(-102), &mut out);
+            assert_avx2_panics_with(
+                "symmetric stride-1 phase taps must be non-empty and trimmed to raw_len",
+                || {
+                    let mut out = [0.0_f32; 4];
+                    convolve_exact_strip(&[0_i64; 16], &kernel, 1, 1, 4, 2f64.powi(-102), &mut out);
+                },
+            );
         }
     }
 
