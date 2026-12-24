@@ -55,6 +55,11 @@ enum Entry {
 
 const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
 
+#[cfg(feature = "controller")]
+pub(crate) use cross::CountAskedAgain;
+#[cfg(feature = "controller")]
+pub(super) use cross::RequestKey;
+
 type Handed = (GatewayId, LeaseId, Entry);
 
 mod ring {
@@ -865,6 +870,106 @@ impl MemoryStore {
                 }
             }
             Said::Completed(_) | Said::Released(..) => leases.forgotten(&key),
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+mod cross {
+    use super::*;
+
+    pub(in super::super) type RequestKey = (GatewayId, u64);
+
+    /// Records the outcome of an acted-on `asked_again` check without heap allocation;
+    /// unwind safety is a store-level invariant for any `tell_through` notifier.
+    pub(crate) trait CountAskedAgain {
+        fn record(&self, ended: bool);
+    }
+
+    /// Owns the exact-once synchronous count; `Drop` records once on both return and unwind.
+    struct SyncCount<C: CountAskedAgain> {
+        ended: bool,
+        counter: Option<C>,
+    }
+
+    impl<C: CountAskedAgain> SyncCount<C> {
+        fn new(counter: C) -> Self {
+            Self {
+                ended: false,
+                counter: Some(counter),
+            }
+        }
+
+        fn mark_ended(&mut self) {
+            self.ended = true;
+        }
+    }
+
+    impl<C: CountAskedAgain> Drop for SyncCount<C> {
+        fn drop(&mut self) {
+            if let Some(counter) = self.counter.take() {
+                counter.record(self.ended);
+            }
+        }
+    }
+
+    impl MemoryStore {
+        fn end_retry(
+            &self,
+            at: usize,
+            leases: &mut Leases,
+            key: RequestKey,
+            before: Option<Instant>,
+            on_ended: impl FnOnce(),
+        ) {
+            let found = leases.end_asked_again(key, before);
+            if found.is_empty() {
+                return;
+            }
+            // Mark `ended` before notifying so a notifier unwind still records `ended`, not `none`.
+            on_ended();
+            let world = self.world.load();
+            for sides in &found {
+                self.tell_abandoned(at, &world, sides);
+            }
+        }
+
+        pub(in super::super) fn scan_idle(
+            &self,
+            me: usize,
+            mut own: Turn<'_>,
+            key: RequestKey,
+            foreign_before: Option<Instant>,
+            counter: impl CountAskedAgain,
+        ) {
+            let mut sync = SyncCount::new(counter);
+            // Own shard drains its queue in FIFO order, so every waiting lease on `me` predates this ask.
+            self.end_retry(me, &mut own, key, None, || sync.mark_ended());
+            // Turn lock order allows at most one file turn at a time: release `me` before foreign files.
+            drop(own);
+
+            for (at, file) in self.files.iter().enumerate() {
+                if at == me {
+                    continue;
+                }
+                // Skip active shards before `try_take` so retries never stall a busy shard's turn mutex.
+                if !file.may_act() {
+                    continue;
+                }
+                // Non-blocking take prevents stalling on a contended turn or forming a lock cycle.
+                let Some(mut turn) = file.try_take() else {
+                    continue;
+                };
+                // Check for a matching waiter before `applied` so unrelated idle files stay untouched
+                // (deliberately skipping unapplied frames that could refile an expired remembered pair).
+                if !turn.has_waiting(key, foreign_before) {
+                    continue;
+                }
+                // `applied` drains preceding ring frames first and returns `false` if `at_work`.
+                if self.applied(at, &mut turn) {
+                    self.end_retry(at, &mut turn, key, foreign_before, || sync.mark_ended());
+                }
+            }
         }
     }
 }

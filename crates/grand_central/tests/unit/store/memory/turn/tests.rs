@@ -81,4 +81,13 @@ impl MemoryStore {
         let files = self.files.iter();
         files.filter(|file| file.has_worker()).count()
     }
+
+    #[cfg(feature = "controller")]
+    fn clock_now(&self) -> Instant {
+        self.origin
+    }
 }
+
+#[cfg(feature = "controller")]
+#[path = "cross_retry.rs"]
+mod cross_retry;
