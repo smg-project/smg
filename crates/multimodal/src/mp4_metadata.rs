@@ -838,6 +838,39 @@ mod tests {
             t
         };
 
+        let companion_trak = |kind: &[u8; 4], sample_fourcc: Option<[u8; 4]>| {
+            let mut mdia = hdlr_box(kind);
+            if let Some(fourcc) = sample_fourcc {
+                let mut sample = vec![0u8; 24];
+                sample.extend_from_slice(&1920u16.to_be_bytes());
+                sample.extend_from_slice(&1080u16.to_be_bytes());
+                sample.extend_from_slice(&[0u8; 50]);
+                let mut stsd = 1u32.to_be_bytes().to_vec();
+                stsd.extend_from_slice(&boxed(fourcc, &sample));
+                let stbl = boxed(*b"stsd", &full(0, &stsd));
+                mdia.extend_from_slice(&boxed(*b"minf", &boxed(*b"stbl", &stbl)));
+            }
+            boxed(*b"trak", &boxed(*b"mdia", &mdia))
+        };
+
+        for handler in [b"pict", b"auxv", b"meta", b"tmcd", b"sbtl"] {
+            for sample_fourcc in [None, Some(*b"hvc1")] {
+                let bytes = wrap_moov(&[
+                    video_trak(*b"avc1", 320, 240),
+                    companion_trak(handler, sample_fourcc),
+                ]);
+                let info = read(written(&bytes).path())
+                    .expect("readable")
+                    .expect("accepted");
+                assert_eq!((info.width, info.height), (320, 240));
+                assert!(
+                    !info.single_h264_track,
+                    "handler={} sample={sample_fourcc:?}: non-audio companion must disable hint",
+                    String::from_utf8_lossy(handler)
+                );
+            }
+        }
+
         for (label, traks) in [
             (
                 "h264_then_hevc",

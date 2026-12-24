@@ -173,7 +173,54 @@ fn container_tables_agree_with_the_probe_tool() {
             probe_report(&path),
             "{case}"
         );
+        assert_eq!(
+            container_info.single_h264_track,
+            codec[0] == "libx264",
+            "{case}"
+        );
     }
+}
+
+#[tokio::test]
+async fn probe_video_metadata_carries_h264_sizing_hint_to_the_decode_command() {
+    if !video_tools_available() || !have_encoder("libx264") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = write_clip(dir.path(), &["libx264"], "24", 2, "mp4");
+    let metadata = super::probe_video_metadata(&path)
+        .await
+        .expect("probe metadata");
+    assert!(metadata.from_container);
+    assert!(metadata.single_h264_track);
+    let expected_pixels = u64::from(metadata.width)
+        * u64::from(metadata.height)
+        * metadata.total_frames.expect("frame count") as u64;
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(metadata), None),
+        Some(expected_pixels)
+    );
+    let available = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    let want_threads = if available == 1 { "1" } else { "2" };
+    let frame_args =
+        super::FfmpegFrameArgs::resampled("fps=1".to_string(), VideoFetchConfig::default());
+    let cmd = super::ffmpeg_ppm_decode_command(&path, &frame_args, 1024, 1, metadata, None);
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let pos = args
+        .iter()
+        .position(|a| a == "-threads")
+        .expect("-threads flag");
+    assert_eq!(
+        args[pos + 1],
+        want_threads,
+        "single-track H.264 clip must carry the sizing hint from probe_video_metadata into -threads"
+    );
 }
 
 #[test]
