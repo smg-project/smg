@@ -34,7 +34,10 @@ Two modes:
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
   `sampling_params.max_new_tokens` that holds a non-negative integer that fits
-  in 32 bits (canned answers keep `--output-tokens`)
+  in 32 bits (canned answers keep `--output-tokens`), and scripted answers read
+  the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
+  and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
+  realistic answers always return one choice)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
