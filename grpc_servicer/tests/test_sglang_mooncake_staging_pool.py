@@ -9,6 +9,7 @@ import inspect
 import logging
 import sys
 import threading
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -18,8 +19,11 @@ from smg_grpc_servicer.sglang import epd_encoder
 
 @pytest.fixture(autouse=True)
 def _clear_mooncake_pool_env(monkeypatch):
-    """Isolate tests from any inherited ``SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB`` setting."""
+    """Isolate tests from inherited pool env vars and process-lifetime slab quarantine."""
     monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
+    yield
+    with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+        epd_encoder._PINNED_FAILED_SLABS.clear()
 
 
 class _FakeMooncakeEngine:
@@ -1315,47 +1319,86 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     assert not worker2.is_alive()
     assert pool2._deregistered is True and pool2._buffer is None
 
-    # 3. deregister() raising keeps _buffer pinned and warns on subsequent aclose() without retry.
+    # 3. deregister() raising keeps _buffer pinned across encoder+pool GC and preserves the
+    #    chained __cause__ in logs via exc_info=True; subsequent aclose() warns without retry.
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 1024)
     engine3 = _FakeMooncakeEngine()
-    pool3 = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=engine3)
+    enc3 = _make_fake_encoder(engine3)
+    pool3 = epd_encoder._install_mooncake_staging_pool(enc3)
+    assert pool3 is not None
 
     def _raising_dereg3(ptr):
         engine3.deregister_calls.append(ptr)
-        raise RuntimeError("Mooncake memory deregistration failed (ret=-1)")
+        try:
+            raise ValueError("ibv_dereg_mr failed on mlx5_3: Device or resource busy")
+        except ValueError as cause:
+            raise RuntimeError("Mooncake memory deregistration failed") from cause
 
     engine3.deregister = _raising_dereg3
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(pool3.aclose(timeout=0.1))
-    assert engine3.deregister_calls == [pool3.base]
-    assert pool3._buffer is not None and pool3.contains_ptr(pool3.base) is True
-    assert pool3._deregistered is False and pool3._deregister_failed is True
-    assert "keeping slab pinned" in caplog.text
+    slab_ref3 = weakref.ref(pool3._buffer)
+    pool_ref3 = weakref.ref(pool3)
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(pool3.aclose(timeout=0.1))
+        assert engine3.deregister_calls == [pool3.base]
+        assert pool3._buffer is not None and pool3.contains_ptr(pool3.base) is True
+        assert pool3._deregistered is False and pool3._deregister_failed is True
+        assert "keeping slab pinned" in caplog.text
+        assert "ibv_dereg_mr failed on mlx5_3" in caplog.text
 
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(pool3.aclose(timeout=0.1))
-    assert engine3.deregister_calls == [pool3.base], "failed deregister must not retry blindly"
-    assert pool3._buffer is not None
-    assert "closing after failed deregistration" in caplog.text
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(pool3.aclose(timeout=0.1))
+        assert engine3.deregister_calls == [pool3.base], "failed deregister must not retry blindly"
+        assert pool3._buffer is not None
+        assert "closing after failed deregistration" in caplog.text
 
-    # 4. deregister() returning a negative integer error status also keeps _buffer pinned,
-    #    while returning 0 succeeds and frees _buffer.
+        caplog.clear()
+        for handler in logging.getLogger().handlers:
+            if hasattr(handler, "records"):
+                handler.records.clear()
+        del enc3, pool3
+        gc.collect()
+        assert pool_ref3() is None, "pool and encoder should still be collectible"
+        assert slab_ref3() is not None, "failed slab tensor must survive encoder+pool GC"
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+    gc.collect()
+    assert slab_ref3() is None
+
+    # 4. deregister() returning a negative integer error status also keeps _buffer pinned across
+    #    encoder+pool GC, while returning 0 succeeds and frees _buffer.
     engine4 = _FakeMooncakeEngine()
-    pool4 = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=engine4)
+    enc4 = _make_fake_encoder(engine4)
+    pool4 = epd_encoder._install_mooncake_staging_pool(enc4)
+    assert pool4 is not None
 
     def _neg_rc_dereg4(ptr):
         engine4.deregister_calls.append(ptr)
         return -1
 
     engine4.deregister = _neg_rc_dereg4
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(pool4.aclose(timeout=0.1))
-    assert engine4.deregister_calls == [pool4.base]
-    assert pool4._buffer is not None and pool4.contains_ptr(pool4.base) is True
-    assert pool4._deregistered is False and pool4._deregister_failed is True
-    assert "error status -1" in caplog.text and "keeping slab pinned" in caplog.text
+    slab_ref4 = weakref.ref(pool4._buffer)
+    pool_ref4 = weakref.ref(pool4)
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(pool4.aclose(timeout=0.1))
+        assert engine4.deregister_calls == [pool4.base]
+        assert pool4._buffer is not None and pool4.contains_ptr(pool4.base) is True
+        assert pool4._deregistered is False and pool4._deregister_failed is True
+        assert "error status -1" in caplog.text and "keeping slab pinned" in caplog.text
+        del enc4, pool4
+        gc.collect()
+        assert pool_ref4() is None
+        assert slab_ref4() is not None, "negative-status failed slab must survive encoder+pool GC"
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+    gc.collect()
+    assert slab_ref4() is None
 
     engine5_ok = _FakeMooncakeEngine()
     pool5_ok = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=engine5_ok)
@@ -1364,6 +1407,66 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     asyncio.run(pool5_ok.aclose(timeout=0.1))
     assert pool5_ok._deregistered is True and pool5_ok._deregister_failed is False
     assert pool5_ok._buffer is None and not pool5_ok.contains_ptr(pool5_ok.base)
+
+    # 5. Slow tensor __del__ during worker teardown must run outside pool._lock so aclose() and
+    #    event-loop timers are not blocked past the shutdown deadline.
+    del_entered = threading.Event()
+    del_release = threading.Event()
+
+    class _SlowDelByteTensor(_FakeByteTensor):
+        def __del__(self):
+            del_entered.set()
+            del_release.wait(timeout=2.0)
+
+    slow_torch = SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        device=_FakeDevice,
+        no_grad=nullcontext,
+        empty=lambda size, dtype="uint8", device="cpu": _SlowDelByteTensor(
+            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
+        ),
+        get_device_module=lambda _t: SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", slow_torch)
+    engine6 = _FakeMooncakeEngine()
+    pool6 = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=engine6)
+    _, _, slot6 = pool6.try_alloc(256)
+    holder6 = [pool6.acquire_lease(slot6)]
+    pool6.close()
+
+    worker6 = threading.Thread(target=lambda: (holder6.clear(), gc.collect()))
+    worker6.start()
+    try:
+        assert del_entered.wait(timeout=2.0), "worker teardown must invoke buffer __del__"
+
+        async def _aclose_while_del_blocked():
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            timer_elapsed = {}
+
+            async def _timer():
+                await asyncio.sleep(0.01)
+                timer_elapsed["sec"] = loop.time() - t0
+
+            timer_task = asyncio.create_task(_timer())
+            await pool6.aclose(timeout=0.03)
+            close_elapsed = loop.time() - t0
+            await timer_task
+            return close_elapsed, timer_elapsed["sec"]
+
+        close_sec, timer_sec = asyncio.run(_aclose_while_del_blocked())
+        assert close_sec < 0.05, (
+            f"aclose() blocked on _lock during buffer __del__ ({close_sec:.3f}s)"
+        )
+        assert timer_sec < 0.05, (
+            f"event loop timer delayed during buffer __del__ ({timer_sec:.3f}s)"
+        )
+        assert pool6._deregistered is True and pool6._buffer is None
+    finally:
+        del_release.set()
+        worker6.join(timeout=2.0)
+    assert not worker6.is_alive()
 
 
 def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(

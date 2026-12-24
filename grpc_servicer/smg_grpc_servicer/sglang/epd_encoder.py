@@ -41,6 +41,8 @@ _STAGING_POOL_POLL_INTERVAL_SECONDS = 0.005
 _STAGING_POOL_MAX_QUERY_RETRIES = 3
 _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS = 0.05
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
+_PINNED_FAILED_SLABS_LOCK = threading.Lock()
+_PINNED_FAILED_SLABS = []
 _ROUTES = {
     "scheduler_receive_meta_data": "metadata",
     "scheduler_receive_url": "register",
@@ -1233,6 +1235,7 @@ class MooncakeStagingPool:
         self._deregister_started = False
         self._deregistered = False
         self._deregister_failed = False
+        self._slab_pinned_globally = False
         self._lock = threading.Lock()
         self._last_fallback_warn = -math.inf
         self.hits = 0
@@ -1494,6 +1497,13 @@ class MooncakeStagingPool:
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
 
+    def _take_slab_to_pin_locked(self):
+        """Return ``self._buffer`` once so the caller can pin it for the process lifetime."""
+        if not self._slab_pinned_globally and self._buffer is not None:
+            self._slab_pinned_globally = True
+            return self._buffer
+        return None
+
     def _teardown_registered_buffer(self, base):
         """Deregister the pre-registered slab outside the pool lock and drop the tensor on success."""
         succeeded = False
@@ -1515,14 +1525,23 @@ class MooncakeStagingPool:
                 "Mooncake encoder staging pool deregister failed; "
                 "keeping slab pinned until process exit: %s",
                 err,
+                exc_info=True,
             )
         finally:
+            released_buffer = None
+            pinned_buffer = None
             with self._lock:
                 if succeeded:
                     self._deregistered = True
+                    released_buffer = self._buffer
                     self._buffer = None
                 else:
                     self._deregister_failed = True
+                    pinned_buffer = self._take_slab_to_pin_locked()
+            if pinned_buffer is not None:
+                with _PINNED_FAILED_SLABS_LOCK:
+                    _PINNED_FAILED_SLABS.append(pinned_buffer)
+            del released_buffer
             self._drain_deferred_nonblocking()
 
     def release_deferred(self, slot_id, event_box=None):
@@ -1569,11 +1588,17 @@ class MooncakeStagingPool:
 
     def close(self):
         """Stop accepting allocations and deregister once all in-flight slots drain (non-blocking)."""
+        pinned_buffer = None
         with self._lock:
             self._closing = True
             query_errors, parked, pinned = self._drain_deferred_locked()
             teardown_base = self._check_teardown_locked()
+            if teardown_base is None and (self._pinned_failed_slots & set(self._inflight)):
+                pinned_buffer = self._take_slab_to_pin_locked()
         self._log_drain_events(query_errors, parked, pinned)
+        if pinned_buffer is not None:
+            with _PINNED_FAILED_SLABS_LOCK:
+                _PINNED_FAILED_SLABS.append(pinned_buffer)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -1583,6 +1608,7 @@ class MooncakeStagingPool:
         budget = max(0.0, float(timeout))
         deadline = time.monotonic() + budget
         while True:
+            pinned_buffer = None
             with self._lock:
                 self._closing = True
                 query_errors, parked, pinned = self._drain_deferred_locked()
@@ -1605,7 +1631,12 @@ class MooncakeStagingPool:
                         and not teardown_in_flight
                     )
                 )
+                if done and teardown_base is None and pinned_remaining:
+                    pinned_buffer = self._take_slab_to_pin_locked()
             self._log_drain_events(query_errors, parked, pinned)
+            if pinned_buffer is not None:
+                with _PINNED_FAILED_SLABS_LOCK:
+                    _PINNED_FAILED_SLABS.append(pinned_buffer)
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
                 with self._lock:
