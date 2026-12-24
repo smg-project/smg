@@ -1,5 +1,13 @@
+use std::sync::atomic::AtomicBool;
+
+use dashmap::DashSet;
 use openai_protocol::model_card::ModelCard;
-use smg_worker::{identity::basic::WorkerType, jobs::queue::testing::QueueTest};
+use smg_worker::{
+    identity::basic::WorkerType,
+    jobs::queue::{testing::QueueTest, JobHost, JobRun},
+    test_support::RefusedAddress,
+};
+use wfaas::{StateStore, WorkflowStatus};
 
 use super::*;
 use crate::{
@@ -290,6 +298,21 @@ fn registration(url: &str) -> Job {
         asker: WorkerJobAsker::Api,
         expected_pool_tls_digest: None,
     }
+}
+
+async fn registrations_running(context: &crate::app_context::AppContext) -> usize {
+    let engines = context.workflow_engines.get().expect("the engines");
+    let states = engines.worker_registration.state_store().list_all().await;
+    states
+        .expect("the registration states")
+        .iter()
+        .filter(|state| {
+            matches!(
+                state.status,
+                WorkflowStatus::Pending | WorkflowStatus::Running
+            )
+        })
+        .count()
 }
 
 #[tokio::test]
@@ -1832,7 +1855,7 @@ async fn cancelling_create_worker_with_delete_cancel_mark_leaves_no_mark_in_both
         task::Poll,
     };
 
-    let (_context, registry, queue, service) = paused_service(1).await;
+    let (context, registry, queue, service) = paused_service(1).await;
     let _held = QueueTest::reserve_slot(&queue)
         .await
         .expect("slot reserved");
@@ -1876,8 +1899,10 @@ async fn cancelling_create_worker_with_delete_cancel_mark_leaves_no_mark_in_both
         "cancelling POST A after DELETE must drop all mark_holders counts"
     );
 
-    // Order B: the POST is cancelled before the DELETE starts.
-    let url_b = "grpc://10.0.0.56:8000";
+    // Order B: the POST is cancelled and a retry registers at the URL before the DELETE, which
+    // resolved the first id, reaches its cancel.
+    let refused = RefusedAddress::reserve();
+    let url_b = &format!("http://127.0.0.1:{}", refused.port());
     let mut post_b = Box::pin(service.create_worker(worker_spec(url_b)));
     assert!(
         poll_fn(|cx| Poll::Ready(post_b.as_mut().poll(cx)))
@@ -1890,20 +1915,44 @@ async fn cancelling_create_worker_with_delete_cancel_mark_leaves_no_mark_in_both
         .expect("POST B reserved id");
 
     drop(post_b);
-    let cancelled = cancel_registration(&queue, url_b, &id_b)
+    let retry_id = registry.reserve_id_for_url(url_b);
+    assert_ne!(retry_id, id_b);
+    let retry = registration(url_b);
+    let marks = DashSet::new();
+    let run = JobRun {
+        cancelled_before_start: &marks,
+        own_id: Some(&retry_id),
+        ended_by_delete: &AtomicBool::new(false),
+    };
+    let stale_delete = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while registrations_running(&context).await < 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("cancel_registration after cancel");
-    assert_eq!(cancelled, 0);
-    assert!(
-        !QueueTest::state(&queue)
-            .cancelled_before_start
-            .contains(&id_b),
-        "cancel_registration after POST cancel must leave no cancel mark"
-    );
-    assert!(
-        !QueueTest::mark_holders(&queue).contains_key(&id_b),
-        "cancel_registration after POST cancel must leave no mark_holders entry"
-    );
+        .expect("the retry's registration runs within the bound");
+        let ended = cancel_registration(&queue, url_b, &id_b).await;
+        assert_eq!(ended, Ok(None), "the released id ends nothing at the URL");
+        assert_eq!(
+            registrations_running(&context).await,
+            1,
+            "the retry's registration still runs"
+        );
+        let state = QueueTest::state(&queue);
+        assert!(
+            state.cancelled_before_start.is_empty(),
+            "cancel_registration for a released id must leave no cancel mark"
+        );
+        assert!(
+            QueueTest::mark_holders(&queue).is_empty(),
+            "cancel_registration for a released id must leave no mark_holders entry"
+        );
+        let ended = cancel_registration(&queue, url_b, &retry_id).await;
+        assert_eq!(ended, Ok(Some(1)), "the retry's own id ends it");
+    };
+    let (result, ()) = tokio::join!(context.execute(&retry, &run), stale_delete);
+    assert!(result.is_err(), "the cancelled retry fails");
 }
 
 #[tokio::test]

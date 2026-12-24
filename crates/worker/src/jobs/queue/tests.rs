@@ -1134,7 +1134,7 @@ impl JobHost for CountAtFailure {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_registrations_count_goes_before_its_failure_is_told() {
+async fn a_registrations_count_stands_while_its_failure_is_told() {
     let host = Arc::new(CountAtFailure {
         queue: OnceLock::new(),
         counted: Mutex::default(),
@@ -1171,8 +1171,8 @@ async fn a_registrations_count_goes_before_its_failure_is_told() {
 
     assert_eq!(
         *host.counted.lock().unwrap(),
-        [false, false],
-        "the count is gone when the host is told, so before the job's status and mark are ended"
+        [true, true],
+        "the count stands while the host is told and releases the id: a retry is still refused"
     );
 }
 

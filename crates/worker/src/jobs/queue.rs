@@ -666,8 +666,6 @@ impl<H: JobHost> JobQueue<H> {
                 ended_by_delete: &ended_by_delete,
             };
             let result = host.execute(&job, &run).await;
-            // As in `process_job`: the count goes before the status and the mark are ended.
-            drop(reg_guard.take());
             if let (Some(id), Err(error)) = (&own_id, &result) {
                 Self::keep_own_failure(
                     status_map,
@@ -683,6 +681,8 @@ impl<H: JobHost> JobQueue<H> {
                 host.failed_with_id(&job, own_id.as_ref());
             }
             Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
+            // As in `process_job`: after the failure hook, before the mark is ended.
+            drop(reg_guard.take());
             if let Some(id) = own_id {
                 Self::end_mark(status_map, cancelled_before_start, &id);
             }
@@ -906,10 +906,6 @@ impl<H: JobHost> JobQueue<H> {
                     ended_by_delete: &ended_by_delete,
                 };
                 let result = host.execute(&job, &run).await;
-                // The registration is over. Its count goes before its status and its cancel mark
-                // are ended below: a `DELETE` that still finds one of the two finds a job that
-                // takes its mark.
-                drop(reg_guard);
                 let duration = start.elapsed();
                 if let (Some(id), Err(error)) = (&own_id, &result) {
                     Self::keep_own_failure(
@@ -926,6 +922,10 @@ impl<H: JobHost> JobQueue<H> {
                     host.failed_with_id(&job, own_id.as_ref());
                 }
                 Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
+                // The count goes after the host's failure hook, which releases the id that a retry
+                // would be given, and before the mark is ended: a `DELETE` that still finds the
+                // registration in flight finds a job that takes its mark.
+                drop(reg_guard);
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
