@@ -18,7 +18,7 @@ type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, S
 pub(crate) struct HealthReporter {
     services: Vec<String>,
     serving: Arc<dyn Fn() -> bool + Send + Sync>,
-    instance_id: AsciiMetadataValue,
+    instance_id: Option<AsciiMetadataValue>,
 }
 
 impl HealthReporter {
@@ -27,12 +27,10 @@ impl HealthReporter {
     pub(crate) fn new(services: &[&str], serving: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         let hash = RandomState::new();
         let id = format!("{:016x}{:016x}", hash.hash_one(0u64), hash.hash_one(1u64));
-        let instance_id = AsciiMetadataValue::try_from(id)
-            .unwrap_or_else(|_| AsciiMetadataValue::from_static("0"));
         Self {
             services: services.iter().map(|s| s.to_string()).collect(),
             serving,
-            instance_id,
+            instance_id: AsciiMetadataValue::try_from(id).ok(),
         }
     }
 
@@ -60,9 +58,11 @@ impl Health for HealthReporter {
         let mut response = Response::new(HealthCheckResponse {
             status: status as i32,
         });
-        response
-            .metadata_mut()
-            .insert(INSTANCE_ID_METADATA_KEY, self.instance_id.clone());
+        if let Some(instance_id) = &self.instance_id {
+            response
+                .metadata_mut()
+                .insert(INSTANCE_ID_METADATA_KEY, instance_id.clone());
+        }
         Ok(response)
     }
 

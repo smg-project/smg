@@ -20,7 +20,8 @@ use super::{call, request, Channel, DEFAULT_CONNECT_TIMEOUT};
 use crate::{
     channel::{
         connection::{self, test_hosts::HostOverride},
-        dial_failure_without_peer, policy_refusal, INSTANCE_ID_METADATA_KEY,
+        dial_failure_without_peer, is_transport_failure, policy_refusal, INSTANCE_ID_METADATA_KEY,
+        MAX_PROBE_BODY_BYTES,
     },
     RequestDeadline,
 };
@@ -36,6 +37,7 @@ enum HealthReply {
         instance_id: Option<&'static str>,
     },
     Hang,
+    HangAfterHeaders,
 }
 
 async fn send_health_reply(
@@ -104,26 +106,87 @@ async fn send_health_reply(
             hold.notified().await;
             drop(respond);
         }
+        HealthReply::HangAfterHeaders => {
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("head");
+            let Ok(send) = respond.send_response(reply, false) else {
+                return;
+            };
+            hold.notified().await;
+            drop(send);
+        }
     }
 }
 
-async fn spawn_id_peer(id: &'static str) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+struct IdPeer {
+    addr: SocketAddr,
+    conns: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    close: Arc<Notify>,
+}
+
+impl IdPeer {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.close.notify_waiters();
+    }
+}
+
+async fn wait_closed(closed: &AtomicBool, close: &Notify) {
+    let notified = close.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !closed.load(Ordering::Acquire) {
+        notified.await;
+    }
+}
+
+async fn spawn_id_peer(id: &'static str) -> IdPeer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let conns = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
-    let (conns_s, calls_s) = (Arc::clone(&conns), Arc::clone(&calls));
+    let closed = Arc::new(AtomicBool::new(false));
+    let close = Arc::new(Notify::new());
+    let (conns_s, calls_s, closed_s, close_s) = (
+        Arc::clone(&conns),
+        Arc::clone(&calls),
+        Arc::clone(&closed),
+        Arc::clone(&close),
+    );
     #[expect(clippy::disallowed_methods, reason = "test peer listener")]
     tokio::spawn(async move {
-        while let Ok((io, _)) = listener.accept().await {
+        loop {
+            let accept = tokio::select! {
+                res = listener.accept() => res,
+                () = wait_closed(&closed_s, &close_s) => break,
+            };
+            let Ok((io, _)) = accept else {
+                break;
+            };
             conns_s.fetch_add(1, Ordering::SeqCst);
-            let calls_s = Arc::clone(&calls_s);
+            let (calls_s, closed_c, close_c) = (
+                Arc::clone(&calls_s),
+                Arc::clone(&closed_s),
+                Arc::clone(&close_s),
+            );
             #[expect(clippy::disallowed_methods, reason = "test peer connection")]
             tokio::spawn(async move {
                 let Ok(mut h2) = h2::server::handshake(io).await else {
                     return;
                 };
-                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                loop {
+                    let next = tokio::select! {
+                        next = h2.accept() => next,
+                        () = wait_closed(&closed_c, &close_c) => break,
+                    };
+                    let Some(Ok((req, mut respond))) = next else {
+                        break;
+                    };
                     let is_health = req.uri().path() == "/grpc.health.v1.Health/Check";
                     if !is_health {
                         calls_s.fetch_add(1, Ordering::SeqCst);
@@ -140,7 +203,13 @@ async fn spawn_id_peer(id: &'static str) -> (SocketAddr, Arc<AtomicUsize>, Arc<A
             });
         }
     });
-    (addr, conns, calls)
+    IdPeer {
+        addr,
+        conns,
+        calls,
+        closed,
+        close,
+    }
 }
 
 #[tokio::test]
@@ -279,7 +348,7 @@ async fn probe_instance_id_sends_te_trailers_content_type_and_authorization() {
 
 #[tokio::test]
 async fn probe_instance_id_returns_none_for_idless_unsupported_and_bare_404_403() {
-    let cases: [(&str, HealthReply); 9] = [
+    let cases: [(&str, HealthReply); 11] = [
         ("idless-ok", HealthReply::Ok(None)),
         ("empty-id-ok", HealthReply::Ok(Some(""))),
         (
@@ -313,6 +382,24 @@ async fn probe_instance_id_returns_none_for_idless_unsupported_and_bare_404_403(
             HealthReply::BodyAndTrailers {
                 http_status: 403,
                 body_len: 128,
+                trailer_grpc_status: None,
+                instance_id: None,
+            },
+        ),
+        (
+            "bare-404-body-at-limit",
+            HealthReply::BodyAndTrailers {
+                http_status: 404,
+                body_len: MAX_PROBE_BODY_BYTES,
+                trailer_grpc_status: None,
+                instance_id: None,
+            },
+        ),
+        (
+            "bare-403-body-at-limit",
+            HealthReply::BodyAndTrailers {
+                http_status: 403,
+                body_len: MAX_PROBE_BODY_BYTES,
                 trailer_grpc_status: None,
                 instance_id: None,
             },
@@ -363,7 +450,7 @@ async fn probe_instance_id_returns_none_for_idless_unsupported_and_bare_404_403(
 
 #[tokio::test]
 async fn probe_instance_id_rejects_transient_faults_explicit_grpc_on_404_and_oversized_body() {
-    let cases: [(&str, HealthReply, Code); 10] = [
+    let cases: [(&str, HealthReply, Code); 12] = [
         (
             "http-503",
             HealthReply::HeaderStatus(503, None, None),
@@ -408,8 +495,8 @@ async fn probe_instance_id_rejects_transient_faults_explicit_grpc_on_404_and_ove
             "404-oversized-body",
             HealthReply::BodyAndTrailers {
                 http_status: 404,
-                body_len: 70 * 1024,
-                trailer_grpc_status: Some("14"),
+                body_len: MAX_PROBE_BODY_BYTES + 1,
+                trailer_grpc_status: None,
                 instance_id: None,
             },
             Code::Unavailable,
@@ -418,13 +505,28 @@ async fn probe_instance_id_rejects_transient_faults_explicit_grpc_on_404_and_ove
             "403-oversized-body",
             HealthReply::BodyAndTrailers {
                 http_status: 403,
-                body_len: 70 * 1024,
-                trailer_grpc_status: Some("14"),
+                body_len: MAX_PROBE_BODY_BYTES + 1,
+                trailer_grpc_status: None,
                 instance_id: None,
             },
             Code::Unavailable,
         ),
+        (
+            "200-oversized-body",
+            HealthReply::BodyAndTrailers {
+                http_status: 200,
+                body_len: MAX_PROBE_BODY_BYTES + 1,
+                trailer_grpc_status: Some("0"),
+                instance_id: Some("ignored"),
+            },
+            Code::Unavailable,
+        ),
         ("timeout", HealthReply::Hang, Code::DeadlineExceeded),
+        (
+            "timeout-after-headers",
+            HealthReply::HangAfterHeaders,
+            Code::DeadlineExceeded,
+        ),
     ];
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -462,12 +564,12 @@ async fn probe_instance_id_rejects_transient_faults_explicit_grpc_on_404_and_ove
         }
     });
 
-    // A probe is bounded by its channel's connect timeout: only the case that hangs gets a short one.
+    // A probe is bounded by its channel's connect timeout: only the cases that hang get a short one.
     let url = format!("grpc://{addr}");
     let patient = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("channel");
     let short = Channel::unconnected(&url, Duration::from_millis(300)).expect("channel");
     for (label, reply, expected_code) in cases {
-        let ch = if matches!(reply, HealthReply::Hang) {
+        let ch = if matches!(reply, HealthReply::Hang | HealthReply::HangAfterHeaders) {
             &short
         } else {
             &patient
@@ -477,6 +579,7 @@ async fn probe_instance_id_rejects_transient_faults_explicit_grpc_on_404_and_ove
             .await
             .expect_err(&format!("{label}: must fail"));
         assert_eq!(err.code(), expected_code, "{label}: {err}");
+        assert!(!is_transport_failure(&err), "{label}: {err:?}");
     }
     hold.notify_waiters();
     srv.abort();
@@ -505,11 +608,15 @@ async fn probe_instance_id_fails_on_primary_dial_failure_and_policy_refusal() {
     assert_eq!(err.code(), Code::Unavailable);
     assert!(dial_failure_without_peer(&err).is_some());
 
-    let (addr, _conns, _calls) = spawn_id_peer("peer-a").await;
+    let peer = spawn_id_peer("peer-a").await;
     let allowed = Arc::new(AtomicBool::new(false));
     let dial = EngineDial::default().with_policy_guard(Some(TogglePolicy(Arc::clone(&allowed))));
-    let ch = Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
-        .expect("channel");
+    let ch = Channel::unconnected_with(
+        &format!("grpc://{}", peer.addr),
+        DEFAULT_CONNECT_TIMEOUT,
+        &dial,
+    )
+    .expect("channel");
     let err = ch
         .probe_instance_id()
         .await
@@ -521,13 +628,14 @@ async fn probe_instance_id_fails_on_primary_dial_failure_and_policy_refusal() {
         ch.probe_instance_id().await.expect("allowed").as_deref(),
         Some("peer-a")
     );
+    peer.close();
 }
 
 #[tokio::test]
 async fn pinned_channel_sends_without_redialing_and_fails_immediately_when_closed() {
-    let (addr_a, conns_a, calls_a) = spawn_id_peer("peer-a").await;
-    let (addr_b, conns_b, calls_b) = spawn_id_peer("peer-b").await;
-    let dns = HostOverride::bind("pinned-only.test", vec![addr_a]);
+    let peer_a = spawn_id_peer("peer-a").await;
+    let peer_b = spawn_id_peer("peer-b").await;
+    let dns = HostOverride::bind("pinned-only.test", vec![peer_a.addr]);
 
     let allowed = Arc::new(AtomicBool::new(true));
     let dial = EngineDial::default().with_policy_guard(Some(TogglePolicy(Arc::clone(&allowed))));
@@ -543,6 +651,7 @@ async fn pinned_channel_sends_without_redialing_and_fails_immediately_when_close
         shared: primary.shared.new_pinned(conn_a.clone()),
         policy: primary.policy.clone(),
     };
+    let live_pinned_addr = pinned.peer_addr();
     assert_eq!(
         pinned
             .probe_instance_id()
@@ -554,8 +663,8 @@ async fn pinned_channel_sends_without_redialing_and_fails_immediately_when_close
     call(&mut pinned, request("/s/Ping", Body::empty()))
         .await
         .expect("healthy pinned call succeeds");
-    assert_eq!(calls_a.load(Ordering::SeqCst), 2);
-    assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+    assert_eq!(peer_a.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(peer_a.conns.load(Ordering::SeqCst), 1);
 
     // Policy check still runs on pinned channel.
     allowed.store(false, Ordering::Release);
@@ -568,25 +677,37 @@ async fn pinned_channel_sends_without_redialing_and_fails_immediately_when_close
     );
     allowed.store(true, Ordering::Release);
 
-    // Move DNS to B and mark pinned connection closed -> must fail immediately without dialing B.
-    dns.set(vec![addr_b]);
-    conn_a.end.closed.store(true, Ordering::Release);
+    // Move DNS to B and drop peer A -> must fail with the typed transport error without dialing B.
+    dns.set(vec![peer_b.addr]);
+    peer_a.close();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !conn_a.end.closed.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        conn_a.end.closed.load(Ordering::Acquire),
+        "dropping peer A must close the pinned connection"
+    );
     let closed_err = call(&mut pinned, request("/s/Ping", Body::empty()))
         .await
         .expect_err("closed pinned channel must never redial");
-    assert_eq!(
-        tonic::Status::from_error(closed_err).code(),
-        Code::Unavailable
+    let closed_status = tonic::Status::from_error(closed_err);
+    assert!(
+        is_transport_failure(&closed_status),
+        "closed pinned connection must preserve transport cause: {closed_status:?}"
     );
-    assert_eq!(conns_b.load(Ordering::SeqCst), 0);
-    assert_eq!(calls_b.load(Ordering::SeqCst), 0);
+    assert_eq!(live_pinned_addr, Some(peer_a.addr));
+    assert_eq!(pinned.peer_addr(), None);
+    assert_eq!(peer_b.conns.load(Ordering::SeqCst), 0);
+    assert_eq!(peer_b.calls.load(Ordering::SeqCst), 0);
+    peer_b.close();
 }
 
 #[tokio::test]
 async fn connect_with_pin_bypasses_dns_cutover_and_records_peer_addr() {
-    let (addr_a, conns_a, _calls_a) = spawn_id_peer("peer-a").await;
-    let (addr_b, conns_b, _calls_b) = spawn_id_peer("peer-b").await;
-    let dns = HostOverride::bind("pin-dial.test", vec![addr_a]);
+    let peer_a = spawn_id_peer("peer-a").await;
+    let peer_b = spawn_id_peer("peer-b").await;
+    let dns = HostOverride::bind("pin-dial.test", vec![peer_a.addr]);
 
     let origin: http::Uri = "http://pin-dial.test:80".parse().expect("uri");
     let template =
@@ -600,11 +721,12 @@ async fn connect_with_pin_bypasses_dns_cutover_and_records_peer_addr() {
     )
     .await
     .expect("first connect");
-    assert_eq!(first.end.peer_addr.get().copied(), Some(addr_a));
+    assert_eq!(first.end.peer_addr.get().copied(), Some(peer_a.addr));
     let first_ch = Channel {
         shared: template.shared.new_pinned(first),
         policy: None,
     };
+    assert_eq!(first_ch.peer_addr(), Some(peer_a.addr));
     assert_eq!(
         first_ch
             .probe_instance_id()
@@ -613,24 +735,25 @@ async fn connect_with_pin_bypasses_dns_cutover_and_records_peer_addr() {
             .as_deref(),
         Some("peer-a")
     );
-    assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+    assert_eq!(peer_a.conns.load(Ordering::SeqCst), 1);
 
     // Move DNS to B, then dial pinned to A -> must land on A, never B.
-    dns.set(vec![addr_b]);
+    dns.set(vec![peer_b.addr]);
     let pinned = connection::connect(
         &origin,
         RequestDeadline::after(DEFAULT_CONNECT_TIMEOUT),
         None,
-        Some(addr_a),
+        Some(peer_a.addr),
         None,
     )
     .await
     .expect("pinned connect");
-    assert_eq!(pinned.end.peer_addr.get().copied(), Some(addr_a));
+    assert_eq!(pinned.end.peer_addr.get().copied(), Some(peer_a.addr));
     let pinned_ch = Channel {
         shared: template.shared.new_pinned(pinned),
         policy: None,
     };
+    assert_eq!(pinned_ch.peer_addr(), Some(peer_a.addr));
     assert_eq!(
         pinned_ch
             .probe_instance_id()
@@ -639,6 +762,182 @@ async fn connect_with_pin_bypasses_dns_cutover_and_records_peer_addr() {
             .as_deref(),
         Some("peer-a")
     );
-    assert_eq!(conns_a.load(Ordering::SeqCst), 2);
-    assert_eq!(conns_b.load(Ordering::SeqCst), 0);
+    assert_eq!(peer_a.conns.load(Ordering::SeqCst), 2);
+    assert_eq!(peer_b.conns.load(Ordering::SeqCst), 0);
+    peer_a.close();
+    peer_b.close();
+}
+
+#[tokio::test]
+async fn probe_instance_id_preserves_transport_failure_cause_after_response_headers() {
+    for (label, reset_stream) in [("reset-after-headers", true), ("eof-after-headers", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        #[expect(clippy::disallowed_methods, reason = "test post-header fault server")]
+        let srv = tokio::spawn(async move {
+            let Ok((io, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut h2) = h2::server::handshake(io).await else {
+                return;
+            };
+            let Some(mut ping) = h2.ping_pong() else {
+                return;
+            };
+            let Some(Ok((_req, mut respond))) = h2.accept().await else {
+                return;
+            };
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("head");
+            let Ok(mut send) = respond.send_response(reply, false) else {
+                return;
+            };
+            let _ = send.send_data(Bytes::from_static(&[0; 5]), false);
+            let _ = ping.send_ping(h2::Ping::opaque());
+            let pong = std::future::poll_fn(|cx| ping.poll_pong(cx));
+            tokio::pin!(pong);
+            tokio::select! {
+                _ = &mut pong => {}
+                () = async { while h2.accept().await.is_some() {} } => return,
+            }
+            tokio::task::yield_now().await;
+            if reset_stream {
+                send.send_reset(h2::Reason::INTERNAL_ERROR);
+                while h2.accept().await.is_some() {}
+            } else {
+                drop(send);
+                drop(h2);
+            }
+        });
+
+        let ch = Channel::unconnected(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT)
+            .expect("channel");
+        let err = ch
+            .probe_instance_id()
+            .await
+            .expect_err(&format!("{label}: must fail"));
+        assert!(
+            is_transport_failure(&err),
+            "{label}: transport failure after headers must keep its h2 source: {err:?}"
+        );
+        if reset_stream {
+            assert_eq!(err.code(), Code::Internal, "{label}: {err:?}");
+        }
+        srv.abort();
+    }
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test(start_paused = true)]
+async fn probe_instance_id_shares_one_deadline_across_slow_redial_and_stalled_response() {
+    let dial_delay = Duration::from_secs(6);
+    assert!(dial_delay < DEFAULT_CONNECT_TIMEOUT);
+
+    for (label, stall_reply) in [
+        ("stalled-head", HealthReply::Hang),
+        ("stalled-body", HealthReply::HangAfterHeaders),
+    ] {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let drop_first = Arc::new(Notify::new());
+        let stalled_seen = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(Notify::new());
+
+        let ch = Channel::from_connector({
+            let (dials, drop_first, stalled_seen, hold) = (
+                Arc::clone(&dials),
+                Arc::clone(&drop_first),
+                Arc::clone(&stalled_seen),
+                Arc::clone(&hold),
+            );
+            move || {
+                let n = dials.fetch_add(1, Ordering::SeqCst);
+                let (drop_first, stalled_seen, hold, stall_reply) = (
+                    Arc::clone(&drop_first),
+                    Arc::clone(&stalled_seen),
+                    Arc::clone(&hold),
+                    stall_reply.clone(),
+                );
+                async move {
+                    if n > 0 {
+                        tokio::time::sleep(dial_delay).await;
+                    }
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    #[expect(clippy::disallowed_methods, reason = "test in-memory peer")]
+                    tokio::spawn(async move {
+                        let Ok(mut h2) = h2::server::handshake(server_io).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            if let Some(Ok((_req, respond))) = h2.accept().await {
+                                let hold = Arc::clone(&hold);
+                                #[expect(clippy::disallowed_methods, reason = "test stream")]
+                                tokio::spawn(async move {
+                                    send_health_reply(
+                                        respond,
+                                        HealthReply::Ok(Some("first")),
+                                        hold,
+                                    )
+                                    .await;
+                                });
+                            }
+                            tokio::select! {
+                                () = async { while h2.accept().await.is_some() {} } => {}
+                                () = drop_first.notified() => {}
+                            }
+                        } else if let Some(Ok((_req, respond))) = h2.accept().await {
+                            stalled_seen.store(true, Ordering::Release);
+                            let hold_s = Arc::clone(&hold);
+                            #[expect(clippy::disallowed_methods, reason = "test stream")]
+                            tokio::spawn(async move {
+                                send_health_reply(respond, stall_reply, hold_s).await;
+                            });
+                            tokio::select! {
+                                () = async { while h2.accept().await.is_some() {} } => {}
+                                () = hold.notified() => {}
+                            }
+                        }
+                    });
+                    Ok::<_, std::io::Error>(client_io)
+                }
+            }
+        });
+
+        assert_eq!(
+            ch.probe_instance_id().await.expect(label).as_deref(),
+            Some("first"),
+            "{label}"
+        );
+        let first_end = ch.shared.live().expect("live").end;
+        drop_first.notify_one();
+        for _ in 0..100 {
+            if first_end.closed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            first_end.closed.load(Ordering::Acquire),
+            "{label}: first connection must close before redial"
+        );
+
+        let started = tokio::time::Instant::now();
+        let err = ch.probe_instance_id().await.expect_err(&format!(
+            "{label}: slow redial + stalled answer must time out"
+        ));
+        assert_eq!(err.code(), Code::DeadlineExceeded, "{label}: {err}");
+        assert_eq!(dials.load(Ordering::SeqCst), 2, "{label}");
+        assert!(
+            stalled_seen.load(Ordering::Acquire),
+            "{label}: redial must succeed and deliver the probe before timing out"
+        );
+        assert_eq!(
+            started.elapsed(),
+            DEFAULT_CONNECT_TIMEOUT,
+            "{label}: redial and stalled answer must share one connect_timeout deadline"
+        );
+        hold.notify_waiters();
+    }
 }

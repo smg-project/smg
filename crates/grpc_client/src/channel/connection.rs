@@ -325,16 +325,16 @@ async fn connect_tcp(
     .await
 }
 
-#[cfg(not(test))]
 async fn lookup_host(host: &str, port: u16) -> io::Result<Vec<std::net::SocketAddr>> {
+    #[cfg(test)]
+    if let Some(addrs) = test_hosts::lookup(host) {
+        return Ok(addrs);
+    }
     Ok(tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
         .collect())
 }
-
-#[cfg(test)]
-use test_hosts::lookup as lookup_host;
 
 pub(super) async fn connect_addrs<Fut: Future<Output = io::Result<T>>, T>(
     host: &str,
@@ -596,18 +596,11 @@ pub(super) mod test_hosts {
         }
     }
 
-    pub(super) async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-        if let Some(addrs) = HOSTS
+    pub(super) fn lookup(host: &str) -> Option<Vec<SocketAddr>> {
+        HOSTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(host)
             .cloned()
-        {
-            return Ok(addrs);
-        }
-        Ok(tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| super::DialFailure::at(&format_args!("{host}:{port}"), &e))?
-            .collect())
     }
 }
