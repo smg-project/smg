@@ -117,11 +117,13 @@ impl Loads {
         tell: impl FnOnce(&Arc<LoadSnapshot>),
     ) {
         if let Some(feed) = feed {
+            let published = published_loads();
+            let newest = Arc::clone(&feed.borrow_and_update());
+            // Checked after the borrow: a feed replaced before it may hold a report newer than its
+            // replacement's, and `tell` would move the credit rows past that feed's reports.
             if self.feed.lock().1 != feed_gen {
                 return;
             }
-            let published = published_loads();
-            let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
             let current = self.feed.lock();
             if current.1 == feed_gen {

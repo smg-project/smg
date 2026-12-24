@@ -752,7 +752,7 @@ fn keep_publishes_newest_before_seen_published() {
 
 #[test]
 fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
-    let (_feed1, mut rx1) = monitor(&reports(2, 0));
+    let (feed1, mut rx1) = monitor(&reports(2, 0));
     let (_feed2, mut rx2) = monitor(&reports(2, 1));
     let (_feed3, rx3) = monitor(&reports(2, 0));
     let loads = super::Loads::default();
@@ -774,7 +774,9 @@ fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
         "second hand_over must reset seen_published to UNSEEN"
     );
 
-    // Stale keep from feed_gen 1 must neither run tell nor clobber newest/seen_published.
+    // Stale keep from feed_gen 1 must neither run tell nor clobber newest/seen_published, also
+    // when the retired feed has published since the hand-over.
+    feed1.publish(&reports(2, 1));
     let mut stale_told = false;
     loads.keep(1, Some(&mut rx1), |_| stale_told = true);
     assert!(
