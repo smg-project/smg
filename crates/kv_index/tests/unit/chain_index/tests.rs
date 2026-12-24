@@ -5714,6 +5714,7 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
         std::mem::offset_of!(ChainIndex, worker_to_id) / pad,
         std::mem::offset_of!(ChainIndex, ids_reused) / pad,
         std::mem::offset_of!(ChainIndex, root_nonempty) / pad,
+        std::mem::offset_of!(ChainIndex, shared_nonempty) / pad,
         (arena_base + std::mem::offset_of!(WordArena, dir)) / pad,
         (arena_base + std::mem::offset_of!(WordArena, free_arrays)) / pad,
         (arena_base + std::mem::offset_of!(WordArena, free_tables)) / pad,
