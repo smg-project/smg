@@ -1155,27 +1155,35 @@ def _prepare_device_sync(device):
 class _StagingSlotLease:
     """At-most-once ownership handle for one ``MooncakeStagingPool`` slot.
 
-    Explicit ``release_now()`` detaches the GC backstop and releases synchronously. If an
-    unexpected exception path drops ``EmbeddingData`` without calling ``_deregister_shared_mr``,
-    the finalizer reclaims the slot via ``pool.release_deferred`` so GC never blocks on the
-    pool lock. ``quarantine()`` detaches the backstop without returning the slot to the free list
-    when device copy completion cannot be confirmed.
+    Explicit ``release_now()`` detaches any GC backstop and releases synchronously once
+    device copy completion is confirmed. The GC backstop is armed only for confirmed slots
+    (at creation for synchronous/CPU copies or via ``mark_ready()`` once the post-copy device
+    event synchronizes), so GC never recycles a slot with an unconfirmed device write while
+    confirmed slots still reclaim if dropped on an unexpected error path.
     """
 
-    def __init__(self, pool, slot_id):
-        """Bind a non-blocking GC finalizer that returns ``slot_id`` to ``pool`` at most once."""
+    def __init__(self, pool, slot_id, *, ready=True):
+        """Track ownership of ``slot_id`` and arm the GC backstop once ``ready``."""
         self._pool = pool
         self._slot_id = slot_id
-        self._finalizer = weakref.finalize(self, pool.release_deferred, slot_id)
+        self._released = False
+        self._finalizer = None
+        if ready:
+            self.mark_ready()
+
+    def mark_ready(self):
+        """Arm the non-blocking GC backstop after the slot's device copy completes."""
+        if not self._released and self._finalizer is None:
+            self._finalizer = weakref.finalize(self, self._pool.release_deferred, self._slot_id)
 
     def release_now(self):
-        """Detach the GC backstop and release the slot synchronously (at most once)."""
-        if self._finalizer.detach() is not None:
-            self._pool.release(self._slot_id)
-
-    def quarantine(self):
-        """Detach the GC backstop so an unconfirmed slot is never returned to the free list."""
-        self._finalizer.detach()
+        """Release the slot synchronously once copy completion is confirmed (idempotent)."""
+        self._released = True
+        finalizer = self._finalizer
+        self._finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
+        self._pool.release(self._slot_id)
 
 
 class MooncakeStagingPool:
@@ -1293,9 +1301,9 @@ class MooncakeStagingPool:
         self._drain_deferred_nonblocking()
         return result
 
-    def acquire_lease(self, slot_id):
+    def acquire_lease(self, slot_id, *, ready=True):
         """Create an at-most-once lease that releases ``slot_id`` deterministically or on GC."""
-        return _StagingSlotLease(self, slot_id)
+        return _StagingSlotLease(self, slot_id, ready=ready)
 
     def _coalesce_free_locked(self, off, length):
         """Insert ``(off, length)`` into the sorted free list and merge adjacent segments."""
@@ -1500,7 +1508,7 @@ def _install_mooncake_staging_pool(encoder):
                         sync_attempted = True
                         device_sync()
                         copy_confirmed = True
-                    lease = pool.acquire_lease(slot_id)
+                    lease = pool.acquire_lease(slot_id, ready=event is None)
                 except BaseException:
                     safe_to_release = not copy_started or copy_confirmed
                     if not safe_to_release and not sync_attempted:
@@ -1543,15 +1551,7 @@ def _install_mooncake_staging_pool(encoder):
         lease = getattr(mm_data, "_smg_pool_lease", None)
         event = getattr(mm_data, "_smg_staging_event", None)
         if event is not None:
-            try:
-                event.synchronize()
-            except BaseException:
-                if lease is not None:
-                    mm_data._smg_pool_lease = None
-                    mm_data._mr_ptr = None
-                    mm_data.embedding = None
-                    lease.quarantine()
-                raise
+            event.synchronize()
             mm_data._smg_staging_event = None
         if lease is not None:
             mm_data._smg_pool_lease = None
@@ -1571,19 +1571,14 @@ def _install_mooncake_staging_pool(encoder):
             # SGLang's _stage_embeddings currently synchronizes the device stream before
             # calling _stage_embedding_batch; keep a self-contained fence on each staged
             # slot so RDMA cannot race an async copy if stream ordering changes.
-            try:
-                for mm_data in embeddings:
-                    event = getattr(mm_data, "_smg_staging_event", None)
-                    if event is not None:
-                        event.synchronize()
-                        mm_data._smg_staging_event = None
-            except BaseException:
-                for mm_data in embeddings:
-                    if getattr(mm_data, "_smg_staging_event", None) is not None:
-                        lease = getattr(mm_data, "_smg_pool_lease", None)
-                        if lease is not None:
-                            lease.quarantine()
-                raise
+            for mm_data in embeddings:
+                event = getattr(mm_data, "_smg_staging_event", None)
+                if event is not None:
+                    event.synchronize()
+                    mm_data._smg_staging_event = None
+                lease = getattr(mm_data, "_smg_pool_lease", None)
+                if lease is not None:
+                    lease.mark_ready()
             return orig_stage_batch(embeddings)
 
         encoder._stage_embedding_batch = stage_embedding_batch

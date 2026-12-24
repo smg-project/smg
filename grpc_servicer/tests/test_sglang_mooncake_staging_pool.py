@@ -347,6 +347,7 @@ def test_gc_reentrancy_under_aggressive_threshold_never_deadlocks(monkeypatch):
     assert pool.in_flight_slots == 0
     assert engine.deregister_calls == [pool.base]
     assert pool._buffer is None
+    assert pool._segments_free == [(0, pool.size_bytes)]
 
     # A final deferred release colliding with contains_ptr() still drains and tears down the slab.
     engine2 = _FakeMooncakeEngine()
@@ -478,7 +479,18 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
     assert engine.transfers[-1][4] == b"B" * 256
     enc._deregister_shared_mr(mm_b)
 
-    # 2. Rollback before _stage_embedding_batch syncs the pending copy before freeing the slot.
+    # 2. Post-publication confirmed GPU slot arms its GC backstop via mark_ready().
+    src_gc = _AsyncByteTensor(bytearray(b"G" * 256), 0, 256, dev, dtype="f32")
+    mm_gc = SimpleNamespace(req_id="gc-after-publish", embedding=src_gc, _mr_ptr=None)
+    enc._register_shared_mr(mm_gc, src_gc)
+    enc._stage_embedding_batch([mm_gc])
+    assert pool.in_flight_slots == 1
+    published.clear()
+    del mm_gc
+    gc.collect()
+    assert pool.in_flight_slots == 0, "confirmed GPU slot must still reclaim via GC backstop"
+
+    # 3. Rollback before _stage_embedding_batch syncs the pending copy before freeing the slot.
     src_r = _AsyncByteTensor(bytearray(b"R" * 256), 0, 256, dev, dtype="f32")
     mm_r = SimpleNamespace(req_id="rollback", embedding=src_r, _mr_ptr=None)
     enc._register_shared_mr(mm_r, src_r)
@@ -572,22 +584,86 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch):
     assert pool3.in_flight_slots == 1, "unconfirmed slot must stay quarantined"
     pending_copies.clear()
 
-    # 4c. event.synchronize fails in _stage_embedding_batch and _deregister_shared_mr ->
-    #     event stays set, slot stays quarantined even across GC, and error propagates.
+    # 4c. Separate publication-only and deregistration-only sync failures each keep their
+    #     unconfirmed slot quarantined across GC (including unvisited rollback siblings), while
+    #     a transient sync failure that succeeds on cleanup releases every slot cleanly.
     record_mode["fail_record"] = False
     record_mode["fail_sync"] = True
-    src_f3 = _AsyncByteTensor(bytearray(b"S" * 256), 0, 256, dev, dtype="f32")
-    mm_f3 = SimpleNamespace(req_id="f3", embedding=src_f3, _mr_ptr=None)
-    enc3._register_shared_mr(mm_f3, src_f3)
-    assert mm_f3._mr_ptr == pool3.base + 256, "allocation must skip quarantined slot 0"
+
+    # Publication-only failure: dropping mm_pub without calling _deregister_shared_mr must not
+    # let GC recycle the unconfirmed slot.
+    src_pub = _AsyncByteTensor(bytearray(b"P" * 256), 0, 256, dev, dtype="f32")
+    mm_pub = SimpleNamespace(req_id="pub-fail", embedding=src_pub, _mr_ptr=None)
+    enc3._register_shared_mr(mm_pub, src_pub)
+    assert mm_pub._mr_ptr == pool3.base + 256, "allocation must skip quarantined slot 0"
     with pytest.raises(RuntimeError, match="injected event.synchronize failure"):
-        enc3._stage_embedding_batch([mm_f3])
-    assert mm_f3._smg_staging_event is not None, "event must remain set after failed sync"
-    with pytest.raises(RuntimeError, match="injected event.synchronize failure"):
-        enc3._deregister_shared_mr(mm_f3)
-    del mm_f3
+        enc3._stage_embedding_batch([mm_pub])
+    assert mm_pub._smg_staging_event is not None, "event must remain set after failed sync"
+    del mm_pub
     gc.collect()
-    assert pool3.in_flight_slots == 2, "quarantined slots must not return to free list on GC"
+    assert pool3.in_flight_slots == 2, "unconfirmed slot from failed publish must stay quarantined"
+    pending_copies.clear()
+
+    # Separate pool for deregistration-only failure, interrupted rollback, and transient recovery.
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 1024)
+    engine4 = _FakeMooncakeEngine()
+    enc4 = _make_fake_encoder(engine4, device="cuda:0")
+    enc4._stage_embedding_batch = lambda batch: batch
+    pool4 = epd_encoder._install_mooncake_staging_pool(enc4)
+    assert pool4 is not None
+
+    # Transient one-shot sync failure on batch [t0, t1, t2]: t0 syncs and arms its backstop,
+    # t1 fails once during publish, then all three succeed during rollback -> zero slots remain
+    # in flight and close() deregisters the slab cleanly.
+    sync_calls = {"count": 0}
+
+    class _FailSecondOnceEvent(_DelayedEvent):
+        def synchronize(self):
+            sync_calls["count"] += 1
+            if sync_calls["count"] == 2:
+                raise RuntimeError("transient event.synchronize failure")
+            super().synchronize()
+
+    cuda_mod2.Event = _FailSecondOnceEvent
+    batch_t = []
+    for idx in range(3):
+        src_t = _AsyncByteTensor(bytearray(bytes([65 + idx]) * 256), 0, 256, dev, dtype="f32")
+        mm_t = SimpleNamespace(req_id=f"t{idx}", embedding=src_t, _mr_ptr=None)
+        enc4._register_shared_mr(mm_t, src_t)
+        batch_t.append(mm_t)
+    with pytest.raises(RuntimeError, match="transient event.synchronize failure"):
+        enc4._stage_embedding_batch(batch_t)
+    for mm_t in batch_t:
+        enc4._deregister_shared_mr(mm_t)
+    assert pool4.in_flight_slots == 0, (
+        "confirmed rollback must release all slots after transient err"
+    )
+    assert pool4._segments_free == [(0, pool4.size_bytes)]
+    pool4.close()
+    assert engine4.deregister_calls == [pool4.base]
+
+    # Deregistration-only failure on [a, b]: a's sync raises and interrupts the rollback loop
+    # before visiting b; neither a nor unvisited b may be recycled by GC while unconfirmed.
+    engine5 = _FakeMooncakeEngine()
+    enc5 = _make_fake_encoder(engine5, device="cuda:0")
+    enc5._stage_embedding_batch = lambda batch: batch
+    pool5 = epd_encoder._install_mooncake_staging_pool(enc5)
+    assert pool5 is not None
+    cuda_mod2.Event = _ControllableEvent
+    record_mode["fail_sync"] = True
+    src_a2 = _AsyncByteTensor(bytearray(b"A" * 256), 0, 256, dev, dtype="f32")
+    src_b2 = _AsyncByteTensor(bytearray(b"B" * 256), 0, 256, dev, dtype="f32")
+    mm_a2 = SimpleNamespace(req_id="dereg-a", embedding=src_a2, _mr_ptr=None)
+    mm_b2 = SimpleNamespace(req_id="dereg-b", embedding=src_b2, _mr_ptr=None)
+    enc5._register_shared_mr(mm_a2, src_a2)
+    enc5._register_shared_mr(mm_b2, src_b2)
+    with pytest.raises(RuntimeError, match="injected event.synchronize failure"):
+        enc5._deregister_shared_mr(mm_a2)
+    del mm_a2, mm_b2
+    gc.collect()
+    assert pool5.in_flight_slots == 2, (
+        "neither failed deregister slot nor unvisited rollback sibling may be recycled by GC"
+    )
     pending_copies.clear()
 
 
