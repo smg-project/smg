@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -28,6 +28,7 @@ impl GrpcSendPolicy for PoolTlsPolicyGuard {
 }
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
+pub(crate) type ConnectionSlot = Weak<ArcSwap<ConnectionCell>>;
 
 /// A stream of batches carrying an engine's load records, from a remote RPC or a native engine's
 /// cached reports.
@@ -56,6 +57,14 @@ impl EngineConnectionCache {
 
     pub(crate) fn adopt(&self, previous: &Self) {
         self.slot.store(previous.slot.load_full());
+    }
+
+    pub(crate) fn slot_weak(&self) -> ConnectionSlot {
+        Arc::downgrade(&self.slot.load_full())
+    }
+
+    pub(crate) fn slot_ptr_eq(&self, other: &ConnectionSlot) -> bool {
+        std::ptr::eq(Arc::as_ptr(&*self.slot.load()), other.as_ptr())
     }
 
     /// Retire only the cell the probe found dead. A later generation may
@@ -172,6 +181,17 @@ pub trait EngineConnection: Any + Send + Sync {
         start_seq: u64,
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
 
+    /// Subscribe to the engine's KV cache events from `(start_seq, publisher_incarnation)` on.
+    /// The default drops the incarnation and resumes on sequence alone: a connection that speaks
+    /// or forwards `SubscribeKvEvents` overrides it, so a restarted relay refuses a stale cursor.
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        _publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events(start_seq).await
+    }
+
     /// Subscribe to the engine's load records alone, no events.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
 
@@ -256,6 +276,14 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
 
     /// Whether this connector is configured to dial `grpcs://` endpoints over TLS.
     fn supports_tls(&self) -> bool {
+        false
+    }
+
+    /// Whether `reason` from [`Self::connect_grpc_with`] is independent of the worker's API key.
+    /// On `true`, a cache flush or profile call gives the failure to the engine's other unconnected
+    /// ranks, whatever their key, with no dial of their own. The default `false` is the safe answer
+    /// for a connector that may check the key while connecting.
+    fn is_key_independent_connect_failure(&self, _reason: &str) -> bool {
         false
     }
 

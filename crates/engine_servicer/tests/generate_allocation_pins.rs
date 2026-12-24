@@ -196,6 +196,8 @@ fn a_streamed_request_without_fan_out_allocates_this_much_per_token() {
         "allocation calls per request: {short} and {short_again} for 1 token, {long} and \
          {long_again} for {LONG} tokens: {per_token:.2} per token"
     );
+    // Close the client connections before blocking on graceful server shutdown.
+    drop(runtime);
     bed.server.stop(Duration::from_secs(5)).unwrap();
     assert!(
         per_token <= 20.5,
@@ -238,6 +240,7 @@ fn an_idle_loads_only_subscription_allocates_this_much_per_second() {
              {rate:.0}"
         );
         per_second.push(rate);
+        drop(runtime);
         bed.server.stop(Duration::from_secs(5)).unwrap();
     }
     assert!(
@@ -375,6 +378,7 @@ fn an_idle_loads_only_subscription_on_the_sglang_wire_allocates_this_much_per_se
              {ranks} rank(s): {rate:.0}"
         );
         per_second.push(rate);
+        drop(runtime);
         server.stop(Duration::from_secs(5)).unwrap();
     }
     assert!(
@@ -434,6 +438,7 @@ fn an_idle_loads_only_subscription_on_the_tokenspeed_wire_allocates_this_much_pe
              at {ranks} rank(s): {rate:.0}"
         );
         per_second.push(rate);
+        drop(runtime);
         server.stop(Duration::from_secs(5)).unwrap();
     }
     assert!(
@@ -467,9 +472,9 @@ fn stored_chain(blocks: usize, first: u32) -> WireBatch {
             cache_salt: None,
             extra_keys: None,
             tail: EventTail {
-                medium: Some("GPU".to_string()),
+                medium: Some("GPU".into()),
                 group_idx: Some(0),
-                kv_cache_spec_kind: Some("full_attention".to_string()),
+                kv_cache_spec_kind: Some("full_attention".into()),
                 ..EventTail::default()
             },
         })],

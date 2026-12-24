@@ -38,6 +38,10 @@ async fn execute_job(
 }
 
 #[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 async fn a_tokenizer_job_notes_its_load_when_it_is_accepted() {
     use crate::workflow::TokenizerLoadFailure;
 

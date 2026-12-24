@@ -1,0 +1,42 @@
+# One worker may carry one request. One smallest-first queue with a 1.5 s
+# starvation threshold holds two large prompts ahead of four small prompts while
+# an earlier request fills the worker. Each request group selects its own profile
+# so smg_worker_selection_total shows the exact dispatch order.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-cell-request]
+profiles:
+  shared:
+    pick: round-robin
+  large1:
+    pick: round-robin
+  large2:
+    pick: round-robin
+  small:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 1500
+          order: smallest-first
+bindings:
+  - match: { model: "*", header: { name: x-cell-request, values: [large1] } }
+    profile: large1
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [large2] } }
+    profile: large2
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [small] } }
+    profile: small
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate

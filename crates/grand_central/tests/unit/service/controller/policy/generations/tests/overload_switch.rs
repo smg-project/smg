@@ -11,8 +11,7 @@ use smg_worker::{
 
 use super::{
     super::{states_on, Generations, Lag},
-    bind, election, enforce, followed, generations, generations_under, roll_back, sent, switched,
-    switched_by, yaml, DIFFERS,
+    election, followed, generations, generations_under, sent, switched, switched_by, yaml, DIFFERS,
 };
 use crate::{
     document::{
@@ -82,22 +81,6 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     assert_eq!(standing(&store).0, 2);
     assert!(credits(&store), "a source's hand");
 
-    let dir = tempfile::tempdir().expect("a temp dir");
-    {
-        let (_, earlier) = generations();
-        bind(&earlier, dir.path());
-        enforce(&earlier, credited(false)).expect("on file");
-        enforce(&earlier, credited(true)).expect("an enforce");
-    }
-    let (store, door) = generations();
-    bind(&door, dir.path());
-    assert_eq!(standing(&store).0, 2, "the newest generation on file");
-    assert!(credits(&store), "a bind");
-    enforce(&door, credited(false)).expect("a changed document");
-    assert!(!credits(&store));
-    roll_back(&door, 2).expect("on file");
-    assert!(credits(&store), "a rollback");
-
     let (_, leader) = generations();
     yaml(&leader, credited(true)).expect("the credit");
     let elector = election();
@@ -107,31 +90,30 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
 }
 
 #[test]
-fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
-    let admitting = |mode: &str| {
+fn a_controllers_door_takes_an_admission_with_a_scheduler() {
+    let admitting = |size: u16| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
         let lines = "    load_limits:\n      single:\n        - limit: 4\n";
         let room = "          metrics: [{ name: sent.requests }]\n    scheduler:\n";
-        let mode = format!("      mode: {mode}\n");
         let hint = "      retry_after_s: { min: 1, max: 2 }\n      queues:\n";
-        let queue = "        - priority: -1\n          size: 8\n";
+        let queue = format!("        - priority: -1\n          size: {size}\n");
         let wait = "          timeout_ms: 60000\n";
         let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
-        format!("{head}admissions:\n  batch:\n{lines}{room}{mode}{hint}{queue}{wait}{bindings}")
+        format!("{head}admissions:\n  batch:\n{lines}{room}{hint}{queue}{wait}{bindings}")
     };
     let store = Arc::new(MemoryStore::new());
     let served = Controller::served_catalog(StageRegistry::builtin());
     let door = Generations::new(Arc::clone(&store), Arc::new(served));
-    yaml(&door, admitting("count-only")).expect("an admission under count-only");
+    yaml(&door, admitting(4)).expect("an admission with a scheduler");
     let own = standing(&store);
 
-    let dry = door.dry_run("", admitting("enforce").as_bytes(), Format::Yaml);
+    let dry = door.dry_run("", admitting(8).as_bytes(), Format::Yaml);
     let would = dry.expect("no guard").would_run;
     let would = would.map(|_| ()).map_err(|refused| refused.to_string());
     assert_eq!(would, Ok(()), "the pass takes it");
     assert_eq!(standing(&store), own, "a dry run applies nothing");
 
-    yaml(&door, admitting("enforce")).expect("an admission under enforce");
+    yaml(&door, admitting(8)).expect("an updated admission with a scheduler");
     assert_ne!(
         standing(&store),
         own,
@@ -241,30 +223,6 @@ fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     let differ = object(&holder, a);
     yaml(&door, switched(None, Some(false))).expect("the other one first");
     assert!(Arc::ptr_eq(&object(&holder, a), &differ), "on stands");
-}
-
-#[test]
-fn a_spec_stores_bind_and_its_writes_state_the_overload_switch_on_the_holder() {
-    let (a, b) = ("http://a:8000", "http://b:8000");
-    let none = OverloadThresholds::default();
-    let dir = tempfile::tempdir().expect("a temp dir");
-    {
-        let (_, earlier) = generations();
-        bind(&earlier, dir.path());
-        enforce(&earlier, switched(Some(false), Some(false))).expect("on file");
-    }
-    let (store, holder, door) = stating();
-    register(&store, &holder, a);
-    assert_eq!(stated(&holder, a), START);
-    bind(&door, dir.path());
-    assert_eq!(standing(&store).0, 1, "the newest generation on file");
-    assert_eq!(stated(&holder, a), none, "stated at the bind");
-    register(&store, &holder, b);
-    assert_eq!(stated(&holder, b), none, "built once, by the word");
-    enforce(&door, switched(None, None)).expect("a changed document");
-    assert_eq!((stated(&holder, a), stated(&holder, b)), (START, START));
-    roll_back(&door, 1).expect("on file");
-    assert_eq!((stated(&holder, a), stated(&holder, b)), (none, none));
 }
 
 #[test]

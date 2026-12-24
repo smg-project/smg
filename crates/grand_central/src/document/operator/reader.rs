@@ -173,12 +173,21 @@ fn renamed(path: &serde_path_to_error::Path) -> Option<String> {
         Segment::Map { key } => Some(key.as_str()),
         _ => None,
     });
-    match [keys.next(), keys.next(), keys.next(), keys.next()] {
-        [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] => RENAMED
+    match [
+        keys.next(),
+        keys.next(),
+        keys.next(),
+        keys.next(),
+        keys.next(),
+    ] {
+        [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None, None] => RENAMED
             .iter()
             .find(|(old, _)| *old == key)
             .map(|(old, new)| format!("the key `{old}` is written `{new}`")),
-        [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None] => {
+        [Some(Some("admissions")), Some(Some(_)), Some(Some("scheduler")), Some(Some("mode")), None] => {
+            Some("the key `mode` was removed: a written `scheduler` always enforces".to_owned())
+        }
+        [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None, None] => {
             Some(format!(
                 "the key `{key}` moved to `view.routing_key.sources`"
             ))

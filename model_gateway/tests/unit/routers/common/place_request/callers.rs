@@ -67,7 +67,9 @@ pub(crate) fn asking(class: &'static str) -> HeaderMap {
 }
 
 fn catalog() -> StageRegistry {
-    StageRegistry::builtin().stating_tenants()
+    StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests()
 }
 
 fn numbered(

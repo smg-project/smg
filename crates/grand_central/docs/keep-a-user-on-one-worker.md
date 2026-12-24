@@ -109,7 +109,7 @@ bindings:
 ```
 
 A pinned request still meets the profile's filters.
-A request goes elsewhere when its worker is at the rule's cap, when a filter refuses that worker, or when a target entry names another worker.
+A request goes elsewhere when its worker is unhealthy or at the rule's cap, when a filter refuses that worker, or when a target entry names another worker.
 
 | `sessions.<name>` field | Default | What it does |
 |---|---|---|

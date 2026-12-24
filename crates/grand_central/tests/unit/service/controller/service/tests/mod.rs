@@ -28,7 +28,7 @@ use crate::{
             config::Scope,
             decision_slots::{tests as bed, DecideCounter, Job, TERM_MARK},
             gateways::tests::PATIENT,
-            policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
+            policy::generations::{tests::LEAST_LOAD, Format},
             principal::{
                 gateway_id,
                 tests::{stating, told, NO_PRINCIPAL},
@@ -40,7 +40,6 @@ use crate::{
                 standby::{Lag, LagWriter},
                 tests::journaled_from,
             },
-            spec_store::{tests::names, SpecStore},
             wire::Checked,
             PROTOCOL_FLOOR, PROTOCOL_VERSION,
         },
@@ -57,6 +56,7 @@ use crate::{
 
 mod admission;
 mod explain;
+mod flush_cache;
 mod policy_spec;
 mod regimes;
 mod settings;
@@ -520,7 +520,7 @@ async fn left_with_no_leader(
         let fence = other.fence();
         let (standing, mut stood) = watch::channel(ElectionObservation::default());
         let store = journaled_from(&LeasePlace::Process, 0).0;
-        let running = election::start(other, store, standing).expect("a thread");
+        let running = election::start(other, store, None, standing).expect("a thread");
         let follows = stood.wait_for(|standing| standing.holder == IDENTITY);
         let followed = tokio::time::timeout(wait, follows).await;
         assert!(
@@ -621,7 +621,7 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
         .expect("the deciders start"),
     );
     let service = Service::new(vec![Scope::Gateway], shared);
-    let mut running = election::start(elector, store, standing).expect("a thread");
+    let mut running = election::start(elector, store, None, standing).expect("a thread");
     let mut last = 0;
 
     let first = answers_until(&service, &mut last, "the first take", |info| info.is_leader);
@@ -739,6 +739,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         Call::RegisterWorker
         | Call::PatchWorker
         | Call::DeregisterWorker
+        | Call::FlushWorkerCache
         | Call::Explain
         | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
@@ -1200,23 +1201,24 @@ async fn a_take_that_started_no_term_serves_no_spec_call() {
     control.shared.store.set_term(1);
     standing.send_replace(saw(IDENTITY, 1));
     let stands = control.shared.generations.standing();
-    let answers = [
+    let dry = control
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (dry.code(), dry.message()),
+        (Code::Unavailable, super::NO_TERM_LED)
+    );
+    for write in [
         control
             .apply_policy_spec(apply(proto::ApplyMode::Enforce, RANDOM, "yaml", ""))
             .await,
         control
-            .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
-            .await,
-        control
             .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
             .await,
-    ];
-    for answer in answers {
-        let refused = answer.expect_err("refused");
-        assert_eq!(
-            (refused.code(), refused.message()),
-            (Code::Unavailable, super::NO_TERM_LED)
-        );
+    ] {
+        let refused = write.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
     }
     assert_eq!(control.shared.generations.standing(), stands);
 }
@@ -1300,25 +1302,6 @@ async fn the_presence_tables_task_ends_at_the_stop_it_is_handed() {
         Duration::ZERO,
         "the task ended in the instant its stop was said"
     );
-}
-
-fn stored(
-    leads: bool,
-) -> (
-    tempfile::TempDir,
-    Elector,
-    watch::Sender<ElectionObservation>,
-    Service,
-) {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (elector, standing, control) = electing(leads);
-    let opened = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
-    control
-        .shared
-        .generations
-        .bind_store(opened)
-        .expect("the store binds");
-    (dir, elector, standing, control)
 }
 
 #[test]

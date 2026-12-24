@@ -6,6 +6,10 @@ use crate::engine::fingerprint;
 #[cfg(feature = "operator")]
 pub(crate) mod logs;
 
+#[cfg(feature = "controller")]
+#[path = "../common/shutdown.rs"]
+pub(crate) mod shutdown;
+
 #[test]
 fn the_draw_is_deterministic_per_seed_and_stays_below_the_bound() {
     let mut a = Draw::new(7);

@@ -187,7 +187,7 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
         link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
             .expect("a veto the link keeps");
     }
-    assert!(!link.shared.state().is_current(seat.session()));
+    assert!(!link.shared.is_current_session(seat.session()));
     let why = link.shared.unstarted(seat.session());
     assert!(matches!(why, Error::FrameQueueFull), "{why:?}");
     drop(seat);

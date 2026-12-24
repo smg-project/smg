@@ -127,6 +127,7 @@ pub(super) fn assert_lane_state(
             applied,
             replay_pending: false,
             degraded,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(tables.lane_metrics().get(&row), Some(&(blocks, degraded)));

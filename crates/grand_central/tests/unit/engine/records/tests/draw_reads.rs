@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "finding: the draw that pays a list's last look-up converts every report of the list"]
 fn a_draw_of_two_reads_no_report_but_the_two_it_draws() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let workers = fleet(64);
@@ -15,5 +14,229 @@ fn a_draw_of_two_reads_no_report_but_the_two_it_draws() {
         let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
         assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
         assert_eq!(pool.conversions(), 0, "draw {seed} read all 64 reports");
+    }
+}
+
+#[test]
+fn draw_of_two_never_converts_across_fresh_publications_and_sees_new_loads() {
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(32);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    for round in 0..3_usize {
+        let heavy = round * 10;
+        let queued: Vec<i32> = (0..32)
+            .map(|at| if at == heavy { 90_000 } else { 0 })
+            .collect();
+        let (loads, _) = reports(&queued, Duration::from_millis(5));
+        for seed in 1..=96_u64 {
+            let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let mut facts = RequestFacts {
+                seed: (round as u64) * 1_000 + seed,
+                ..single()
+            };
+            let cx = Constraints::default();
+            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+            let pick = decision.pick().expect("a pick");
+            assert_eq!(pick.targets.len(), 2);
+            assert_ne!(
+                picked(&decision).0 as usize,
+                heavy,
+                "round {round} seed {seed} picked heavy worker {heavy}"
+            );
+            assert_eq!(pool.conversions(), 0, "round {round} seed {seed}");
+        }
+        assert!(held(&pool).is_none());
+    }
+}
+
+#[test]
+fn full_pool_scorers_still_convert_once_per_snapshot_and_pick_accurately() {
+    let least_cost: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "default": {
+                    "filter": ["healthy", "not-overloaded"],
+                    "score": [{"least-cost": {"terms": {"load.waiting_uncached_tokens": 1}, "unreported": "missing-as-zero"}}],
+                    "pick": "best"
+                }
+            }
+        }"#,
+    )
+    .expect("valid least-cost spec");
+    for (name, spec) in [
+        ("least_load", applied("least_load")),
+        ("least_cost", applied_of(least_cost)),
+    ] {
+        let clock = DecisionClock::new();
+        let workers = fleet(16);
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let mut at = Instant::now();
+        for (snapshot, best) in [(1_u64, 3_usize), (2, 11)] {
+            at += Duration::from_millis(1);
+            let queued: Vec<i32> = (0..16).map(|i| if i == best { 0 } else { 500 }).collect();
+            let (loads, _) = reports(&queued, Duration::from_millis(5));
+            for seed in 1..=8_u64 {
+                let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+                let mut facts = RequestFacts { seed, ..single() };
+                let cx = Constraints::default();
+                let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+                assert_eq!(picked(&decision).0 as usize, best, "{name} snap {snapshot}");
+                assert_eq!(pool.conversions(), snapshot, "{name} snap {snapshot}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_draws_read_only_drawn_workers_from_snapshot_without_caching_or_converting() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = fleet(64)
+        .into_iter()
+        .map(|w| counting_url_reads(w, Arc::clone(&url_reads)))
+        .collect();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let queued: Vec<i32> = (0..64).map(|at| at * 10).collect();
+    let (loads, _) = reports(&queued, Duration::from_millis(25));
+    let cx = Constraints::default();
+    for seed in 1..=64_u64 {
+        url_reads.store(0, Ordering::Relaxed);
+        let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+        let mut facts = RequestFacts { seed, ..single() };
+        let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
+        assert!(decision.trace().drew_first(), "seed {seed}");
+        assert_eq!(pool.conversions(), 0, "seed {seed}: draws never convert");
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            2,
+            "seed {seed}: each draw must read its two drawn workers directly from LoadSnapshot"
+        );
+    }
+    let now = Instant::now();
+    let stamped = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let singly = Singly::new(&pool, &workers, &stamped);
+    let mut row = Candidate::default();
+    singly.write(&pool.fixed()[0], &mut row);
+    let age = row.load.map(|load| load.report_age_ms);
+    assert!(
+        age.is_some_and(|age| age >= 20),
+        "unconverted drawn row keeps report_age_ms stamp when stamping is enabled: {age:?}"
+    );
+    let front = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
+    let singly = Singly::new(&pool, &workers, &front);
+    let mut front_row = Candidate::default();
+    singly.write(&pool.fixed()[0], &mut front_row);
+    assert_eq!(front_row.load.map(|load| load.report_age_ms), Some(0));
+    assert_eq!(
+        front_row.load_sampled_at_micros, row.load_sampled_at_micros,
+        "stock-stage drawn row still carries the sample instant"
+    );
+}
+
+#[test]
+fn repeated_exhausted_draw_fallbacks_convert_once_and_reuse_reported_rows() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    const POOL_SIZE: usize = 1_024;
+    const READY_AT: usize = 777;
+
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = fleet(POOL_SIZE)
+        .into_iter()
+        .enumerate()
+        .map(|(at, w)| {
+            if at != READY_AT {
+                w.set_status(WorkerStatus::NotReady);
+            }
+            counting_url_reads(w, Arc::clone(&url_reads))
+        })
+        .collect();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let queued: Vec<i32> = (0..POOL_SIZE).map(|at| (at % 64) as i32 * 10).collect();
+    let (loads, _) = reports(&queued, Duration::from_millis(5));
+    let cx = Constraints::default();
+
+    url_reads.store(0, Ordering::Relaxed);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let mut facts = RequestFacts {
+        seed: 1,
+        ..single()
+    };
+    let first = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+    assert_eq!(picked(&first).0 as usize, READY_AT);
+    assert!(!first.trace().drew_first(), "fallback 1 must widen");
+    let first_reads = url_reads.load(Ordering::Relaxed);
+
+    for seed in 2..=10_u64 {
+        url_reads.store(0, Ordering::Relaxed);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+        let mut facts = RequestFacts { seed, ..single() };
+        let got = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        assert_eq!(picked(&got).0 as usize, READY_AT, "seed {seed}");
+        assert!(!got.trace().drew_first(), "seed {seed}");
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "seed {seed}: repeated fallback under unchanged snapshot must not repeat keyed lookups"
+        );
+        assert_eq!(pool.conversions(), 1, "seed {seed}: converted once");
+    }
+    assert!(
+        (POOL_SIZE..=POOL_SIZE + 32).contains(&first_reads),
+        "fallback 1 should read drawn candidates plus one conversion, got {first_reads}"
+    );
+
+    const NEXT_READY_AT: usize = 222;
+    for (ready_at, seeds) in [(READY_AT, 27..=30_u64), (NEXT_READY_AT, 31..=35_u64)] {
+        if ready_at != READY_AT {
+            workers[READY_AT].set_status(WorkerStatus::NotReady);
+            workers[ready_at].set_status(WorkerStatus::Ready);
+        }
+        for seed in seeds {
+            url_reads.store(0, Ordering::Relaxed);
+            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let mut facts = RequestFacts { seed, ..single() };
+            let got = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+            assert_eq!(picked(&got).0 as usize, ready_at, "front seed {seed}");
+            assert!(!got.trace().drew_first(), "front seed {seed}");
+            assert_eq!(
+                url_reads.load(Ordering::Relaxed),
+                0,
+                "front seed {seed}: unstamped fallback under unchanged snapshot must reuse held rows"
+            );
+            assert_eq!(pool.conversions(), 1, "front seed {seed}: converted once");
+        }
+    }
+
+    for worker in &workers {
+        worker.set_status(WorkerStatus::Ready);
+    }
+    let (loads2, _) = reports(&queued, Duration::from_millis(5));
+    for seed in 11..=26_u64 {
+        url_reads.store(0, Ordering::Relaxed);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads2), None);
+        let mut facts = RequestFacts { seed, ..single() };
+        let got = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        assert_eq!(got.pick().expect("a pick").targets.len(), 2);
+        assert!(got.trace().drew_first(), "recovered seed {seed}");
+        assert_eq!(
+            pool.conversions(),
+            1,
+            "recovered seed {seed}: ordinary draws under new snapshot must not convert"
+        );
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            2,
+            "recovered seed {seed}: ordinary draw reads only its two drawn workers"
+        );
     }
 }

@@ -32,6 +32,7 @@ pub(crate) async fn start_kv_stream(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
     needs_kv_events: bool,
+    retire_on_drop: bool,
 ) {
     if *worker.connection_mode() == ConnectionMode::Http {
         return;
@@ -49,8 +50,28 @@ pub(crate) async fn start_kv_stream(
             .then_some(SubscriptionKind::Loads)
     };
     match kind {
-        Some(kind) => monitor.on_worker_added(worker, kind).await,
+        Some(kind) if retire_on_drop => monitor.on_worker_added(worker, kind).await,
+        Some(kind) => monitor.on_worker_added_retrying(worker, kind).await,
         None => monitor.on_worker_added_without_stream(worker).await,
+    }
+}
+
+pub(crate) fn retire_unstarted_stalls(app_context: &AppContext, workers: &[Arc<dyn Worker>]) {
+    if let Some(monitor) = app_context.kv_event_monitor.as_ref() {
+        monitor.retire_unstarted_stalls(workers);
+    }
+}
+
+pub(crate) struct RetireUnstartedStalls<'a>(
+    pub(crate) &'a AppContext,
+    pub(crate) &'a [Arc<dyn Worker>],
+);
+
+impl Drop for RetireUnstartedStalls<'_> {
+    fn drop(&mut self) {
+        if !self.1.is_empty() {
+            retire_unstarted_stalls(self.0, self.1);
+        }
     }
 }
 
@@ -144,12 +165,27 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
 
         let policy_hint = labels.get("policy").map(|s| s.as_str());
 
-        Self::register(&app_context, workers, policy_hint).await;
+        Self::register(&app_context, workers, policy_hint, false).await;
         Ok(StepResult::Success)
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
+    }
+
+    async fn on_failure(
+        &self,
+        context: &WorkflowContext<D>,
+        _error: &WorkflowError,
+    ) -> WorkflowResult<()> {
+        let monitor = context
+            .data
+            .get_app_context()
+            .and_then(|app| app.kv_event_monitor.as_ref());
+        if let (Some(monitor), Some(workers)) = (monitor, context.data.get_actual_workers()) {
+            monitor.retire_unstarted_stalls_async(workers).await;
+        }
+        Ok(())
     }
 }
 
@@ -158,8 +194,11 @@ impl UpdatePoliciesStep {
         app_context: &AppContext,
         workers: &[Arc<dyn Worker>],
         policy_hint: Option<&str>,
+        retire_on_drop: bool,
     ) {
         let mut updated_models = Vec::new();
+        let slice = if retire_on_drop { workers } else { &[] };
+        let mut unstarted = RetireUnstartedStalls(app_context, slice);
 
         for worker in workers {
             let model_id = worker.model_id().to_string();
@@ -179,7 +218,8 @@ impl UpdatePoliciesStep {
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events, retire_on_drop).await;
+            unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
 
@@ -784,5 +824,351 @@ mod tests {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
+    }
+
+    #[tokio::test]
+    async fn canceling_update_policies_register_retires_unstarted_rank_stalls() {
+        use smg_worker::identity::basic::StallReason;
+
+        let (app_context, monitor) = context_over(cache_aware());
+        let make = |index: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", index + 1))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+        let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+            assert!(worker.set_stall(Some(StallReason::Wedged)));
+            worker
+                .runtime_state()
+                .expect("runtime")
+                .note_engine_stall(true);
+        };
+
+        let rank0 = make(0);
+        let old1 = make(1);
+        let old2 = make(2);
+        for w in [&rank0, &old1, &old2] {
+            app_context
+                .worker_registry
+                .register(Arc::clone(w))
+                .expect("registered");
+            monitor.on_worker_added(w, SubscriptionKind::Events).await;
+            arm_engine_wedge(w);
+        }
+
+        let new1 = make(1);
+        let new2 = make(2);
+        app_context
+            .worker_registry
+            .register_or_replace_clearing_drain(Arc::clone(&new1));
+        app_context
+            .worker_registry
+            .register_or_replace_clearing_drain(Arc::clone(&new2));
+
+        let workers = vec![Arc::clone(&rank0), Arc::clone(&new1), Arc::clone(&new2)];
+        let mut step = Box::pin(UpdatePoliciesStep::register(
+            &app_context,
+            &workers,
+            None,
+            true,
+        ));
+        {
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                std::future::Future::poll(step.as_mut(), &mut cx).is_pending(),
+                "register suspends restarting rank1 before reaching rank2"
+            );
+        }
+        drop(step);
+
+        assert_eq!(
+            rank0.stall_reason(),
+            Some(StallReason::Wedged),
+            "already-joined rank0 keeps its live stream's Wedged veto"
+        );
+        assert!(rank0.runtime_state().unwrap().engine_stalled());
+        assert_eq!(
+            new1.stall_reason(),
+            None,
+            "in-flight cancelled rank1 must retire its inherited engine wedge"
+        );
+        assert!(!new1.runtime_state().unwrap().engine_stalled());
+        assert_eq!(
+            new2.stall_reason(),
+            None,
+            "unstarted later rank2 must retire its inherited engine wedge on step timeout"
+        );
+        assert!(!new2.runtime_state().unwrap().engine_stalled());
+        monitor.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retryable_update_policies_timeout_keeps_wedges_until_terminal_failure_or_cancel() {
+        use std::time::Duration;
+
+        use smg_worker::identity::basic::StallReason;
+        use wfaas::{
+            BackoffStrategy, EventSubscriber, FailureAction, RetryPolicy, StepDefinition,
+            StepStatus, WorkflowDefinition, WorkflowEngine, WorkflowEvent, WorkflowId,
+            WorkflowStatus,
+        };
+
+        struct OnRetry<F: Fn() + Send + Sync>(F);
+        #[async_trait]
+        impl<F: Fn() + Send + Sync> EventSubscriber for OnRetry<F> {
+            async fn on_event(&self, event: &WorkflowEvent) {
+                if matches!(event, WorkflowEvent::StepRetrying { .. }) {
+                    (self.0)();
+                }
+            }
+        }
+
+        let setup = || async {
+            let (app_context, monitor) = context_over(cache_aware());
+            let make = |index: usize| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", index + 1))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::TokenSpeed)
+                        .model(ModelCard::new(MODEL))
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                )
+            };
+            let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+                assert!(worker.set_stall(Some(StallReason::Wedged)));
+                worker
+                    .runtime_state()
+                    .expect("runtime")
+                    .note_engine_stall(true);
+            };
+            let rank0 = make(0);
+            let old1 = make(1);
+            let old2 = make(2);
+            for w in [&rank0, &old1, &old2] {
+                app_context
+                    .worker_registry
+                    .register(Arc::clone(w))
+                    .expect("registered");
+                monitor.on_worker_added(w, SubscriptionKind::Events).await;
+                arm_engine_wedge(w);
+            }
+            let hold = monitor.hold_reservation(old1.url()).await;
+            let new1 = make(1);
+            let new2 = make(2);
+            app_context
+                .worker_registry
+                .register_or_replace_clearing_drain(Arc::clone(&new1));
+            app_context
+                .worker_registry
+                .register_or_replace_clearing_drain(Arc::clone(&new2));
+            let mut data = create_worker_workflow_data(
+                WorkerSpec::new(rank0.base_url()),
+                WorkerRegistrationMode::Upsert,
+                Arc::clone(&app_context),
+                WorkerJobAsker::Api,
+            );
+            data.actual_workers = Some(vec![
+                Arc::clone(&rank0),
+                Arc::clone(&new1),
+                Arc::clone(&new2),
+            ]);
+            (monitor, hold, rank0, new1, new2, data)
+        };
+
+        // 1. Retryable timeout followed by a successful retry keeps every rank's wedge.
+        {
+            let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let old2_slot = monitor
+                .slot_ids_for_test(new2.url())
+                .await
+                .0
+                .expect("old2 has an active subscription");
+            let engine = WorkflowEngine::new();
+            let hold = Arc::new(Mutex::new(Some(hold)));
+            let observed = Arc::new(Mutex::new(None));
+            let (w1, w2) = (Arc::clone(&new1), Arc::clone(&new2));
+            let (hold_cb, obs_cb) = (Arc::clone(&hold), Arc::clone(&observed));
+            engine
+                .event_bus()
+                .subscribe(Arc::new(OnRetry(move || {
+                    let mut slot = obs_cb.lock();
+                    if slot.is_none() {
+                        *slot = Some((
+                            w1.stall_reason(),
+                            w1.runtime_state().unwrap().engine_stalled(),
+                            w2.stall_reason(),
+                            w2.runtime_state().unwrap().engine_stalled(),
+                        ));
+                        drop(hold_cb.lock().take());
+                    }
+                })))
+                .await;
+            let def = WorkflowDefinition::new("retry_ok", "retry succeeds").add_step(
+                StepDefinition::new(
+                    "update_policies",
+                    "Update Policies",
+                    Arc::new(UpdatePoliciesStep),
+                )
+                .with_timeout(Duration::from_millis(500))
+                .with_retry(RetryPolicy {
+                    max_attempts: 3,
+                    backoff: BackoffStrategy::Fixed(Duration::from_millis(10)),
+                })
+                .with_failure_action(FailureAction::ContinueNextStep),
+            );
+            engine.register_workflow(def).unwrap();
+            let id = engine
+                .start_workflow(WorkflowId::new("retry_ok"), data)
+                .await
+                .unwrap();
+            let state = engine
+                .wait_for_terminal_state(id, "retry_ok", Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(
+                *observed.lock(),
+                Some((Some(StallReason::Wedged), true, Some(StallReason::Wedged), true)),
+                "retryable timeout must keep both rank1 and rank2 inherited Wedged vetoes before retry"
+            );
+            assert_eq!(state.status, WorkflowStatus::Completed);
+            assert_eq!(
+                state.step_states[&wfaas::StepId::new("update_policies")].status,
+                StepStatus::Succeeded
+            );
+            for (name, w) in [("rank0", &rank0), ("new1", &new1), ("new2", &new2)] {
+                assert_eq!(
+                    w.stall_reason(),
+                    Some(StallReason::Wedged),
+                    "{name} must keep its Wedged veto after successful retry without a fresh push"
+                );
+                assert!(w.runtime_state().unwrap().engine_stalled());
+                assert!(monitor.slot_ids_for_test(w.url()).await.0.is_some());
+            }
+            let new2_slot = monitor
+                .slot_ids_for_test(new2.url())
+                .await
+                .0
+                .expect("new2 has an active subscription");
+            assert_ne!(
+                new2_slot, old2_slot,
+                "successful retry must replace old2's subscription with new2's"
+            );
+            monitor.stop().await;
+        }
+
+        // 2. Terminal timeout exhaustion retires unstarted ranks while keeping rank0.
+        {
+            let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let engine = WorkflowEngine::new();
+            let def = WorkflowDefinition::new("retry_exhausted", "retry exhausted").add_step(
+                StepDefinition::new(
+                    "update_policies",
+                    "Update Policies",
+                    Arc::new(UpdatePoliciesStep),
+                )
+                .with_timeout(Duration::from_millis(50))
+                .with_retry(RetryPolicy {
+                    max_attempts: 2,
+                    backoff: BackoffStrategy::Fixed(Duration::from_millis(20)),
+                })
+                .with_failure_action(FailureAction::ContinueNextStep),
+            );
+            engine.register_workflow(def).unwrap();
+            let id = engine
+                .start_workflow(WorkflowId::new("retry_exhausted"), data)
+                .await
+                .unwrap();
+            let state = engine
+                .wait_for_terminal_state(id, "retry_exhausted", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(state.status, WorkflowStatus::Completed);
+            assert_eq!(
+                state.step_states[&wfaas::StepId::new("update_policies")].status,
+                StepStatus::Skipped
+            );
+            assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+            assert!(rank0.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new1.stall_reason(), None);
+            assert!(!new1.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new2.stall_reason(), None);
+            assert!(!new2.runtime_state().unwrap().engine_stalled());
+            drop(hold);
+            monitor.stop().await;
+        }
+
+        // 3. Cancellation after a retryable timeout retires unstarted ranks while keeping rank0.
+        {
+            let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let engine = WorkflowEngine::new();
+            let retrying = Arc::new(tokio::sync::Notify::new());
+            let retrying_cb = Arc::clone(&retrying);
+            engine
+                .event_bus()
+                .subscribe(Arc::new(OnRetry(move || retrying_cb.notify_one())))
+                .await;
+            let def = WorkflowDefinition::new("retry_cancelled", "retry cancelled").add_step(
+                StepDefinition::new(
+                    "update_policies",
+                    "Update Policies",
+                    Arc::new(UpdatePoliciesStep),
+                )
+                .with_timeout(Duration::from_millis(50))
+                .with_retry(RetryPolicy {
+                    max_attempts: 3,
+                    backoff: BackoffStrategy::Fixed(Duration::from_secs(30)),
+                })
+                .with_failure_action(FailureAction::ContinueNextStep),
+            );
+            engine.register_workflow(def).unwrap();
+            let id = engine
+                .start_workflow(WorkflowId::new("retry_cancelled"), data)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), retrying.notified())
+                .await
+                .expect("attempt 1 timed out and entered retry backoff");
+            engine.cancel_workflow(id).await.unwrap();
+            let state = match engine
+                .wait_for_terminal_state(id, "retry_cancelled_short", Duration::from_millis(50))
+                .await
+            {
+                Ok(state) => state,
+                Err(err) => {
+                    assert!(err.contains("timeout"), "unexpected wait error: {err}");
+                    engine
+                        .wait_for_terminal_state(id, "retry_cancelled", Duration::from_secs(5))
+                        .await
+                        .unwrap()
+                }
+            };
+            assert_eq!(state.status, WorkflowStatus::Cancelled);
+            assert_eq!(
+                state.step_states[&wfaas::StepId::new("update_policies")].status,
+                StepStatus::Cancelled
+            );
+            assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+            assert!(rank0.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new1.stall_reason(), None);
+            assert!(!new1.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new2.stall_reason(), None);
+            assert!(!new2.runtime_state().unwrap().engine_stalled());
+            drop(hold);
+            monitor.stop().await;
+        }
     }
 }

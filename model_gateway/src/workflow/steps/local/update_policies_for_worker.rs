@@ -11,7 +11,7 @@ use crate::{
     routers::common::pd_admission,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::{start_kv_stream, UpdatePoliciesStep},
+        steps::shared::{start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep},
     },
 };
 
@@ -30,15 +30,17 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             })?;
 
         if let Some(source) = &context.data.expanded_zmq_source {
+            let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
             RemoveFromPolicyRegistryStep::forget(app_context, std::slice::from_ref(source), &[])
                 .await;
+            unstarted.1 = &[];
             let hint = source
                 .metadata()
                 .spec
                 .labels
                 .get("policy")
                 .map(String::as_str);
-            UpdatePoliciesStep::register(app_context, updated_workers, hint).await;
+            UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
                 pd_admission::announce_decode_window(&app_context.worker_registry, rank);
@@ -95,12 +97,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
         // An update that rebuilt a worker holds a new object under its URL, and the stream must
         // follow it; last in the step because a restart waits for the old task to end.
+        let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
         for worker in updated_workers {
             pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events, true).await;
+            unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
         }
 
         Ok(StepResult::Success)

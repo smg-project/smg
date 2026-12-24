@@ -1,5 +1,5 @@
-//! Engine upkeep, registry events and load publications share one task, so a stage that blocks on a
-//! report delays all three.
+//! Engine upkeep, deferred order wakes, registry events and load publications share one task, so a
+//! slow wake or a stage that blocks on a report delays all four.
 
 use std::{
     fmt,
@@ -15,7 +15,10 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
-use tokio::time::{self, MissedTickBehavior};
+use tokio::{
+    sync::Notify,
+    time::{self, MissedTickBehavior},
+};
 
 use super::{
     membership::{self, Follow},
@@ -32,10 +35,30 @@ use crate::{
 
 const UPKEEP: Duration = Duration::from_secs(1);
 
+/// `Some((gen, list_rev))` when kept for one controller generation and worker-list revision;
+/// `None` when shared across generations by the gateway's own task.
+pub(super) struct KeptLoad(pub(super) Option<(u64, u64)>, pub(super) Arc<LoadSnapshot>);
+
+impl KeptLoad {
+    #[inline]
+    pub(super) fn snapshot_for(
+        &self,
+        generation: u64,
+        list_revision: Option<u64>,
+    ) -> Option<&Arc<LoadSnapshot>> {
+        match self.0 {
+            None => Some(&self.1),
+            Some((kept_gen, kept_rev)) => {
+                (kept_gen == generation && list_revision == Some(kept_rev)).then_some(&self.1)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
-    newest: ArcSwapOption<LoadSnapshot>,
+    newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
 }
 
@@ -50,18 +73,18 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     #[inline]
-    pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
+    pub(super) fn newest(&self) -> Guard<Option<Arc<KeptLoad>>> {
         self.newest.load()
     }
 
     #[inline]
-    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<LoadSnapshot>>>> {
+    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<KeptLoad>>>> {
         (reads && self.has_loads.load(Ordering::Acquire)).then(|| self.newest.load())
     }
 
     /// Owned, so the task holds no guard while stages hear it.
     fn kept(&self) -> Option<Arc<LoadSnapshot>> {
-        self.newest.load_full()
+        self.newest.load_full().map(|kept| Arc::clone(&kept.1))
     }
 
     fn hand_over(&self, loads: LoadReceiver) {
@@ -84,14 +107,42 @@ impl Loads {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
             self.has_loads.store(true, Ordering::Release);
-            self.newest.store(Some(newest));
+            self.newest.store(Some(Arc::new(KeptLoad(None, newest))));
         }
+    }
+
+    /// `InProcess::apply` stores the new document before `Applied::next` calls `clear_kept`, and
+    /// `is_current` runs under `feed`, so a stale keep is either wiped or refused.
+    #[cfg(feature = "controller")]
+    pub(super) fn keep_for(
+        &self,
+        generation: u64,
+        list_revision: u64,
+        is_current: impl FnOnce() -> bool,
+        newest: &Arc<LoadSnapshot>,
+    ) {
+        let _feed = self.feed.lock();
+        if is_current() {
+            self.has_loads.store(true, Ordering::Release);
+            self.newest.store(Some(Arc::new(KeptLoad(
+                Some((generation, list_revision)),
+                Arc::clone(newest),
+            ))));
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn clear_kept(&self) {
+        let mut feed = self.feed.lock();
+        feed.0 += 1;
+        self.has_loads.store(false, Ordering::Release);
+        self.newest.store(None);
     }
 }
 
 pub(super) enum LoadsRead<'a> {
     Given(&'a Arc<LoadSnapshot>),
-    Kept(Option<Guard<Option<Arc<LoadSnapshot>>>>),
+    Kept(Option<Guard<Option<Arc<KeptLoad>>>>, u64, Option<u64>),
 }
 
 impl LoadsRead<'_> {
@@ -99,7 +150,10 @@ impl LoadsRead<'_> {
     pub(super) fn snapshot(&self) -> Option<&Arc<LoadSnapshot>> {
         match self {
             Self::Given(given) => Some(given),
-            Self::Kept(kept) => kept.as_ref().and_then(|newest| newest.as_ref()),
+            Self::Kept(kept, generation, list_revision) => kept
+                .as_ref()
+                .and_then(|newest| newest.as_deref())
+                .and_then(|kept| kept.snapshot_for(*generation, *list_revision)),
         }
     }
 }
@@ -124,8 +178,8 @@ impl InProcess {
         self.run_with(|now| self.sweep(now)).await;
     }
 
-    /// Counts caught panics in [`Self::run`] and in a host's own upkeep and admission
-    /// load reads when it runs no engine task.
+    /// Counts caught panics in [`Self::run`], a host's own upkeep or load reads, and worker
+    /// reads isolated during admission restates (decisions, request ends, and send events).
     ///
     /// - An incomplete sweep can leave expired session keys while requests still get answers.
     /// - If host code panics on a registry event or read, the next upkeep retries a full read.
@@ -139,6 +193,13 @@ impl InProcess {
     #[must_use]
     pub fn upkeep_faults(&self) -> u64 {
         self.held.upkeep.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn note_upkeep(&self, faults: u64) {
+        if faults != 0 {
+            self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn held<R>(&self, step: impl FnOnce() -> R) -> Option<R> {
@@ -160,6 +221,14 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
+    pub(crate) fn ticket_wake(&self) -> Arc<Notify> {
+        self.tickets.orders_wake()
+    }
+
+    pub(crate) fn wake_tickets(&self, now: Instant) {
+        let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
+    }
+
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
@@ -168,11 +237,16 @@ impl InProcess {
         let (mut taken, mut feed) = (0, None);
         let mut members = None;
         let mut told = SignalCells::default();
+        let wake_orders = self.ticket_wake();
         self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+                }
+                () = wake_orders.notified() => {
+                    let now = time::Instant::now().into_std();
+                    self.wake_tickets(now);
                 }
                 went_on = published(feed.as_mut()) => {
                     if went_on {
@@ -236,7 +310,17 @@ impl Loaded<'_, '_> {
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {
             Some(given) => LoadsRead::Given(given),
-            None => LoadsRead::Kept(self.document.reads_loads.then(|| self.loads.newest())),
+            None => {
+                #[cfg(feature = "controller")]
+                let list_revision = self.list_revision;
+                #[cfg(not(feature = "controller"))]
+                let list_revision = None;
+                LoadsRead::Kept(
+                    self.document.reads_loads.then(|| self.loads.newest()),
+                    self.document.spec.generation(),
+                    list_revision,
+                )
+            }
         }
     }
 }

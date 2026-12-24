@@ -58,11 +58,12 @@ impl ChatResponseProcessingStage {
 
             let reservation = RateLimitCell::stream_reservation(ctx.rate_limit_cell.as_deref());
 
-            let source = StreamSource::new(
-                ctx.workers.as_ref(),
-                &dispatch,
-                metrics_labels::ENDPOINT_CHAT,
-            );
+            let endpoint = if chat_request.from_responses {
+                metrics_labels::ENDPOINT_RESPONSES
+            } else {
+                metrics_labels::ENDPOINT_CHAT
+            };
+            let source = StreamSource::new(ctx.workers.as_ref(), &dispatch, endpoint);
             chat_request.prompt_text = ctx.response.prompt_text.take();
             let response = self
                 .streaming_processor

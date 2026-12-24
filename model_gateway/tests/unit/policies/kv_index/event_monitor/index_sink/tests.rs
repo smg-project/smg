@@ -10,8 +10,44 @@ use smg_worker::{
 use super::{super::IndexHost, *};
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
+mod capacity_resync;
 mod connection_reset;
 mod memory_reclaim;
+mod partitions;
+mod stream_recovery;
+
+fn test_worker(url: &str) -> Arc<dyn Worker> {
+    Arc::new(BasicWorkerBuilder::new(url).build())
+}
+
+impl IndexSink {
+    pub(in crate::policies::kv_index::event_monitor) fn open(
+        self: &Arc<Self>,
+        index: Arc<KvIndex>,
+        model_id: &str,
+        worker_url: &str,
+        rank: Option<usize>,
+        pending: Option<PendingEngine>,
+    ) -> Result<OpenRow, WorkerIdExhausted> {
+        self.open_with_worker(
+            index,
+            model_id,
+            worker_url,
+            rank,
+            test_worker(worker_url),
+            pending,
+        )
+    }
+
+    pub(in crate::policies::kv_index::event_monitor) fn enroll_member_checked(
+        &self,
+        engine_key: &str,
+        worker_url: &str,
+        rank: Option<usize>,
+    ) -> MemberEnroll {
+        self.enroll_member_with_worker(engine_key, worker_url, rank, test_worker(worker_url))
+    }
+}
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
@@ -119,7 +155,8 @@ fn the_cursor_stands_across_a_reconnect_and_starts_over_at_a_resync() {
         Some(KvCursor {
             applied: 8,
             replay_pending: true,
-            degraded: false
+            degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -182,6 +219,59 @@ fn an_abandoned_snapshot_resets_cursors_after_the_sink_closed_its_snapshot() {
         index.current_size(),
         blocks,
         "the completed chunk's blocks stay"
+    );
+}
+
+#[test]
+fn an_abandoned_snapshot_preserves_incarnation_and_clears_partial_blocks_on_new_life() {
+    let (index, sink, _row, id) = opened(None);
+    let chunk = KvEventBatch {
+        publisher_incarnation: 77,
+        snapshot: Some(KvSnapshotChunk {
+            index: 0,
+            count: 2,
+            ..Default::default()
+        }),
+        ..stored(9, 1_000, None)
+    };
+    assert_eq!(admit(&sink, id, &chunk), BatchOutcome::Applied);
+    assert_eq!(index.current_size(), 1);
+
+    sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+    assert_eq!(
+        sink.cursor(id, 0),
+        Some(KvCursor {
+            applied: 0,
+            publisher_incarnation: 77,
+            replay_pending: false,
+            degraded: false,
+        }),
+        "abandoned snapshot resets sequence to 0 while retaining publisher_incarnation"
+    );
+    assert_eq!(
+        index.current_size(),
+        1,
+        "partial snapshot blocks stay until cleared"
+    );
+
+    let new_life = KvEventBatch {
+        publisher_incarnation: 99,
+        ..stored(1, 2_000, None)
+    };
+    assert_eq!(admit(&sink, id, &new_life), BatchOutcome::Applied);
+    assert_eq!(
+        index.current_size(),
+        1,
+        "new-life batch after abandoned snapshot clears old partial blocks instead of stacking"
+    );
+    assert_eq!(
+        sink.cursor(id, 0),
+        Some(KvCursor {
+            applied: 1,
+            publisher_incarnation: 99,
+            replay_pending: false,
+            degraded: false,
+        })
     );
 }
 
@@ -260,15 +350,11 @@ fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let degraded_gauge = || {
-        handle
-            .render()
-            .lines()
-            .find(|line| {
-                line.starts_with("smg_kv_event_degraded_ranks{")
-                    && line.contains("worker=\"grpc://w1:9000\"")
-            })
-            .and_then(|line| line.rsplit(' ').next())
-            .and_then(|value| value.parse::<f64>().ok())
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
     };
 
     metrics::with_local_recorder(&recorder, || {
@@ -323,13 +409,22 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
         let pending = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[1], Some(1)),
+            MemberEnroll::Attached
+        );
         let _row = sink
             .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &urls[2], Some(2)));
-        assert!(!sink.enroll_member(engine, &urls[3], Some(3)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[2], Some(2)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[3], Some(3)),
+            MemberEnroll::Attached
+        );
 
         for rank in 0..4_i32 {
             let token_base = (rank as u32 + 1) * 1_000;
@@ -410,9 +505,16 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             admit(&sink, id, &stored(12, 7_000, Some(2))),
             BatchOutcome::Applied
         );
-        assert!(
-            sink.enroll_member(engine, &urls[2], Some(2)),
-            "late re-join after rank 2 batches arrived requests resync"
+        assert_eq!(sink.resync_requested(id), 0);
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[2], Some(2)),
+            MemberEnroll::Attached,
+            "late re-join must attach without requesting a task-level Resync restart"
+        );
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "late re-join after rank 2 batches arrived schedules an in-place resync"
         );
 
         sink.removed(id);
@@ -444,9 +546,14 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
         0,
         "shared nonzero carrier must not index unranked batches"
     );
-    assert!(
-        sink_a.enroll_member(engine_a, &a0, Some(0)),
-        "rank 0 joining after unranked batches moved cursor 0 must request resync"
+    assert_eq!(
+        sink_a.enroll_member_checked(engine_a, &a0, Some(0)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink_a.resync_requested(_row_a.id),
+        1,
+        "rank 0 joining after unranked batches moved cursor 0 must schedule in-place resync"
     );
 
     let engine_b = "grpc://dp-unranked-b:9000";
@@ -462,9 +569,15 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
         admit(&sink_b, _row_b.id, &stored(1, 2_000, None)),
         BatchOutcome::Applied
     );
-    assert!(
-        !sink_b.enroll_member(engine_b, &b1, Some(1)),
-        "upper rank joining after rank-0 unranked batch needs no resync"
+    assert_eq!(
+        sink_b.enroll_member_checked(engine_b, &b1, Some(1)),
+        MemberEnroll::Attached,
+        "upper rank joining after rank-0 unranked batch attaches without resync"
+    );
+    assert_eq!(
+        sink_b.resync_requested(_row_b.id),
+        0,
+        "upper rank joining after rank-0 unranked batch schedules no in-place resync"
     );
 }
 
@@ -479,7 +592,10 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
     let pending = sink.prepare_engine(engine);
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
 
     let engine_guard = sink.engine_rows.lock();
     let open_handle = {
@@ -552,7 +668,10 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
         .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
         .expect("intern rank 0");
     let id = _row.id;
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
 
     assert_eq!(
         admit(&sink, id, &stored(5, 1_000, Some(0))),
@@ -620,8 +739,14 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
 
         // Sequence 0 (first batch on SGLang/vLLM) and sequence 1 both count as seen.
         assert_eq!(
@@ -645,13 +770,23 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
         assert!(index.worker_id(&rank1).is_none());
         assert!(index.worker_id(&rank2).is_none());
 
-        assert!(
-            sink.enroll_member(engine, &rank2, Some(2)),
-            "immediate rejoin without an intervening batch must request resync"
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
         );
-        assert!(
-            sink.enroll_member(engine, &rank1, Some(1)),
-            "immediate rejoin after a seq-0 batch must request resync"
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "immediate rejoin without an intervening batch must schedule in-place resync"
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.resync_requested(id),
+            2,
+            "immediate rejoin after a seq-0 batch must schedule in-place resync"
         );
 
         assert_eq!(
@@ -697,7 +832,10 @@ fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gaug
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(1, 1_000, None)),
@@ -764,7 +902,10 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(5, 1_000, Some(0))),
@@ -808,6 +949,7 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
                 applied: 2,
                 replay_pending: true,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -869,9 +1011,10 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
         "only rank 1's own block enters rank 1's index"
     );
 
-    assert!(
-        !sink.enroll_member(engine, &rank2, Some(2)),
-        "unseen upper rank joining a shared nonzero carrier needs no resync"
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank2, Some(2)),
+        MemberEnroll::Attached,
+        "unseen upper rank joining a shared nonzero carrier attaches without resync"
     );
     assert_eq!(
         index.worker_block_count(rank1_id),
@@ -885,7 +1028,10 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
     let solo_row = sink
         .open(Arc::clone(&index), "m", &solo1, Some(1), None)
         .expect("intern standalone rank 1");
-    assert!(!sink.enroll_member(solo_engine, &solo2, Some(2)));
+    assert_eq!(
+        sink.enroll_member_checked(solo_engine, &solo2, Some(2)),
+        MemberEnroll::Unavailable
+    );
     assert!(index.worker_id(&solo2).is_none());
     assert!(sink
         .row(solo_row.id)
@@ -934,7 +1080,10 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
                 received: 4
             }
         );
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
         sink.resync(id, Some(0), ResyncReason::OutOfRange);
         assert_eq!(
             series_value(
@@ -950,9 +1099,14 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
             Some(KvCursor::default()),
             "resync reset rank 1's cursor in place while keeping its seen entry"
         );
-        assert!(
-            sink.enroll_member(engine, &rank1, Some(1)),
-            "late-joining rank 1 must still request resync after cursor reset"
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "late-joining rank 1 must still schedule in-place resync after cursor reset"
         );
     });
 }
@@ -978,7 +1132,10 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(1, 1_000, Some(1))),
@@ -1013,9 +1170,14 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
             Some(0.0),
             "detached rank gaps must not be recorded against the carrier"
         );
-        assert!(
-            sink.enroll_member(engine, &rank1, Some(1)),
-            "rejoining after detach still requests resync"
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "rejoining after detach still schedules in-place resync"
         );
     });
 }
@@ -1033,7 +1195,10 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
         .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
         .expect("intern rank 0");
     let id = row.id;
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
 
     assert_eq!(
         admit(&sink, id, &stored(10, 1_000, Some(0))),
@@ -1059,14 +1224,20 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
             applied: 10,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         }),
         "detaching rank 0 must preserve its resume sequence while clearing pending replay"
     );
     let rank1_id = index.worker_id(&rank1).unwrap();
     assert_eq!(index.worker_block_count(rank1_id), 1);
-    assert!(
-        sink.enroll_member(engine, &rank0, Some(0)),
-        "rejoining rank 0 still requests resync"
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank0, Some(0)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.resync_requested(id),
+        1,
+        "rejoining rank 0 still schedules in-place resync"
     );
 }
 
@@ -1090,7 +1261,10 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             .open(Arc::clone(&index), "m", &rank1, Some(1), Some(pending))
             .expect("intern rank 1");
         let id = row.id;
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(1, 1_000, Some(1))),
@@ -1334,7 +1508,10 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
     let stale_before_open = host.enroll(&rank0, "m");
     let stale_after_open = host.enroll(&rank0, "m");
     let current = host.enroll(&rank0, "m");
-    assert!(!host.enroll_member(engine, &rank1, "m"));
+    assert_eq!(
+        host.enroll_member_checked(engine, &rank1, "m"),
+        MemberEnroll::Attached
+    );
 
     drop(stale_before_open);
     assert_eq!(
@@ -1373,7 +1550,11 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
     assert_eq!(index.worker_block_count(id1), 1);
     host.remove_member(engine, rank1.url());
     assert!(index.worker_id(rank1.url()).is_none());
-    assert!(host.enroll_member(engine, &rank1, "m"));
+    assert_eq!(
+        host.enroll_member_checked(engine, &rank1, "m"),
+        MemberEnroll::Attached
+    );
+    assert_eq!(host.sink.resync_requested(row_id), 1);
     assert!(index.worker_id(rank1.url()).is_some());
     feed.removed(row_id);
     assert_eq!(host.sink.engine_rows.lock().len(), 0);
@@ -1386,7 +1567,10 @@ fn dropping_an_unopened_prepare_engine_leaves_no_pending_entry() {
     let engine = "grpc://prepare-drop:9000";
     {
         let _guard = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &format!("{engine}@1"), Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &format!("{engine}@1"), Some(1)),
+            MemberEnroll::Attached
+        );
         assert_eq!(sink.engine_rows.lock().len(), 1);
     }
     assert_eq!(
@@ -1426,7 +1610,10 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
 
         let stale_err = sink.prepare_engine(engine);
         let current_err = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert!(sink
             .open(
@@ -1477,7 +1664,10 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
         let stale_err_after_open = sink.prepare_engine(engine);
         let stale_ok_after_open = sink.prepare_engine(engine);
         let current_ok = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         let stale_row = sink
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(stale_ok))
@@ -1572,7 +1762,10 @@ fn re_preparing_a_pending_engine_carries_over_queued_members() {
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
     let first = sink.prepare_engine(engine);
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
     let second = sink.prepare_engine(engine);
     drop(first);
 
@@ -1611,7 +1804,10 @@ fn preparing_over_an_open_row_warns_and_leaves_a_pending_reservation() {
         ),
         "prepare_engine over an Open row must leave a Pending reservation"
     );
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
     assert!(
         index.worker_id(&rank1).is_none(),
         "member must queue on the new Pending reservation rather than attach to the displaced Open row"
@@ -1685,7 +1881,10 @@ fn superseded_shared_open_falls_back_to_standalone_row() {
 
     let stale = sink.prepare_engine(engine);
     let current = sink.prepare_engine(engine);
-    assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank2, Some(2)),
+        MemberEnroll::Attached
+    );
 
     let stale_row = sink
         .open(Arc::clone(&index), "m", &rank1, Some(1), Some(stale))
@@ -1769,6 +1968,18 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
         MemberEnroll::Full,
         "live join on full index returns Full"
     );
+    let id0 = index.worker_id(&urls[0]).expect("rank 0 interned");
+    let id1 = index.worker_id(&urls[1]).expect("rank 1 interned");
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 1_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 1_500, Some(1))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(index.worker_block_count(id0), 1);
+    assert_eq!(index.worker_block_count(id1), 1);
     assert_eq!(
         admit(&sink, row.id, &stored(1, 2_000, Some(2))),
         BatchOutcome::Applied
@@ -1776,16 +1987,176 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
     index.remove_worker(fillers[0].1, Default::default());
     assert_eq!(
         sink.enroll_member_checked(engine, &urls[2], Some(2)),
-        MemberEnroll::Resync,
-        "retry succeeds with Resync after batches passed"
+        MemberEnroll::Attached,
+        "retry attaches without Resync teardown after other_rank batches passed"
     );
+    let id2 = index.worker_id(&urls[2]).expect("rank 2 interned");
+    assert_eq!(
+        sink.resync_requested(row.id),
+        1,
+        "retry schedules an in-place resync for missed rank-2 batches"
+    );
+    let watch = row
+        .take_resync(row.id)
+        .expect("shared row exposes in-place resync watch");
+    assert!(watch.resynced);
+    assert_eq!(watch.applied, 1);
+    assert_eq!(
+        *watch.changes.borrow(),
+        watch.applied,
+        "watch value must match applied even when request arrived with no receiver"
+    );
+    for rank in 0..3_u16 {
+        assert_eq!(
+            row.cursor(row.id, rank),
+            Some(KvCursor::default()),
+            "rank {rank} cursor reset to default"
+        );
+    }
+    for (url, wid) in [(&urls[0], id0), (&urls[1], id1), (&urls[2], id2)] {
+        assert_eq!(index.worker_id(url), Some(wid), "{url} stays interned");
+        assert_eq!(index.worker_block_count(wid), 0, "{url} blocks cleared");
+    }
+
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 3_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 3_500, Some(2))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(index.worker_block_count(id0), 1);
+    assert_eq!(index.worker_block_count(id2), 1);
+    let second = row
+        .take_resync(row.id)
+        .expect("second take_resync returns watch");
+    assert!(!second.resynced, "second take_resync is a no-op");
+    assert_eq!(second.applied, 1);
+    assert_eq!(*second.changes.borrow(), second.applied);
+    assert_eq!(index.worker_block_count(id0), 1, "rank 0 blocks kept");
+    assert_eq!(index.worker_block_count(id2), 1, "rank 2 blocks kept");
+    assert_eq!(row.cursor(row.id, 0).map(|c| c.applied), Some(1));
+    assert_eq!(row.cursor(row.id, 2).map(|c| c.applied), Some(1));
+
     index.remove_worker(fillers[1].1, Default::default());
     assert_eq!(
         sink.enroll_member_checked(engine, &urls[4], Some(4)),
         MemberEnroll::Attached,
         "retry succeeds with Attached when no batches passed"
     );
+    assert_eq!(
+        sink.resync_requested(row.id),
+        1,
+        "unseen rank schedules no additional resync"
+    );
     assert_eq!(row.removed_count(row.id), 4);
+}
+
+#[test]
+fn in_place_take_resync_records_member_joined_metric_once() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-in-place-metric:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        let pending = sink.prepare_engine(engine);
+        let row = sink
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
+            .expect("intern rank 0");
+        assert_eq!(
+            admit(&sink, row.id, &stored(1, 1_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, row.id, &stored(1, 2_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+
+        let watch = row.take_resync(row.id).expect("shared row watch");
+        assert!(watch.resynced);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank0_label, "reason=\"member_joined\""],
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"member_joined\""],
+            ),
+            Some(1.0)
+        );
+
+        let second = row.take_resync(row.id).expect("shared row watch");
+        assert!(!second.resynced);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank0_label, "reason=\"member_joined\""],
+            ),
+            Some(1.0)
+        );
+    });
+}
+
+#[test]
+fn fresh_subscription_publishes_member_joined_resync_at_zero() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::test_support::{Script, ScriptedEngine};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let block_sizes = Arc::new(DashMap::new());
+            let host = Arc::new(IndexHost {
+                indexers: Arc::new(DashMap::new()),
+                sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+                block_sizes,
+                shared_engines: true,
+            });
+            let collector = KvEventCollector::new(Arc::clone(&host));
+            let engine = ScriptedEngine::new(Script::Open);
+            let worker = engine.rank_worker("grpc://fresh-sub-member-joined:9000", 0, 2);
+            let worker_label = format!("worker=\"{}\"", worker.url());
+
+            collector
+                .on_worker_added(&worker, SubscriptionKind::Events)
+                .await;
+            assert_eq!(
+                series_value(
+                    &handle,
+                    "smg_kv_event_resyncs_total",
+                    &[&worker_label, "reason=\"member_joined\""],
+                ),
+                Some(0.0)
+            );
+
+            collector.stop().await;
+        });
+    });
 }
 
 #[test]
@@ -1997,4 +2368,409 @@ fn enroll_member_checked_validates_u16_dp_rank_bounds() {
     assert_eq!(applied(&sink, row.id, u16::MAX), Some(1));
     assert_eq!(index.worker_block_count(max_id), 1);
     assert_eq!(row.removed_count(row.id), 2);
+}
+
+#[test]
+fn concurrent_remove_member_waits_for_in_progress_removed_count_and_keeps_retired_series_absent() {
+    use std::sync::mpsc;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::{
+        kv_events::KvEventHost as _,
+        metrics::series::{self as worker_series, WorkerSeriesRecorder},
+    };
+
+    struct PauseGaugeRecorder<R> {
+        inner: Arc<R>,
+        metric: &'static str,
+        worker_url: String,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl<R: metrics::Recorder> metrics::Recorder for PauseGaugeRecorder<R> {
+        fn describe_counter(
+            &self,
+            key: metrics::KeyName,
+            unit: Option<metrics::Unit>,
+            description: metrics::SharedString,
+        ) {
+            self.inner.describe_counter(key, unit, description);
+        }
+
+        fn describe_gauge(
+            &self,
+            key: metrics::KeyName,
+            unit: Option<metrics::Unit>,
+            description: metrics::SharedString,
+        ) {
+            self.inner.describe_gauge(key, unit, description);
+        }
+
+        fn describe_histogram(
+            &self,
+            key: metrics::KeyName,
+            unit: Option<metrics::Unit>,
+            description: metrics::SharedString,
+        ) {
+            self.inner.describe_histogram(key, unit, description);
+        }
+
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            self.inner.register_counter(key, metadata)
+        }
+
+        fn register_gauge(
+            &self,
+            key: &metrics::Key,
+            metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Gauge {
+            if key.name() == self.metric
+                && key
+                    .labels()
+                    .any(|label| label.key() == "worker" && label.value() == self.worker_url)
+            {
+                if let Some(entered) = self.entered.lock().take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.release.lock().take() {
+                    let _ = release.recv();
+                }
+            }
+            self.inner.register_gauge(key, metadata)
+        }
+
+        fn register_histogram(
+            &self,
+            key: &metrics::Key,
+            metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            self.inner.register_histogram(key, metadata)
+        }
+    }
+
+    const ENGINE: &str = "grpc://removed-count-race-14024:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = Arc::new(WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    ));
+    let listed = |url: &str| {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let label = format!("worker=\"{url}\"");
+        rendered.lines().any(|line| line.contains(&label))
+    };
+
+    let block_sizes = Arc::new(DashMap::new());
+    let host = Arc::new(IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: true,
+    });
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(ENGINE)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 2)
+            .build(),
+    );
+    let rank1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(ENGINE)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .build(),
+    );
+    let rank1_url = rank1.url().to_string();
+
+    metrics::with_local_recorder(&*recorder, || {
+        Metrics::init_kv_event_series(rank0.url());
+        Metrics::init_kv_event_series(&rank1_url);
+        let ticket = host.enroll(&rank0, "m");
+        assert_eq!(
+            host.enroll_member_checked(ENGINE, &rank1, "m"),
+            MemberEnroll::Attached
+        );
+        let (feed, row_id) = host.open(ticket, &rank0, "m").expect("shared row opens");
+        let index = host.indexers.get("m").map(|r| Arc::clone(&r)).unwrap();
+        assert_eq!(
+            admit(&host.sink, row_id, &stored(1, 1_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&host.sink, row_id, &stored(1, 2_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert!(listed(&rank1_url), "rank 1 publishes its KV index series");
+        assert!(index.worker_id(&rank1_url).is_some());
+
+        let witness = Arc::downgrade(&rank1);
+        Metrics::remove_worker_metrics(&rank1_url, Arc::downgrade(&rank1));
+        assert!(!listed(&rank1_url), "retiring drops existing series");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let pause_recorder = Arc::new(PauseGaugeRecorder {
+            inner: Arc::clone(&recorder),
+            metric: "smg_kv_event_degraded_ranks",
+            worker_url: rank1_url.clone(),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let remove_row = std::thread::spawn(move || {
+            metrics::with_local_recorder(&*pause_recorder, || feed.removed_count(row_id))
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("removed_count did not reach rank 1's final gauge write");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let host_b = Arc::clone(&host);
+        let recorder_b = Arc::clone(&recorder);
+        let url_b = rank1_url.clone();
+        let remove_member = std::thread::spawn(move || {
+            let writer = rank1;
+            let _ = started_tx.send(());
+            let freed = metrics::with_local_recorder(&*recorder_b, || {
+                host_b.remove_member_count(ENGINE, &url_b)
+            });
+            drop(writer);
+            let _ = done_tx.send(freed);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("member cleanup thread started");
+
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(100));
+        series.run_upkeep();
+        let retired_before_purge = series.is_retired(&rank1_url);
+        let _ = release_tx.send(());
+
+        let purged = remove_row.join().expect("removed_count thread joins");
+        remove_member.join().expect("remove_member thread joins");
+        let member_freed = returned_early
+            .or_else(|_| done_rx.recv_timeout(Duration::from_secs(5)))
+            .expect("remove_member_count finishes");
+
+        assert!(
+            !listed(&rank1_url),
+            "purge_worker must not recreate retired series for departing non-carrier"
+        );
+        assert!(
+            retired_before_purge,
+            "retired state must survive upkeep until target purge completes"
+        );
+        assert!(
+            returned_early.is_err(),
+            "remove_member_count must wait for an in-progress row purge before returning"
+        );
+        assert_eq!(purged, 2);
+        assert_eq!(member_freed, 0);
+        assert_eq!(index.current_size(), 0);
+        assert!(index.worker_id(&rank1_url).is_none());
+        assert_eq!(witness.strong_count(), 0);
+        series.run_upkeep();
+        assert!(!series.is_retired(&rank1_url));
+    });
+}
+
+#[test]
+fn removed_count_retains_target_worker_handles_through_purge_without_member_removal() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::{
+        kv_events::KvEventHost as _,
+        metrics::series::{self as worker_series, WorkerSeriesRecorder},
+    };
+
+    const ENGINE: &str = "grpc://target-guard-14024:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = Arc::new(WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    ));
+    let listed = |url: &str| {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let label = format!("worker=\"{url}\"");
+        rendered.lines().any(|line| line.contains(&label))
+    };
+
+    let block_sizes = Arc::new(DashMap::new());
+    let host = IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: true,
+    };
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(ENGINE)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 2)
+            .build(),
+    );
+    let rank1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(ENGINE)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .build(),
+    );
+    let rank1_url = rank1.url().to_string();
+
+    metrics::with_local_recorder(&*recorder, || {
+        Metrics::init_kv_event_series(rank0.url());
+        Metrics::init_kv_event_series(&rank1_url);
+        let ticket = host.enroll(&rank0, "m");
+        assert_eq!(
+            host.enroll_member_checked(ENGINE, &rank1, "m"),
+            MemberEnroll::Attached
+        );
+        let (feed, row_id) = host.open(ticket, &rank0, "m").expect("shared row opens");
+        assert_eq!(
+            admit(&host.sink, row_id, &stored(1, 2_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert!(listed(&rank1_url));
+
+        let witness = Arc::downgrade(&rank1);
+        Metrics::remove_worker_metrics(&rank1_url, Arc::downgrade(&rank1));
+        drop(rank1);
+        series.run_upkeep();
+
+        assert_eq!(feed.removed_count(row_id), 2);
+        assert!(
+            !listed(&rank1_url),
+            "target worker handle must keep retired state alive through purge_worker"
+        );
+        assert_eq!(witness.strong_count(), 0);
+        series.run_upkeep();
+        assert!(!series.is_retired(&rank1_url));
+    });
+}
+
+#[test]
+fn in_progress_removed_count_does_not_block_enroll_and_same_url_replaces_worker_handle() {
+    use std::sync::mpsc;
+
+    use smg_worker::kv_events::KvEventHost as _;
+
+    const ENGINE: &str = "grpc://mid-purge-enroll-14024:9000";
+    let block_sizes = Arc::new(DashMap::new());
+    let host = Arc::new(IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: true,
+    });
+    let make_worker = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(ENGINE)
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(rank, 3)
+                .build(),
+        )
+    };
+
+    let rank0 = make_worker(0);
+    let rank1_pending_v1 = make_worker(1);
+    let rank1_pending_v2 = make_worker(1);
+    let rank1_open_v3 = make_worker(1);
+    let rank2 = make_worker(2);
+
+    let ticket = host.enroll(&rank0, "m");
+    let weak_v1 = Arc::downgrade(&rank1_pending_v1);
+    assert_eq!(
+        host.enroll_member_checked(ENGINE, &rank1_pending_v1, "m"),
+        MemberEnroll::Attached
+    );
+    drop(rank1_pending_v1);
+    assert_eq!(weak_v1.strong_count(), 1, "pending queue retains worker");
+    assert_eq!(
+        host.enroll_member_checked(ENGINE, &rank1_pending_v2, "m"),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        weak_v1.strong_count(),
+        0,
+        "re-enrolling same URL in pending queue releases replaced worker"
+    );
+
+    let weak_v2 = Arc::downgrade(&rank1_pending_v2);
+    let (feed, row_id) = host.open(ticket, &rank0, "m").expect("shared row opens");
+    drop(rank1_pending_v2);
+    assert_eq!(weak_v2.strong_count(), 1, "open target retains worker");
+    assert_eq!(
+        host.enroll_member_checked(ENGINE, &rank1_open_v3, "m"),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        weak_v2.strong_count(),
+        0,
+        "same-URL replacement on open row releases previous worker handle"
+    );
+    drop(rank1_open_v3);
+
+    let index = host.indexers.get("m").map(|r| Arc::clone(&r)).unwrap();
+    assert_eq!(
+        admit(&host.sink, row_id, &stored(1, 1_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    let raw_row = host.sink.row(row_id).expect("open row");
+    let hold_purge = raw_row.refused_members.lock();
+    let sink_for_purge = Arc::clone(&host.sink);
+    let remove_row = std::thread::spawn(move || sink_for_purge.removed_count(row_id));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !raw_row.state.lock().removed {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "removed_count did not mark row removed"
+        );
+        std::thread::yield_now();
+    }
+
+    drop(feed);
+    let (enroll_tx, enroll_rx) = mpsc::channel();
+    let host_for_enroll = Arc::clone(&host);
+    let enroll_probe = std::thread::spawn(move || {
+        let outcome = host_for_enroll.enroll_member_checked(ENGINE, &rank2, "m");
+        let _ = enroll_tx.send(outcome);
+    });
+    let enroll_result = enroll_rx.recv_timeout(Duration::from_secs(5));
+    let admit_outcome = admit(&host.sink, row_id, &stored(2, 2_000, Some(0)));
+    let cursor = host.sink.cursor(row_id, 0);
+    host.sink.reconnected(row_id);
+    host.sink.resync(row_id, None, ResyncReason::DataLoss);
+    let rows_during_purge = host.sink.rows.len();
+    let engine_row_open = matches!(
+        host.sink.engine_rows.lock().get(ENGINE),
+        Some(EngineRow::Open(id)) if *id == row_id
+    );
+
+    drop(hold_purge);
+    drop(raw_row);
+    let purged = remove_row.join().expect("removed_count joins");
+    enroll_probe.join().expect("enroll probe joins");
+
+    assert_eq!(
+        enroll_result.expect("enroll_member_checked must not block on an in-progress row purge"),
+        MemberEnroll::Unavailable,
+        "enroll_member_checked must return Unavailable without blocking on row purge"
+    );
+    assert_eq!(admit_outcome, BatchOutcome::Skipped);
+    assert_eq!(cursor, None);
+    assert_eq!(
+        rows_during_purge, 1,
+        "row stays indexed until purge finishes"
+    );
+    assert!(engine_row_open);
+    assert_eq!(purged, 2);
+    assert_eq!(host.sink.rows.len(), 0);
+    assert_eq!(host.sink.engine_rows.lock().len(), 0);
+    assert_eq!(index.current_size(), 0);
 }

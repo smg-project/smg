@@ -11,6 +11,8 @@ use formula::Bf16Formula;
 pub(crate) use formula::F16Formula;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) use formula::F32Formula;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+pub(crate) use formula::VerifiedBf16Affine;
 
 #[cfg(target_arch = "x86_64")]
 use self::avx2 as vector;
@@ -141,6 +143,33 @@ pub(crate) mod twin14_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod patch_grid_probe {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    use std::cell::Cell;
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
@@ -185,6 +214,17 @@ impl WireWriter {
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 formula: None,
             }),
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(crate) fn f32_formula(&self) -> Option<F32Formula> {
+        match self {
+            Self::Single { formula, .. } => formula.filter(|f| {
+                let (s, o, d) = f.params();
+                F32Formula::finite_nonzero(s, o, d)
+            }),
+            Self::Half { .. } => None,
         }
     }
 
@@ -285,6 +325,19 @@ impl WireWriter {
         {
             false
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[inline]
+    pub(crate) fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
+        if let Self::Half {
+            formula: Some(formula),
+            ..
+        } = self
+        {
+            return formula.affine_params();
+        }
+        None
     }
 
     #[inline]
@@ -1076,6 +1129,69 @@ impl StepsFormula {
     }
 }
 
+/// Verified `float16` steps formula for runtime AVX2+F16C dispatch; compiled out when
+/// `+avx2,+f16c` are static because `multiversion` omits clones already active at build time.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StepsF16Formula {
+    factor: [f32; 3],
+    mean: [f32; 3],
+    pad: [[u8; 2]; 3],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+impl StepsF16Formula {
+    #[inline(never)]
+    pub(crate) fn reproducing(steps: &Bf16Steps) -> Option<Self> {
+        Self::check(steps, crate::encoder_inputs::f16c_kernel_runs())
+    }
+
+    fn check(steps: &Bf16Steps, has_f16c: bool) -> Option<Self> {
+        if !has_f16c {
+            return None;
+        }
+        let std = steps.std.map(to_bf16);
+        let factor = std.map(|s| steps.factor / s);
+        let mean = std::array::from_fn(|c| to_bf16(steps.mean[c]) / std[c]);
+        if !factor.iter().chain(&mean).all(|v| v.is_finite()) {
+            return None;
+        }
+        let table = steps.table_f32();
+        let f16_tables = table.map(|ch| ch.map(f32_to_f16_bits));
+        let pad = f16_tables.map(|ch| ch[0].to_le_bytes());
+        let formula = Self { factor, mean, pad };
+        let input: [u8; 256] = std::array::from_fn(|v| v as u8);
+        let mut output = [0u8; 512];
+        (0..3)
+            .all(|ch| {
+                avx2::write_f16_steps(&mut output, &input, formula.factor[ch], formula.mean[ch]);
+                formula::matches_u16_table(&output, &f16_tables[ch])
+            })
+            .then_some(formula)
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_patches(self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout.cells().and_then(|cells| cells.checked_mul(2))
+        );
+        avx2::write_f16_steps_patches(dst, rgb, layout, self.pad, self.factor, self.mean);
+    }
+
+    #[cfg(test)]
+    fn write_run(self, dst: &mut [u8], src: &[u8], channel: usize) {
+        avx2::write_f16_steps(dst, src, self.factor[channel], self.mean[channel]);
+    }
+}
+
 fn channel_blocks<'a>(
     dst: &'a mut [u8],
     src: &'a [u8],
@@ -1096,7 +1212,7 @@ mod formula {
         std::array::from_fn(|value| value as u8)
     }
 
-    fn matches_u16_table(output: &[u8; 512], table: &[u16; 256]) -> bool {
+    pub(super) fn matches_u16_table(output: &[u8; 512], table: &[u16; 256]) -> bool {
         #[cfg(target_endian = "little")]
         return output.as_slice() == bytemuck::cast_slice::<u16, u8>(table);
         #[cfg(not(target_endian = "little"))]
@@ -1122,6 +1238,28 @@ mod formula {
         ThreeOp(f32, [f32; 3], [f32; 3]),
     }
 
+    /// Affine `bfloat16` slope and intercept verified by `Bf16Formula::reproducing` to match
+    /// `f32_to_bf16_bits` for every byte value on this host's dispatched kernel.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct VerifiedBf16Affine {
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    impl VerifiedBf16Affine {
+        #[inline(always)]
+        pub(super) fn into_parts(self) -> ([f32; 3], [f32; 3]) {
+            (self.slope, self.intercept)
+        }
+
+        #[cfg(test)]
+        pub(super) const fn from_parts_for_test(slope: [f32; 3], intercept: [f32; 3]) -> Self {
+            Self { slope, intercept }
+        }
+    }
+
     #[derive(Debug, Clone)]
     pub(crate) struct Bf16Formula {
         #[cfg(target_arch = "aarch64")]
@@ -1135,6 +1273,14 @@ mod formula {
     }
 
     impl Bf16Formula {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(crate) fn affine_params(&self) -> Option<VerifiedBf16Affine> {
+            match self.kind {
+                Bf16Kind::Affine(slope, intercept) => Some(VerifiedBf16Affine { slope, intercept }),
+                Bf16Kind::ThreeOp(..) => None,
+            }
+        }
+
         pub(crate) fn reproducing(norm: &PixelNorm, tables: &[[u16; 256]; 3]) -> Option<Self> {
             if !vector::detected() {
                 return None;
@@ -1343,16 +1489,25 @@ mod formula {
     }
 
     impl F32Formula {
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn finite_nonzero(scale: f32, offset: [f32; 3], divisor: [f32; 3]) -> bool {
+            scale.is_finite()
+                && offset.iter().all(|v| v.is_finite())
+                && divisor.iter().all(|&d| d.is_finite() && d != 0.0)
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(crate) fn params(self) -> (f32, [f32; 3], [f32; 3]) {
+            (self.scale, self.offset, self.divisor)
+        }
+
         /// Verifies all 768 table words after finite and non-zero-divisor checks;
         /// deliberately x86-64-only (not measured on NEON).
         pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
             #[cfg(not(target_arch = "x86_64"))]
             let _ = (norm, table);
             #[cfg(target_arch = "x86_64")]
-            if norm.scale.is_finite()
-                && norm.offset.iter().all(|v| v.is_finite())
-                && norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
-            {
+            if Self::finite_nonzero(norm.scale, norm.offset, norm.divisor) {
                 return Self::reproducing(norm, &table.map(|c| c.map(f32::to_bits)));
             }
             None
@@ -1532,7 +1687,7 @@ mod neon {
         reason = "a build with AVX2 on for all of its code calls no kernel"
     )
 )]
-mod avx2 {
+pub(crate) mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
         _mm256_andnot_si256, _mm256_blend_epi16, _mm256_castps_si256, _mm256_castsi256_ps,
@@ -1669,12 +1824,10 @@ mod avx2 {
         }};
     }
 
-    macro_rules! write_bf16_affine_body {
-        ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
-            let n = $src.len().min($dst.len() / 2);
-            let (src, dst) = (&$src[..n], &mut $dst[..n * 2]);
-            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
-            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+    macro_rules! write_bf16_affine_vec_body {
+        ($dst:expr, $src:expr, $sl:expr, $ic:expr, $bias:expr, $lo:expr, $mul_add:ident) => {{
+            let (src, dst): (&[u8], &mut [u8]) = ($src, $dst);
+            let (sl, ic, bias, lo) = ($sl, $ic, $bias, $lo);
             let (chunks32, rest32) = src.as_chunks::<32>();
             let (out64, out_rest64) = dst.as_chunks_mut::<64>();
             for (chunk, out) in chunks32.iter().zip(out64.iter_mut()) {
@@ -1696,6 +1849,16 @@ mod avx2 {
         }};
     }
 
+    macro_rules! write_bf16_affine_body {
+        ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let n = $src.len().min($dst.len() / 2);
+            let (src, dst) = (&$src[..n], &mut $dst[..n * 2]);
+            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+            write_bf16_affine_vec_body!(dst, src, sl, ic, bias, lo, $mul_add);
+        }};
+    }
+
     macro_rules! fma_op {
         ($x:expr, $s:expr, $i:expr) => {
             _mm256_fmadd_ps($x, $s, $i)
@@ -1708,12 +1871,10 @@ mod avx2 {
         };
     }
 
-    macro_rules! write_bf16_affine_twin_body {
-        ($dst0:expr, $dst1:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
-            let n = $src.len().min($dst0.len() / 2).min($dst1.len() / 2);
-            let (src, dst0, dst1) = (&$src[..n], &mut $dst0[..n * 2], &mut $dst1[..n * 2]);
-            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
-            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+    macro_rules! write_bf16_affine_twin_vec_body {
+        ($dst0:expr, $dst1:expr, $src:expr, $sl:expr, $ic:expr, $bias:expr, $lo:expr, $mul_add:ident) => {{
+            let (src, dst0, dst1): (&[u8], &mut [u8], &mut [u8]) = ($src, $dst0, $dst1);
+            let (sl, ic, bias, lo) = ($sl, $ic, $bias, $lo);
             let (chunks32, rest32) = src.as_chunks::<32>();
             let (out0_64, out0_rest64) = dst0.as_chunks_mut::<64>();
             let (out1_64, out1_rest64) = dst1.as_chunks_mut::<64>();
@@ -1746,6 +1907,242 @@ mod avx2 {
                 store_head(out1_rest, &w);
             }
         }};
+    }
+
+    macro_rules! write_bf16_affine_twin_body {
+        ($dst0:expr, $dst1:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let n = $src.len().min($dst0.len() / 2).min($dst1.len() / 2);
+            let (src, dst0, dst1) = (&$src[..n], &mut $dst0[..n * 2], &mut $dst1[..n * 2]);
+            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+            write_bf16_affine_twin_vec_body!(dst0, dst1, src, sl, ic, bias, lo, $mul_add);
+        }};
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    macro_rules! write_bf16_patch_grid_body {
+        (
+            $patch:expr, $temporal:expr, $twin:expr, $raw:expr, $width:expr, $merge_size:expr,
+            $pc_blocks:expr, $block_start:expr, $band:expr, $slope:expr, $intercept:expr, $mul_add:ident
+        ) => {{
+            const { assert!($patch == 14 || $patch == 16, "supported patch sizes are 14 and 16") };
+            const { assert!($temporal == 1 || $temporal == 2, "supported temporal sizes are 1 and 2") };
+            const { assert!(!$twin || $temporal == 2, "twin stores require temporal == 2") };
+            use crate::vision::rgb_runs::avx2::deinterleave16;
+            let sl = [
+                _mm256_set1_ps($slope[0]),
+                _mm256_set1_ps($slope[1]),
+                _mm256_set1_ps($slope[2]),
+            ];
+            let ic = [
+                _mm256_set1_ps($intercept[0]),
+                _mm256_set1_ps($intercept[1]),
+                _mm256_set1_ps($intercept[2]),
+            ];
+            let bias = _mm256_set1_epi32(0x8000);
+            let lo = _mm256_set1_epi32(0xffff);
+            let merged_patch = $merge_size * $patch;
+            let plane = $patch * $patch;
+            let plane_bytes = plane * 2;
+            let chan_bytes = $temporal * plane_bytes;
+            let sub_bytes = 3 * chan_bytes;
+            let block_bytes = $merge_size * $merge_size * sub_bytes;
+            let row_stride = $width * 3;
+            let mut r_u8 = [0u8; 256];
+            let mut g_u8 = [0u8; 256];
+            let mut b_u8 = [0u8; 256];
+            assert_eq!(
+                $band.len() % block_bytes,
+                0,
+                "band length must be a multiple of block_bytes"
+            );
+            for (bi, chunk) in $band.chunks_exact_mut(block_bytes).enumerate() {
+                let blk = $block_start + bi;
+                let y0 = (blk / $pc_blocks) * merged_patch;
+                let x0 = (blk % $pc_blocks) * merged_patch;
+                for mh in 0..$merge_size {
+                    for mw in 0..$merge_size {
+                        let sub_y = y0 + mh * $patch;
+                        let col_byte = (x0 + mw * $patch) * 3;
+                        for dy in 0..$patch {
+                            let row_start = (sub_y + dy) * row_stride;
+                            let row_slice = &$raw[row_start + col_byte..row_start + row_stride];
+                            let rgb48 = if let Some(c) = row_slice.first_chunk::<48>() {
+                                *c
+                            } else {
+                                load_head::<48>(&row_slice[..$patch * 3])
+                            };
+                            let [pr, pg, pb] = deinterleave16(rgb48);
+                            let ro = dy * $patch;
+                            // 13 * 14 + 16 = 198 <= 256; each next row overwrites the 2 extra bytes.
+                            r_u8[ro..ro + 16].copy_from_slice(&pr);
+                            g_u8[ro..ro + 16].copy_from_slice(&pg);
+                            b_u8[ro..ro + 16].copy_from_slice(&pb);
+                        }
+                        let sub_start = (mh * $merge_size + mw) * sub_bytes;
+                        let (r_ch, rest) =
+                            chunk[sub_start..sub_start + sub_bytes].split_at_mut(chan_bytes);
+                        let (g_ch, b_ch) = rest.split_at_mut(chan_bytes);
+                        for (ch, (src_u8, dst_ch)) in [
+                            (&r_u8[..plane], r_ch),
+                            (&g_u8[..plane], g_ch),
+                            (&b_u8[..plane], b_ch),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let (d0, d1) = dst_ch.split_at_mut(plane_bytes);
+                            if $temporal == 2 && $twin {
+                                #[cfg(test)]
+                                if $patch == 14 {
+                                    super::twin14_probe::record();
+                                }
+                                write_bf16_affine_twin_vec_body!(
+                                    d0, d1, src_u8, sl[ch], ic[ch], bias, lo, $mul_add
+                                );
+                            } else {
+                                write_bf16_affine_vec_body!(
+                                    d0, src_u8, sl[ch], ic[ch], bias, lo, $mul_add
+                                );
+                                if $temporal == 2 {
+                                    d1.copy_from_slice(d0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[target_feature(enable = "avx2,fma")]
+    fn write_bf16_patch_grid_fma<const PATCH: usize, const TEMPORAL: usize, const TWIN: bool>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        params: super::VerifiedBf16Affine,
+    ) {
+        let (slope, intercept) = params.into_parts();
+        write_bf16_patch_grid_body!(
+            PATCH,
+            TEMPORAL,
+            TWIN,
+            raw,
+            width,
+            merge_size,
+            pc_blocks,
+            block_start,
+            band,
+            slope,
+            intercept,
+            fma_op
+        );
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_patch_grid_avx2<const PATCH: usize, const TEMPORAL: usize, const TWIN: bool>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        params: super::VerifiedBf16Affine,
+    ) {
+        let (slope, intercept) = params.into_parts();
+        write_bf16_patch_grid_body!(
+            PATCH,
+            TEMPORAL,
+            TWIN,
+            raw,
+            width,
+            merge_size,
+            pc_blocks,
+            block_start,
+            band,
+            slope,
+            intercept,
+            mul_add_op
+        );
+    }
+
+    /// Writes a band of `merge_size × merge_size` RGB sub-patches (`PATCH` ∈ {14, 16},
+    /// `TEMPORAL` ∈ {1, 2}; `TWIN` requires `TEMPORAL == 2`) directly into `bfloat16` wire bytes.
+    /// `params` comes from `WireWriter::bf16_affine_params`, whose `Bf16Formula::reproducing`
+    /// check ensures half-up rounding matches `f32_to_bf16_bits` for every byte value.
+    /// Returns `false` (band untouched) without runtime AVX2; panics on a partial merge block.
+    #[cfg(not(target_feature = "avx2"))]
+    #[must_use]
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
+    pub(crate) fn write_bf16_affine_patch_grid<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        params: super::VerifiedBf16Affine,
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2+fma" => {
+                #[cfg(test)]
+                super::patch_grid_probe::record();
+                write_bf16_patch_grid_fma::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, params,
+                );
+                true
+            }
+            "x86_64+avx2" => {
+                #[cfg(test)]
+                super::patch_grid_probe::record();
+                write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, params,
+                );
+                true
+            }
+            _ => {
+                let _ = (raw, width, merge_size, pc_blocks, block_start, band, params);
+                false
+            }
+        }
+    }
+
+    #[cfg(all(test, not(target_feature = "avx2")))]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_affine_patch_grid_nofma_for_test<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        params: super::VerifiedBf16Affine,
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => {
+                write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, params,
+                );
+                true
+            }
+            _ => {
+                let _ = (raw, width, merge_size, pc_blocks, block_start, band, params);
+                false
+            }
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -2142,7 +2539,12 @@ mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn f32_words(chunk: [u8; 16], scale: __m256, offset: __m256, divisor: __m256) -> [u8; 64] {
+    pub(crate) fn f32_words(
+        chunk: [u8; 16],
+        scale: __m256,
+        offset: __m256,
+        divisor: __m256,
+    ) -> [u8; 64] {
         let [low, high] = widen(chunk);
         bytemuck::must_cast([
             _mm256_div_ps(scaled(low, scale, offset), divisor),
@@ -2400,26 +2802,24 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     fn write_f32_avx2(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
+        let (dst_words, _) = dst.as_chunks_mut::<4>();
+        let elems = src.len().min(dst_words.len());
+        let (src, dst) = (&src[..elems], dst_words[..elems].as_flattened_mut());
         let (chunks, rest) = src.as_chunks::<16>();
         let (out, out_rest) = dst.as_chunks_mut::<64>();
         let scale = _mm256_set1_ps(scale);
         let offset = _mm256_set1_ps(offset);
         let divisor = _mm256_set1_ps(divisor);
-        for (chunk, out) in chunks.iter().zip(out.iter_mut()) {
-            *out = f32_words(*chunk, scale, offset, divisor);
+        // Indexed, not zipped: without LTO, `Zip::new` stays an out-of-line call in this kernel.
+        let n = chunks.len().min(out.len());
+        let chunks = &chunks[..n];
+        let out = &mut out[..n];
+        for i in 0..n {
+            out[i] = f32_words(chunks[i], scale, offset, divisor);
         }
         if !rest.is_empty() {
-            let mut chunk = [0u8; 16];
-            chunk[..rest.len()].copy_from_slice(rest);
-            let words = f32_words(chunk, scale, offset, divisor);
-            for (out, word) in out_rest
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(words.as_chunks::<4>().0)
-            {
-                *out = *word;
-            }
+            let words = f32_words(load_head::<16>(rest), scale, offset, divisor);
+            store_f32_head(out_rest, &words);
         }
     }
 
@@ -3012,6 +3412,178 @@ mod avx2 {
         for (out, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             *out = (steps_bits_scalar(value, factor, mean) & 0xffff_0000).to_le_bytes();
         }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    macro_rules! steps_f16_pair {
+        ($low:expr, $high:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
+            let lo_f = _mm256_castsi256_ps(_mm256_and_si256(
+                steps_bits($low, $f, $m, $bias, $word),
+                $word,
+            ));
+            let hi_f = _mm256_castsi256_ps(_mm256_and_si256(
+                steps_bits($high, $f, $m, $bias, $word),
+                $word,
+            ));
+            let lo_h: [u8; 16] =
+                bytemuck::must_cast(_mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(lo_f));
+            let hi_h: [u8; 16] =
+                bytemuck::must_cast(_mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(hi_f));
+            bytemuck::must_cast::<[[u8; 16]; 2], [u8; 32]>([lo_h, hi_h])
+        }};
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[cfg_attr(not(target_feature = "fma"), multiversion(targets("x86_64+avx2+f16c")))]
+    #[cfg_attr(target_feature = "fma", multiversion(targets("x86_64+avx2+fma+f16c")))]
+    pub(super) fn write_f16_steps(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
+        multiversion::target::match_target! {
+            "x86_64+avx2+f16c" => write_f16_steps_avx2(dst, src, factor, mean),
+            _ => write_f16_steps_scalar(dst, src, factor, mean),
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,f16c")]
+    fn write_f16_steps_avx2(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
+        #[cfg(test)]
+        super::tests::steps_f16_probe::record_run();
+        let n = src.len().min(dst.len() / 2);
+        let (src, dst) = (&src[..n], &mut dst[..n * 2]);
+        let (chunks, rest) = src.as_chunks::<16>();
+        let (out, out_rest) = dst.as_chunks_mut::<32>();
+        let factor = _mm256_set1_ps(factor);
+        let mean = _mm256_set1_ps(mean);
+        let bias = _mm256_set1_epi32(0x8000);
+        let word = _mm256_set1_epi32(-0x1_0000);
+        let words = |chunk: [u8; 16]| -> [u8; 32] {
+            let [low, high] = widen(chunk);
+            steps_f16_pair!(low, high, factor, mean, bias, word)
+        };
+        for (chunk, out) in chunks.iter().zip(out.iter_mut()) {
+            *out = words(*chunk);
+        }
+        if !rest.is_empty() {
+            let mut chunk = [0u8; 16];
+            chunk[..rest.len()].copy_from_slice(rest);
+            let tail = words(chunk);
+            store_head(out_rest, &tail);
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    fn write_f16_steps_scalar(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
+        let n = src.len().min(dst.len() / 2);
+        for (out, &value) in dst[..n * 2]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&src[..n])
+        {
+            let v = f32::from_bits(steps_bits_scalar(value, factor, mean) & 0xffff_0000);
+            *out = super::f32_to_f16_bits(v).to_le_bytes();
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[cfg_attr(not(target_feature = "fma"), multiversion(targets("x86_64+avx2+f16c")))]
+    #[cfg_attr(target_feature = "fma", multiversion(targets("x86_64+avx2+fma+f16c")))]
+    pub(super) fn write_f16_steps_patches(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2+f16c" => write_f16_steps_patches_avx2(dst, rgb, layout, pad, factor, mean),
+            _ => write_f16_steps_patches_scalar(dst, rgb, layout, pad, factor, mean),
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    macro_rules! steps_f16_ch {
+        ($ch:expr, $lo:expr, $hi:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
+            let low = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(
+                $lo,
+                bytemuck::must_cast(GATHER_F32[$ch][0]),
+            ));
+            let high = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(
+                $hi,
+                bytemuck::must_cast(GATHER_F32[$ch][1]),
+            ));
+            steps_f16_pair!(low, high, $f, $m, $bias, $word)
+        }};
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,f16c")]
+    fn write_f16_steps_patches_avx2(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        #[cfg(test)]
+        super::tests::steps_f16_probe::record_patches();
+        let factor_v = factor.map(|v| _mm256_set1_ps(v));
+        let mean_v = mean.map(|v| _mm256_set1_ps(v));
+        let bias = _mm256_set1_epi32(0x8000);
+        let word = _mm256_set1_epi32(-0x1_0000);
+        layout.rows(dst, rgb, pad, |[red, green, blue], pixels| {
+            let (red_steps, red_tail) = red.as_chunks_mut::<32>();
+            let (green_steps, green_tail) = green.as_chunks_mut::<32>();
+            let (blue_steps, blue_tail) = blue.as_chunks_mut::<32>();
+            let mut rest = pixels;
+            for ((r, g), b) in red_steps.iter_mut().zip(green_steps).zip(blue_steps) {
+                let Some((window, after)) = rest.split_first_chunk::<48>() else {
+                    return;
+                };
+                let (lo_in, hi_in) = load_f32_windows(window);
+                *r = steps_f16_ch!(0, lo_in, hi_in, factor_v[0], mean_v[0], bias, word);
+                *g = steps_f16_ch!(1, lo_in, hi_in, factor_v[1], mean_v[1], bias, word);
+                *b = steps_f16_ch!(2, lo_in, hi_in, factor_v[2], mean_v[2], bias, word);
+                rest = after;
+            }
+            if red_tail.is_empty() {
+                return;
+            }
+            let window = match rest.first_chunk::<48>() {
+                Some(window) => *window,
+                None => load_head::<48>(rest),
+            };
+            let (lo_in, hi_in) = load_f32_windows(&window);
+            let r = steps_f16_ch!(0, lo_in, hi_in, factor_v[0], mean_v[0], bias, word);
+            let g = steps_f16_ch!(1, lo_in, hi_in, factor_v[1], mean_v[1], bias, word);
+            let b = steps_f16_ch!(2, lo_in, hi_in, factor_v[2], mean_v[2], bias, word);
+            store_head(red_tail, &r);
+            store_head(green_tail, &g);
+            store_head(blue_tail, &b);
+        });
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    pub(super) fn write_f16_steps_patches_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        layout.rows(dst, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (ch, cells) in cells.into_iter().enumerate() {
+                let (f, m) = (factor[ch], mean[ch]);
+                for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                    let v = f32::from_bits(steps_bits_scalar(px[ch], f, m) & 0xffff_0000);
+                    *out = super::f32_to_f16_bits(v).to_le_bytes();
+                }
+            }
+        });
     }
 
     const BCAST_RUN: [[u8; 32]; 2] = {
@@ -3671,6 +4243,119 @@ pub(crate) mod tests {
                     .flat_map(|(i, &v)| f32s[(i / block) % 3][v as usize].to_le_bytes())
                     .collect();
                 assert_eq!(dst, expected, "f32, block {block}, {n} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn write_f32_matches_reference_across_lengths_guards_and_mismatched_slices() {
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [0.48 * 255.0; 3],
+            divisor: [0.27 * 255.0; 3],
+            channel_block: 201,
+        };
+        let f32s = norm.table_f32().map(|channel| channel.map(f32::to_bits));
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if vector::detected() {
+            assert!(
+                F32Formula::reproducing(&norm, &f32s).is_some(),
+                "vector host must select F32Formula rather than falling back to write_u32"
+            );
+        }
+
+        for n in 0..=200_usize {
+            let src: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+            let mut expected = vec![0u8; n * 4];
+            for (i, &b) in src.iter().enumerate() {
+                expected[i * 4..i * 4 + 4].copy_from_slice(&f32s[0][usize::from(b)].to_le_bytes());
+            }
+            for off in 0..4_usize {
+                let mut guarded = vec![0x5a_u8; off + n * 4 + 68];
+                write_f32(&mut guarded[off..off + n * 4], &src, 201, &norm, &f32s);
+                assert!(
+                    guarded[..off].iter().all(|&b| b == 0x5a),
+                    "write_f32 prefix guard clobbered len={n} off={off}"
+                );
+                assert_eq!(
+                    &guarded[off..off + n * 4],
+                    expected.as_slice(),
+                    "write_f32 table parity len={n} off={off}"
+                );
+                assert!(
+                    guarded[off + n * 4..].iter().all(|&b| b == 0x5a),
+                    "write_f32 suffix guard clobbered len={n} off={off}"
+                );
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.48_f32, 0.27_f32);
+                let got_scalar: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| ((f32::from(b) * scale - offset) / divisor).to_le_bytes())
+                    .collect();
+                for off in 0..4_usize {
+                    let mut guarded = vec![0x5a_u8; off + n * 4 + 68];
+                    avx2::write_f32(&mut guarded[off..off + n * 4], &src, scale, offset, divisor);
+                    assert!(
+                        guarded[..off].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 prefix guard clobbered len={n} off={off}"
+                    );
+                    assert_eq!(
+                        &guarded[off..off + n * 4],
+                        got_scalar.as_slice(),
+                        "avx2::write_f32 parity len={n} off={off}"
+                    );
+                    assert!(
+                        guarded[off + n * 4..].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 suffix guard clobbered len={n} off={off}"
+                    );
+
+                    let mut slack = vec![0x5a_u8; off + n * 4 + 68];
+                    avx2::write_f32(&mut slack[off..], &src, scale, offset, divisor);
+                    assert!(
+                        slack[..off].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 slack prefix guard clobbered len={n} off={off}"
+                    );
+                    assert_eq!(
+                        &slack[off..off + n * 4],
+                        got_scalar.as_slice(),
+                        "avx2::write_f32 slack parity len={n} off={off}"
+                    );
+                    assert!(
+                        slack[off + n * 4..].iter().all(|&b| b == 0x5a),
+                        "avx2::write_f32 slack suffix guard clobbered len={n} off={off}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.48_f32, 0.27_f32);
+            for (src_len, dst_len) in [
+                (1_usize, 7_usize),
+                (1, 60),
+                (1, 68),
+                (16, 60),
+                (17, 4),
+                (17, 60),
+                (37, 70),
+            ] {
+                let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                let mut got = vec![0x5a_u8; dst_len];
+                avx2::write_f32(&mut got, &src, scale, offset, divisor);
+                let mut want = vec![0x5a_u8; dst_len];
+                let words = src_len.min(dst_len / 4);
+                for (i, &b) in src[..words].iter().enumerate() {
+                    let v = (f32::from(b) * scale - offset) / divisor;
+                    want[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                assert_eq!(
+                    got, want,
+                    "mismatched slice parity src_len={src_len} dst_len={dst_len}"
+                );
             }
         }
     }
@@ -4831,6 +5516,286 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    fn bf16_affine_patch_grid_matches_scalar_reference_at_every_subpatch_and_short_tail() {
+        let clip_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [
+                0.481_454_66_f64 as f32,
+                0.457_827_5,
+                0.408_210_73_f64 as f32,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32,
+                0.261_302_58_f64 as f32,
+                0.275_777_11_f64 as f32,
+            ],
+            channel_block: 196,
+        };
+        let writer = WireWriter::new(&clip_norm, EncoderDtype::BFloat16).unwrap();
+        let Some(params) = writer.bf16_affine_params() else {
+            return;
+        };
+        let tables = clip_norm
+            .table_f32()
+            .map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
+
+        let scalar_ref = |raw: &[u8],
+                          width: usize,
+                          patch: usize,
+                          merge_size: usize,
+                          temporal: usize,
+                          pc_blocks: usize,
+                          block_start: usize,
+                          n_blocks: usize|
+         -> Vec<u8> {
+            let plane = patch * patch;
+            let chan = temporal * plane;
+            let sub = 3 * chan;
+            let block_bytes = merge_size * merge_size * sub * 2;
+            let mut out = vec![0x5Au8; n_blocks * block_bytes];
+            for bi in 0..n_blocks {
+                let blk = block_start + bi;
+                let y0 = (blk / pc_blocks) * merge_size * patch;
+                let x0 = (blk % pc_blocks) * merge_size * patch;
+                let chunk = &mut out[bi * block_bytes..(bi + 1) * block_bytes];
+                for mh in 0..merge_size {
+                    for mw in 0..merge_size {
+                        let sub_off = (mh * merge_size + mw) * sub * 2;
+                        for (ch, ch_table) in tables.iter().enumerate() {
+                            for dy in 0..patch {
+                                for dx in 0..patch {
+                                    let px = ((y0 + mh * patch + dy) * width
+                                        + (x0 + mw * patch + dx))
+                                        * 3
+                                        + ch;
+                                    let w = ch_table[usize::from(raw[px])];
+                                    for t in 0..temporal {
+                                        let pos =
+                                            sub_off + (ch * chan + t * plane + dy * patch + dx) * 2;
+                                        chunk[pos..pos + 2].copy_from_slice(&w);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let make_rgb = |w: usize, h: usize, seed: u32| -> Vec<u8> {
+            let mut s = seed.wrapping_mul(0x9e37_79b9) ^ 0xa5a5_5a5a;
+            (0..w * h * 3)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s >> 24) as u8
+                })
+                .collect()
+        };
+
+        // Patch 14: single-patch width 14 (42 trailing bytes < 48 on every row), odd blocks, twin true & false, temporal 1 & 2.
+        for (merge, pc, pr, start, count) in [
+            (1usize, 1usize, 1usize, 0usize, 1usize),
+            (2, 1, 1, 0, 1),
+            (2, 3, 2, 1, 5),
+        ] {
+            let (w, h) = (pc * merge * 14, pr * merge * 14);
+            let raw = make_rgb(w, h, (w * 31 + h) as u32);
+            let want_t2 = scalar_ref(&raw, w, 14, merge, 2, pc, start, count);
+            for use_twin in [true, false] {
+                let case = format!(
+                    "patch14 w={w} h={h} merge={merge} pc={pc} pr={pr} start={start} count={count} twin={use_twin}"
+                );
+                let mut got = vec![0xA5u8; want_t2.len()];
+                let ok = if use_twin {
+                    avx2::write_bf16_affine_patch_grid::<14, 2, true>(
+                        &raw, w, merge, pc, start, &mut got, params,
+                    )
+                } else {
+                    avx2::write_bf16_affine_patch_grid::<14, 2, false>(
+                        &raw, w, merge, pc, start, &mut got, params,
+                    )
+                };
+                assert!(ok, "{case}: dispatched writer declined");
+                assert_eq!(got, want_t2, "{case}");
+
+                let mut nofma = vec![0xA5u8; want_t2.len()];
+                let ok_nf = if use_twin {
+                    avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, true>(
+                        &raw, w, merge, pc, start, &mut nofma, params,
+                    )
+                } else {
+                    avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, false>(
+                        &raw, w, merge, pc, start, &mut nofma, params,
+                    )
+                };
+                assert!(ok_nf, "{case}: nofma test hook declined");
+                assert_eq!(nofma, want_t2, "{case} nofma");
+            }
+
+            let case_t1 = format!(
+                "patch14 temporal=1 w={w} h={h} merge={merge} pc={pc} pr={pr} start={start} count={count}"
+            );
+            let want_t1 = scalar_ref(&raw, w, 14, merge, 1, pc, start, count);
+            let mut got_t1 = vec![0xA5u8; want_t1.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid::<14, 1, false>(
+                    &raw,
+                    w,
+                    merge,
+                    pc,
+                    start,
+                    &mut got_t1,
+                    params,
+                ),
+                "{case_t1}: dispatched writer declined"
+            );
+            assert_eq!(got_t1, want_t1, "{case_t1}");
+            let mut nofma_t1 = vec![0xA5u8; want_t1.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 1, false>(
+                    &raw,
+                    w,
+                    merge,
+                    pc,
+                    start,
+                    &mut nofma_t1,
+                    params,
+                ),
+                "{case_t1}: nofma test hook declined"
+            );
+            assert_eq!(nofma_t1, want_t1, "{case_t1} nofma");
+        }
+
+        for (merge, pc, pr, start, count) in
+            [(2usize, 1usize, 1usize, 0usize, 1usize), (2, 3, 2, 1, 5)]
+        {
+            let (w, h) = (pc * merge * 16, pr * merge * 16);
+            let raw = make_rgb(w, h, (w * 17 + h) as u32);
+            let case = format!(
+                "patch16 w={w} h={h} merge={merge} pc={pc} pr={pr} start={start} count={count}"
+            );
+            let want = scalar_ref(&raw, w, 16, merge, 2, pc, start, count);
+            let mut got = vec![0xA5u8; want.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid::<16, 2, false>(
+                    &raw, w, merge, pc, start, &mut got, params,
+                ),
+                "{case}: dispatched writer declined"
+            );
+            assert_eq!(got, want, "{case}");
+            let mut nofma = vec![0xA5u8; want.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<16, 2, false>(
+                    &raw, w, merge, pc, start, &mut nofma, params,
+                ),
+                "{case}: nofma test hook declined"
+            );
+            assert_eq!(nofma, want, "{case} nofma");
+            let want_t1 = scalar_ref(&raw, w, 16, merge, 1, pc, start, count);
+            let mut got_t1 = vec![0xA5u8; want_t1.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid::<16, 1, false>(
+                    &raw,
+                    w,
+                    merge,
+                    pc,
+                    start,
+                    &mut got_t1,
+                    params,
+                ),
+                "{case} temporal=1: dispatched writer declined"
+            );
+            assert_eq!(got_t1, want_t1, "{case} temporal=1");
+        }
+
+        // Distinguish FMA vs separate mul+add rounding on byte 3 (0x3f80 vs 0x3f81).
+        let split_slope = f32::from_bits(0x3f80_0001);
+        let split_intercept = f32::from_bits(0x3f80_8000) - 3.0 * split_slope;
+        let split = VerifiedBf16Affine::from_parts_for_test([split_slope; 3], [split_intercept; 3]);
+        let want_fma_word = 0x3f80_u16.to_le_bytes();
+        let want_sep_word = 0x3f81_u16.to_le_bytes();
+        let want_disp_word = if std::arch::is_x86_feature_detected!("fma") {
+            want_fma_word
+        } else {
+            want_sep_word
+        };
+        let raw14 = vec![3u8; 14 * 14 * 3];
+        for use_twin in [true, false] {
+            let mut disp = vec![0xA5u8; 14 * 14 * 3 * 2 * 2];
+            let ok = if use_twin {
+                avx2::write_bf16_affine_patch_grid::<14, 2, true>(
+                    &raw14, 14, 1, 1, 0, &mut disp, split,
+                )
+            } else {
+                avx2::write_bf16_affine_patch_grid::<14, 2, false>(
+                    &raw14, 14, 1, 1, 0, &mut disp, split,
+                )
+            };
+            assert!(ok, "patch14 fma split twin={use_twin} declined");
+            assert_eq!(
+                &disp[..2],
+                &want_disp_word,
+                "patch14 fma split twin={use_twin} dispatched"
+            );
+            let mut nf = vec![0xA5u8; disp.len()];
+            let ok_nf = if use_twin {
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, true>(
+                    &raw14, 14, 1, 1, 0, &mut nf, split,
+                )
+            } else {
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, false>(
+                    &raw14, 14, 1, 1, 0, &mut nf, split,
+                )
+            };
+            assert!(ok_nf, "patch14 fma split twin={use_twin} nofma declined");
+            assert_eq!(
+                &nf[..2],
+                &want_sep_word,
+                "patch14 fma split twin={use_twin} nofma"
+            );
+        }
+        let raw16 = vec![3u8; 16 * 16 * 3];
+        let mut disp16 = vec![0xA5u8; 16 * 16 * 3 * 2 * 2];
+        assert!(
+            avx2::write_bf16_affine_patch_grid::<16, 2, false>(
+                &raw16,
+                16,
+                1,
+                1,
+                0,
+                &mut disp16,
+                split,
+            ),
+            "patch16 fma split declined"
+        );
+        assert_eq!(
+            &disp16[..2],
+            &want_disp_word,
+            "patch16 fma split dispatched"
+        );
+        let mut nf16 = vec![0xA5u8; disp16.len()];
+        assert!(
+            avx2::write_bf16_affine_patch_grid_nofma_for_test::<16, 2, false>(
+                &raw16, 16, 1, 1, 0, &mut nf16, split,
+            ),
+            "patch16 fma split nofma declined"
+        );
+        assert_eq!(&nf16[..2], &want_sep_word, "patch16 fma split nofma");
+
+        let bad_len = std::panic::catch_unwind(|| {
+            let mut short = vec![0u8; 14 * 14 * 3 * 2 * 2 - 2];
+            let _ = avx2::write_bf16_affine_patch_grid::<14, 2, false>(
+                &raw14, 14, 1, 1, 0, &mut short, params,
+            );
+        });
+        assert!(bad_len.is_err(), "partial trailing band must panic");
+    }
+
     #[test]
     fn f32_steps_patches_matches_table_across_sizes_and_padding() {
         let distinct_channels = Bf16Steps {
@@ -4920,6 +5885,236 @@ pub(crate) mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn steps_f16_formula_matches_table_at_vector_boundaries_and_tiles() {
+        let distinct_channels = Bf16Steps {
+            factor: 1.0 / 255.0,
+            mean: [0.5, 0.25, 0.75],
+            std: [0.5, 0.5, 0.25],
+        };
+        for (name, steps) in [
+            ("half_steps", half_steps()),
+            ("distinct_channels", distinct_channels),
+        ] {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                let table = steps.table_f32();
+                let got_formula = StepsF16Formula::reproducing(&steps);
+                assert_eq!(
+                    got_formula.is_some(),
+                    crate::encoder_inputs::f16c_kernel_runs(),
+                    "{name}: StepsF16Formula availability must match f16c_kernel_runs()"
+                );
+                if let Some(formula) = got_formula {
+                    for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 67, 256, 259] {
+                        let src: Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+                        for (ch, ch_table) in table.iter().enumerate() {
+                            let mut dst = vec![0xA5u8; len * 2];
+                            let before = steps_f16_probe::run_count();
+                            formula.write_run(&mut dst, &src, ch);
+                            assert_eq!(
+                                steps_f16_probe::run_count() - before,
+                                1,
+                                "{name}: probe ch={ch} len={len}"
+                            );
+                            assert_eq!(
+                                dst,
+                                table_words(ch_table, &src, EncoderDtype::Float16),
+                                "{name}: write_run ch={ch} len={len}"
+                            );
+                        }
+                    }
+                    // Mismatched slice lengths must clamp cleanly to min(src.len(), dst.len() / 2).
+                    let long_src: Vec<u8> = (0..37u8).collect();
+                    let mut short_dst = vec![0xA5u8; 35];
+                    formula.write_run(&mut short_dst, &long_src, 0);
+                    assert_eq!(
+                        &short_dst[..34],
+                        table_words(&table[0], &long_src[..17], EncoderDtype::Float16).as_slice(),
+                        "{name}: clamped short_dst prefix"
+                    );
+                    assert_eq!(short_dst[34], 0xA5, "{name}: trailing odd byte untouched");
+                    let mut long_dst = vec![0xA5u8; 64];
+                    formula.write_run(&mut long_dst, &long_src[..17], 0);
+                    assert_eq!(
+                        &long_dst[..34],
+                        table_words(&table[0], &long_src[..17], EncoderDtype::Float16).as_slice(),
+                        "{name}: clamped short_src prefix"
+                    );
+                    assert!(
+                        long_dst[34..].iter().all(|&b| b == 0xA5),
+                        "{name}: bytes past short_src must remain untouched"
+                    );
+                    for (image, grid, patch) in [
+                        ((0usize, 0usize), (1usize, 1usize), 16usize),
+                        ((1, 1), (1, 1), 16),
+                        ((15, 1), (1, 1), 16),
+                        ((16, 16), (1, 1), 16),
+                        ((17, 15), (2, 1), 16),
+                        ((31, 17), (2, 2), 16),
+                        ((32, 32), (2, 2), 16),
+                        ((33, 33), (3, 3), 16),
+                        ((1, 1), (2, 2), 17),
+                        ((335, 335), (1, 1), 336),
+                        ((336, 336), (1, 1), 336),
+                        ((500, 335), (2, 2), 336),
+                    ] {
+                        let layout = PatchGrid { image, grid, patch };
+                        let rgb: Vec<u8> = (0..image.0 * image.1 * 3)
+                            .map(|i| ((i * 53 + 7) % 256) as u8)
+                            .collect();
+                        let cells = layout.cells().unwrap();
+                        let mut got = vec![0xA5u8; cells * 2];
+                        let before = steps_f16_probe::count();
+                        formula.write_patches(&mut got, &rgb, &layout);
+                        assert_eq!(
+                            steps_f16_probe::count() - before,
+                            1,
+                            "{name}: probe {image:?} {grid:?} patch={patch}"
+                        );
+                        let mut want = Vec::with_capacity(cells * 2);
+                        for ty in 0..grid.1 {
+                            for tx in 0..grid.0 {
+                                for ch in 0..3 {
+                                    for y in 0..patch {
+                                        let py = ty * patch + y;
+                                        for x in 0..patch {
+                                            let px = tx * patch + x;
+                                            let byte = if px < image.0 && py < image.1 {
+                                                rgb[(py * image.0 + px) * 3 + ch]
+                                            } else {
+                                                0
+                                            };
+                                            want.extend_from_slice(
+                                                &f32_to_f16_bits(table[ch][usize::from(byte)])
+                                                    .to_le_bytes(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            got, want,
+                            "{name}: dirty 0xA5 f16 patches {image:?} {grid:?} patch={patch}"
+                        );
+                        let mut scalar_got = vec![0xA5u8; cells * 2];
+                        avx2::write_f16_steps_patches_scalar(
+                            &mut scalar_got,
+                            &rgb,
+                            &layout,
+                            formula.pad,
+                            formula.factor,
+                            formula.mean,
+                        );
+                        assert_eq!(
+                            scalar_got, want,
+                            "{name}: scalar f16 patches {image:?} {grid:?} patch={patch}"
+                        );
+                    }
+                }
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            )))]
+            {
+                assert!(!crate::encoder_inputs::f16c_kernel_runs());
+                assert_f16_steps_table_road(&steps, &name);
+            }
+        }
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    fn assert_f16_steps_table_road(steps: &Bf16Steps, label: &dyn std::fmt::Display) {
+        let table = steps.table_f32();
+        let writer = StepsWriter::new(steps, EncoderDtype::Float16)
+            .unwrap_or_else(|| panic!("{label}: table fallback must accept {steps:?}"));
+        assert!(
+            writer.patch_writer().is_none() && writer.f32_patch_writer().is_none(),
+            "{label}: Float16 must take table road for {steps:?}"
+        );
+        let src: Vec<u8> = (0u8..=255).collect();
+        for (ch, ch_table) in table.iter().enumerate() {
+            let mut dst = vec![0xA5u8; 512];
+            writer.write_run(&mut dst, &src, ch);
+            assert_eq!(
+                dst,
+                table_words(ch_table, &src, EncoderDtype::Float16),
+                "{label}: table road ch={ch} {steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn steps_f16_formula_declines_non_reproducing_non_finite_and_no_f16c() {
+        let declined = [
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.485, 0.456, 0.406],
+                std: [0.229, 0.224, 0.225],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.5; 3],
+                std: [0.3, 0.5, 0.5],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.5; 3],
+                std: [0.5, 0.3, 0.5],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.5; 3],
+                std: [0.5, 0.5, 0.3],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.5; 3],
+                std: [0.0, 0.5, 0.5],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [f32::NAN, 0.5, 0.5],
+                std: [0.5; 3],
+            },
+            Bf16Steps {
+                factor: f32::INFINITY,
+                mean: [0.5; 3],
+                std: [0.5; 3],
+            },
+        ];
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            assert!(StepsF16Formula::check(&half_steps(), false).is_none());
+            for steps in declined {
+                assert!(
+                    StepsF16Formula::reproducing(&steps).is_none(),
+                    "must decline {steps:?}"
+                );
+            }
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        {
+            for steps in declined {
+                assert_f16_steps_table_road(&steps, &"declined");
             }
         }
     }
@@ -5291,6 +6486,64 @@ pub(crate) mod tests {
             0,
             "requests must never re-run F16Formula::for_norm"
         );
+    }
+
+    pub(crate) mod steps_f16_probe {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        use std::cell::Cell;
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        thread_local! {
+            static PATCH_CALLS: Cell<usize> = const { Cell::new(0) };
+            static RUN_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        pub(crate) fn record_patches() {
+            PATCH_CALLS.with(|c| c.set(c.get() + 1));
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        pub(crate) fn record_run() {
+            RUN_CALLS.with(|c| c.set(c.get() + 1));
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        pub(crate) fn run_count() -> usize {
+            RUN_CALLS.with(Cell::get)
+        }
+
+        pub(crate) fn count() -> usize {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                PATCH_CALLS.with(Cell::get)
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            )))]
+            {
+                0
+            }
+        }
     }
 
     pub(crate) mod f16_formula_probe {

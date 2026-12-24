@@ -29,16 +29,15 @@ fn keyed(
     decide(spec.engine(), pool, workers, &live, &mut facts, &cx)
 }
 
-/// A turn asks about four workers, so the fourth new key pays the last of the 16 and converts the
-/// list's reports.
+/// Draws that claim keys read only the workers they ask about and never convert the list.
 #[test]
-fn draws_that_claim_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
+fn draws_that_claim_never_convert_a_lists_reports() {
     let (spec, clock) = (turns_under_a_rule_that_delegates(), DecisionClock::new());
     let workers = fleet(DRAW_FROM);
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let (loads, _) = reports(&[0; DRAW_FROM], Duration::from_millis(5));
     let word = AtomicU64::new(0);
-    for key in 1..=3 {
+    for key in 1..=40 {
         let decision = keyed(&spec, &clock, &pool, &workers, &loads, &word, key);
         let pick = decision.pick().expect("a pick");
         assert!(pick.trace.drew_first(), "key {key}: no pass over the list");
@@ -49,13 +48,7 @@ fn draws_that_claim_convert_a_lists_reports_once_they_looked_up_a_lists_length()
         assert_eq!(pick.targets.len(), 4);
         assert_eq!(pool.conversions(), 0, "key {key}");
     }
-    let _ = keyed(&spec, &clock, &pool, &workers, &loads, &word, 4);
-    assert_eq!(pool.conversions(), 1, "the draw that pays the last");
-    assert!(held(&pool).is_some_and(|rows| rows.is_of(&loads)));
-    for key in 5..=40 {
-        let _ = keyed(&spec, &clock, &pool, &workers, &loads, &word, key);
-    }
-    assert_eq!(pool.conversions(), 1, "the rows are copied");
+    assert!(held(&pool).is_none());
 }
 
 #[test]

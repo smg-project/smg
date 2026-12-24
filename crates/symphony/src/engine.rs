@@ -63,6 +63,9 @@ pub struct Engine {
     region: Region,
     scratch: Events<'static>,
     json_answer: bool,
+    past_the_end: bool,
+    passed_the_stop: bool,
+    stop_tail: String,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
     /// ([`Format::handed_calls`]), made at its first text under `json_answer` alone.
@@ -138,6 +141,22 @@ impl Quoted {
             }
         }
     }
+}
+
+fn longest_stop_prefix_suffix(text: &str, stops: &[String]) -> usize {
+    let mut best = 0;
+    for stop in stops {
+        let limit = text.len().min(stop.len().saturating_sub(1));
+        for len in (best + 1..=limit).rev() {
+            if text.as_bytes()[text.len() - len..] == stop.as_bytes()[..len]
+                && text.is_char_boundary(text.len() - len)
+            {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
 }
 
 fn text_event_like<'d>(like: &Event<'_>, text: Cow<'d, str>) -> Event<'d> {
@@ -399,6 +418,9 @@ impl Engine {
             region: Region::default(),
             scratch: Events::new(),
             json_answer: false,
+            past_the_end: false,
+            passed_the_stop: false,
+            stop_tail: String::new(),
             quoted: Quoted::default(),
             handed: None,
         };
@@ -421,6 +443,16 @@ impl Engine {
                 call.track_value();
             }
         }
+        self
+    }
+
+    /// Framing text after the first stop is content, not dropped: the output runs on past the
+    /// model's stop (`ignore_eos`). The stop is the first text of [`Format::stop_tokens`], whichever
+    /// tokens spell it. Only a string of a JSON answer ([`Self::reads_json_answer`]) hides it: a
+    /// stop spelled in a call's arguments counts.
+    #[must_use]
+    pub fn past_the_end(mut self) -> Self {
+        self.past_the_end = true;
         self
     }
 
@@ -745,7 +777,10 @@ impl Engine {
     }
 
     fn text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
-        if self.json_answer && self.emits() == Emits::Content && self.in_json() {
+        let track_json = self.json_answer && self.emits() == Emits::Content && self.in_json();
+        let quoted_before =
+            (track_json && !self.format.hands_on_json(self.state)).then_some(self.quoted);
+        if track_json {
             if self.format.hands_on_json(self.state) {
                 self.hold_handed(&text);
             } else {
@@ -754,11 +789,38 @@ impl Engine {
         }
         if self.format.is_framing(self.state) {
             self.end_stay(out);
-            out.push(Event::Dropped {
-                text: self.tokens.text(text),
-                why: DropReason::Wrapper,
-            });
+            if self.passed_the_stop {
+                out.push_content(self.tokens.text(text));
+            } else if self.past_the_end {
+                if let Some(end) = self.scan_extra_stop(&text) {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(part(&text, 0..end)),
+                        why: DropReason::Wrapper,
+                    });
+                    if end < text.len() {
+                        out.push_content(self.tokens.text(part(&text, end..text.len())));
+                    }
+                } else {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(text),
+                        why: DropReason::Wrapper,
+                    });
+                }
+            } else {
+                out.push(Event::Dropped {
+                    text: self.tokens.text(text),
+                    why: DropReason::Wrapper,
+                });
+            }
             return;
+        }
+        if self.past_the_end && !self.passed_the_stop && !self.format.extra_stop_tokens().is_empty()
+        {
+            if let Some(quoted) = quoted_before {
+                self.scan_extra_stop_unquoted(&text, quoted);
+            } else if !self.quoted() {
+                let _ = self.scan_extra_stop(&text);
+            }
         }
         match self.emits() {
             Emits::Content | Emits::Reasoning if self.format.is_trimmed(self.state) => {
@@ -1171,6 +1233,15 @@ impl Engine {
             });
             return;
         }
+        let is_stop = self.past_the_end && self.format.holds_a_stop(index);
+        self.terminal_step(index, out);
+        if is_stop {
+            self.passed_the_stop = true;
+            self.stop_tail.clear();
+        }
+    }
+
+    fn terminal_step(&mut self, index: usize, out: &mut Events) {
         let Some(next) = self
             .format
             .next_after_text(self.state, index, self.stay.begun)
@@ -1214,6 +1285,72 @@ impl Engine {
             return;
         }
         self.take_row(index, next, None, out);
+    }
+
+    fn scan_extra_stop_unquoted(&mut self, text: &str, mut quoted: Quoted) {
+        let mut run_start = (!quoted.in_string).then_some(0);
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            if quoted.in_string {
+                if quoted.escaped {
+                    quoted.escaped = false;
+                } else if byte == b'\\' {
+                    quoted.escaped = true;
+                } else if byte == b'"' {
+                    quoted.in_string = false;
+                    run_start = Some(i + 1);
+                }
+            } else if byte == b'"' {
+                if let Some(start) = run_start.take() {
+                    if start < i && self.scan_extra_stop(&text[start..i]).is_some() {
+                        return;
+                    }
+                }
+                self.stop_tail.clear();
+                quoted.in_string = true;
+            }
+        }
+        if let Some(start) = run_start {
+            if start < text.len() {
+                let _ = self.scan_extra_stop(&text[start..]);
+            }
+        }
+    }
+
+    fn scan_extra_stop(&mut self, text: &str) -> Option<usize> {
+        let stops = self.format.extra_stop_tokens();
+        if stops.is_empty() || text.is_empty() {
+            return None;
+        }
+        if self.stop_tail.is_empty() {
+            if let Some(end) = stops
+                .iter()
+                .filter_map(|stop| Some(text.find(stop.as_str())? + stop.len()))
+                .min()
+            {
+                self.passed_the_stop = true;
+                return Some(end);
+            }
+            let keep = longest_stop_prefix_suffix(text, stops);
+            if keep > 0 {
+                self.stop_tail.push_str(&text[text.len() - keep..]);
+            }
+            return None;
+        }
+        let before = self.stop_tail.len();
+        self.stop_tail.push_str(text);
+        if let Some(end) = stops
+            .iter()
+            .filter_map(|stop| Some(self.stop_tail.find(stop.as_str())? + stop.len()))
+            .min()
+        {
+            self.passed_the_stop = true;
+            self.stop_tail.clear();
+            return Some(end - before);
+        }
+        let keep = longest_stop_prefix_suffix(&self.stop_tail, stops);
+        let cut = self.stop_tail.len() - keep;
+        self.stop_tail.drain(..cut);
+        None
     }
 
     #[inline(never)]
@@ -1267,6 +1404,7 @@ impl Engine {
                 });
             }
         }
+        self.stop_tail.clear();
         self.enter_with(next, call, out);
         if shown && !self.format.is_trimmed(next) {
             self.stay.begun = true;
@@ -2183,6 +2321,43 @@ mod tests {
         } else {
             format
         }
+    }
+
+    #[test]
+    fn past_the_end_a_close_marker_that_holds_the_stop_ends_the_turn() {
+        // A response template's close with the stop after it is one marker of its table.
+        let read = |past_the_end: bool| {
+            let format = Format::new("answer")
+                .terminal("open", "<answer>")
+                .terminal("close", "</answer><eos>")
+                .state("outside", Emits::Content)
+                .state("answer", Emits::Content)
+                .transition("outside", "open", "answer")
+                .transition("answer", "close", "outside")
+                .framing("outside")
+                .stop_tokens(["<eos>"]);
+            let mut engine = Engine::with_call_ids(Arc::new(format), weather_declared(), ids());
+            if past_the_end {
+                engine = engine.past_the_end();
+            }
+            let mut out = Events::new();
+            for input in [
+                Input::Delta {
+                    token_ids: &[],
+                    text: "<answer>OK</answer><eos>tail",
+                    spans: &[],
+                },
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+            ] {
+                engine.feed(input, &mut out).expect("in order");
+            }
+            let [content, ..] = kinds(&out.into_owned().drain());
+            content
+        };
+        assert_eq!(read(false), "OK");
+        assert_eq!(read(true), "OKtail");
     }
 
     fn kinds(events: &[Event]) -> [String; 4] {

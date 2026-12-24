@@ -4,25 +4,32 @@ use std::{
 };
 
 #[cfg(feature = "follower")]
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use smg_worker::registry::PoolMemberIndex;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
-    runtime::PoolRoutingSummary,
+    runtime::{DecodeMembers, PoolRoutingSummary},
 };
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
+#[cfg(feature = "follower")]
+use crate::engine::view::WorkerId;
 
-/// After [`InProcess::apply`], a host must publish each worker list again with a fresh cell;
-/// otherwise each apply appends a value that stays allocated and walked past.
+enum ListMeta {
+    Summary(Arc<PoolRoutingSummary>),
+    Members(Box<DecodeMembers>),
+}
+
+/// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
+/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 indexes its workers.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
-    Option<Arc<PoolRoutingSummary>>,
-    #[cfg(feature = "follower")] OnceLock<Box<Places>>,
+    Option<ListMeta>,
+    #[cfg(feature = "follower")] OnceLock<Arc<PoolMemberIndex>>,
 );
 
 impl fmt::Debug for ListCell {
@@ -50,13 +57,36 @@ impl Drop for ListCell {
 }
 
 impl ListCell {
-    /// The engine reads `summary` in place of asking each worker of the list, so it must be the
-    /// summary of that list's workers.
+    /// `summary` must cover every worker of the list and no other; with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
+        Self::with_members(summary, DecodeMembers::default())
+    }
+
+    /// Lists without a summary publish their membership before the first decision.
+    fn for_published(
+        workers: &[Arc<dyn Worker>],
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        match summary {
+            Some(summary) => Self::with_summary(Some(summary)),
+            None => Self::with_members(None, DecodeMembers::from_workers(workers)),
+        }
+    }
+
+    /// A summary already owns the membership of the whole list.
+    pub(crate) fn with_members(
+        summary: Option<Arc<PoolRoutingSummary>>,
+        decode_members: DecodeMembers,
+    ) -> Self {
+        let meta = match summary {
+            Some(summary) => Some(ListMeta::Summary(summary)),
+            None if decode_members.count() > 0 => Some(ListMeta::Members(Box::new(decode_members))),
+            None => None,
+        };
         Self(
             OnceLock::new(),
-            summary,
+            meta,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         )
@@ -66,7 +96,19 @@ impl ListCell {
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
-        self.1.as_ref()
+        match &self.1 {
+            Some(ListMeta::Summary(summary)) => Some(summary),
+            _ => None,
+        }
+    }
+
+    /// Membership published independently of a routing summary.
+    #[inline]
+    pub(super) fn standalone_members(&self) -> Option<DecodeMembers> {
+        match &self.1 {
+            Some(ListMeta::Members(members)) => Some(**members),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -82,9 +124,10 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl Fn() -> PoolMembers,
+        make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
+        let mut live: Option<&OnceLock<Arc<()>>> = None;
         let mut older = 0usize;
         let mut warned = false;
         loop {
@@ -95,7 +138,7 @@ impl ListCell {
                 Box::new(Made {
                     under: number,
                     warned: warn,
-                    members: make(),
+                    members: make(live),
                     next: Self::default(),
                 })
             });
@@ -109,6 +152,7 @@ impl ListCell {
                 Arc::ptr_eq(made.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
+            live.get_or_insert(&made.members.live);
             warned |= made.warned;
             if made.under < base {
                 older += 1;
@@ -132,6 +176,20 @@ fn warn_chain_growth(older: usize) {
 
 #[cfg(feature = "follower")]
 impl ListCell {
+    /// Attaches a pre-built member index for this cell's list.
+    #[must_use]
+    pub fn with_member_index(mut self, index: Option<Arc<PoolMemberIndex>>) -> Self {
+        self.2 = index.map_or_else(OnceLock::new, OnceLock::from);
+        self
+    }
+
+    /// The member index attached to this cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn member_index(&self) -> Option<&Arc<PoolMemberIndex>> {
+        self.2.get()
+    }
+
     #[inline]
     pub(super) fn place_of(
         &self,
@@ -150,12 +208,29 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
-        let places = self.2.get_or_init(|| Box::new(Places::of(workers)));
+        self.places(workers).position_of(workers, worker)
+    }
+
+    #[inline]
+    pub(super) fn worker_by_id<'a>(
+        &self,
+        workers: &'a Arc<[Arc<dyn Worker>]>,
+        id: WorkerId,
+    ) -> Option<&'a Arc<dyn Worker>> {
+        if workers.is_empty() {
+            return None;
+        }
+        self.places(workers)
+            .worker_by_url_fingerprint(workers, id.0)
+    }
+
+    fn places(&self, workers: &Arc<[Arc<dyn Worker>]>) -> &PoolMemberIndex {
+        let places = self.2.get_or_init(|| PoolMemberIndex::lazy(workers));
         debug_assert!(
-            places.are_of(workers),
+            places.covers(workers),
             "a cell is lent with the list it stands beside"
         );
-        places.place_of(workers, worker)
+        places
     }
 }
 
@@ -168,40 +243,6 @@ struct Made {
 
 #[cfg(feature = "follower")]
 pub(super) const WALKED: usize = 21;
-
-#[cfg(feature = "follower")]
-struct Places {
-    list: Arc<[Arc<dyn Worker>]>,
-    by_address: FxHashMap<usize, usize>,
-}
-
-#[cfg(feature = "follower")]
-impl Places {
-    fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
-        let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
-        for (place, worker) in workers.iter().enumerate() {
-            by_address.entry(address(worker)).or_insert(place);
-        }
-        Self {
-            list: Arc::clone(workers),
-            by_address,
-        }
-    }
-
-    fn are_of(&self, workers: &Arc<[Arc<dyn Worker>]>) -> bool {
-        Arc::ptr_eq(&self.list, workers)
-    }
-
-    fn place_of(&self, workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
-        let &place = self.by_address.get(&address(worker))?;
-        Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
-    }
-}
-
-#[cfg(feature = "follower")]
-fn address(worker: &Arc<dyn Worker>) -> usize {
-    Arc::as_ptr(worker).cast::<()>().addr()
-}
 
 /// A worker list lent with its cell and its facts. The list is a shared
 /// one the program's registry published, or one the program derived from
@@ -237,6 +278,14 @@ impl<'a> LentList<'a> {
     #[must_use]
     pub fn summary(&self) -> Option<&'a Arc<PoolRoutingSummary>> {
         self.cell.summary()
+    }
+
+    /// The member index carried by this list's cell, if any.
+    #[cfg(feature = "follower")]
+    #[inline]
+    #[must_use]
+    pub fn member_index(&self) -> Option<&'a Arc<PoolMemberIndex>> {
+        self.cell.member_index()
     }
 }
 
@@ -274,14 +323,13 @@ pub struct PublishedList {
 }
 
 impl PublishedList {
-    /// `workers` published with nothing stated of them: each states the default.
+    /// Default facts and no summary; nonempty lists without a summary never stand.
     #[must_use]
     pub fn new(workers: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::with_summary(workers, None)
     }
 
-    /// The engine reads `summary` in place of asking each worker, so it must be the summary of
-    /// these workers; with `None` it asks the workers.
+    /// `summary` must cover exactly `workers` ([`PoolRoutingSummary::from_workers`]); with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -293,15 +341,15 @@ impl PublishedList {
                 .is_none_or(|summary| summary.len() == workers.len()),
             "a list's summary must match its worker count"
         );
+        let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
             facts: None,
-            cell: ListCell::with_summary(summary),
+            cell,
         }
     }
 
-    /// `workers` published with what `facts_of` states of each: asked once a worker, in the list's
-    /// order.
+    /// Facts from `facts_of` and no summary; nonempty lists without a summary never stand.
     #[must_use]
     pub fn with_facts(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -311,14 +359,13 @@ impl PublishedList {
         Self::stating(workers, facts)
     }
 
-    /// `workers` published with `facts`, one per worker in the list's order; panics if the counts
-    /// differ.
+    /// Workers with `facts` and no summary (nonempty lists never stand); panics if counts differ.
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
         Self::stating_with_summary(workers, facts, None)
     }
 
-    /// [`Self::stating`] with `summary`, which must be the pre-built routing summary of `workers`.
+    /// [`Self::stating`] with `summary`, which must cover exactly `workers`.
     #[must_use]
     pub fn stating_with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -336,10 +383,11 @@ impl PublishedList {
                 .is_none_or(|summary| summary.len() == workers.len()),
             "a list's summary must match its worker count"
         );
+        let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
             facts: Some(facts),
-            cell: ListCell::with_summary(summary),
+            cell,
         }
     }
 
@@ -365,6 +413,28 @@ impl PublishedList {
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
         self.cell.summary()
+    }
+
+    /// Attaches a pre-built member index covering `self.workers()`.
+    #[cfg(feature = "follower")]
+    #[must_use]
+    pub fn with_member_index(mut self, index: Option<Arc<PoolMemberIndex>>) -> Self {
+        debug_assert!(
+            index
+                .as_ref()
+                .is_none_or(|index| index.covers(&self.workers)),
+            "a list's member index must cover its workers"
+        );
+        self.cell = self.cell.with_member_index(index);
+        self
+    }
+
+    /// The member index attached to this list, if any.
+    #[cfg(feature = "follower")]
+    #[inline]
+    #[must_use]
+    pub fn member_index(&self) -> Option<&Arc<PoolMemberIndex>> {
+        self.cell.member_index()
     }
 }
 

@@ -21,7 +21,11 @@ use crate::{
     identity::{
         basic::ConnectionMode,
         endpoint::Endpoint,
-        metadata::{KEYED_GRPC_NEEDS_EXPLICIT_URL, KEYED_GRPC_NEEDS_TLS, UNSENT_KEY},
+        metadata::{
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_EXPLICIT_URL,
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS, KEYED_GRPC_NEEDS_TLS, KEYED_GRPC_TLS_DOWNGRADE,
+            UNSENT_KEY,
+        },
     },
     jobs::WorkerJobAsker,
     worker::{EngineDial, WorkerSpec},
@@ -115,6 +119,9 @@ async fn probe_http<H: WorkflowHost>(
                 reach_http(h1_url, timeout, &h1.client, key, key_to)
             );
             match (h2_result, h1_result) {
+                (Ok(()), Err(h1_err)) if host.requires_http1_on_clear_text() => Err(format!(
+                    "HTTP/2 succeeded, but HTTP/1.1 is required: {h1_err}"
+                )),
                 (Ok(()), _) => Ok(HttpProbe {
                     http2: true,
                     slot: h2.slot,
@@ -202,7 +209,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             message,
         };
         config
-            .check_key()
+            .check_key_with_tls(host.engine_connector().supports_tls())
             .map_err(|reason| failed(reason.to_owned()))?;
         let connection_mode = if let Some(connection_mode) = ConnectionMode::from_url(&url) {
             let result = match connection_mode {
@@ -326,6 +333,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             error,
             WorkflowError::StepFailed { message, .. }
                 if message.contains(KEYED_GRPC_NEEDS_EXPLICIT_URL)
+                    || message.contains(KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS)
+                    || message.contains(KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL)
+                    || message.contains(KEYED_GRPC_TLS_DOWNGRADE)
                     || message.contains(KEYED_GRPC_NEEDS_TLS)
                     || message.contains(KEYED_ADDRESS_NEEDS_TRANSPORT)
                     || message.contains(UNSENT_KEY)

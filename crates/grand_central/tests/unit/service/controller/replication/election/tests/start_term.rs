@@ -443,7 +443,7 @@ fn one_step(candidate: &mut Elector, store: &Arc<MemoryStore>) -> ElectionObserv
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after the first look");
     let failed = StepFailures::default();
-    run_loop(candidate, store, &standing, &words, &failed)
+    run_loop(candidate, store, None, &standing, &words, &failed)
 }
 
 #[test]

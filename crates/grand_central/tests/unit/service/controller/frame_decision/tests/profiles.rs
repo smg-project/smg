@@ -815,7 +815,6 @@ fn a_frame_naming_a_profile_is_decided_when_the_binding_profile_sets_sent_report
                             }}]
                         }},
                         "scheduler": {{
-                            "mode": "enforce",
                             "retry_after_s": {{ "min": 1, "max": 5 }},
                             "queues": [{{ "size": 4, "timeout_ms": 100 }}]
                         }}
@@ -868,5 +867,90 @@ fn a_frame_naming_a_profile_is_decided_when_the_binding_profile_sets_sent_report
     store.apply(spec_at(2, 250)).expect("next generation");
     let reloaded = decided(4, b"p2");
     assert_eq!(shed_of(&reloaded), None, "override survives reload");
+    assert!(first(&reloaded).is_some());
+}
+
+#[test]
+fn a_frame_naming_a_profile_is_decided_when_only_a_load_limit_justifies_sent_timing() {
+    let spec_at = |generation: u64, timing: &str| {
+        let text = format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "generation": {generation},
+                "profiles": {{
+                    "p1": {{
+                        "filter": ["healthy"],
+                        "pick": "random",
+                        {timing}
+                    }},
+                    "p2": {{ "filter": ["healthy"], "pick": "random" }}
+                }},
+                "admissions": {{
+                    "adm": {{
+                        "load_limits": {{
+                            "single": [{{
+                                "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                                "limit": 2.0
+                            }}]
+                        }},
+                        "scheduler": {{
+                            "retry_after_s": {{ "min": 1, "max": 5 }},
+                            "queues": [{{ "size": 4, "timeout_ms": 100 }}]
+                        }}
+                    }}
+                }},
+                "bindings": [{{
+                    "match": {{ "model": "*" }},
+                    "plan": "single",
+                    "profile": "p1",
+                    "admission": "adm",
+                    "override": "allowed"
+                }}]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        )
+    };
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    fleet(&store, &objects);
+    store
+        .apply(spec_at(1, r#""sent_report_delay_ms": 100"#))
+        .expect("above the unbound start");
+    let now = Instant::now();
+    let decided = |id: u8, name: &[u8]| {
+        served(
+            &store,
+            &objects,
+            naming(id, name),
+            GATEWAY,
+            (now, now),
+            None,
+        )
+    };
+
+    let own = decided(1, b"p1");
+    assert_eq!(shed_of(&own), None);
+    assert!(first(&own).is_some());
+
+    let overridden = decided(2, b"p2");
+    assert_eq!(shed_of(&overridden), None, "valid override p2 is decided");
+    assert!(first(&overridden).is_some());
+
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(shed_of(&decided(3, b"nobody")), declined);
+
+    store
+        .apply(spec_at(2, r#""sent_ttl_ms": 5000"#))
+        .expect("next generation");
+    let reloaded = decided(4, b"p2");
+    assert_eq!(
+        shed_of(&reloaded),
+        None,
+        "override survives reload to sent_ttl_ms"
+    );
     assert!(first(&reloaded).is_some());
 }

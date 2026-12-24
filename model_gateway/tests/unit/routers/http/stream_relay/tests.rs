@@ -800,6 +800,24 @@ fn a_classic_streams_tenant_reading_is_recorded_as_before() {
         !rendered.contains("tenant=\"team-cut\",model=\"m\",endpoint=\"chat\",token_type="),
         "a cut stream mints no tokens:\n{rendered}"
     );
+    let router_errors: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(
+        router_errors.len(),
+        1,
+        "unwatched cut stream must record its router error directly:\n{rendered}"
+    );
+    assert!(
+        router_errors[0].contains(r#"error_type="backend_error""#),
+        "{router_errors:?}"
+    );
+    assert!(
+        router_errors[0].contains(r#"reason="transport_disconnect""#),
+        "{router_errors:?}"
+    );
+    assert!(router_errors[0].ends_with(" 1"), "{router_errors:?}");
 }
 
 #[test]

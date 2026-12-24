@@ -1006,7 +1006,7 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     match dtype {
         EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
         EncoderDtype::BFloat16 if src.len() < BF16_WORDS_OUT_OF_LINE => {
-            write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
+            write_bf16_words_scalar(dst, src);
         }
         EncoderDtype::BFloat16 => write_bf16_words(dst, src),
         EncoderDtype::Float16 => write_f16_floats(dst, src),
@@ -1017,6 +1017,8 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
 #[cfg(test)]
 thread_local! {
     static F16_SCALAR_TAIL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_STRIDED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_WORDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cold]
@@ -1035,19 +1037,179 @@ fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-const BF16_WORDS_OUT_OF_LINE: usize = 32;
+const BF16_WORDS_OUT_OF_LINE: usize = 16;
 
 const F16_WORDS_DISPATCH_MIN: usize = 8;
+
+#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
+thread_local! {
+    static BF16_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_AVX2_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_avx2_runs() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_avx2_stats() -> (usize, usize) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        (
+            BF16_AVX2_CALLS.with(std::cell::Cell::get),
+            BF16_AVX2_VALUES.with(std::cell::Cell::get),
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        (0, 0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_strided_calls() -> usize {
+    BF16_STRIDED_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_words_calls() -> usize {
+    BF16_WORDS_CALLS.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn write_bf16_words_scalar(dst: &mut [u8], src: &[f32]) {
+    write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use core::arch::x86_64::__m256i;
+
+// Static `+avx2` builds omit `#[target_feature]` on `multiversion` clones while `match_target!`
+// still picks `"x86_64+avx2"`, where calling `#[target_feature]` helpers in safe code fails E0133.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn round_bf16_8(v: __m256i, bias: __m256i, ones: __m256i) -> __m256i {
+    use core::arch::x86_64::{_mm256_add_epi32, _mm256_and_si256, _mm256_srli_epi32};
+    _mm256_srli_epi32::<16>(_mm256_add_epi32(
+        _mm256_add_epi32(v, bias),
+        _mm256_and_si256(_mm256_srli_epi32::<16>(v), ones),
+    ))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn pack_bf16_16(chunk: [f32; 16], bias: __m256i, ones: __m256i) -> __m256i {
+    use core::arch::x86_64::{_mm256_packus_epi32, _mm256_permute4x64_epi64};
+    let [v0, v1]: [__m256i; 2] = bytemuck::must_cast(chunk);
+    let r0 = round_bf16_8(v0, bias, ones);
+    let r1 = round_bf16_8(v1, bias, ones);
+    _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(r0, r1))
+}
+
+/// Rounds `f32` lanes with the same integer tie-to-even bias as [`f32_to_bf16_bits`] and packs
+/// 16 `u16` words per 256-bit store via `vpackusdw` plus the cross-lane permute `0xD8`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn write_bf16_words_avx2(dst: &mut [u8], src: &[f32]) {
+    #[cfg(test)]
+    BF16_AVX2_CALLS.with(|c| c.set(c.get() + 1));
+    use core::arch::x86_64::_mm256_set1_epi32;
+    let ones = _mm256_set1_epi32(1);
+    let bias = _mm256_set1_epi32(0x7fff);
+    let usable = src.len().min(dst.len() / 2);
+    let src = &src[..usable];
+    let dst = &mut dst[..usable * 2];
+
+    let (chunks32, rest32) = src.as_chunks::<32>();
+    let (out32, out_rest32) = dst.as_chunks_mut::<64>();
+    for (chunk, slot) in chunks32.iter().zip(out32.iter_mut()) {
+        let [lo, hi]: [[f32; 16]; 2] = bytemuck::must_cast(*chunk);
+        *slot = bytemuck::must_cast([pack_bf16_16(lo, bias, ones), pack_bf16_16(hi, bias, ones)]);
+    }
+
+    let (chunks16, tail) = rest32.as_chunks::<16>();
+    let (out16, out_tail) = out_rest32.as_chunks_mut::<32>();
+    for (chunk, slot) in chunks16.iter().zip(out16.iter_mut()) {
+        *slot = bytemuck::must_cast(pack_bf16_16(*chunk, bias, ones));
+    }
+
+    write_bf16_words_scalar(out_tail, tail);
+    #[cfg(test)]
+    BF16_AVX2_VALUES.with(|c| c.set(c.get() + chunks32.len() * 32 + chunks16.len() * 16));
+}
+
+macro_rules! bf16_dispatch {
+    ($dst:expr, $src:expr) => {{
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        multiversion::target::match_target! {
+            "x86_64+avx2" => write_bf16_words_avx2($dst, $src),
+            _ => write_bf16_words_scalar($dst, $src),
+        };
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        write_bf16_words_scalar($dst, $src);
+    }};
+}
 
 /// `multiversion` selects the clone at the first call and every call goes through that pointer, so
 /// [`write_floats`] hands it only runs of [`BF16_WORDS_OUT_OF_LINE`] values or more.
 #[cfg_attr(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
 fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
-    for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-        *d = f32_to_bf16_bits(v).to_le_bytes();
+    #[cfg(test)]
+    BF16_WORDS_CALLS.with(|c| c.set(c.get() + 1));
+    bf16_dispatch!(dst, src);
+}
+
+/// Writes `rows` strided `tile`-float segments from `plane` (`stride` apart, starting at `x0`)
+/// into `dst` as `bfloat16`, entering the multiversioned clone once per call instead of per row.
+///
+/// # Panics
+///
+/// Panics if `dst.len() != rows.len() * tile * 2` or `x0 + tile > stride`.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+pub(crate) fn write_bf16_strided_rows(
+    dst: &mut [u8],
+    plane: &[f32],
+    stride: usize,
+    x0: usize,
+    tile: usize,
+    rows: Range<usize>,
+) {
+    #[cfg(test)]
+    BF16_STRIDED_CALLS.with(|c| c.set(c.get() + 1));
+    let run_bytes = tile * 2;
+    assert_eq!(
+        dst.len(),
+        rows.len().saturating_mul(run_bytes),
+        "bfloat16 strided row destination length mismatch"
+    );
+    assert!(
+        x0.checked_add(tile).is_some_and(|end| end <= stride),
+        "bfloat16 strided row runs past its row"
+    );
+    if run_bytes == 0 || rows.is_empty() {
+        return;
+    }
+    for (y, run) in rows.zip(dst.chunks_exact_mut(run_bytes)) {
+        let start = y * stride + x0;
+        let src = &plane[start..start + tile];
+        bf16_dispatch!(run, src);
     }
 }
 
@@ -1834,6 +1996,193 @@ mod tests {
                     "{start}+{len}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bf16_avx2_kernel_matches_scalar_across_lanes_specials_and_lengths_0_to_80() {
+        let specials = [
+            f32::from_bits(0x0000_0000),
+            f32::from_bits(0x8000_0000),
+            f32::from_bits(0x0000_8000),
+            f32::from_bits(0x0001_8000),
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
+            f32::from_bits(0xbf80_8000),
+            f32::from_bits(0xbf81_8000),
+            f32::from_bits(0x7f7f_8000),
+            f32::from_bits(0x7f80_0000),
+            f32::from_bits(0xff80_0000),
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0xffc0_0000),
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x7fff_ffff),
+            f32::from_bits(0xffff_ffff),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0x007f_ffff),
+        ];
+        let active = bf16_avx2_runs();
+        for offset in 0..32usize {
+            let mut input: Vec<f32> = (0..80u32)
+                .map(|i| f32::from_bits(0x3f00_0000 + (i + offset as u32) * 0x0001_0001))
+                .collect();
+            for (k, &v) in specials.iter().enumerate() {
+                if offset + k < input.len() {
+                    input[offset + k] = v;
+                }
+                let second = 32 + (offset % 16) + k;
+                if second < input.len() {
+                    input[second] = v;
+                }
+            }
+            let expected: Vec<u8> = input
+                .iter()
+                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            for len in 0..=80 {
+                let mut buf = vec![0xA5_u8; 2 * len + 8];
+                let (_, v0) = bf16_avx2_stats();
+                write_floats(&mut buf[..2 * len], &input[..len], EncoderDtype::BFloat16);
+                let (_, v1) = bf16_avx2_stats();
+                let expect_v = if active && len >= BF16_WORDS_OUT_OF_LINE {
+                    len & !15
+                } else {
+                    0
+                };
+                assert_eq!(
+                    v1 - v0,
+                    expect_v,
+                    "avx2 values at offset={offset} len={len}"
+                );
+                assert_eq!(
+                    &buf[..2 * len],
+                    &expected[..2 * len],
+                    "offset={offset} len={len}"
+                );
+                assert!(
+                    buf[2 * len..].iter().all(|&b| b == 0xA5),
+                    "trailing sentinel overwritten at offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_out_of_line_threshold_dispatches_at_16_and_stays_inline_at_15() {
+        let src: Vec<f32> = (0..64)
+            .map(|i| f32::from_bits(0x3f80_8000 + (i as u32) * 0x0001_0000))
+            .collect();
+        let active = bf16_avx2_runs();
+        for (len, expect_calls, expect_vals) in [
+            (15usize, 0usize, 0usize),
+            (16, usize::from(active), if active { 16 } else { 0 }),
+            (31, usize::from(active), if active { 16 } else { 0 }),
+            (32, usize::from(active), if active { 32 } else { 0 }),
+            (47, usize::from(active), if active { 32 } else { 0 }),
+            (48, usize::from(active), if active { 48 } else { 0 }),
+            (63, usize::from(active), if active { 48 } else { 0 }),
+            (64, usize::from(active), if active { 64 } else { 0 }),
+        ] {
+            let mut dst = vec![0x5A_u8; len * 2];
+            let (c0, v0) = bf16_avx2_stats();
+            write_floats(&mut dst, &src[..len], EncoderDtype::BFloat16);
+            let (c1, v1) = bf16_avx2_stats();
+            assert_eq!(c1 - c0, expect_calls, "dispatch calls at len={len}");
+            assert_eq!(v1 - v0, expect_vals, "avx2 values at len={len}");
+            let want: Vec<u8> = src[..len]
+                .iter()
+                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            assert_eq!(dst, want, "bytes mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn bf16_strided_rows_match_scalar_bits_and_enter_avx2_road() {
+        let active = bf16_avx2_runs();
+        for tile in [32usize, 48, 50] {
+            let (h, w, x0, row_count) = (16usize, tile * 2 + 7, tile + 3, 10usize);
+            let plane: Vec<f32> = (0..h * w)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        f32::from_bits(0x3f80_8000 + ((i as u32) & 1) * 0x0001_0000)
+                    } else {
+                        f32::from_bits(
+                            0x3e80_0000 + ((i as u32).wrapping_mul(0x0001_3579) & 0x0fff_ffff),
+                        )
+                    }
+                })
+                .collect();
+            let mut got = vec![0x5A_u8; row_count * tile * 2];
+            let s0 = bf16_strided_calls();
+            let w0 = bf16_words_calls();
+            let (c0, v0) = bf16_avx2_stats();
+            write_bf16_strided_rows(&mut got, &plane, w, x0, tile, 3..3 + row_count);
+            let s1 = bf16_strided_calls();
+            let w1 = bf16_words_calls();
+            let (c1, v1) = bf16_avx2_stats();
+            assert_eq!(s1 - s0, 1, "strided entry count at tile={tile}");
+            assert_eq!(
+                w1 - w0,
+                0,
+                "strided rows must not dispatch per row at tile={tile}"
+            );
+            assert_eq!(
+                c1 - c0,
+                if active { row_count } else { 0 },
+                "avx2 calls at tile={tile}"
+            );
+            assert_eq!(
+                v1 - v0,
+                if active { row_count * (tile & !15) } else { 0 },
+                "avx2 values at tile={tile}"
+            );
+            let mut want = Vec::with_capacity(got.len());
+            for y in 3..3 + row_count {
+                for &v in &plane[y * w + x0..y * w + x0 + tile] {
+                    want.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            assert_eq!(got, want, "write_bf16_strided_rows mismatch at tile={tile}");
+        }
+    }
+
+    #[test]
+    fn bf16_strided_rows_rejects_mismatched_dst_len() {
+        let plane = vec![1.0f32; 64 * 16];
+        let short = std::panic::catch_unwind(|| {
+            let mut dst = vec![0u8; 4 * 32 * 2 - 2];
+            write_bf16_strided_rows(&mut dst, &plane, 64, 0, 32, 0..4);
+        });
+        assert!(short.is_err(), "short destination slice must panic");
+        let long = std::panic::catch_unwind(|| {
+            let mut dst = vec![0u8; 4 * 32 * 2 + 2];
+            write_bf16_strided_rows(&mut dst, &plane, 64, 0, 32, 0..4);
+        });
+        assert!(long.is_err(), "oversized destination slice must panic");
+    }
+
+    #[test]
+    fn bf16_strided_rows_rejects_row_overrun() {
+        let plane = vec![1.0f32; 8];
+        for (stride, x0, tile, dst_len, label) in [
+            (4usize, 3usize, 2usize, 4usize, "two-row overrun"),
+            (4, usize::MAX, 1, 2, "x0+tile overflow"),
+        ] {
+            let err = std::panic::catch_unwind(|| {
+                let mut dst = vec![0u8; dst_len];
+                write_bf16_strided_rows(&mut dst, &plane, stride, x0, tile, 0..1);
+            })
+            .expect_err(label);
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("runs past its row"),
+                "{label}: expected row-overrun panic, got {msg:?}"
+            );
         }
     }
 

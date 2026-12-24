@@ -14,7 +14,7 @@ use std::{
 };
 
 #[cfg(feature = "follower")]
-use crate::engine::decision::LimitAmount;
+use crate::engine::{decision::LimitAmount, RefusalBlock};
 #[cfg(feature = "in-process")]
 use crate::{
     engine::view::Session,
@@ -79,6 +79,8 @@ struct Linked<D> {
     link: Link,
     /// Zero where the answer stated none.
     would_refuse: i32,
+    refusal: Option<RefusalBlock>,
+    session: u64,
     host: Option<D>,
     out: bool,
 }
@@ -348,7 +350,20 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         let first = answer.decision.pick().and_then(|pick| pick.targets.first());
         if let Some((leased, target)) = answer.lease.zip(first) {
-            self.decided.decision = answer.decision;
+            let mut decision = answer.decision;
+            // Only target 0 credited cached tokens at prefill dispatch; preserve that overlap for
+            // prefill send-end accounting across the decode pick replacement.
+            let target_index = self
+                .decided
+                .lease
+                .as_ref()
+                .map(|held| held.lease.target_index);
+            if let (Some(0), Some(prev), Decision::Pick(pick)) =
+                (target_index, self.decided.decision.pick(), &mut decision)
+            {
+                pick.targets.keep_overlap(prev.overlap());
+            }
+            self.decided.decision = decision;
             self.decided.decode_session = answer.decode_session;
             self.stated = Stated::of(&leased.lease);
             (self.index, self.target) = (0, *target);
@@ -361,13 +376,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Ok(Some(answer.decision))
     }
 
-    /// A pick not taken, also where `sendable` panics, is released as
-    /// [`ReleaseReason::CommitFailed`] and `stands_again` gets the restored handle; the panic goes
-    /// on to the caller.
+    /// A pick not taken, also where `sendable` panics, hands the rejected decode to `stands_again`
+    /// and restores the handle; the panic goes on to the caller.
     #[cfg(feature = "in-process")]
     pub(crate) fn decode_placed_under(
         &mut self,
-        now: Instant,
         decide: impl FnOnce(
             &D::Target,
             GatewayId,
@@ -391,15 +404,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if first.and_then(|index| self.take_decode(index)).is_some() {
             return Ok(None);
         }
-        self.released_decode(ReleaseReason::CommitFailed, now);
         let unsent = self.decided.decision;
+        let recovered = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(held) = self.held() {
+                stands_again(&held);
+            }
+        }));
         (self.decided.decision, self.decided.lease) = (decision, lease);
         (self.decided.decode_session, self.stated, self.index) = before;
         (self.target, self.decode) = (target, chosen);
-        // The handle stands as before the call, and its door hears so,
-        // behind the release and on both roads.
-        if let Some(held) = self.held() {
-            stands_again(&held);
+        if let Err(panic) = recovered {
+            resume_unwind(panic);
         }
         match walked {
             Ok(_) => Ok(Some(unsent)),
@@ -614,7 +629,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
-        self.owed = self.dispatch(self.owed, self.target.id, now);
+        if matches!(self.owed, Owed::Dispatch { .. }) {
+            self.owed = self.dispatch(self.owed, self.target.id, now);
+            if let Some(leased) = &mut self.decided.lease {
+                leased.lease.target_index = self.index;
+            }
+        }
     }
 
     /// The host sent the decode to the target it took, at `now`.
@@ -975,19 +995,21 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[inline(always)]
     fn told(
         link: &Link,
-        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        (told, encode, session): (proto::Decision, Option<proto::EncodePlaced>, u64),
         now: Instant,
         asks: wire::Asks,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
     ) -> Result<Self, DecisionUnavailable> {
-        let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later)| {
-            beside(encode.as_ref(), &decided.decision).map(|()| (decided, later))
+        let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later, refusal)| {
+            beside(encode.as_ref(), &decided.decision).map(|()| (decided, later, refusal))
         });
         match read {
-            Ok((decided, later)) => Ok(Self::hold(
+            Ok((decided, later, refusal)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
+                    refusal,
+                    session,
                     host: None,
                     out: false,
                 })),
@@ -1004,9 +1026,23 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
+    pub(crate) fn session(&self) -> Option<u64> {
+        match &self.arm {
+            Arm::Link(linked) => Some(linked.session),
+            Arm::Engine { .. } => None,
+        }
+    }
+
     pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
         match &self.arm {
             Arm::Link(linked) => wire::limit_amount(linked.would_refuse),
+            Arm::Engine { .. } => None,
+        }
+    }
+
+    pub(crate) fn refusal_block(&self) -> Option<RefusalBlock> {
+        match &self.arm {
+            Arm::Link(linked) => linked.refusal.clone(),
             Arm::Engine { .. } => None,
         }
     }
@@ -1140,7 +1176,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 #[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
     NotSent,
-    Kept(Option<Decision>),
+    Kept(Option<(Decision, Option<RefusalBlock>)>),
     Lost,
     Picked(DecideOutcome),
 }
@@ -1156,7 +1192,7 @@ impl DecodeAnswer {
         queued: &mut bool,
     ) -> Self {
         let told = match link.ask_cut(asked, left_out, wait, queued).await {
-            Ok((told, _)) => told,
+            Ok((told, _, _)) => told,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
                 DecisionUnavailable::InFlight
@@ -1166,8 +1202,8 @@ impl DecodeAnswer {
             Err(DecisionUnavailable::Late | DecisionUnavailable::Ended) => return Self::Lost,
         };
         match wire::decided_asking(&told, now, wire::Asks::DecodeOf(lease.0)) {
-            Ok((decided, _)) if decided.lease.is_some() => Self::Picked(decided),
-            Ok((decided, _)) => Self::Kept(Some(decided.decision)),
+            Ok((decided, _, _)) if decided.lease.is_some() => Self::Picked(decided),
+            Ok((decided, _, refusal)) => Self::Kept(Some((decided.decision, refusal))),
             Err(_) => {
                 let released = Said::Released(Some(Side::Decode), ReleaseReason::LateDecision);
                 link.queue_frame(wire::frame(lease, Side::Decode, released));

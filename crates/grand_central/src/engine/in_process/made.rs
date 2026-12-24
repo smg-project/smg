@@ -21,11 +21,11 @@ use super::{
 #[cfg(feature = "follower")]
 use crate::service::client::Link;
 use crate::{
-    document::{spec::AppliedSpec, DerivedKey, DerivedKeys, KeySource, KeySources},
+    document::{spec::AppliedSpec, FoundKeys, KeySources, SessionKey, SessionSource},
     engine::{
-        decision::{LimitAmount, MAX_TARGETS},
+        decision::{Decision, LimitAmount, ShedReason, MAX_TARGETS},
         decision_engine::{Plain, Request, RequestMaker},
-        framework::{Canary, Plan},
+        framework::{Canary, Plan, ShedOver},
         in_process::lists::LentList,
         prompt_hashes::PromptHashes,
         view::{Constraints, Header, Phase, RequestFacts, WorkerId},
@@ -51,7 +51,7 @@ pub(super) struct Made<'r, 'a> {
     pub(super) key: Cell<Option<&'a str>>,
     pub(super) said_under: Cell<Option<u64>>,
     /// Read only where [`Self::said_under`] names the making's document.
-    pub(super) said: Cell<Option<(DerivedKey<'a>, &'a str)>>,
+    pub(super) said: Cell<Option<(SessionKey<'a>, &'a str)>>,
     /// Inner `None`: the request has no client's value; outer `None`: not asked, or already taken.
     pub(super) said_client: Cell<Option<Option<&'a str>>>,
     pub(super) lent: Cell<Option<usize>>,
@@ -255,7 +255,7 @@ impl<'r, 'a> Made<'r, 'a> {
             return false;
         };
         let read = ShownRead(spec, self.headers.get(), ByKeptName::of(self.request));
-        let session = sources.session(&read, self.request.request_id);
+        let session = sources.session_found(&read, self.request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         if session.is_some() || !by_client {
@@ -391,7 +391,7 @@ impl<'r, 'a> Made<'r, 'a> {
         else {
             return false;
         };
-        let session = sources.session(&ByKeptName::of(request), request.request_id);
+        let session = sources.session_found(&ByKeptName::of(request), request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()
@@ -425,7 +425,7 @@ impl<'r, 'a> Made<'r, 'a> {
         facts
     }
 
-    fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+    pub(super) fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         RequestFacts {
             headers: self.shown_unkeyed(spec),
             priority: self.request.stated_band(spec),
@@ -560,7 +560,7 @@ impl<'r, 'a> Made<'r, 'a> {
         }
         let read = self.request.headers;
         self.headers
-            .get_or_init(|| shown(spec, read, |_| None))
+            .get_or_init(|| shown(spec, read, None))
             .as_slice()
     }
 
@@ -576,8 +576,8 @@ impl<'r, 'a> Made<'r, 'a> {
     pub(super) fn keys(
         &self,
         spec: &AppliedSpec,
-        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
-    ) -> DerivedKeys<'a> {
+        place: impl FnOnce(&str, Option<SessionSource>) -> Option<u64>,
+    ) -> FoundKeys<'a> {
         let request = self.request;
         let said = match self.said_under.take() {
             Some(generation) if generation == spec.generation() => Some(self.said.get()),
@@ -587,29 +587,25 @@ impl<'r, 'a> Made<'r, 'a> {
         // the first's document: under any other it is dropped unread.
         let said_client = self.said_client.take();
         match (said, said_client) {
-            (Some(Some((key, text))), _) => {
-                return DerivedKeys::keyed(key, place(text, Some(key.source)));
-            }
-            (Some(None), Some(client)) => return DerivedKeys::of_client(client, place),
+            (Some(session @ Some(_)), _) => return FoundKeys::of(session, || None, place),
+            (Some(None), Some(client)) => return FoundKeys::of(None, || client, place),
             _ => {}
         }
         let sources = self.sources(spec);
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
-            return DerivedKeys::default();
+            return FoundKeys::default();
         };
         if let Some(shown) = self.headers.get() {
-            return match self.keys_shown(spec, sources, shown, said.is_none()) {
-                (Some((key, text)), _) => DerivedKeys::keyed(key, place(text, Some(key.source))),
-                (None, client) => DerivedKeys::of_client(client, place),
-            };
+            let (session, client) = self.keys_shown(spec, sources, shown, said.is_none());
+            return FoundKeys::of(session, || client, place);
         }
         let headers = ByKeptName::of(request);
         let session = match said {
             Some(_) => None,
-            None => sources.session(&headers, request.request_id),
+            None => sources.session_found(&headers, request.request_id),
         };
-        sources.derive_keys_from(session, headers, place)
+        FoundKeys::of(session, || sources.client(&headers), place)
     }
 
     #[cold]
@@ -620,10 +616,10 @@ impl<'r, 'a> Made<'r, 'a> {
         sources: &KeySources,
         shown: &super::request::ShownHeaders<'a>,
         said_none: bool,
-    ) -> (Option<(DerivedKey<'a>, &'a str)>, Option<&'a str>) {
+    ) -> (Option<(SessionKey<'a>, &'a str)>, Option<&'a str>) {
         let read = ShownRead(spec, Some(shown), ByKeptName::of(self.request));
         let session = said_none
-            .then(|| sources.session(&read, self.request.request_id))
+            .then(|| sources.session_found(&read, self.request.request_id))
             .flatten();
         let client = session.is_none().then(|| sources.client(&read)).flatten();
         (session, client)
@@ -810,7 +806,7 @@ impl Loaded<'_, '_> {
 }
 
 pub(super) type Stated<'a, 'w> = (
-    DerivedKeys<'a>,
+    FoundKeys<'a>,
     Option<&'a dyn LentRing>,
     &'w [u64],
     Option<&'w [u64]>,
@@ -833,8 +829,8 @@ enum Word<'e> {
 
 /// One test for the place stated on a lent ring and for [`RequestFacts::session_key_from_rid`], so
 /// the two cannot part.
-pub(super) fn leads_a_prompt(source: KeySource<'_>) -> bool {
-    source != KeySource::Rid
+pub(super) fn leads_a_prompt(source: SessionSource) -> bool {
+    source != SessionSource::Rid
 }
 
 const HEADS_INLINE: usize = 8;
@@ -933,7 +929,25 @@ impl Made<'_, '_> {
     }
 
     pub(super) fn arrived(&self) -> bool {
-        self.request.ticket.is_none() && !self.request.asked_again
+        self.request.ticket.is_none() && !self.request.asked_again && !self.is_uncharged()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_uncharged(&self) {
+        debug_assert!(
+            self.of_call.is_some(),
+            "admission charging runs only inside a placing call"
+        );
+        if let Some(call) = self.of_call {
+            call.named_decode.mark_uncharged();
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_uncharged(&self) -> bool {
+        self.of_call
+            .is_some_and(|call| call.named_decode.uncharged())
     }
 
     pub(super) fn passed(&self) -> bool {
@@ -942,6 +956,21 @@ impl Made<'_, '_> {
 
     pub(super) fn flags(&self) -> AskFlags {
         AskFlags::of(self.request.passed, self.turnless)
+    }
+
+    /// Call right after the decision and before any host callback that can place on this
+    /// thread (such as sampling's explain-ID read), which rewrites `pair::shed_over`.
+    #[inline(always)]
+    pub(super) fn note_shed_over(
+        &self,
+        decision: &Decision,
+        over: impl FnOnce() -> Option<ShedOver>,
+    ) {
+        if let (Some(call), Decision::Shed(shed)) = (self.of_call, decision) {
+            if matches!(shed.reason, ShedReason::Saturated | ShedReason::NoEndpoints) {
+                call.shed_over.set(over());
+            }
+        }
     }
 
     pub(super) fn refused_for(&self, own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {

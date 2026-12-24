@@ -47,6 +47,7 @@ use crate::{
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
+            snapshot::WorkerRegistry,
         },
         error,
         grpc::{
@@ -404,6 +405,7 @@ pub(crate) fn execute_plan<'a>(
                         None,
                         behind.take(),
                         language_model_reads_grids,
+                        selection.worker_registry(),
                     ))
                     .await
                 }
@@ -420,6 +422,7 @@ pub(crate) fn execute_plan<'a>(
                         ledger,
                         behind.take(),
                         language_model_reads_grids,
+                        selection.worker_registry(),
                     ))
                     .await
                 }
@@ -436,6 +439,7 @@ pub(crate) fn execute_plan<'a>(
                         &CacheSessionHeaders::new(ctx.headers.as_ref()),
                         &mut behind,
                         language_model_reads_grids,
+                        selection.worker_registry(),
                     )
                     .await
                 }
@@ -728,12 +732,10 @@ fn pd_batch_refusal(
 
 #[inline(never)]
 fn batch_decode_sent(
-    behind: &mut Option<DecodeBehindPrefill<'_>>,
+    behind: DecodeBehindPrefill<'_>,
     workers: &WorkerSelection,
 ) -> Option<Instant> {
-    let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) else {
-        return None;
-    };
+    let decode = workers.decode()?;
     behind.guards.map_decode(|ahead| decode.sent(ahead));
     Some(Instant::now())
 }
@@ -751,6 +753,7 @@ pub(super) async fn execute_pd_dispatch(
     prepared_deadline: Option<tokio::time::Instant>,
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
@@ -773,6 +776,7 @@ pub(super) async fn execute_pd_dispatch(
                 ledger,
                 behind,
                 batch_dispatched_at,
+                worker_registry,
             )
             .await
         }
@@ -986,6 +990,7 @@ pub(super) async fn execute_epd_dispatch(
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let non_retryable_encode = matches!(
         encode,
@@ -1034,6 +1039,7 @@ pub(super) async fn execute_epd_dispatch(
             prepared_deadline,
             behind,
             language_model_reads_grids,
+            worker_registry,
         )
         .await;
         if result.is_ok() {
@@ -1251,6 +1257,7 @@ pub(super) async fn execute_batch_dispatch(
     session_headers: &CacheSessionHeaders<'_>,
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
@@ -1259,20 +1266,19 @@ pub(super) async fn execute_batch_dispatch(
             workers.take_count(),
         ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-            if let Some(load) = prefill_guard.as_ref() {
-                load.ahead_of_its_send(|| -> Result<(), Response> {
-                    pd_batch_refusal(&requests, workers, language_model_reads_grids)?;
-                    if let Some(sent_at) = batch_decode_sent(behind, workers) {
-                        decode_dispatched_at = sent_at;
-                    }
-                    Ok(())
-                })?;
+            let prefill = require_prefill_guard(prefill_guard)?;
+            prefill.ahead_of_its_send(|| {
+                pd_batch_refusal(&requests, workers, language_model_reads_grids)
+            })?;
+            // Said even where the refusal above is skipped: a prefill that owes no send pairs with
+            // a decode that keeps no side, whose send tells the engine nothing.
+            if let Some(sent_at) = behind
+                .take()
+                .and_then(|behind| batch_decode_sent(behind, workers))
+            {
+                decode_dispatched_at = sent_at;
             }
-            debug_assert!(
-                prefill_guard.is_none() || behind.is_none(),
-                "a prefill's load whose send says nothing lies beside decode guards made ahead of their send"
-            );
-            let (load, count) = require_prefill_guard(prefill_guard)?.sent();
+            let (load, count) = prefill.sent();
             let loads = load.replicate_to(requests.len());
             (loads.into_iter().map(Some).collect(), count)
         }
@@ -1311,6 +1317,7 @@ pub(super) async fn execute_batch_dispatch(
                             None, // no prepared-input handoff on batch completion path
                             None, // the decode's send is said: by its guard, or by the batch above
                             language_model_reads_grids,
+                            worker_registry,
                         )
                         .await
                     }
@@ -2256,8 +2263,8 @@ async fn dispatch_pd_sides(
 
 async fn prefill_failed_ahead(prefill: Option<&mut ProtoStream>) -> tonic::Status {
     if let Some(prefill) = prefill {
-        if let Some(Err(status)) = prefill.first_item_ahead().await {
-            return status.clone();
+        if let Some(status) = prefill.first_failure_ahead().await {
+            return status;
         }
     }
     std::future::pending().await
@@ -7022,14 +7029,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_batchs_streams_tell_one_end_and_its_first_failure_stands() {
         let orders: [([&'static str; 2], &[usize], &str); 4] = [
-            (["13", "0"], &[0, 1], "completed ServerError 500"),
+            (
+                ["13", "0"],
+                &[0, 1],
+                "completed ServerError 500 in 2 out 24",
+            ),
             (
                 ["0", "13"],
                 &[0, 1],
-                "completed ServerError 500 in 1 out 12",
+                "completed ServerError 500 in 2 out 24",
             ),
             (["0", "0"], &[0, 1], "completed Ok 200 in 2 out 24"),
-            (["0", "0"], &[1], "completed Cancelled"),
+            (["0", "0"], &[1], "completed Cancelled in 1 out 12"),
         ];
         for (statuses, read, end_heard) in orders {
             let (heard, guard, end) = heard_request();
@@ -7091,7 +7102,11 @@ pub(crate) mod tests {
         drop((batch, guard));
         assert_eq!(
             heard_of(&heard),
-            ["issued", "dispatched Single", "completed ServerError 500"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 500 in 1 out 12"
+            ]
         );
     }
 
@@ -7248,10 +7263,13 @@ pub(crate) mod tests {
             )
         };
         let prefill = side("grpc://p:1", WorkerType::Prefill);
+        let decode = side("grpc://d:1", WorkerType::Decode);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = WorkerSelection::Disaggregated {
             encode_assignments: None,
             prefill: Arc::clone(&prefill),
-            decode: side("grpc://d:1", WorkerType::Decode).into(),
+            decode: decode.into(),
             runtime_type: RuntimeType::Vllm,
         };
         let ahead = PrefillAhead::classic(PrefillLoadGuard::Unbounded {
@@ -7289,6 +7307,7 @@ pub(crate) mod tests {
             &CacheSessionHeaders::new(None),
             &mut None,
             false,
+            &registry,
         )
         .await
         .expect("batch dispatches");
@@ -7588,6 +7607,7 @@ pub(crate) mod tests {
             &CacheSessionHeaders::new(None),
             &mut behind,
             false,
+            &registry,
         )
         .await
         .expect("batch dispatches");
@@ -7745,6 +7765,7 @@ pub(crate) mod tests {
             &ledger,
             None,
             false,
+            &WorkerRegistry::new(),
         )
         .await
         else {
@@ -7941,3 +7962,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_sticky_rank_rows;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/batch_decode_sent.rs"]
+mod batch_decode_sent;

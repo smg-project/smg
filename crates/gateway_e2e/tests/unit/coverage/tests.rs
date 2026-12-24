@@ -294,13 +294,16 @@ script:
   - resume: a
   - kill: a
   - health: { worker: a, serving: false }
+  - fault: { worker: a, status: 503 }
   - reports: { worker: a, muted: true }
   - spec: { file: other.yaml }
   - load: { as: traffic, rate: 1 }
   - load_rate: { of: traffic, rate: 2 }
   - end_load: traffic
   - together: [{ send: { as: one } }]
-expect: [{ peak: { a: 1 } }]
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - peak: { a: 1 }
 ",
     )?;
     let steps = unsupported

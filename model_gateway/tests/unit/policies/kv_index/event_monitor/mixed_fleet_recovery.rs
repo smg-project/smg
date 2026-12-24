@@ -17,6 +17,7 @@ use smg_worker::{
     kv_events::{
         batch_facts, batch_rank,
         port::{BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+        MemberEnroll,
     },
 };
 
@@ -309,6 +310,7 @@ fn mixed_pool_falls_back_to_token_tree_when_resync_or_restart_empties_event_inde
             applied: 12,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -343,7 +345,10 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
         )
         .expect("intern rank 0")
         .into_feed();
-    assert!(!sink.enroll_member(ENGINE, rank1.url(), Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(ENGINE, rank1.url(), Some(1)),
+        MemberEnroll::Attached
+    );
 
     let rank0_id = index.worker_id(rank0.url()).expect("rank 0 interned");
     let rank1_id = index.worker_id(rank1.url()).expect("rank 1 interned");
@@ -440,6 +445,7 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
             applied: 10,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(
@@ -448,6 +454,7 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
             applied: 11,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -668,6 +675,7 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             applied: 3,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(index.worker_block_count(worker_a_id), 5);
@@ -730,6 +738,7 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             applied: 1,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -752,6 +761,7 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             applied: 0,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }

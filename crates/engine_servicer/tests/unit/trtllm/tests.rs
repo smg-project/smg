@@ -7,10 +7,7 @@ use std::{
 use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
-    mock_engine::{
-        connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput,
-        MOCK_DEADLINE,
-    },
+    mock_engine::{connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput},
     protocol::{
         handshake::EngineCoreReadyResponse,
         sglang::output::{BatchTokenIDSlimOutput, MatchedStop},
@@ -31,7 +28,7 @@ use tonic::{transport::Channel, Code};
 use super::*;
 use crate::{
     kv_events,
-    testing::{handshake_address, servicer_config, Bounded},
+    testing::{grpc_channel, handshake_address, servicer_config, Bounded},
 };
 
 fn model_info() -> TrtllmModelInfo {
@@ -88,15 +85,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -1418,5 +1406,115 @@ async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
         "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
     );
 
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn open_loads_only_stream_terminates_and_rank_load_clears_on_engine_death() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    use crate::testing::next_batch;
+
+    let mut h = harness(model_info()).await;
+    let mut gen = h
+        .client
+        .generate(generate_request("trt-dead", true))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("trt-dead", vec![10], 1, None, None),
+    )
+    .await;
+    gen.message().bounded().await.unwrap().unwrap();
+
+    let mut stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let initial = next_batch(&mut stream).await;
+    assert_eq!(initial.load.as_ref().map(|l| l.running_requests), Some(1));
+
+    h.engine_out
+        .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .expect("send dead sentinel");
+    wait_until(|| {
+        !h.server
+            .state
+            .shared
+            .engine()
+            .expect("engine set")
+            .is_alive()
+    })
+    .await;
+
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("trtllm loads_only resolves after terminal disconnect");
+    match next {
+        Err(status) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(status.message(), "engine is not alive");
+        }
+        other => panic!("trtllm loads_only must terminate with Unavailable, got {other:?}"),
+    }
+    assert!(h.server.state.rank_load_with_status(Some(0)).is_none());
+
+    drop(gen);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info()).await;
+    let mut gen = h
+        .client
+        .generate(generate_request("trt-mid-loads", true))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("trt-mid-loads", vec![10], 1, None, None),
+    )
+    .await;
+    gen.message().bounded().await.unwrap().unwrap();
+
+    let state = Arc::clone(&h.server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            h.engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| {
+                !h.server
+                    .state
+                    .shared
+                    .engine()
+                    .expect("engine set")
+                    .is_alive()
+            })
+            .await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    drop(gen);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

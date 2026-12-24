@@ -1141,6 +1141,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             context,
             load_source=self._load_source(),
             load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
         ):
             yield batch
 

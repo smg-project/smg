@@ -105,12 +105,15 @@ async fn glm53_media_returns_normal_completion_and_stream_without_media_processi
         let pipeline = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).unwrap();
         let components = glm53_components(registry).await;
         assert!(components.multimodal.is_none());
+        let request = glm53_media_request(stream);
+        let provider = ProviderProfile::for_model(&request.model);
         let response = pipeline
             .execute_chat(
-                glm53_media_request(stream),
+                request,
                 None,
                 None,
                 MODEL.into(),
+                provider,
                 components,
                 None,
                 None,

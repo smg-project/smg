@@ -28,7 +28,7 @@ ROUND_ROBIN_ROW = (
     '"round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin"'
 )
 
-# A spec with a hold: an admission under ``enforce``. A gateway takes it.
+# A spec with a hold: a written scheduler always enforces. A gateway takes it.
 HOLDING = """apiVersion: smg.policy/v1
 profiles:
   default:
@@ -42,7 +42,6 @@ admissions:
         - limit: 4
           metrics: [{ name: load.queued }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -119,12 +118,13 @@ def test_the_print_is_the_document_alone(printed):
 
 
 @pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
-def test_printed_load_limits_reopen_at_their_limit_at_any_poll_interval(capfd, interval_ms):
+def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, interval_ms):
     router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
     limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
-    assert [limit["reopen_at_percent"] for limit in limits] == [100, 100]
+    assert len(limits) == 2
+    assert all("reopen_at_percent" not in limit for limit in limits)
 
 
 def test_printing_without_thresholds_switches_off_controller_defaults(capfd):

@@ -22,7 +22,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::{
     app_context::AppContext,
-    config::{CacheIndexKind, PolicyConfig, RouterConfig},
+    config::{CacheIndexKind, PolicyConfig, RouterConfig, RoutingMode},
     observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
     policies::{
         kv_index::{
@@ -33,7 +33,12 @@ use crate::{
         SelectWorkerInfo,
     },
     routers::{
-        common::snapshot::WorkerRegistry, gateway::Gateway,
+        common::{
+            pair_index::PdWire,
+            placement::{select_pair, select_single, PlacementInputs, Stated},
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+        },
+        gateway::Gateway,
         grpc::backend_client::BasicWorkerBuilder,
     },
     server::health::ProbeState,
@@ -462,12 +467,17 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         zmq_workers: 0,
         message: "Successfully flushed cache on all 1 workers".to_string(),
     };
-    let ok_response =
-        finish_flush_cache(ok_result.clone(), Some(tokio::task::spawn_blocking(|| {}))).await;
+    let ok_response = finish_flush_cache(
+        None,
+        ok_result.clone(),
+        &[],
+        Some(tokio::task::spawn_blocking(|| {})),
+    )
+    .await;
     assert_eq!(ok_response.status(), StatusCode::OK);
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(ok_result, Some(panicked)).await;
+    let response = finish_flush_cache(None, ok_result, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -498,7 +508,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         message: "Cache flush: 1 succeeded, 1 failed".to_string(),
     };
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated partial panic"));
-    let response = finish_flush_cache(partial, Some(panicked)).await;
+    let response = finish_flush_cache(None, partial, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -744,7 +754,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
     assert!(raw_keys.iter().any(|u| u == &ok_url));
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated all-ok cleanup panic"));
-    let response = finish_flush_cache(all_ok, Some(panicked)).await;
+    let response = finish_flush_cache(None, all_ok, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -778,7 +788,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
     assert_eq!(raw_keys, vec![ok_url]);
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(partial, Some(panicked)).await;
+    let response = finish_flush_cache(None, partial, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -907,4 +917,1091 @@ async fn flush_cache_redacts_digit_host_worker_removed_during_fan_out() {
         serde_json::json!(["http://***@2130706433"])
     );
     assert_eq!(body["failed"][0]["worker"], serde_json::json!(hook_url));
+}
+
+fn gc_cache_aware_policy(
+    cache_index: CacheIndexKind,
+    block_size: usize,
+    cache_boundaries: Vec<usize>,
+    selection_accounting_ttl_ms: u64,
+) -> PolicyConfig {
+    PolicyConfig::CacheAware {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 0,
+        max_tree_size: 10_000,
+        block_size,
+        balance_token_usage_threshold: 1.0,
+        overload_token_usage_threshold: 1.0,
+        overlap_decay: 0.0,
+        selection_temperature: 0.0,
+        cache_index,
+        cache_ttl_secs: 300,
+        cache_boundaries,
+        selection_policy: None,
+        selection_accounting_ttl_ms,
+        balance_prefix_margin_tokens: 0,
+        balance_uncached_credit: false,
+    }
+}
+
+async fn gc_context(mode: RoutingMode, policy: PolicyConfig) -> Arc<AppContext> {
+    let mut config = RouterConfig {
+        mode,
+        policy,
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("grand central app context"),
+    )
+}
+
+fn pick_single_url(context: &AppContext, model: &str, inputs: PlacementInputs<'_>) -> String {
+    select_single(
+        &context.worker_registry,
+        &context.policy_registry,
+        model,
+        RoutingPool::HttpRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect("selected worker")
+    .into_worker()
+    .url()
+    .to_owned()
+}
+
+fn pick_pair_prefill_url(context: &AppContext, model: &str, tokens: &[u32]) -> String {
+    let snapshot = context.worker_registry.get_routing_snapshot(model);
+    let pairs = snapshot.pd_pairs(PdWire::Http, context.policy_registry.pd_pairing_mode());
+    select_pair(
+        &context.worker_registry,
+        &context.policy_registry,
+        model,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tokens: Some(tokens),
+            ..Default::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("selected pair")
+    .prefill
+    .worker()
+    .url()
+    .to_owned()
+}
+
+async fn settle_engine_membership() {
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn grand_central_flush_cache_clears_lent_trees_and_keeps_failed_worker() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let policy = gc_cache_aware_policy(CacheIndexKind::Tree, 16, Vec::new(), 0);
+    let context = gc_context(
+        RoutingMode::Regular {
+            worker_urls: vec![],
+        },
+        policy,
+    )
+    .await;
+    context
+        .kv_event_monitor
+        .as_ref()
+        .expect("kv monitor")
+        .indexers
+        .insert("llama".to_string(), Arc::new(KvIndex::chain()));
+
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+    settle_engine_membership().await;
+
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let tokens_fail: Vec<u32> = (1000..1032).collect();
+    let text_ok = "alpha system prompt for flushed grand central worker";
+    let text_fail = "omega system prompt for failed grand central worker";
+
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url
+    );
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                text: Some(text_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url
+    );
+    fail_worker.decrement_load();
+    fail_worker.decrement_load();
+
+    ok_worker.increment_load();
+    ok_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url
+    );
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                text: Some(text_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url
+    );
+
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url,
+        "pre-flush token tree hit must steer to loaded ok_worker"
+    );
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                text: Some(text_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url,
+        "pre-flush string tree hit must steer to loaded ok_worker"
+    );
+
+    let status = post_flush_cache(app_of(Arc::clone(&context))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    let trees = context
+        .policy_registry
+        .lent_trees()
+        .expect("lent trees initialized");
+    assert!(
+        !trees
+            .token_tree("llama")
+            .get_tenant_token_counts()
+            .contains_key(&ok_url),
+        "flushed worker must leave lent token tree"
+    );
+    assert!(
+        trees
+            .token_tree("llama")
+            .get_tenant_token_counts()
+            .contains_key(&fail_url),
+        "failed worker must remain in lent token tree"
+    );
+    assert!(
+        !trees
+            .string_tree("llama")
+            .get_tenant_char_count()
+            .contains_key(&ok_url),
+        "flushed worker must leave lent string tree"
+    );
+    assert!(
+        trees
+            .string_tree("llama")
+            .get_tenant_char_count()
+            .contains_key(&fail_url),
+        "failed worker must remain in lent string tree"
+    );
+
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "post-flush token request must fall back to idle fail_worker"
+    );
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                text: Some(text_ok),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "post-flush text request must fall back to idle fail_worker"
+    );
+
+    ok_worker.decrement_load();
+    ok_worker.decrement_load();
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "failed worker must retain token tree affinity"
+    );
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                text: Some(text_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "failed worker must retain string tree affinity"
+    );
+    assert_eq!(context.policy_registry.classic_made_or_asked(), 0);
+}
+
+#[tokio::test]
+async fn grand_central_flush_cache_clears_lent_placement_maps_and_keeps_failed_worker() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let policy = gc_cache_aware_policy(CacheIndexKind::Hash, 16, vec![16], 0);
+    let context = gc_context(
+        RoutingMode::Regular {
+            worker_urls: vec![],
+        },
+        policy,
+    )
+    .await;
+
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+    settle_engine_membership().await;
+
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let tokens_fail: Vec<u32> = (2000..2032).collect();
+
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url
+    );
+    fail_worker.decrement_load();
+    fail_worker.decrement_load();
+
+    ok_worker.increment_load();
+    ok_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url
+    );
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url,
+        "pre-flush placement map hit must steer to loaded ok_worker"
+    );
+
+    let status = post_flush_cache(app_of(Arc::clone(&context))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "flushed worker must lose lent placement map affinity"
+    );
+
+    ok_worker.decrement_load();
+    ok_worker.decrement_load();
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &context,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "failed worker must retain lent placement map affinity"
+    );
+    assert_eq!(context.policy_registry.classic_made_or_asked(), 0);
+}
+
+#[tokio::test]
+async fn grand_central_flush_cache_clears_timed_prefix_records_and_keeps_failed_worker() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let timed_policy = gc_cache_aware_policy(CacheIndexKind::Tree, 4, Vec::new(), 60_000);
+    let timed_ctx = gc_context(
+        RoutingMode::Regular {
+            worker_urls: vec![],
+        },
+        timed_policy,
+    )
+    .await;
+    let indexer = Arc::new(KvIndex::chain());
+    let fail_slot = indexer.intern_worker(&fail_url).unwrap();
+    let mut wb = WorkerBlocks::default();
+    indexer
+        .apply_stored(
+            fail_slot,
+            &[kv_index::StoredBlock {
+                seq_hash: kv_index::SequenceHash(1),
+                content_hash: kv_index::compute_content_hash(&[90, 91, 92, 93]),
+            }],
+            None,
+            &mut wb,
+        )
+        .unwrap();
+    timed_ctx
+        .kv_event_monitor
+        .as_ref()
+        .expect("kv monitor")
+        .indexers
+        .insert("llama".to_string(), indexer);
+
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
+    timed_ctx
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    timed_ctx
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+    settle_engine_membership().await;
+
+    let tokens_ok = [1, 2, 3, 4, 5, 6, 7, 8];
+    let tokens_fail = [101, 102, 103, 104, 105, 106, 107, 108];
+
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &timed_ctx,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url
+    );
+    fail_worker.decrement_load();
+    fail_worker.decrement_load();
+
+    ok_worker.increment_load();
+    ok_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &timed_ctx,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url
+    );
+    assert_eq!(
+        pick_single_url(
+            &timed_ctx,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        ok_url,
+        "pre-flush accounting_ttl_ms prediction must steer to loaded ok_worker"
+    );
+
+    let status = post_flush_cache(app_of(Arc::clone(&timed_ctx))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    assert_eq!(
+        pick_single_url(
+            &timed_ctx,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "flushed worker must lose timed PrefixRecord prediction"
+    );
+
+    ok_worker.decrement_load();
+    ok_worker.decrement_load();
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    assert_eq!(
+        pick_single_url(
+            &timed_ctx,
+            "llama",
+            PlacementInputs {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        fail_url,
+        "failed worker must retain timed PrefixRecord prediction"
+    );
+}
+
+#[tokio::test]
+async fn grand_central_flush_cache_clears_pd_side_trees_and_hash_records() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let pd_mode = RoutingMode::PrefillDecode {
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        prefill_policy: None,
+        decode_policy: None,
+    };
+    for policy in [
+        gc_cache_aware_policy(CacheIndexKind::Tree, 16, Vec::new(), 0),
+        gc_cache_aware_policy(CacheIndexKind::Hash, 16, vec![16], 0),
+    ] {
+        let decode_url = spawn_flush_stub(StatusCode::OK).await;
+        let pd_ctx = gc_context(pd_mode.clone(), policy).await;
+        let ok_prefill = http_worker(&ok_url, "llama", WorkerType::Prefill);
+        let fail_prefill = http_worker(&fail_url, "llama", WorkerType::Prefill);
+        let decode = http_worker(&decode_url, "llama", WorkerType::Decode);
+        pd_ctx
+            .worker_registry
+            .register(Arc::clone(&ok_prefill))
+            .unwrap();
+        pd_ctx
+            .worker_registry
+            .register(Arc::clone(&fail_prefill))
+            .unwrap();
+        pd_ctx.worker_registry.register(decode).unwrap();
+        settle_engine_membership().await;
+
+        let p_ok: Vec<u32> = (0..32).collect();
+        let p_fail: Vec<u32> = (3000..3032).collect();
+        fail_prefill.increment_load();
+        fail_prefill.increment_load();
+        assert_eq!(pick_pair_prefill_url(&pd_ctx, "llama", &p_ok), ok_url);
+        fail_prefill.decrement_load();
+        fail_prefill.decrement_load();
+
+        ok_prefill.increment_load();
+        ok_prefill.increment_load();
+        assert_eq!(pick_pair_prefill_url(&pd_ctx, "llama", &p_fail), fail_url);
+        assert_eq!(
+            pick_pair_prefill_url(&pd_ctx, "llama", &p_ok),
+            ok_url,
+            "pre-flush PD prefill must stick to loaded ok_prefill"
+        );
+
+        let status = post_flush_cache(app_of(Arc::clone(&pd_ctx))).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+        assert_eq!(
+            pick_pair_prefill_url(&pd_ctx, "llama", &p_ok),
+            fail_url,
+            "flushed PD prefill must lose side tree or hash record affinity"
+        );
+
+        ok_prefill.decrement_load();
+        ok_prefill.decrement_load();
+        fail_prefill.increment_load();
+        fail_prefill.increment_load();
+        assert_eq!(
+            pick_pair_prefill_url(&pd_ctx, "llama", &p_fail),
+            fail_url,
+            "failed PD prefill must retain affinity"
+        );
+    }
+}
+
+mod remote_controller_flush {
+    use std::{
+        pin::Pin,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use axum::{body::Body, http::StatusCode};
+    use futures::{Stream, StreamExt as _};
+    use smg_grand_central::{
+        service::{
+            proto::{
+                self,
+                grand_central_server::{GrandCentral, GrandCentralServer},
+            },
+            worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        },
+        store::MemoryStore,
+        worker_host::Objects,
+    };
+    use smg_worker::identity::basic::WorkerType;
+    use tokio::net::TcpListener;
+    use tonic::{
+        transport::{server::TcpIncoming, Server},
+        Code, Request, Response, Status, Streaming,
+    };
+
+    use super::*;
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+    #[derive(Clone)]
+    enum FlushOutcome {
+        Ok,
+        Error(Code, &'static str),
+    }
+
+    struct StubController {
+        addr: String,
+        recorded: Arc<Mutex<Vec<proto::FlushWorkerCacheRequest>>>,
+        outcome: FlushOutcome,
+    }
+
+    #[tonic::async_trait]
+    impl GrandCentral for StubController {
+        type SessionStream = BoxStream<proto::ControllerFrame>;
+        type DecideStream = BoxStream<proto::DecideAnswer>;
+        type WatchWorkersStream = BoxStream<proto::WorkerEvent>;
+        type WatchRegimeStream = BoxStream<proto::Regime>;
+        type ReplicateStream = BoxStream<proto::ReplicationBatch>;
+
+        async fn session(
+            &self,
+            request: Request<Streaming<proto::GatewayFrame>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut incoming = request.into_inner();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stub stream drainer exits when client drops"
+            )]
+            spawn(async move { while let Ok(Some(_)) = incoming.message().await {} });
+            let mut principal = proto::Principal::default();
+            principal.subject = "gateway".to_owned();
+            principal.scope = proto::principal::Scope::Gateway.into();
+            let mut body = proto::Welcome::default();
+            body.protocol = 3;
+            body.generation = 1;
+            body.controller_id = "stub".to_owned();
+            body.principal = Some(principal);
+            body.decide_window = 16;
+            body.max_decide_streams = 1;
+            body.dispatch_ttl_ms = 5_000;
+            body.grace_period_ms = 10_000;
+            body.leader_poll_ms = 1_000;
+            let mut welcome = proto::ControllerFrame::default();
+            welcome.seq = 1;
+            welcome.term = 1;
+            welcome.gateways = Some(1);
+            welcome.frame = Some(proto::controller_frame::Frame::Welcome(body));
+            let stream =
+                futures::stream::once(async move { Ok(welcome) }).chain(futures::stream::pending());
+            Ok(Response::new(Box::pin(stream)))
+        }
+
+        async fn decide(
+            &self,
+            request: Request<Streaming<proto::DecideRequest>>,
+        ) -> Result<Response<Self::DecideStream>, Status> {
+            let mut incoming = request.into_inner();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stub stream drainer exits when client drops"
+            )]
+            spawn(async move { while let Ok(Some(_)) = incoming.message().await {} });
+            Ok(Response::new(Box::pin(futures::stream::pending())))
+        }
+
+        async fn watch_workers(
+            &self,
+            _request: Request<proto::WatchWorkersRequest>,
+        ) -> Result<Response<Self::WatchWorkersStream>, Status> {
+            Ok(Response::new(Box::pin(futures::stream::pending())))
+        }
+
+        async fn register_worker(
+            &self,
+            _request: Request<proto::RegisterWorkerRequest>,
+        ) -> Result<Response<proto::WorkerEvent>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn patch_worker(
+            &self,
+            _request: Request<proto::PatchWorkerRequest>,
+        ) -> Result<Response<proto::WorkerEvent>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn deregister_worker(
+            &self,
+            _request: Request<proto::DeregisterWorkerRequest>,
+        ) -> Result<Response<proto::WorkerEvent>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn flush_worker_cache(
+            &self,
+            request: Request<proto::FlushWorkerCacheRequest>,
+        ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
+            let body = request.into_inner();
+            let count = u32::try_from(body.worker_urls.len()).unwrap_or(u32::MAX);
+            self.recorded.lock().expect("recorded lock").push(body);
+            match self.outcome {
+                FlushOutcome::Ok => {
+                    let mut reply = proto::FlushWorkerCacheResponse::default();
+                    reply.workers_flushed = count;
+                    Ok(Response::new(reply))
+                }
+                FlushOutcome::Error(code, msg) => Err(Status::new(code, msg)),
+            }
+        }
+
+        async fn get_snapshot(
+            &self,
+            _request: Request<proto::SnapshotRequest>,
+        ) -> Result<Response<proto::Snapshot>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn explain(
+            &self,
+            _request: Request<proto::ExplainRequest>,
+        ) -> Result<Response<proto::DecisionRecord>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn apply_policy_spec(
+            &self,
+            _request: Request<proto::ApplyRequest>,
+        ) -> Result<Response<proto::ApplyResult>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_policy_spec(
+            &self,
+            _request: Request<proto::GetPolicySpecRequest>,
+        ) -> Result<Response<proto::PolicySpecDocument>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn rollback_policy_spec(
+            &self,
+            _request: Request<proto::RollbackRequest>,
+        ) -> Result<Response<proto::ApplyResult>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn leader(
+            &self,
+            _request: Request<proto::LeaderRequest>,
+        ) -> Result<Response<proto::LeaderInfo>, Status> {
+            let mut info = proto::LeaderInfo::default();
+            info.controller_id = "stub".to_owned();
+            info.address = self.addr.clone();
+            info.term = 1;
+            info.is_leader = true;
+            info.protocol_min = 2;
+            info.protocol_max = 3;
+            Ok(Response::new(info))
+        }
+
+        async fn step_down(
+            &self,
+            _request: Request<proto::StepDownRequest>,
+        ) -> Result<Response<proto::Ack>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn watch_regime(
+            &self,
+            _request: Request<proto::RegimeRequest>,
+        ) -> Result<Response<Self::WatchRegimeStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn replicate(
+            &self,
+            _request: Request<Streaming<proto::ReplicaFrame>>,
+        ) -> Result<Response<Self::ReplicateStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+    }
+
+    async fn spawn_stub_controller(
+        outcome: FlushOutcome,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<proto::FlushWorkerCacheRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let svc = StubController {
+            addr: addr.clone(),
+            recorded: Arc::clone(&recorded),
+            outcome,
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub gRPC server aborted at test end"
+        )]
+        let handle = spawn(async move {
+            let _ = Server::builder()
+                .add_service(GrandCentralServer::new(svc))
+                .serve_with_incoming(TcpIncoming::from(listener))
+                .await;
+        });
+        (addr, recorded, handle)
+    }
+
+    async fn post_flush_cache_json(app: Router) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                http::Request::post("/flush_cache")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).expect("json body");
+        (status, json)
+    }
+
+    async fn context_under_controller(addr: &str) -> (Arc<AppContext>, LinkKeeper) {
+        let router_config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(addr.to_owned()),
+            ..RouterConfig::default()
+        };
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let settings = WorkerFollowerSettings::of(addr.to_owned(), None, "gateway".to_owned());
+        let objects = Arc::new(Objects::new(Arc::clone(&worker_registry)));
+        let store = Arc::new(MemoryStore::new());
+        let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+        policy_registry.set_controller(keeper.under_controller(objects));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !keeper.link().stands() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "link keeper failed to establish session with stub controller"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let context = Arc::new(
+            AppContext::builder()
+                .client(http_client())
+                .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
+                .worker_registry(worker_registry)
+                .policy_registry(policy_registry)
+                .router_config(router_config)
+                .response_storage(Arc::new(MemoryResponseStorage::new()))
+                .conversation_storage(Arc::new(MemoryConversationStorage::new()))
+                .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
+                .worker_monitor(None)
+                .worker_job_queue(Arc::new(OnceLock::new()))
+                .workflow_engines(Arc::default())
+                .mcp_orchestrator(Arc::new(OnceLock::new()))
+                .build()
+                .expect("app context"),
+        );
+        (context, keeper)
+    }
+
+    #[tokio::test]
+    async fn flush_cache_propagates_flushed_urls_to_remote_controller() {
+        let ok_url = spawn_flush_stub(StatusCode::OK).await;
+        let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        context
+            .worker_registry
+            .register(http_worker(&ok_url, "llama", WorkerType::Regular))
+            .unwrap();
+        context
+            .worker_registry
+            .register(http_worker(&fail_url, "llama", WorkerType::Regular))
+            .unwrap();
+
+        let status = post_flush_cache(app_of(Arc::clone(&context))).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+        let calls = recorded.lock().expect("recorded").clone();
+        assert_eq!(calls.len(), 1, "controller must receive FlushWorkerCache");
+        assert_eq!(calls[0].worker_urls, vec![ok_url]);
+        assert!(calls[0].model.is_empty());
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn flush_cache_ignores_unimplemented_from_older_controller() {
+        let ok_url = spawn_flush_stub(StatusCode::OK).await;
+        let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (addr, recorded, server) =
+            spawn_stub_controller(FlushOutcome::Error(Code::Unimplemented, "older controller"))
+                .await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        context
+            .worker_registry
+            .register(http_worker(&ok_url, "llama", WorkerType::Regular))
+            .unwrap();
+
+        let (status, body) = post_flush_cache_json(app_of(Arc::clone(&context))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "success");
+        assert_eq!(body["controller_cache"], "unsupported", "{body}");
+        assert_eq!(recorded.lock().expect("recorded").len(), 1);
+
+        context
+            .worker_registry
+            .register(http_worker(&fail_url, "llama", WorkerType::Regular))
+            .unwrap();
+        let (status, body) = post_flush_cache_json(app_of(Arc::clone(&context))).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body["status"], "partial_success");
+        assert_eq!(body["controller_cache"], "unsupported", "{body}");
+        assert_eq!(recorded.lock().expect("recorded").len(), 2);
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn flush_cache_splits_large_url_batches_under_transport_limit() {
+        use prost::Message as _;
+
+        let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        let gateway = Gateway::new(context.worker_registry.clone());
+        let state = AppState {
+            router: Arc::new(gateway),
+            probe_state: ProbeState::new(context.inflight_tracker.clone()),
+            context: Arc::clone(&context),
+            admission_queue: None,
+            gateway: None,
+            mesh_handler: None,
+            mesh_adapters: None,
+            secret_sources: Default::default(),
+            secrets: None,
+        };
+        let urls: Vec<String> = (0..2_048)
+            .map(|i| {
+                let prefix = format!("http://w{i:04}.example.invalid:8000/");
+                format!("{prefix}{}", "x".repeat(2_048 - prefix.len()))
+            })
+            .collect();
+        assert!(urls.iter().all(|u| u.len() == 2_048));
+
+        let outcome = flush_controller_cache(&state, &urls).await;
+        assert_eq!(
+            outcome,
+            Ok(false),
+            "expected chunked flush to succeed: {outcome:?}"
+        );
+        let calls = recorded.lock().expect("recorded").clone();
+        assert!(
+            calls.len() > 1,
+            "expected multiple batches, got {}",
+            calls.len()
+        );
+        let mut received = Vec::with_capacity(urls.len());
+        for call in &calls {
+            assert!(
+                call.encoded_len() <= 2 * 1024 * 1024,
+                "batch encoded to {} bytes (> 2 MiB)",
+                call.encoded_len()
+            );
+            received.extend(call.worker_urls.iter().cloned());
+        }
+        assert_eq!(received, urls);
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn flush_cache_surfaces_remote_controller_error_and_disconnected_link() {
+        let ok_url = spawn_flush_stub(StatusCode::OK).await;
+        let (addr, _recorded, server) = spawn_stub_controller(FlushOutcome::Error(
+            Code::FailedPrecondition,
+            "this replica does not lead",
+        ))
+        .await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        context
+            .worker_registry
+            .register(http_worker(&ok_url, "llama", WorkerType::Regular))
+            .unwrap();
+
+        let (status, body) = post_flush_cache_json(app_of(Arc::clone(&context))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["status"], "error");
+        let err = body["cache_cleanup_error"].as_str().unwrap_or("");
+        assert!(err.contains("controller cache flush failed"), "{body}");
+
+        keeper.stop().await;
+        server.abort();
+
+        let (status, body) = post_flush_cache_json(app_of(Arc::clone(&context))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["status"], "error");
+        let err = body["cache_cleanup_error"].as_str().unwrap_or("");
+        assert!(err.contains("controller link is unavailable"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn flush_cache_runs_controller_purge_even_when_local_cleanup_panics() {
+        let (addr, recorded, server) =
+            spawn_stub_controller(FlushOutcome::Error(Code::Unavailable, "controller down")).await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        let gateway = Gateway::new(context.worker_registry.clone());
+        let state = AppState {
+            router: Arc::new(gateway),
+            probe_state: ProbeState::new(context.inflight_tracker.clone()),
+            context: Arc::clone(&context),
+            admission_queue: None,
+            gateway: None,
+            mesh_handler: None,
+            mesh_adapters: None,
+            secret_sources: Default::default(),
+            secrets: None,
+        };
+        let flushed = vec!["http://w1:8000".to_owned()];
+        let result = FlushCacheResult {
+            successful: flushed.clone(),
+            failed: vec![],
+            total_workers: 1,
+            http_workers: 1,
+            grpc_workers: 0,
+            zmq_workers: 0,
+            message: "Successfully flushed cache on all 1 workers".to_owned(),
+        };
+        let panicked = tokio::task::spawn_blocking(|| panic!("simulated local cleanup panic"));
+        let response = finish_flush_cache(Some(&state), result, &flushed, Some(panicked)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let calls = recorded.lock().expect("recorded").clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "controller purge must still run when local cleanup fails to join"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let err = body["cache_cleanup_error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("simulated local cleanup panic")
+                && err.contains("controller cache flush failed"),
+            "expected both local and controller errors joined, got {body}"
+        );
+
+        keeper.stop().await;
+        server.abort();
+    }
 }

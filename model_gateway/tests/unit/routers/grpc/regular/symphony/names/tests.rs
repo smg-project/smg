@@ -52,6 +52,32 @@ fn a_table_whose_marker_the_decoder_drops_keeps_the_special_tokens() {
 }
 
 #[test]
+fn a_request_past_the_end_keeps_a_special_stop_the_engine_finds_in_the_text() {
+    // `<think>` is plain text to this tokenizer; `<eos>` is special and no terminal of the table.
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(marker_tokenizer());
+    let table = |stop: &str| {
+        table_with_markers("<think>", "</think>")
+            .framing("content")
+            .stop_tokens([stop])
+    };
+    let framed = table("<eos>");
+    assert!(!markers_hidden_by_the_decoder(&framed, tokenizer.as_ref()));
+    assert!(stops_hidden_by_the_decoder(&framed, tokenizer.as_ref()));
+    assert!(!stops_hidden_by_the_decoder(
+        &table("<unknown>"),
+        tokenizer.as_ref()
+    ));
+    let unframed = table_with_markers("<think>", "</think>").stop_tokens(["<eos>"]);
+    assert!(!stops_hidden_by_the_decoder(&unframed, tokenizer.as_ref()));
+
+    let read = Reading(Arc::new(framed), true);
+    let keeps =
+        |past_the_end| keeps_special_tokens_for(&read, "m", &templates(), &tokenizer, past_the_end);
+    assert!(!keeps(false));
+    assert!(keeps(true));
+}
+
+#[test]
 fn a_table_whose_markers_the_decoder_hides_keeps_them() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(marker_tokenizer());
     let hidden = table_with_markers("<bos>", "<eos>");

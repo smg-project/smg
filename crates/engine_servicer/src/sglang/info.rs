@@ -222,6 +222,9 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
         |load, figures| reported_entry(state, load, figures),
         |dp_rank, max_total_num_tokens| unreported_entry(state, dp_rank, max_total_num_tokens),
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let aggregate = sg::AggregateMetrics {
         total_running_reqs: aggregate.running,
         total_waiting_reqs: aggregate.waiting,
@@ -247,7 +250,7 @@ pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(sg::SchedulerLoad, Sample)> {
-    let client = state.shared.engine().ok()?;
+    let client = state.shared.live_engine().ok()?;
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| crate::load_report::client_sample(client, index),

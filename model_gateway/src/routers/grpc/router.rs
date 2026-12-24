@@ -1,4 +1,9 @@
-use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
@@ -54,14 +59,12 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, placement,
+            json_response, lora, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
         grpc::regular::symphony::template::Templates,
-        inference_pool::{
-            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
-        },
+        inference_pool::scope_of_meta,
         RouterTrait,
     },
     tenant::storage_tenant,
@@ -245,19 +248,65 @@ impl GrpcRouter {
         response
     }
 
+    /// Only check availability for an early reply. Otherwise placement owns the decision,
+    /// including how Grand Central accounts for an empty pool.
+    fn check_scope_at_admission(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        model_id: &str,
+        early_reply: bool,
+    ) -> Result<(), Response> {
+        if early_reply {
+            self.pipeline
+                .check_inference_pool_scope(Some(tenant_meta), model_id)
+        } else if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            self.pipeline.check_pool_support(scope)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Resolve the route once. Keep the requested name until the chat context selects its wire.
     fn chat_request_for_pipeline(
         &self,
-        body: Arc<ChatCompletionRequest>,
+        tenant_meta: &TenantRequestMeta,
+        mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
-    ) -> Result<(Arc<ChatCompletionRequest>, String), Response> {
+    ) -> Result<(Arc<ChatCompletionRequest>, String, ProviderProfile), Response> {
         if let Err(response) = super::validate_text_only_output(&body) {
             return Err(*response);
         }
 
         debug!("Processing chat completion request for model: {}", model_id);
 
-        Ok((body, self.resolve_canonical_model_id(model_id)))
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let served = canonical.as_deref().unwrap_or(model_id);
+        let target = canonical.as_deref().or_else(|| {
+            body.lora_path.as_ref()?;
+            tenant_meta
+                .extension::<lora::NormalizedChatBase>()
+                .map(|_| served)
+        });
+        let provider = ProviderProfile::for_resolved_model(model_id, target);
+        let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
+        let result = match validation {
+            Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
+            Err(err) => self
+                .pipeline
+                .check_chat_validation_scope(tenant_meta, served, &body, &self.shared_components)
+                .and_then(|()| Err(openai_protocol::validated::validation_error_response(&err))),
+        };
+        if let Err(refusal) = result {
+            const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+            let label = self.worker_registry.metric_model_label(served);
+            self.pipeline
+                .record_labeled_request(ENDPOINT, label, body.stream);
+            self.pipeline
+                .record_labeled_error(ENDPOINT, label, &refusal);
+            return Err(refusal);
+        }
+        let model_id_cloned = served.to_owned();
+        Ok((body, model_id_cloned, provider))
     }
 
     async fn route_chat_impl(
@@ -266,6 +315,7 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         body: Arc<ChatCompletionRequest>,
         model_id: String,
+        provider: ProviderProfile,
         pipeline: &RequestPipeline,
     ) -> Response {
         // The request Arc moves into the pipeline: no handle survives out
@@ -279,6 +329,7 @@ impl GrpcRouter {
                         None,
                         headers.cloned(),
                         model_id,
+                        provider,
                         self.shared_components.clone(),
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
@@ -359,46 +410,84 @@ impl GrpcRouter {
             );
         };
 
-        let canonical_model_id =
+        let (canonical_model_id, profile) =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
-        if !self.worker_registry.contains_canonical_model(model_id) {
-            return error::model_not_found(model_id);
-        }
-        if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
-            return error_response;
-        }
-
-        clear_unapplied_reasoning_keys(&mut body);
-        if body.background == Some(true) {
-            if responses_context.background.enabled() {
-                let request_context = smg_data_connector::current_request_context();
-                let ctx = ResponsesContext {
-                    request_context,
-                    ..responses_context.clone()
-                };
-                return self
-                    .route_background_responses(&ctx, headers, tenant_meta, body, model_id)
-                    .await;
-            }
-            body.background = None;
-        }
-
-        // Read in the request task: the stream persists from a task of its own, where the
-        // middleware's task-local is gone.
-        let ctx = ResponsesContext {
-            request_context: smg_data_connector::current_request_context(),
-            ..responses_context.clone()
+        const ENDPOINT: &str = metrics_labels::ENDPOINT_RESPONSES;
+        let started = Instant::now();
+        // The canonical id is the label carried by every admitted turn. Never admit a
+        // client-supplied unknown model to a metric series, or recheck membership afterward.
+        let served = self.worker_registry.contains_canonical_model(model_id);
+        let label = if served || model_id == UNKNOWN_MODEL_ID {
+            model_id
+        } else {
+            metrics_labels::MODEL_OTHER
         };
-        responses::route_responses(
-            &ctx,
-            Arc::new(body),
-            headers.cloned(),
-            tenant_meta.clone(),
-            model_id.to_string(),
-        )
-        .await
+        self.pipeline
+            .record_labeled_request(ENDPOINT, label, body.stream.unwrap_or(false));
+        let response = async move {
+            if !served {
+                return error::model_not_found(model_id);
+            }
+            let refused = refuse_tools_without_a_direct_caller(body.tools.as_deref());
+            let queued = body.background == Some(true) && responses_context.background.enabled();
+            if let Err(response) =
+                self.check_scope_at_admission(tenant_meta, model_id, refused.is_some() || queued)
+            {
+                return response;
+            }
+            if let Some(response) = refused {
+                return response;
+            }
+
+            clear_unapplied_reasoning_keys(&mut body);
+            if body.background == Some(true) {
+                if responses_context.background.enabled() {
+                    let request_context = smg_data_connector::current_request_context();
+                    let ctx = ResponsesContext {
+                        request_context,
+                        ..responses_context.clone()
+                    };
+                    return self
+                        .route_background_responses(
+                            &ctx,
+                            headers,
+                            tenant_meta,
+                            body,
+                            model_id,
+                            profile,
+                        )
+                        .await;
+                }
+                body.background = None;
+            }
+
+            // Read in the request task: the stream persists from a task of its own, where the
+            // middleware's task-local is gone.
+            let ctx = ResponsesContext {
+                request_context: smg_data_connector::current_request_context(),
+                ..responses_context.clone()
+            };
+            responses::route_responses(
+                &ctx,
+                Arc::new(body),
+                headers.cloned(),
+                tenant_meta.clone(),
+                model_id.to_string(),
+                profile,
+            )
+            .await
+        }
+        .await;
+        if response.status().is_success() {
+            self.pipeline
+                .record_labeled_duration(ENDPOINT, label, started);
+        } else {
+            self.pipeline
+                .record_labeled_error(ENDPOINT, label, &response);
+        }
+        response
     }
 
     async fn route_background_responses(
@@ -408,6 +497,7 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         request: ResponsesRequest,
         model_id: &str,
+        profile: responses::ResponsesProfile,
     ) -> Response {
         // The work runs on behind the answer, so a queue's `can_preempt`
         // lists no placing call of a background response.
@@ -451,6 +541,7 @@ impl GrpcRouter {
                 headers,
                 tenant_meta,
                 model_id,
+                profile,
                 stream,
             )
             .await;
@@ -475,6 +566,7 @@ impl GrpcRouter {
                         headers,
                         tenant_meta,
                         model_id,
+                        profile,
                         id,
                     )
                     .await
@@ -534,39 +626,6 @@ impl GrpcRouter {
         (body, model_id_cloned, tools)
     }
 
-    /// Paths that skip `WorkerSelectionStage` (`max_tokens: 0`, `count_tokens`) call this to fail
-    /// closed on an `InferencePool` scope.
-    fn check_inference_pool_scope(
-        &self,
-        tenant_meta: &TenantRequestMeta,
-        canonical_model_id: &str,
-    ) -> Result<(), Response> {
-        let Some(scope) = scope_of_meta(Some(tenant_meta)) else {
-            return Ok(());
-        };
-        if self.mode != Mode::Regular {
-            return Err(pool_unsupported_mode(format!(
-                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
-                self.mode.router_type()
-            )));
-        }
-        if scope.has_tls() {
-            return Err(backend_tls_unsupported(format!(
-                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
-            )));
-        }
-        let snapshot = self
-            .worker_registry
-            .get_routing_snapshot(canonical_model_id);
-        let counts = snapshot.routing().inference_pool(scope.key());
-        if counts.is_none_or(|pool| pool.grpc() == 0) {
-            return Err(pool_unavailable(format!(
-                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
-            )));
-        }
-        Ok(())
-    }
-
     async fn route_messages_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -582,7 +641,10 @@ impl GrpcRouter {
                 &model_id_cloned,
                 canonical_body.stream.unwrap_or(false),
             );
-            let response = match self.check_inference_pool_scope(tenant_meta, &model_id_cloned) {
+            let response = match self
+                .pipeline
+                .check_inference_pool_scope(Some(tenant_meta), &model_id_cloned)
+            {
                 Ok(()) => {
                     self.empty_message_response(
                         tenant_meta,
@@ -957,9 +1019,10 @@ impl RouterTrait for GrpcRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        match self.chat_request_for_pipeline(body, model_id) {
-            Ok((body, model_id)) => {
-                self.route_chat_impl(headers, tenant_meta, body, model_id, &self.pipeline)
+        match self.chat_request_for_pipeline(tenant_meta, body, model_id) {
+            Ok((body, model_id, provider)) => {
+                let pipeline = &self.pipeline;
+                self.route_chat_impl(headers, tenant_meta, body, model_id, provider, pipeline)
                     .await
             }
             Err(response) => response,
@@ -1097,7 +1160,10 @@ impl RouterTrait for GrpcRouter {
         model_id: &str,
     ) -> Response {
         body.model = self.resolve_canonical_model_id(model_id);
-        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &body.model) {
+        if let Err(refusal) = self
+            .pipeline
+            .check_inference_pool_scope(Some(tenant_meta), &body.model)
+        {
             return refusal;
         }
         self.route_messages_count_tokens_impl(&body).await
@@ -1119,18 +1185,35 @@ impl RouterTrait for GrpcRouter {
 /// The id is rewritten on the body the router already owns, so neither the
 /// alias nor the canonical case copies the request. Returns the canonical
 /// model ID the workers are selected by; the common path borrows it untouched
-/// and allocates nothing.
+/// and allocates nothing. Beside it, the provider profile of that resolution.
 fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
     body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> Cow<'a, str> {
-    let Some(canonical_model) = worker_registry.resolve_model_alias(model_id) else {
-        return Cow::Borrowed(model_id);
+) -> (Cow<'a, str>, responses::ResponsesProfile) {
+    let canonical_model = worker_registry.resolve_model_alias(model_id);
+    let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
+    let prompt_effort = body
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.effort)
+        .map(|effort| {
+            provider.responses_reasoning_effort(
+                model_id,
+                canonical_model.as_deref(),
+                effort.as_str(),
+            )
+        });
+    let profile = responses::ResponsesProfile {
+        provider,
+        prompt_effort,
+    };
+    let Some(canonical_model) = canonical_model else {
+        return (Cow::Borrowed(model_id), profile);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
-    Cow::Owned(canonical_model.to_string())
+    (Cow::Owned(canonical_model.to_string()), profile)
 }
 
 /// Echoed in every Response object the router writes, so a `mode: "pro"` request would read back as

@@ -208,3 +208,69 @@ async fn a_bed_with_no_controller_has_none_to_end_freeze_or_start() {
         none
     );
 }
+
+#[test]
+fn controller_manifest_and_command_encode_pd_and_epd_roles() {
+    let root = tempfile::tempdir().unwrap();
+    let mut pd = bed_of(&[
+        ("p1", "http://127.0.0.1:7001"),
+        ("d1", "http://127.0.0.1:7002"),
+    ]);
+    pd.dir = root.path().to_path_buf();
+    pd.workers[0].place.spec.role = Some(Some(Role::Prefill));
+    pd.workers[0].place.bootstrap_port = Some(8998);
+    pd.workers[1].place.spec.role = Some(Some(Role::Decode));
+    assert_eq!(pd.controller_role_flag(), Some("--pd-disaggregation"));
+    let pd_workers: Vec<&Worker> = pd.workers.iter().collect();
+    pd.publish_controller_workers(&pd_workers).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join(WORKERS_FILE)).unwrap()).unwrap();
+    assert_eq!(
+        manifest,
+        json!({
+            "version": 1,
+            "workers": [
+                { "url": "http://127.0.0.1:7001", "worker_type": "prefill", "bootstrap_port": 8998 },
+                { "url": "http://127.0.0.1:7002", "worker_type": "decode" },
+            ]
+        })
+    );
+
+    let place = ControllerPlace {
+        name: "lead".to_string(),
+        gateway_port: 30100,
+        control_port: 30101,
+        replication_port: 30102,
+        admin_port: 30103,
+    };
+    let cmd = controller_command(
+        Path::new("smg-grand-central"),
+        root.path(),
+        &place,
+        pd.controller_role_flag(),
+    );
+    let args: Vec<_> = cmd.as_std().get_args().collect();
+    assert!(args.contains(&std::ffi::OsStr::new("--pd-disaggregation")));
+    assert!(!args.contains(&std::ffi::OsStr::new("--prefill-selector")));
+
+    let mut epd = bed_of(&[
+        ("e1", "grpc://127.0.0.1:7000"),
+        ("p1", "grpc://127.0.0.1:7001"),
+        ("d1", "grpc://127.0.0.1:7002"),
+    ]);
+    epd.workers[0].place.spec.role = Some(Some(Role::Encode));
+    epd.workers[1].place.spec.role = Some(Some(Role::Prefill));
+    epd.workers[2].place.spec.role = Some(Some(Role::Decode));
+    assert_eq!(epd.controller_role_flag(), Some("--epd-disaggregation"));
+    let epd_cmd = controller_command(
+        Path::new("smg-grand-central"),
+        root.path(),
+        &place,
+        epd.controller_role_flag(),
+    );
+    let epd_args: Vec<_> = epd_cmd.as_std().get_args().collect();
+    assert!(epd_args.contains(&std::ffi::OsStr::new("--epd-disaggregation")));
+
+    let regular = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    assert_eq!(regular.controller_role_flag(), None);
+}

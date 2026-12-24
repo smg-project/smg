@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use wasmtime::StoreLimits;
 
@@ -31,7 +31,7 @@ pub(crate) use record::smg::policy::types as wit;
 
 pub(crate) struct HostState {
     pub(crate) limits: StoreLimits,
-    pub(crate) name: &'static str,
+    pub(crate) name: Cow<'static, str>,
     /// `now-micros` stays fixed for replay across a decision's stages. Outside a decision,
     /// `None` selects the live clock.
     pub(crate) decision_micros: Option<u64>,
@@ -93,7 +93,7 @@ impl record::smg::policy::host::Host for HostState {
         if !self.log.admit(now) {
             return;
         }
-        let plugin = self.name;
+        let plugin = &*self.name;
         match capped_level(level, self.log.limit.level_cap) {
             0 => tracing::error!(plugin, "{msg}"),
             1 => tracing::warn!(plugin, "{msg}"),

@@ -58,7 +58,8 @@ fn doc_with_delay(
         "bindings": [{ "profile": "p", "admission": "batch" }]
     }))
     .expect("valid spec");
-    AppliedSpec::validate(&spec).expect("spec validates")
+    let catalog = StageRegistry::builtin().holding_requests();
+    AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates")
 }
 
 fn facts_at(now_micros: u64) -> RequestFacts<'static> {
@@ -83,18 +84,18 @@ fn reported_and_completed_respect_delay_and_entry_exposes_row_cutoff() {
         || true,
     );
 
-    sent.reported(rank, 1, || 10_000, 5_000, 10_100, || true);
-    sent.completed(rank, 8_000, 10_500);
+    sent.reported(rank, 1, || 10_000, (1, 5_000), 10_100);
+    sent.completed(rank, (8_000, 10_500), (1, 5_000), None, || 0);
     let pass = sent.pass(&facts_at(10_600));
     let rows = pass.rows();
     let row = candidate_of(rank.0, rank.1, 10_000, 1);
     let (entry, through) = rows.entry(&row).expect("rank present");
     assert_eq!(through, 5_000);
-    assert_eq!(entry.release_counting(through, 1), 0);
+    assert_eq!(entry.release_counting(through, 1, 5_000), 0);
 
-    sent.reported(rank, 2, || 10_000, 0, 10_200, || true);
-    sent.completed(rank, 8_000, 10_500);
-    assert_eq!(entry.release_counting(10_000, 2), 1);
+    sent.reported(rank, 2, || 10_000, (1, 0), 10_200);
+    sent.completed(rank, (8_000, 10_500), (1, 0), None, || 0);
+    assert_eq!(entry.release_counting(10_000, 2, 0), 1);
 
     let unlimited = DispatchCredit::new(SentSettings::default());
     unlimited.dispatched(
@@ -133,13 +134,13 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
     assert_eq!(kept[0].1, 0);
 
     let (count, delay) = kept[0];
-    count.reported(rank, 7, || 10_000, delay, 10_100, || true);
-    count.completed(rank, 8_000, 10_500);
+    count.reported(rank, 7, || 10_000, (2, delay), 10_100);
+    count.completed(rank, (8_000, 10_500), (2, delay), None, || 0);
     let row = candidate_of(rank.0, rank.1, 10_000, 7);
     let pass = lowered.engine().sent_credits[0].pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(10_000, 7), 1);
+    assert_eq!(entry.release_counting(10_000, 7, delay), 1);
 
     let base = doc_with_delay(
         1,
@@ -165,25 +166,26 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
     assert_eq!(kept[0].1, 5_000);
     kept[0]
         .0
-        .reported(rank, 9, || 10_000, kept[0].1, 10_100, || true);
-    kept[0].0.completed(rank, 8_000, 10_500);
+        .reported(rank, 9, || 10_000, (2, kept[0].1), 10_100);
+    kept[0]
+        .0
+        .completed(rank, (8_000, 10_500), (2, kept[0].1), None, || 0);
     let pass = base_count.pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(5_000, 9), 0);
+    assert_eq!(entry.release_counting(5_000, 9, kept[0].1), 0);
 }
 
 #[test]
-fn reported_before_first_dispatch_preserves_publication_for_verified_member() {
+fn reported_leaves_missing_ranks_empty_and_completed_seeds_new_row_once() {
     let rank = (WorkerId(21), 0);
-    let unlisted = (WorkerId(29), 0);
     let sent = DispatchCredit::new(SentSettings::default());
-    sent.reported(unlisted, 7, || 10_000, 0, 10_100, || false);
-    assert!(sent.credits().tally.load().get(&unlisted).is_none());
-    sent.reported(rank, 0, || 10_000, 0, 10_100, || true);
-    assert!(sent.credits().tally.load().get(&rank).is_none());
+    sent.reported(rank, 7, || 10_000, (1, 0), 10_100);
+    assert!(
+        !sent.pass(&facts_at(10_200)).holds_any(),
+        "reported must not precreate rows or dirty holds_any()"
+    );
 
-    sent.reported(rank, 7, || 10_000, 0, 10_100, || true);
     sent.dispatched(
         &lease_at(8_000),
         &target_of(rank.0, rank.1),
@@ -191,12 +193,24 @@ fn reported_before_first_dispatch_preserves_publication_for_verified_member() {
         0,
         || true,
     );
-    sent.completed(rank, 8_000, 10_500);
+    let mut seeds = 0u32;
+    sent.completed(rank, (8_000, 10_500), (1, 0), Some((7, 10_100)), || {
+        seeds += 1;
+        10_000
+    });
+    sent.completed(rank, (8_000, 10_600), (1, 0), Some((7, 10_100)), || {
+        seeds += 1;
+        10_000
+    });
+    assert_eq!(
+        seeds, 1,
+        "row is seeded once while publication and delay hold"
+    );
     let row = candidate_of(rank.0, rank.1, 10_000, 7);
     let pass = sent.reads_unlimited();
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(10_000, 7), 1);
+    assert_eq!(entry.release_counting(10_000, 7, 0), 2);
 }
 
 #[test]
@@ -214,15 +228,15 @@ fn counting_ended_refreshes_already_told_publication_when_reload_changes_delay()
     );
     let (count1, delay1) = standing.engine().counting_ended().next().expect("gen 1");
     assert_eq!(delay1, 5_000);
-    count1.reported(rank, 7, || 10_000, delay1, 10_100, || true);
-    count1.completed(rank, 4_000, 10_300);
+    count1.reported(rank, 7, || 10_000, (1, delay1), 10_100);
+    count1.completed(rank, (4_000, 10_300), (1, delay1), None, || 0);
 
     let mut lowered = doc_with_delay(2, None, json!("least-load"));
     lowered.engine().sent_credits[0].count_ended();
     lowered.keep_from(&standing);
     let (count2, delay2) = lowered.engine().counting_ended().next().expect("gen 2");
     assert_eq!(delay2, 0);
-    count2.reported(rank, 7, || 10_000, delay2, 10_200, || true);
+    count2.reported(rank, 7, || 10_000, (2, delay2), 10_200);
     let mut duplicate_called = false;
     count2.reported(
         rank,
@@ -231,34 +245,34 @@ fn counting_ended_refreshes_already_told_publication_when_reload_changes_delay()
             duplicate_called = true;
             10_000
         },
-        delay2,
+        (2, delay2),
         10_250,
-        || true,
     );
     assert!(
         !duplicate_called,
         "same publication and delay is idempotent"
     );
-    count2.completed(rank, 8_000, 10_500);
+    count2.completed(rank, (8_000, 10_500), (2, delay2), None, || 0);
 
     let row = candidate_of(rank.0, rank.1, 10_000, 7);
     let pass = lowered.engine().sent_credits[0].pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(10_000, 7), 2);
+    assert_eq!(entry.release_counting(10_000, 7, delay2), 2);
 
-    // Raising delay back on the same publication shrinks the cutoff and clears the count.
+    // Raising delay back on the same publication rejects stale counts immediately and resets on tell.
     let mut raised = doc_with_delay(3, Some(5), json!("least-load"));
     raised.engine().sent_credits[0].count_ended();
     raised.keep_from(&lowered);
     let (count3, delay3) = raised.engine().counting_ended().next().expect("gen 3");
     assert_eq!(delay3, 5_000);
-    count3.reported(rank, 7, || 10_000, delay3, 10_600, || true);
-    assert_eq!(entry.release_counting(5_000, 7), 0);
-    count3.completed(rank, 8_000, 10_700);
-    assert_eq!(entry.release_counting(5_000, 7), 0);
-    count3.completed(rank, 4_000, 10_700);
-    assert_eq!(entry.release_counting(5_000, 7), 1);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 0);
+    count3.reported(rank, 7, || 10_000, (3, delay3), 10_600);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 0);
+    count3.completed(rank, (8_000, 10_700), (3, delay3), None, || 0);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 0);
+    count3.completed(rank, (4_000, 10_700), (3, delay3), None, || 0);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 1);
 }
 
 #[test]
@@ -285,109 +299,52 @@ fn reload_from_least_load_to_least_cost_stops_counting_ended() {
 }
 
 #[test]
-fn reported_rejects_insertion_when_membership_forgets_during_present_check() {
-    let rank = (WorkerId(33), 0);
-    let sent = DispatchCredit::new(SentSettings::default());
-    sent.reported(
-        rank,
-        7,
-        || 10_000,
-        0,
-        10_100,
-        || {
-            sent.membership(&Membership::Removed(rank.0));
-            true
-        },
-    );
-    assert!(
-        sent.credits().tally.load().get(&rank).is_none(),
-        "intervening forget must prevent zombie row insertion"
-    );
-    sent.dispatched(
-        &lease_at(8_000),
+fn older_generation_completion_advances_newer_publication_and_preserves_credit() {
+    let rank = (WorkerId(23), 0);
+    let gen1 = doc_with_delay(1, None, json!("least-load"));
+    gen1.engine().sent_credits[0].count_ended();
+    gen1.engine().sent_credits[0].dispatched(
+        &lease_at(14_000),
         &target_of(rank.0, rank.1),
         Side::Single,
         0,
-        || false,
-    );
-    assert!(sent.credits().tally.load().get(&rank).is_none());
-}
-
-#[test]
-fn reported_keeps_first_report_when_unrelated_worker_changes_membership() {
-    let rank_a = (WorkerId(41), 0);
-    let worker_b = WorkerId(42);
-    let rank_c = (WorkerId(43), 0);
-    let rank_d = (WorkerId(44), 0);
-    let sent = DispatchCredit::new(SentSettings::default());
-
-    sent.reported(
-        rank_a,
-        7,
-        || 10_000,
-        0,
-        10_100,
-        || {
-            sent.membership(&Membership::Removed(worker_b));
-            true
-        },
-    );
-    sent.dispatched(
-        &lease_at(8_000),
-        &target_of(rank_a.0, rank_a.1),
-        Side::Single,
-        0,
         || true,
     );
-    sent.completed(rank_a, 8_000, 10_500);
-    let row_a = candidate_of(rank_a.0, rank_a.1, 10_000, 7);
-    let pass = sent.reads_unlimited();
+    let mut gen2 = doc_with_delay(2, Some(5), json!("least-load"));
+    gen2.engine().sent_credits[0].count_ended();
+    gen2.keep_from(&gen1);
+
+    let (count1, delay1) = gen1.engine().counting_ended().next().expect("gen 1");
+    let (count2, delay2) = gen2.engine().counting_ended().next().expect("gen 2");
+    assert_eq!((delay1, delay2), (0, 5_000));
+
+    // Delayed teller stamps gen 2 on pub 7 before a gen-1 completion arrives with pub 8.
+    count2.reported(rank, 7, || 10_000, (2, delay2), 10_100);
+    count1.completed(
+        rank,
+        (14_000, 20_500),
+        (1, delay1),
+        Some((8, 20_100)),
+        || 20_000,
+    );
+
+    let row = candidate_of(rank.0, rank.1, 20_000, 8);
+    let pass = gen2.engine().sent_credits[0].pass(&facts_at(20_600));
     let rows = pass.rows();
-    let (entry_a, _) = rows.entry(&row_a).expect("rank A present");
+    let (entry, _) = rows.entry(&row).expect("rank present");
     assert_eq!(
-        entry_a.release_counting(10_000, 7),
+        entry.release_counting(15_000, 8, delay2),
         1,
-        "removing unrelated worker B must not discard A's first report"
+        "gen-1 completion must advance pub 8 under gen 2's recorded delay"
     );
 
-    // A snapshot keeping C must not discard C's report; one dropping D must reject D's insertion.
-    sent.reported(
-        rank_c,
-        8,
-        || 10_000,
-        0,
-        10_100,
-        || {
-            sent.membership(&Membership::Snapshot(&[rank_a.0, rank_c.0]));
-            true
-        },
+    // Gen 2's subsequent tell for pub 8 must keep the credit.
+    count2.reported(rank, 8, || 20_000, (2, delay2), 20_100);
+    assert_eq!(
+        entry.release_counting(15_000, 8, delay2),
+        1,
+        "gen-2 tell for pub 8 must preserve credit earned by the gen-1 completion"
     );
-    sent.dispatched(
-        &lease_at(8_000),
-        &target_of(rank_c.0, rank_c.1),
-        Side::Single,
-        0,
-        || true,
-    );
-    sent.completed(rank_c, 8_000, 10_500);
-    let row_c = candidate_of(rank_c.0, rank_c.1, 10_000, 8);
-    let pass = sent.reads_unlimited();
-    let rows = pass.rows();
-    let (entry_c, _) = rows.entry(&row_c).expect("rank C present");
-    assert_eq!(entry_c.release_counting(10_000, 8), 1);
-
-    sent.reported(
-        rank_d,
-        9,
-        || 10_000,
-        0,
-        10_100,
-        || {
-            sent.membership(&Membership::Snapshot(&[rank_a.0, rank_c.0]));
-            true
-        },
-    );
-    assert!(sent.credits().tally.load().get(&rank_d).is_none());
 }
 
 #[test]
@@ -419,7 +376,13 @@ fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
         .recv_timeout(Duration::from_secs(2))
         .expect("dispatch paused after insert_under unlocked dropped");
     sent.membership_at(&Membership::Resized(rank.0), &|| 20_000);
-    sent.reported(rank, 7, || 25_000, 0, 25_100, || true);
+    sent.dispatched(
+        &lease_at(25_000),
+        &target_of(rank.0, rank.1),
+        Side::Single,
+        0,
+        || true,
+    );
 
     resume_tx.send(()).expect("resume dispatch");
     writer.join().expect("dispatch finished");
@@ -430,10 +393,10 @@ fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
         .load()
         .get(&rank)
         .map(Arc::clone)
-        .expect("replacement row created by reported");
+        .expect("replacement row created after resize");
     assert_eq!(
         replacement.held_credit().requests,
-        0,
+        1,
         "pre-resize dispatch must not charge the post-resize replacement row"
     );
 }

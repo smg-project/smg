@@ -940,7 +940,7 @@ fn synthetic_corpus_with_holes_scores_identically_on_every_backend() {
 }
 
 #[test]
-fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
+fn a_missing_parent_store_is_not_rerooted_and_root_reattachment_moves_to_true_position() {
     let mut pair = Pair::new();
     let worker = "grpc://w0:9000";
     pair.add_worker(worker);
@@ -960,11 +960,22 @@ fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
         &batch(vec![stored(Some(blocks[3].hash), &blocks[4..], None)]),
     );
     let mislaid: Vec<ContentHash> = contents[4..].to_vec();
-    pair.check(&[mislaid.clone(), contents.clone()], "after the fallback");
+    pair.check(
+        &[mislaid.clone(), contents.clone()],
+        "after the missing-parent store",
+    );
+    assert!(
+        pair.backends[0].scores(&mislaid, false).is_empty(),
+        "a missing-parent store must not be placed at the head"
+    );
+    assert_eq!(pair.backends[0].counts()[worker], 2);
+
+    pair.apply(worker, &batch(vec![stored(None, &blocks[4..], None)]));
+    pair.check(&[mislaid.clone(), contents.clone()], "after root placement");
     assert_eq!(
         pair.backends[0].scores(&mislaid, false).get(worker),
         Some(&2),
-        "the fallback placed the pair at the head"
+        "an explicit root store places the pair at the head"
     );
     pair.apply(worker, &batch(vec![stored(None, &blocks, None)]));
     pair.check(

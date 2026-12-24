@@ -1055,6 +1055,7 @@ async fn an_answer_hands_where_an_encode_requests_items_go() {
         EncodePlaced {
             encoders: vec![encoder(9), encoder(4)],
             one: false,
+            overload_lifted: true,
         }
     }
     let (address, _serving) = deciding(|| {

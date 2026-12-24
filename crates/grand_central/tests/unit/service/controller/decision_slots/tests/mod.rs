@@ -126,6 +126,7 @@ mod busy;
 mod canary_holders;
 mod each_worker;
 pub(crate) mod encode;
+mod ended;
 #[path = "deciders/faults.rs"]
 mod faults;
 mod fence;
@@ -139,6 +140,7 @@ mod pair;
 mod records;
 mod reports;
 mod ring;
+mod selection_metrics;
 mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]
@@ -301,7 +303,6 @@ pub(crate) fn holding_at(
         "share": share,
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -697,7 +698,15 @@ impl Bed {
             let decided = front.decide_without_lease(&maker, self.script.taken);
             decided.expect("the engine decides").0
         });
-        wire::decided(frame.request_id.clone(), term, &decision, None, None, None)
+        wire::decided(
+            frame.request_id.clone(),
+            term,
+            &decision,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 }
 
@@ -911,7 +920,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                 }
                 decision
             });
-            let made = wire::decided(vec![id], 1, &made, None, None, None);
+            let made = wire::decided(vec![id], 1, &made, None, None, None, None);
             assert_eq!(said(&served), said(&made), "{name}, request {id}");
         }
     }

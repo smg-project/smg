@@ -75,6 +75,8 @@ impl<T> Shelf<T> {
             *held -= Self::bytes(buffer.capacity());
             buffer
         };
+        #[cfg(test)]
+        SHELF_TAKES.with(|c| c.set(c.get() + 1));
         Some(buffer)
     }
 
@@ -86,7 +88,7 @@ impl<T> Shelf<T> {
         }
         let turned_away = {
             let mut kept = self.kept();
-            if kept.held + bytes > SHELF_BOUND {
+            if kept.held + bytes > SHELF_BOUND || kept.came_back.try_reserve(1).is_err() {
                 Some(buffer)
             } else {
                 kept.held += bytes;
@@ -94,6 +96,10 @@ impl<T> Shelf<T> {
                 None
             }
         };
+        #[cfg(test)]
+        if turned_away.is_none() {
+            SHELF_RETURNS.with(|c| c.set(c.get() + 1));
+        }
         drop(turned_away);
     }
 
@@ -120,15 +126,90 @@ impl<T> Shelf<T> {
     }
 
     #[cfg(test)]
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         self.kept().held
     }
 }
 
 static F32_SHELF: Shelf<f32> = Shelf::new();
 
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_F32_SHELF: std::cell::Cell<Option<&'static Shelf<f32>>> =
+        const { std::cell::Cell::new(None) };
+    static SHELF_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHELF_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn active_f32_shelf() -> &'static Shelf<f32> {
+    #[cfg(test)]
+    if let Some(shelf) = ACTIVE_F32_SHELF.with(std::cell::Cell::get) {
+        return shelf;
+    }
+    &F32_SHELF
+}
+
+#[cfg(test)]
+pub(crate) fn with_f32_shelf<R>(shelf: &'static Shelf<f32>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<&'static Shelf<f32>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_F32_SHELF.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = ACTIVE_F32_SHELF.with(|slot| slot.replace(Some(shelf)));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn take_f32_shelf_counts() -> (usize, usize) {
+    (
+        SHELF_TAKES.with(|c| c.replace(0)),
+        SHELF_RETURNS.with(|c| c.replace(0)),
+    )
+}
+
 pub(crate) fn trim_shelf_if_quiet() -> usize {
-    F32_SHELF.trim_if_quiet()
+    active_f32_shelf().trim_if_quiet()
+}
+
+#[cfg(test)]
+pub(crate) fn give_f32_to_shelf(v: Vec<f32>) {
+    active_f32_shelf().give(v);
+}
+
+/// Owned handle to a buffer taken from the `f32` shelf (or reserved fresh on a miss). Dropping
+/// before [`Self::into_vec`] returns shelf-sourced buffers to the shelf and drops fresh ones.
+/// Callers mutate the buffer in place through [`Self::as_mut`] and transfer ownership only
+/// through [`Self::into_vec`], never moving out or replacing the `Vec` behind `as_mut`.
+pub(crate) struct F32ShelfLease {
+    buf: Vec<f32>,
+    shelf: Option<&'static Shelf<f32>>,
+}
+
+impl F32ShelfLease {
+    #[inline]
+    pub(crate) fn as_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.buf
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<f32> {
+        self.shelf = None;
+        mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for F32ShelfLease {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(shelf) = self.shelf.take() {
+            if self.buf.capacity() > 0 {
+                shelf.give(mem::take(&mut self.buf));
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -159,7 +240,7 @@ macro_rules! pool_impl {
                     .map(|(at, _)| at);
                 fit.map(|at| kept.swap_remove(at))
             });
-            kept.unwrap_or_else(|| $shelf.take(cap).unwrap_or_default())
+            kept.unwrap_or_else(|| $shelf().take(cap).unwrap_or_default())
         }
 
         /// Take an empty `Vec` with at least `cap` capacity, reusing pooled storage.
@@ -180,7 +261,7 @@ macro_rules! pool_impl {
                 let mut p = p.borrow_mut();
                 let fits = Shelf::<$ty>::bytes(v.capacity()) <= THREAD_BUFFER_BOUND;
                 let Some(kept) = p.as_mut().filter(|_| fits) else {
-                    $shelf.give(v);
+                    $shelf().give(v);
                     return;
                 };
                 if kept.len() < MAX_THREAD_POOLED {
@@ -210,7 +291,7 @@ pool_impl!(
     held_f32,
     f32,
     F32_LOCAL,
-    F32_SHELF
+    active_f32_shelf
 );
 
 /// Take a zero-filled `Vec<f32>` of exactly `len`, reusing pooled storage.
@@ -242,7 +323,23 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
 /// Returned elements up to `len` may hold stale values: whole-write callers truncate/resize and
 /// append callers clear.
 pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
-    try_take_f32_from(&F32_SHELF, cap)
+    try_take_f32_from(active_f32_shelf(), cap)
+}
+
+/// Like [`try_take_f32_from_shelf`], returning an [`F32ShelfLease`] that returns shelf-sourced
+/// buffers on early drop and drops fresh miss reservations.
+#[inline]
+pub(crate) fn try_take_f32_from_shelf_lease(cap: usize) -> Result<F32ShelfLease, TryReserveError> {
+    let shelf = active_f32_shelf();
+    if let Some(buf) = shelf.take(cap) {
+        return Ok(F32ShelfLease {
+            buf,
+            shelf: Some(shelf),
+        });
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap)?;
+    Ok(F32ShelfLease { buf, shelf: None })
 }
 
 fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
@@ -584,5 +681,58 @@ mod tests {
         drop(held);
         jh.join().unwrap();
         assert!(finished, "take below SHELF_FLOOR must not lock Shelf");
+    }
+
+    #[test]
+    fn f32_shelf_lease_returns_to_origin_shelf_on_drop_and_drops_misses() {
+        static ORIGIN_SHELF: Shelf<f32> = Shelf::new();
+        static OTHER_SHELF: Shelf<f32> = Shelf::new();
+
+        let _ = ORIGIN_SHELF.trim_if_quiet() + ORIGIN_SHELF.trim_if_quiet();
+        let _ = OTHER_SHELF.trim_if_quiet() + OTHER_SHELF.trim_if_quiet();
+
+        ORIGIN_SHELF.give(buffer(1));
+        assert_eq!(ORIGIN_SHELF.held(), MIB);
+        let lease = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        assert_eq!(ORIGIN_SHELF.held(), 0);
+        with_f32_shelf(&OTHER_SHELF, || drop(lease));
+        assert_eq!(
+            ORIGIN_SHELF.held(),
+            MIB,
+            "dropping a lease after override ends must return to origin shelf"
+        );
+        assert_eq!(
+            OTHER_SHELF.held(),
+            0,
+            "dropping a lease must not park into a different active shelf"
+        );
+
+        let _ = ORIGIN_SHELF.trim_if_quiet() + ORIGIN_SHELF.trim_if_quiet();
+        assert_eq!(ORIGIN_SHELF.held(), 0);
+        let miss = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        drop(miss);
+        assert_eq!(
+            ORIGIN_SHELF.held(),
+            0,
+            "dropping a cold-miss lease must not park on the shelf"
+        );
+
+        let planted = buffer(1);
+        let planted_ptr = planted.as_ptr() as usize;
+        let planted_cap = planted.capacity();
+        ORIGIN_SHELF.give(planted);
+        let hit = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        let moved = hit.into_vec();
+        assert_eq!(ORIGIN_SHELF.held(), 0, "into_vec must not return to shelf");
+        assert_eq!(moved.capacity(), planted_cap);
+        assert_eq!(moved.as_ptr() as usize, planted_ptr);
+        drop(moved);
+        assert_eq!(ORIGIN_SHELF.held(), 0);
     }
 }

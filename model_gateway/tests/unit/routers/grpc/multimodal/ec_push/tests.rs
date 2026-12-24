@@ -346,3 +346,318 @@ fn the_encoders_copy_takes_the_ids_and_media_without_copying_them() {
     assert_eq!(sampling.stop, ["end"]);
     assert_eq!(original.kv_transfer_params_json.as_deref(), Some("{}"));
 }
+
+#[tokio::test]
+async fn push_encoder_redial_decoded_completion_clears_transport_failure_including_fanout() {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use prost::Message as _;
+    use smg_grpc_client::{common_proto::Modality, h2};
+    use smg_worker::{
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            liveness,
+        },
+        runtime::StallReason,
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+    use tokio::sync::{mpsc, oneshot};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    fn frame_vllm(resp: &vllm::GenerateResponse) -> Bytes {
+        let payload = resp.encode_to_vec();
+        let mut framed = Vec::with_capacity(5 + payload.len());
+        framed.push(0);
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&payload);
+        Bytes::from(framed)
+    }
+
+    async fn start_vllm_encoder(
+        reply: vllm::GenerateResponse,
+    ) -> (
+        String,
+        mpsc::UnboundedSender<()>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<()>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "test-only vllm encoder peer")]
+        let task = tokio::spawn(async move {
+            let framed = frame_vllm(&reply);
+            loop {
+                let io = tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok((io, _)) => io,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(mut conn) = h2::server::handshake(io).await else {
+                    continue;
+                };
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => return,
+                        Some(()) = drop_rx.recv() => break,
+                        next = conn.accept() => {
+                            let Some(Ok((_req, mut respond))) = next else { break };
+                            let head = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(head, false).expect("headers");
+                            send.send_data(framed.clone(), false).expect("data");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("trailers");
+                        }
+                    }
+                }
+            }
+        });
+        (url, drop_tx, stop_tx, task)
+    }
+
+    fn encoder_worker(url: &str) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .label("ec_connector", "ECCPUConnector")
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    }
+
+    fn complete_reply(
+        tokens: Vec<u32>,
+        hash: &str,
+        offset: u32,
+        length: u32,
+        port: u16,
+    ) -> vllm::GenerateResponse {
+        vllm::GenerateResponse {
+            response: Some(vllm::generate_response::Response::Complete(
+                vllm::GenerateComplete {
+                    finish_reason: "stop".into(),
+                    media_identity: Some(vllm::MediaIdentity {
+                        prompt_token_ids: tokens,
+                        mm_inputs: Some(vllm::MultimodalInputs {
+                            mm_hashes: vec![hash.into()],
+                            mm_placeholders: vec![vllm::PlaceholderRange { offset, length }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ec_transfer_params_json: Some(
+                        json!({ hash: { "peer_host": "127.0.0.1", "peer_port": port } })
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    async fn wait_for_pending(rt: &smg_worker::runtime::WorkerRuntime) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !rt.transport_failure_pending() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            rt.transport_failure_pending(),
+            "disconnect must arm pending failure"
+        );
+    }
+
+    let (url_a, drop_a, stop_a, peer_a) =
+        start_vllm_encoder(complete_reply(vec![1, 100, 101, 2, 3], "ha", 1, 2, 9001)).await;
+    let (url_b, drop_b, stop_b, peer_b) =
+        start_vllm_encoder(complete_reply(vec![1, 2, 200, 201, 3], "hb", 2, 2, 9002)).await;
+
+    let enc_a = encoder_worker(&url_a);
+    let enc_b = encoder_worker(&url_b);
+    let rt_a = enc_a.runtime_state().expect("rt_a");
+    let rt_b = enc_b.runtime_state().expect("rt_b");
+
+    let single_req = || {
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            request_id: "enc-single".into(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    input_ids: vec![1, 99, 2, 3],
+                    ..Default::default()
+                },
+            )),
+            media_refs: Some(vllm::MediaRefs {
+                items: vec![vllm::MediaRef {
+                    modality: Modality::Image as i32,
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        }))
+    };
+
+    let mut req = single_req();
+    PushEncodePlan {
+        encoder: Arc::clone(&enc_a),
+        destination: None,
+        fanout: None,
+    }
+    .encode(&mut req, CountAtSend::default())
+    .await
+    .expect("initial single encode ok");
+    assert!(!rt_a.transport_failure_pending());
+
+    drop_a.send(()).expect("drop enc_a connection");
+    wait_for_pending(&rt_a).await;
+
+    let mut req = single_req();
+    PushEncodePlan {
+        encoder: Arc::clone(&enc_a),
+        destination: None,
+        fanout: None,
+    }
+    .encode(&mut req, CountAtSend::default())
+    .await
+    .expect("redialed single encode ok");
+    assert!(
+        !rt_a.transport_failure_pending(),
+        "successful single push-encoder redial must clear transport_failure_pending"
+    );
+    assert_eq!(enc_a.stall_reason(), None);
+
+    let mut fanout_req = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+        request_id: "enc-fanout-init".into(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                input_ids: vec![1, 99, 2, 99, 3],
+                ..Default::default()
+            },
+        )),
+        media_refs: Some(vllm::MediaRefs {
+            items: vec![
+                vllm::MediaRef {
+                    modality: Modality::Image as i32,
+                    ..Default::default()
+                },
+                vllm::MediaRef {
+                    modality: Modality::Image as i32,
+                    ..Default::default()
+                },
+            ],
+        }),
+        ..Default::default()
+    }));
+    PushEncodePlan {
+        encoder: Arc::clone(&enc_a),
+        destination: None,
+        fanout: Some(ImageFanout {
+            anchor: 99,
+            assignments: vec![
+                EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: Arc::clone(&enc_a),
+                },
+                EncodeWorkerAssignment {
+                    item_index: 1,
+                    worker: Arc::clone(&enc_b),
+                },
+            ],
+        }),
+    }
+    .encode(&mut fanout_req, CountAtSend::default())
+    .await
+    .expect("initial fanout encode ok");
+
+    drop_a.send(()).expect("drop enc_a");
+    drop_b.send(()).expect("drop enc_b");
+    wait_for_pending(&rt_a).await;
+    wait_for_pending(&rt_b).await;
+
+    let wait =
+        (liveness::budgets().stall + Duration::from_millis(50)).saturating_sub(rt_b.contact_age());
+    tokio::time::sleep(wait).await;
+    liveness::on_contact_failed(&enc_b, "primary transport");
+    enc_b.record_circuit_breaker_outcome(false);
+    assert_eq!(enc_b.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(enc_b.circuit_breaker_state(), CircuitState::Open);
+
+    let mut fanout_req = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+        request_id: "enc-fanout-redial".into(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                input_ids: vec![1, 99, 2, 99, 3],
+                ..Default::default()
+            },
+        )),
+        media_refs: Some(vllm::MediaRefs {
+            items: vec![
+                vllm::MediaRef {
+                    modality: Modality::Image as i32,
+                    ..Default::default()
+                },
+                vllm::MediaRef {
+                    modality: Modality::Image as i32,
+                    ..Default::default()
+                },
+            ],
+        }),
+        ..Default::default()
+    }));
+    PushEncodePlan {
+        encoder: Arc::clone(&enc_a),
+        destination: None,
+        fanout: Some(ImageFanout {
+            anchor: 99,
+            assignments: vec![
+                EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: Arc::clone(&enc_a),
+                },
+                EncodeWorkerAssignment {
+                    item_index: 1,
+                    worker: Arc::clone(&enc_b),
+                },
+            ],
+        }),
+    }
+    .encode(&mut fanout_req, CountAtSend::default())
+    .await
+    .expect("redialed fanout encode ok");
+
+    assert!(
+        !rt_a.transport_failure_pending(),
+        "fanout worker A must clear transport_failure_pending on decoded completion"
+    );
+    assert!(
+        !rt_b.transport_failure_pending(),
+        "fanout worker B must clear transport_failure_pending on decoded completion"
+    );
+    assert_eq!(enc_a.stall_reason(), None);
+    assert_eq!(enc_b.stall_reason(), None);
+    assert_eq!(enc_b.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    let _ = peer_a.await;
+    let _ = peer_b.await;
+}

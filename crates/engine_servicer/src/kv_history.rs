@@ -99,7 +99,7 @@ impl History {
 
     pub(crate) fn newest(&self) -> Option<u64> {
         self.oldest()
-            .map(|first| first + self.entries.len() as u64 - 1)
+            .map(|first| first + (self.entries.len() as u64 - 1))
     }
 
     /// A subscriber without a cursor can take a nonempty, hole-free history starting at zero
@@ -125,19 +125,21 @@ impl History {
         if to < from {
             return;
         }
-        let mut from = from;
-        if to - from + 1 > self.max_batches as u64 {
+        let max_span = (self.max_batches - 1) as u64;
+        let start = if to - from > max_span {
             self.clear();
-            from = to + 1 - self.max_batches as u64;
-        }
-        for seq in from..=to {
+            to - max_span
+        } else {
+            from
+        };
+        for seq in start..=to {
             self.push_lost(seq);
         }
     }
 
     fn append(&mut self, seq: u64, entry: Entry, bytes: usize) {
         if let Some(newest) = self.newest() {
-            if seq != newest + 1 {
+            if newest.checked_add(1) != Some(seq) {
                 return;
             }
         } else {
@@ -185,12 +187,41 @@ impl History {
         if cursor > newest {
             return Err(Window::Ahead { newest });
         }
+        if cursor == newest {
+            return Ok(Vec::new());
+        }
         let want = cursor + 1;
         if want < oldest {
             return Err(Window::Behind { oldest });
         }
         let skip = (want - oldest) as usize;
         Ok(self.batches(skip))
+    }
+
+    /// Batches after `cursor` when the suffix is in-window with no `Entry::Lost` holes.
+    pub(crate) fn unbroken_after(&self, cursor: u64) -> Option<Vec<EncodedBatch>> {
+        let (oldest, newest) = (self.oldest()?, self.newest()?);
+        if cursor > newest {
+            return None;
+        }
+        if cursor == newest {
+            return Some(Vec::new());
+        }
+        let want = cursor + 1;
+        if want < oldest {
+            return None;
+        }
+        let skip = (want - oldest) as usize;
+        if self.holes > 0
+            && self
+                .entries
+                .iter()
+                .skip(skip)
+                .any(|entry| matches!(entry, Entry::Lost))
+        {
+            return None;
+        }
+        Some(self.batches(skip))
     }
 
     /// Every batch in the window, holes skipped.

@@ -153,10 +153,10 @@ impl Dispatches {
 }
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..6: ended sends ([`Ended`]), what the
+/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
 /// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
 /// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
-/// report's delay (`RankCredit::told_delay`). A send/end reads `copied` only after `copy_told`.
+/// delay (`RankCredit::told_delay`) and generation. A send/end reads `copied` after `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -579,6 +579,8 @@ impl RankCredit {
 
     /// Taken in lane order: the one order of every hold of them.
     fn lock_lanes(&self) -> [MutexGuard<'_, Dispatches>; DISPATCH_LANES] {
+        #[cfg(test)]
+        tests::pause_before_lock_lanes();
         std::array::from_fn(|i| self.lanes[i].dispatches.lock())
     }
 
@@ -718,7 +720,6 @@ impl RankCredit {
         &self.lanes[4].ended
     }
 
-    #[cfg(feature = "controller")]
     #[inline(always)]
     fn told_delay(&self) -> &AtomicU64 {
         &self.lanes[5].ended.since
@@ -727,33 +728,45 @@ impl RankCredit {
     /// Starts or refreshes the ended-request count behind `publication`, evaluating `sampled`
     /// before taking any lane lock and re-checking under all lane locks. A reload changing
     /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
+    /// An older generation keeps `told_delay` and `told_gen`, advancing only newer publications.
     #[cfg(feature = "controller")]
     pub(crate) fn count_behind(
         &self,
         publication: u64,
         sampled: impl FnOnce() -> u64,
-        delay_micros: u64,
+        (generation, delay_micros): (u64, u64),
         told_micros: u64,
     ) {
+        // Seventh lane's spare room: newest told generation; older callers never replace it or delay.
+        let told_gen = &self.lanes[6].ended.since;
         let unchanged = || {
             let current = self.done.load(Ordering::Acquire) >> DONE_BITS;
+            let seen = told_gen.load(Ordering::Acquire);
             publication == 0
                 || current > publication
                 || (current == publication
-                    && self.told_delay().load(Ordering::Acquire) == delay_micros)
+                    && (generation < seen
+                        || (generation == seen
+                            && self.told_delay().load(Ordering::Acquire) == delay_micros)))
         };
         if unchanged() {
             return;
         }
-        let through = sampled().saturating_sub(delay_micros);
+        let sampled_at = sampled();
         let _held_lanes = self.lock_lanes();
         if unchanged() {
             return;
         }
         let current = self.done.load(Ordering::Relaxed) >> DONE_BITS;
+        let seen = told_gen.load(Ordering::Relaxed);
+        let delay = if generation < seen {
+            self.told_delay().load(Ordering::Relaxed)
+        } else {
+            delay_micros
+        };
+        let through = sampled_at.saturating_sub(delay);
         let told = self.told();
         let prev_through = told.since.swap(through, Ordering::Relaxed);
-        self.told_delay().store(delay_micros, Ordering::Release);
         if current < publication {
             told.sends[0].store(told_micros as i64, Ordering::Relaxed);
             self.done.store(publication << DONE_BITS, Ordering::Release);
@@ -763,6 +776,10 @@ impl RankCredit {
             self.done.store(publication << DONE_BITS, Ordering::Release);
             let oldest = self.release_from.load(Ordering::Relaxed);
             self.oldest_micros.store(oldest, Ordering::Release);
+        }
+        if generation >= seen {
+            self.told_delay().store(delay_micros, Ordering::Release);
+            told_gen.store(generation, Ordering::Release);
         }
     }
 
@@ -782,26 +799,25 @@ impl RankCredit {
         }
     }
 
+    /// `0` while the row was last told under a delay below `delay`. `count_behind` stores
+    /// `told_delay` after `done` and this loads it on both sides of `done`, so a delay change
+    /// mid-read can't pair the new delay with counts made under the old cutoff.
     #[cold]
     #[inline(never)]
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load completion credit")
-    )]
-    pub(crate) fn release_counting(&self, through_micros: u64, publication: u64) -> u32 {
-        self.release_through(through_micros);
+    pub(crate) fn release_counting(&self, through: u64, publication: u64, delay: u64) -> u32 {
+        self.release_through(through);
+        let before = self.told_delay().load(Ordering::Acquire);
         let done = self.done.load(Ordering::Acquire);
         if done >> DONE_BITS != publication {
+            return 0;
+        }
+        if before < delay || self.told_delay().load(Ordering::Acquire) < delay {
             return 0;
         }
         (done & DONE_MASK) as u32
     }
 
     #[inline(always)]
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load completion credit")
-    )]
     pub(crate) fn sent_now(&self) -> SentCredit {
         self.sent_behind(&self.held_word())
     }

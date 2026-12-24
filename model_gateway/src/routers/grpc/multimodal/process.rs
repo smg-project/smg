@@ -49,6 +49,7 @@ struct PreparedMultimodalPart {
     field_layouts: EncoderFieldLayouts,
     keep_on_cpu_keys: Vec<String>,
     encoder_input_key: Option<String>,
+    video_timestamps: Option<Vec<Option<Vec<f64>>>>,
 }
 
 pub(super) trait PreprocessAdmission: Send {
@@ -197,15 +198,10 @@ impl Fetched {
             images: self.images.len(),
             videos: self.videos.len(),
             audios: self.audios.len(),
-            video_frames: self.videos.first().map_or(0, |video| {
-                if video.frames().is_empty() {
-                    video
-                        .rgb_video()
-                        .map_or(0, |rgb_video| rgb_video.frames.len())
-                } else {
-                    video.frames().len()
-                }
-            }),
+            video_frames: self
+                .videos
+                .first()
+                .map_or(0, |video| clip_frame_count(video)),
         }
     }
 
@@ -581,15 +577,22 @@ fn prepared_part(
         &media_info,
         ctx.encoder_budget,
     )?;
+    let preprocessor_config = preprocessor_config_for(ctx.model_config, modality);
     let prompt_replacements = spec
         .prompt_replacements_with_media(
             metadata,
             &preprocessed,
             modality,
             &media_info,
-            preprocessor_config_for(ctx.model_config, modality),
+            preprocessor_config,
         )
         .map_err(|e| anyhow::anyhow!("Failed to compute prompt replacements: {e}"))?;
+    let video_timestamps = if modality == Modality::Video {
+        spec.video_timestamps(metadata, &preprocessed, &media_info, preprocessor_config)
+            .map_err(|e| anyhow::anyhow!("Failed to compute video timestamps: {e}"))?
+    } else {
+        None
+    };
 
     let media_count = media.len();
     anyhow::ensure!(
@@ -635,6 +638,7 @@ fn prepared_part(
         field_layouts: spec.encoder_field_layouts_for(modality),
         keep_on_cpu_keys: spec.keep_on_cpu_keys_for(modality),
         encoder_input_key: spec.encoder_input_key_for(modality),
+        video_timestamps,
     })
 }
 
@@ -685,6 +689,7 @@ fn intermediate_of(
             field_layouts: part.field_layouts,
             keep_on_cpu_keys: part.keep_on_cpu_keys,
             encoder_input_key: part.encoder_input_key,
+            video_timestamps: part.video_timestamps,
         })
         .collect::<Vec<_>>();
     Ok(MultimodalIntermediate::try_new(batches)?
@@ -1072,12 +1077,24 @@ pub(super) fn preprocessor_config_for(
     }
 }
 
+fn clip_frame_count(clip: &VideoClip) -> usize {
+    if clip.frames().is_empty() {
+        clip.rgb_video()
+            .map_or(0, |rgb_video| rgb_video.frames.len())
+    } else {
+        clip.frames().len()
+    }
+}
+
 fn media_item_infos(media: &MediaBatch) -> Vec<MediaItemInfo> {
     match media {
         MediaBatch::Videos(videos) => videos
             .iter()
             .map(|clip| MediaItemInfo {
                 video_sampling: clip.sampling().cloned(),
+                video_sample_fps: Some(clip.sample_fps())
+                    .filter(|fps| fps.is_finite() && *fps > 0.0),
+                video_frame_count: Some(clip_frame_count(clip)).filter(|&count| count > 0),
             })
             .collect(),
         MediaBatch::Images(_) | MediaBatch::Audios(_) => {

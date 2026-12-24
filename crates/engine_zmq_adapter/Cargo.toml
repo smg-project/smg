@@ -6,6 +6,10 @@ description = "Each engine's own gRPC-proto surface over the same-host ZMQ engin
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 
+[features]
+default = []
+test-util = ["engine-zmq-client/test-util"]
+
 [dependencies]
 prost.workspace = true
 prost-types.workspace = true
@@ -27,7 +31,7 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-engine-zmq-client = { workspace = true, features = ["mock-engine"] }
+engine-zmq-client = { workspace = true, features = ["mock-engine", "test-util"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 zeromq.workspace = true

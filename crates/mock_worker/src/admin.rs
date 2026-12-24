@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 
 use crate::{
     admin_ops::AdminOps,
@@ -1138,5 +1138,75 @@ mod tests {
         ] {
             assert!(fail_query(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_advances_admin_fail_until_expiry() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "10")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault));
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let mid = status_json(&engine);
+        let left = mid["fail_secs_left"].as_f64().expect("remaining seconds");
+        assert!(
+            (5.5..=6.5).contains(&left),
+            "expected ~6s left after 4s advance, got {left}"
+        );
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let expired = status_json(&engine);
+        assert_eq!(expired["fail_status"], 0);
+        assert!(expired["fail_secs_left"].is_null());
+        assert_eq!(engine.inject(), None);
+    }
+
+    #[test]
+    fn admin_and_engine_clocks_do_not_panic_outside_tokio_runtime() {
+        let engine = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                let engine = Engine::spawn(engine::EngineParams::default());
+                engine.pause();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                engine.submit(NewRequest {
+                    request_id: "sync-probe".to_string(),
+                    prompt_token_ids: vec![1; 16],
+                    max_new: 2,
+                    choice: 0,
+                    events: tx,
+                });
+                tokio::task::yield_now().await;
+                engine
+            })
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "5")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault));
+        let status = status_json(&engine);
+        assert_eq!(status["fail_status"], 503);
+        let left = status["fail_secs_left"]
+            .as_f64()
+            .expect("remaining seconds");
+        assert!((0.0..=5.0).contains(&left), "unexpected left: {left}");
+        assert!(engine.inject().is_some());
+        assert!(engine.fault_status().fail.is_some());
+        assert!(engine.output_silence().is_some());
+        engine.fault_load_lag_ms(100);
+        let _ = engine.load();
+        let _ = engine.load_truth();
+        engine.fault_load_freeze(true);
+        let _ = engine.load();
     }
 }

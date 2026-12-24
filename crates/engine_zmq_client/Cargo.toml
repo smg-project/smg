@@ -15,6 +15,7 @@ repository = "https://github.com/smg-project/smg"
 # (mock-worker) can run a mock vLLM EngineCore. Always compiled under `cfg(test)`
 # for the crate's own loopback tests.
 mock-engine = []
+test-util = []
 
 [dependencies]
 # Wire codec: msgpack + positional-tuple serde + zero-copy tensor aux-frames.

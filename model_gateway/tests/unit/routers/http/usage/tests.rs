@@ -1145,6 +1145,98 @@ fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
     }
 }
 
+#[tokio::test]
+async fn a_realistic_http_mock_generate_answer_is_read_by_usage_parsers() {
+    use std::time::Duration;
+
+    use mock_worker::{
+        config::Config,
+        engine::{EngineParams, TimingModel},
+        http::serve_with_listener_until,
+    };
+    use serde_json::json;
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Arc::new(Config {
+        http_base_port: port,
+        http_count: 1,
+        grpc_count: 0,
+        realistic: true,
+        output_tokens: 4,
+        engine: EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        },
+        ..Config::default()
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = serve_with_listener_until(cfg, listener, async move {
+        let _ = stopped.await;
+    });
+    let client = crate::server::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let url = format!("http://127.0.0.1:{port}/generate");
+    let post = |body: serde_json::Value| {
+        let client = &client;
+        let url = &url;
+        async move {
+            let resp = client.post(url).json(&body).send().await.expect("send");
+            assert!(resp.status().is_success(), "{body}: {}", resp.status());
+            resp.bytes().await.expect("bytes")
+        }
+    };
+    let requests = async {
+        for (base, want_in) in [
+            (json!({"text": "one two three four five"}), 5u64),
+            (json!({"input_ids": [1, 2, 3]}), 3u64),
+        ] {
+            let mut plain = base.clone();
+            plain["stream"] = json!(false);
+            let counts = generate_counts(&post(plain).await).expect("generate_counts");
+            assert_eq!(
+                (
+                    counts.entries,
+                    counts.prompt_tokens,
+                    counts.completion_tokens
+                ),
+                (1, want_in, 4),
+                "{base}"
+            );
+
+            let mut streamed = base.clone();
+            streamed["stream"] = json!(true);
+            let raw = post(streamed).await;
+            let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+            tracker.feed(&raw);
+            let expected = ReportedUsage {
+                input_tokens: want_in,
+                output_tokens: 4,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            };
+            assert_eq!(
+                tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{base}"
+            );
+        }
+        let _ = stop.send(());
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("realistic mock /generate usage test completes");
+}
+
 #[test]
 fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);

@@ -2451,3 +2451,161 @@ fn a_non_turning_prefill_picker_records_no_prefill_turn() {
         assert_eq!(scratch.prefill_turn(), None);
     }
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_round_robin_pair_populates_prefill_key_during_class_building() {
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+
+    let check = |engine: &Engine,
+                 facts: &RequestFacts<'_>,
+                 pools: PairPools<'_>,
+                 cx: &Constraints<'_>,
+                 label: &str| {
+        let mut scratch = Scratch::new();
+        let decision = engine.decide_pair(
+            facts,
+            &pool,
+            pools,
+            cx,
+            &Constraints::default(),
+            &mut scratch,
+        );
+        assert!(decision.pick().is_some(), "{label}: expected pick");
+        let want_key = pair::prefill_set_key(&scratch.classes, cx.places, pools.prefills.len());
+        assert_ne!(want_key, 0, "{label}: non-empty classes");
+        assert_eq!(
+            scratch.prefill_key, want_key,
+            "{label}: prefill_key computed eagerly during class building"
+        );
+        let expected = scratch.prefill_turn().expect("prefill turn");
+        scratch.classes.clear();
+        assert_eq!(
+            scratch.prefill_turn(),
+            Some(expected),
+            "{label}: prefill_turn must be O(1) without reading scratch.classes"
+        );
+        want_key
+    };
+
+    let engine = pair_engine(round_robin_profile());
+    let (prefills, decodes) = (classed_rows(&[1, 2, 3, 2]), classed_rows(&[3, 1, 2, 1]));
+    check(
+        &engine,
+        &facts,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        "empty PairTable",
+    );
+
+    let (ends, table_classes) = table_of(&[&[1], &[1, 2], &[3]]);
+    let (first_ends, first_classes) = table_of(&[&[1], &[2], &[]]);
+    let (mut prefills, decodes) = (classed_rows(&[1, 2, 3]), classed_rows(&[1, 2, 3]));
+    let full_key = check(
+        &engine,
+        &facts,
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: PairTable::new(&ends, &table_classes),
+            ..PairPools::default()
+        },
+        &cx,
+        "explicit PairTable",
+    );
+    let first_key = check(
+        &engine,
+        &facts,
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: PairTable::new(&ends, &table_classes),
+            first: FirstPartners::new(&first_ends, &first_classes),
+            ..PairPools::default()
+        },
+        &cx,
+        "FirstPartners standing",
+    );
+    assert_ne!(first_key, full_key);
+
+    prefills[0].health.healthy = false;
+    prefills[1].health.healthy = false;
+    let fallback_key = check(
+        &engine,
+        &facts,
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: PairTable::new(&ends, &table_classes),
+            first: FirstPartners::new(&first_ends, &first_classes),
+            ..PairPools::default()
+        },
+        &cx,
+        "FirstPartners fallback",
+    );
+    assert_eq!(fallback_key, full_key);
+
+    let decode_overloaded = Profile {
+        filters: vec![Box::new(NotOverloaded)],
+        ..round_robin_profile()
+    };
+    let steer_engine = Engine::new(
+        vec![round_robin_profile(), decode_overloaded],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let (prefills, mut decodes) = (classed_rows(&[1, 2]), classed_rows(&[1, 2]));
+    for row in &mut decodes {
+        row.health.overloaded = true;
+    }
+    check(
+        &steer_engine,
+        &facts,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        "overload-lifted class rebuild",
+    );
+
+    let session_engine = Engine::new(
+        vec![round_robin_profile()],
+        vec![Binding {
+            sessions: Some(SessionRule {
+                sides: SessionSides::Prefill,
+                ..SESSIONS
+            }),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let (prefills, decodes) = (classed_rows(&[1, 2, 3]), classed_rows(&[1, 2, 3]));
+    let session_facts = RequestFacts {
+        session_key: Identity::plain("eager-prefill-key"),
+        ..facts
+    };
+    let places = [0_u32, 1];
+    check(
+        &session_engine,
+        &session_facts,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        "delegated session unrestricted",
+    );
+    check(
+        &session_engine,
+        &RequestFacts {
+            session_key: Identity::plain("eager-prefill-key-places"),
+            ..facts
+        },
+        PairPools::of(&prefills, &decodes),
+        &Constraints {
+            places: Some(&places),
+            ..cx
+        },
+        "delegated session restricted",
+    );
+}

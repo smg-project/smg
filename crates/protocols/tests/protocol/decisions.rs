@@ -393,6 +393,98 @@ fn json_schema_distinguishes_optional_non_null_fields_from_required_nullable_nam
 }
 
 #[test]
+fn direct_deserializer_handles_tag_order_duplicates_escapes_and_all_paths() {
+    for valid in [
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"q","x":1,"type":"predicate","y":2}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"choices":[1,2],"x":3,"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"\u0074ype":"predicate","\u0069nstructions":"q","choices":[1,2]}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"choices":[{"value":true}],"name":"c","type":"choice","instructions":"pick"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"levels":[{"label":"hi"}],"type":"score","instructions":"rate","x":1,"x":2}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"q"}],"k":1,"k":2}"#,
+    ] {
+        let from_str: DecisionsRequest = serde_json::from_str(valid).unwrap();
+        let from_slice: DecisionsRequest = serde_json::from_slice(valid.as_bytes()).unwrap();
+        let val: Value = serde_json::from_str(valid).unwrap();
+        let from_val: DecisionsRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            serde_json::to_string(&from_str).unwrap(),
+            serde_json::to_string(&from_slice).unwrap(),
+            "{valid}"
+        );
+        assert_eq!(
+            serde_json::to_string(&from_str).unwrap(),
+            serde_json::to_string(&from_val).unwrap(),
+            "{valid}"
+        );
+        #[cfg(feature = "axum")]
+        {
+            use axum::{body::Body, extract::FromRequest, http::Request};
+            use openai_protocol::validated::ValidatedJson;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let req = Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(valid))
+                .unwrap();
+            let ValidatedJson(from_vj) = rt
+                .block_on(ValidatedJson::<DecisionsRequest>::from_request(req, &()))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&from_str).unwrap(),
+                serde_json::to_string(&from_vj).unwrap(),
+                "ValidatedJson wire order {valid}"
+            );
+        }
+    }
+
+    for invalid in [
+        r#"{"model":"m","model":"n","input":"hi","questions":[{"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","safety_identifier":null,"safety_identifier":"s","input":"hi","questions":[{"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","type":"score","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a","type":"predicate","instructions":"b"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a","name":null,"type":"predicate"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":123,"instructions":"a"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a","type":"bogus"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"choice","instructions":"pick"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"score","instructions":"rate"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":123}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"choices":"bad","instructions":"pick","type":"choice"}]}"#,
+        r#"{"model":"m","input":[{"bad":1}],"questions":[{"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":123,"type":"bogus"}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<DecisionsRequest>(invalid).is_err(),
+            "str accepted {invalid}"
+        );
+        assert!(
+            serde_json::from_slice::<DecisionsRequest>(invalid.as_bytes()).is_err(),
+            "slice accepted {invalid}"
+        );
+        #[cfg(feature = "axum")]
+        {
+            use axum::{body::Body, extract::FromRequest, http::Request};
+            use openai_protocol::validated::ValidatedJson;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let req = Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(invalid))
+                .unwrap();
+            assert!(
+                rt.block_on(ValidatedJson::<DecisionsRequest>::from_request(req, &()))
+                    .is_err(),
+                "ValidatedJson accepted {invalid}"
+            );
+        }
+    }
+}
+
+#[test]
 fn validation_counts_unicode_scalars_and_collects_multi_field_errors() {
     for (id, ok) in [
         ("é".repeat(128), true),

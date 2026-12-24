@@ -41,6 +41,7 @@ use llama4::Llama4Spec;
 use llava::{LlavaNextSpec, LlavaSpec};
 use minimax_m3::MiniMaxM3VisionSpec;
 use mistral3::Mistral3Spec;
+pub use mistral3::{mistral3_config_from_tekken_file, mistral3_config_from_tekken_json};
 use muse_spark::MuseSparkSpec;
 use nemotron_omni::NemotronOmniSpec;
 use nemotron_transcribe::NemotronTranscribeSpec;

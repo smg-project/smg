@@ -55,17 +55,34 @@ fn is_series(model: &str, markers: &[&str]) -> bool {
     super::served_under(model, |name| model_matches(name, markers))
 }
 
-fn is_glm53(model: &str) -> bool {
+pub(super) fn is_glm53(model: &str) -> bool {
     is_series(model, &GLM53_MARKERS)
+}
+
+pub(super) fn is_versioned_glm_name(model: &str) -> bool {
+    model.split('/').any(|segment| {
+        super::starts_with_ignore_ascii_case(segment, "glm")
+            && segment[3..]
+                .trim_start_matches(['-', '_'])
+                .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+pub(super) fn is_glm53_name(model: &str) -> bool {
+    model_matches(model, &GLM53_MARKERS)
 }
 
 pub(super) fn is_glm53_flash(model: &str) -> bool {
     is_series(model, &GLM53_FLASH_MARKERS)
 }
 
+pub(super) fn is_glm53_flash_name(model: &str) -> bool {
+    model_matches(model, &GLM53_FLASH_MARKERS)
+}
+
 /// z.ai reads minimal as low, medium as high and xhigh as max; `none` gives `None` because the
 /// series cannot switch thinking off.
-fn glm53_level(effort: &str) -> Option<&'static str> {
+pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
     match effort {
         "low" | "minimal" => Some("low"),
         "high" | "medium" => Some("high"),
@@ -74,33 +91,36 @@ fn glm53_level(effort: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn uses_sampling_defaults(model: &str) -> bool {
+    model_matches(model, &DEFAULTS_MARKERS)
+}
+
+pub(super) fn apply_sampling_defaults(req: &mut ChatCompletionRequest) {
+    req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
+    req.top_p.get_or_insert(DEFAULT_TOP_P);
+}
+
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let flash = is_glm53_flash(&req.model);
+    let sampling = (req.temperature, req.top_p, req.top_k);
     if (req.temperature.is_none() || req.top_p.is_none())
-        && (flash || is_series(&req.model, &DEFAULTS_MARKERS))
+        && (flash || super::served_under(&req.model, uses_sampling_defaults))
     {
-        req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
-        req.top_p.get_or_insert(DEFAULT_TOP_P);
+        apply_sampling_defaults(req);
     }
     if flash {
-        if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
-            req.temperature = Some(0.0);
-            req.top_p = Some(1.0);
-            req.top_k = Some(1);
-        } else if req.top_p == Some(0.0) {
-            // The gRPC backends interpret a zero top_p as unset, so zero top-p is encoded as top-1.
-            req.top_p = Some(1.0);
-            req.top_k = Some(1);
+        apply_flash_sampling(req);
+        if sampling != (req.temperature, req.top_p, req.top_k) {
+            req.profile_rewrites
+                .get_or_insert_default()
+                .flash_sampling
+                .get_or_insert(sampling);
         }
     }
     if (req.reasoning_effort.is_some() || req.thinking.as_ref().is_some_and(|t| t.effort.is_some()))
         && (flash || is_glm53(&req.model))
     {
-        for effort in super::effort_fields(req) {
-            if let Some(level) = glm53_level(effort) {
-                *effort = level.into();
-            }
-        }
+        super::map_chat_efforts(req, glm53_level);
     }
     if let Some(clear) = req.thinking.as_ref().and_then(|t| t.clear_thinking) {
         req.chat_template_kwargs
@@ -113,31 +133,64 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     }
 }
 
+pub(super) fn apply_flash_sampling(req: &mut ChatCompletionRequest) {
+    if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
+        req.temperature = Some(0.0);
+        req.top_p = Some(1.0);
+        req.top_k = Some(1);
+    } else if req.top_p == Some(0.0) {
+        // The gRPC backends interpret a zero top_p as unset, so zero top-p is encoded as top-1.
+        req.top_p = Some(1.0);
+        req.top_k = Some(1);
+    }
+}
+
+pub(super) fn map_glm53_efforts(req: &mut ChatCompletionRequest) {
+    for effort in super::effort_fields(req) {
+        if let Some(level) = glm53_level(effort) {
+            level.clone_into(effort);
+        }
+    }
+}
+
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if is_glm53_flash(&req.model) {
         validate_flash_sampling(req)?;
     }
-    let glm53 = is_glm53(&req.model);
-    validate_thinking_type(req, glm53)?;
-    if glm53 {
-        validate_thinking_enabled(req)?;
-        validate_efforts(
-            req,
-            |effort| glm53_level(effort).is_some(),
-            "low, high or max, or minimal, medium or xhigh",
-        )?;
-    } else {
-        validate_efforts(
-            req,
-            |effort| REASONING_EFFORTS.contains(&effort),
-            "none, minimal, low, medium, high, xhigh or max",
-        )?;
-    }
+    validate_thinking(req, is_glm53(&req.model))?;
+    validate_tools_and_content(req)
+}
+
+pub(super) fn validate_tools_and_content(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
     validate_tools(req)?;
     validate_content_parts(req)
 }
 
-fn validate_flash_sampling(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+pub(super) fn validate_thinking(
+    req: &ChatCompletionRequest,
+    glm53: bool,
+) -> Result<(), validator::ValidationError> {
+    validate_thinking_type(req, glm53)?;
+    if !glm53 {
+        return validate_efforts(
+            req,
+            |effort| REASONING_EFFORTS.contains(&effort),
+            "none, minimal, low, medium, high, xhigh or max",
+        );
+    }
+    validate_thinking_enabled(req)?;
+    validate_efforts(
+        req,
+        |effort| glm53_level(effort).is_some(),
+        "low, high or max, or minimal, medium or xhigh",
+    )
+}
+
+pub(super) fn validate_flash_sampling(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
     if req
         .other
         .get(DO_SAMPLE)

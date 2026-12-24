@@ -65,6 +65,7 @@ fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
                         placeholder_lengths: vec![4; count],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: hashes,
                     }],
                     shm_name: None,
@@ -751,6 +752,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["aa".repeat(32)],
                     }],
                     shm_name: None,
@@ -860,6 +862,7 @@ async fn shm_guard_unlinks_after_release_and_on_unsent_error() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["cc".repeat(32)],
                     }],
                     shm_name: Some("smg-epd-test-1".into()),
@@ -1358,6 +1361,7 @@ fn encoder_server_prepare_warmup_image_runs_before_ready_and_releases_budget() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["aa".repeat(32)],
                     }],
                     shm_name: Some("smg-epd-warmup.bin".into()),
@@ -1662,4 +1666,68 @@ fn encoder_rank_record_stamps_single_rank_mask() {
     assert_eq!(record.dp_rank_mask, Some(0b1));
     assert!(service.rank_record(1).is_none());
     server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
+    let with_timestamps = NativeBatchMeta {
+        pixel_dtype: "bfloat16".into(),
+        pixel_shape: vec![24, 3],
+        pixel_offset: 0,
+        pixel_nbytes: 144,
+        grid_thw: vec![[2, 2, 2], [2, 2, 2], [3, 2, 2]],
+        placeholder_lengths: vec![2, 2, 3],
+        second_per_grid_ts: None,
+        second_per_grid_shape: Vec::new(),
+        video_timestamps: Some(vec![
+            Some(vec![0.25, 1.25]),
+            None,
+            Some(vec![0.5, 1.5, 2.5]),
+        ]),
+        item_hashes: vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+    };
+    let envelope = compact_artifact_v2(None, 0, &[with_timestamps]);
+    let batch_json = &envelope["batches"][0];
+    assert_eq!(
+        batch_json["video_timestamps"],
+        json!([[0.25, 1.25], null, [0.5, 1.5, 2.5]])
+    );
+    assert!(
+        batch_json.get("second_per_grid_ts").is_none(),
+        "second_per_grid_ts must be omitted when None"
+    );
+
+    let roundtrip: NativeBatchMeta = serde_json::from_value(batch_json.clone()).unwrap();
+    assert_eq!(
+        roundtrip.video_timestamps,
+        Some(vec![
+            Some(vec![0.25, 1.25]),
+            None,
+            Some(vec![0.5, 1.5, 2.5]),
+        ])
+    );
+    assert_eq!(roundtrip.second_per_grid_ts, None);
+
+    let without_timestamps = NativeBatchMeta {
+        pixel_dtype: "bfloat16".into(),
+        pixel_shape: vec![8, 3],
+        pixel_offset: 0,
+        pixel_nbytes: 48,
+        grid_thw: vec![[2, 2, 2]],
+        placeholder_lengths: vec![2],
+        second_per_grid_ts: Some(vec![1.0]),
+        second_per_grid_shape: vec![1],
+        video_timestamps: None,
+        item_hashes: vec!["c".repeat(64)],
+    };
+    let legacy_envelope = compact_artifact_v2(None, 0, &[without_timestamps]);
+    let legacy_json = &legacy_envelope["batches"][0];
+    assert!(
+        legacy_json.get("video_timestamps").is_none(),
+        "video_timestamps must be omitted when None for backward compatibility"
+    );
+    assert_eq!(legacy_json["second_per_grid_ts"], json!([1.0]));
+    let legacy_roundtrip: NativeBatchMeta = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert_eq!(legacy_roundtrip.video_timestamps, None);
+    assert_eq!(legacy_roundtrip.second_per_grid_ts, Some(vec![1.0]));
 }

@@ -1224,10 +1224,14 @@ fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
         Grammar::Tag(tag) => tag_ends(tag, text, at),
         Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags,
             at_least_one,
             stop_after_first,
-        } => triggered(triggers, tags, *at_least_one, *stop_after_first, text, at),
+        } => {
+            assert!(excludes.is_empty(), "the walk holds no excluded text out");
+            triggered(triggers, tags, *at_least_one, *stop_after_first, text, at)
+        }
         Grammar::TagsWithSeparator {
             tags,
             separator,

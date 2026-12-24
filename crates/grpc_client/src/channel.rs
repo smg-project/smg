@@ -30,13 +30,15 @@ mod connection;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "test-util")]
+use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        atomic::{fence, AtomicU64, Ordering},
+        Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -44,6 +46,7 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use rustls::{
     crypto::{ring, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
@@ -51,14 +54,18 @@ use rustls::{
     version::{TLS12, TLS13},
     ClientConfig, RootCertStore,
 };
-use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
+use smg_worker::worker::{
+    EngineDial, GrpcPolicyRefusal, GrpcSendPolicy, TransportState, TransportStateHook,
+};
+#[cfg(feature = "test-util")]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
         http::{
             header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
-            HeaderMap, Request, Response, Version,
+            HeaderMap, Request, Response, StatusCode, Version,
         },
         Body as _, Bytes, Service,
     },
@@ -67,10 +74,27 @@ use tonic::{
 use tracing::{debug, info};
 
 use self::connection::{Connection, DialFailure, End, KeepAliveTimeout, TlsDial, ALPN_H2};
+use crate::RequestDeadline;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 static GRPC_STATUS: HeaderName = HeaderName::from_static("grpc-status");
+
+/// The response metadata key under which a servicer's health check names its instance.
+pub const INSTANCE_ID_METADATA_KEY: &str = "smg-instance-id";
+
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+
+fn check_policy(policy: Option<&dyn GrpcSendPolicy>) -> Result<(), tonic::Status> {
+    if let Some(policy) = policy {
+        policy.check().map_err(|reason| {
+            let mut status = tonic::Status::unavailable(reason);
+            status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
+            status
+        })?;
+    }
+    Ok(())
+}
 
 /// Without its own bound, a dial to a black-holing peer sits in `SYN_SENT` until the kernel gives
 /// up, about 127s with default `tcp_syn_retries`.
@@ -93,6 +117,48 @@ pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
+    confirm: Option<Weak<Shared>>,
+    framing: GrpcFraming,
+}
+
+#[derive(Debug, Default)]
+struct GrpcFraming {
+    header: [u8; 5],
+    header_len: u8,
+    remaining: usize,
+    complete: bool,
+    invalid: bool,
+    allow_compressed: bool,
+}
+
+impl GrpcFraming {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.invalid {
+            if self.remaining > 0 {
+                let take = self.remaining.min(bytes.len());
+                self.remaining -= take;
+                bytes = &bytes[take..];
+                self.complete |= self.remaining == 0;
+            } else {
+                let start = usize::from(self.header_len);
+                let take = (5 - start).min(bytes.len());
+                self.header[start..start + take].copy_from_slice(&bytes[..take]);
+                self.header_len += take as u8;
+                bytes = &bytes[take..];
+                if self.header_len == 5 {
+                    self.header_len = 0;
+                    let [flag, b0, b1, b2, b3] = self.header;
+                    self.invalid = flag > u8::from(self.allow_compressed);
+                    self.remaining = u32::from_be_bytes([b0, b1, b2, b3]) as usize;
+                    self.complete |= !self.invalid && self.remaining == 0;
+                }
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.invalid && self.complete && self.header_len == 0 && self.remaining == 0
+    }
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -122,25 +188,35 @@ impl Service<Request<tonic::body::Body>> for Channel {
         if let Some(authorization) = &self.shared.authorization {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
+        let path = parts.uri.path();
+        let confirm = (self.shared.transport_hook.is_some()
+            && !path.ends_with("/SubscribeKvEvents")
+            && !path.ends_with("/HealthCheck")
+            && !path.starts_with("/grpc.health.v1.Health/")
+            && !path.ends_with("/GetLoads")
+            && !path.ends_with("/Generate"))
+        .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
         let policy = self.policy.clone();
         Box::pin(async move {
-            let mut connection = shared.ready().await?;
+            let mut connection = if let Some(pinned) = &shared.pinned {
+                let mut connection = pinned.clone();
+                poll_fn(|cx| connection.requests.poll_ready(cx))
+                    .await
+                    .map_err(|e| connection.end.failure(e))?;
+                connection
+            } else {
+                shared.ready().await?
+            };
             // A queued call or a retained client's Abort can outlive plaintext permission.
-            if let Some(policy) = policy {
-                policy.check().map_err(|reason| {
-                    let mut status = tonic::Status::unavailable(reason);
-                    status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
-                    status
-                })?;
-            }
+            check_policy(policy.as_deref())?;
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, ended).await
+            exchange(response, stream, body, connection.end, confirm, ended).await
         })
     }
 }
@@ -388,6 +464,16 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
     }
 }
 
+#[cfg(feature = "test-util")]
+type CustomDial = Arc<
+    dyn Fn(
+            RequestDeadline,
+            Option<Weak<Shared>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Connection, BoxError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -409,9 +495,80 @@ pub(crate) struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
+    transport_hook: Option<TransportStateHook>,
+    notify_lock: Mutex<()>,
+    /// A pinned channel sends on this one connection and never dials.
+    pinned: Option<Connection>,
+    #[cfg(feature = "test-util")]
+    custom_dial: Option<CustomDial>,
 }
 
 impl Channel {
+    /// Build an unconnected channel that dials and re-dials through `connector`.
+    #[cfg(feature = "test-util")]
+    pub fn from_connector<F, Fut, IO>(connector: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let origin = Uri::from_static("http://in-memory.invalid");
+        let peer = peer_of(&origin);
+        let connector = Arc::new(connector);
+        let custom_dial: CustomDial = Arc::new(move |deadline, owner| {
+            let connector = Arc::clone(&connector);
+            let peer = peer.clone();
+            Box::pin(
+                async move { connection::connect_with(&*connector, &peer, deadline, owner).await },
+            )
+        });
+        let shared = Arc::new(Shared {
+            origin,
+            authorization: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            tls: None,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            pinned: None,
+            custom_dial: Some(custom_dial),
+        });
+        Self {
+            shared,
+            policy: None,
+        }
+    }
+
+    /// Connect a channel eagerly through `connector`, reusing it on redials.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_with_connector<F, Fut, IO>(connector: F) -> Result<Self, BoxError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let channel = Self::from_connector(connector);
+        channel.shared.dial().await?;
+        Ok(channel)
+    }
+
+    /// Connect a channel over one in-memory stream; subsequent redials fail with `NotConnected`.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_io<IO>(io: IO) -> Result<Self, BoxError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let slot = Mutex::new(Some(io));
+        Self::connect_with_connector(move || {
+            let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
+            std::future::ready(io.ok_or_else(closed))
+        })
+        .await
+    }
+
     /// A channel to `endpoint` that dials on its first call.
     #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
@@ -436,7 +593,8 @@ impl Channel {
         tls: Option<GrpcTlsConfig>,
     ) -> Result<Self, BoxError> {
         let key = checked_key(dial)?.map(Arc::as_ref);
-        let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls)?;
+        let hook = dial.transport_hook().cloned();
+        let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls, hook)?;
         Ok(Self::from_shared(shared, dial))
     }
 
@@ -449,6 +607,94 @@ impl Channel {
 
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
+    }
+
+    /// The remote socket address of the live connection; `None` without one, or off TCP.
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.shared
+            .pinned
+            .clone()
+            .or_else(|| self.shared.live())
+            .filter(|conn| !conn.end.closed.load(Ordering::Acquire))
+            .and_then(|conn| conn.end.peer_addr.get().copied())
+    }
+
+    /// The `smg-instance-id` that the peer's health check answers with on this channel's live
+    /// connection; `Ok(None)` when the peer names no instance. It does not connect: when no
+    /// connection is live it fails at once, so a caller that needs one makes a call first.
+    pub async fn probe_instance_id(&self) -> Result<Option<String>, tonic::Status> {
+        let connection = match &self.shared.pinned {
+            Some(pinned) => pinned.clone(),
+            None => self.shared.live().ok_or_else(|| {
+                tonic::Status::unavailable("channel has no live connection to probe")
+            })?,
+        };
+        let deadline = RequestDeadline::after(self.shared.connect_timeout);
+        let id = tokio::time::timeout_at(deadline.at(), self.probe_id(connection))
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded("identity probe timed out"))
+            })?;
+        Ok(id.and_then(|value| value.to_str().ok().map(str::to_owned)))
+    }
+
+    async fn probe_id(&self, connection: Connection) -> Result<Option<HeaderValue>, tonic::Status> {
+        let body = tonic::body::Body::new(Full::new(Bytes::from_static(&[0; 5])));
+        let request = Request::post("/grpc.health.v1.Health/Check")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(body)
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let mut pinned = Self {
+            shared: self.shared.new_pinned(connection),
+            policy: self.policy.clone(),
+        };
+        let response = pinned
+            .call(request)
+            .await
+            .map_err(tonic::Status::from_error)?;
+        let http = response.status();
+        let id = response
+            .headers()
+            .get(INSTANCE_ID_METADATA_KEY)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        let mut code = response
+            .headers()
+            .get(&GRPC_STATUS)
+            .map(|v| Code::from_bytes(v.as_bytes()));
+        if code.is_none() && !response.body().is_end_stream() {
+            let collected = Limited::new(response.into_body(), MAX_PROBE_BODY_BYTES)
+                .collect()
+                .await
+                .map_err(|e| {
+                    if e.is::<LengthLimitError>() {
+                        tonic::Status::unavailable(e.to_string())
+                    } else {
+                        tonic::Status::from_error(e)
+                    }
+                })?;
+            code = collected
+                .trailers()
+                .and_then(|t| t.get(&GRPC_STATUS))
+                .map(|v| Code::from_bytes(v.as_bytes()));
+        }
+        let code = code.or(match http {
+            StatusCode::NOT_FOUND => Some(Code::Unimplemented),
+            StatusCode::FORBIDDEN => Some(Code::PermissionDenied),
+            _ => None,
+        });
+        match code {
+            Some(Code::Ok) => Ok(id),
+            Some(Code::Unimplemented | Code::NotFound | Code::PermissionDenied) => Ok(None),
+            Some(other) => Err(tonic::Status::unavailable(format!(
+                "identity probe answered gRPC status {other:?}"
+            ))),
+            None => Err(tonic::Status::unavailable(format!(
+                "identity probe answered HTTP {} without grpc-status",
+                http.as_u16()
+            ))),
+        }
     }
 }
 
@@ -485,6 +731,11 @@ fn origin_of(endpoint: &str, has_tls: bool) -> Result<Uri, BoxError> {
 
 const INVALID_KEY: &str = "the worker's API key is not a valid header value";
 
+/// Whether `reason` from a stock gRPC channel connect is independent of the worker's API key.
+pub fn is_key_independent_connect_failure(reason: &str) -> bool {
+    reason != INVALID_KEY
+}
+
 pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'static str> {
     if dial.key_unsent() {
         return Err(INVALID_KEY);
@@ -520,7 +771,7 @@ impl Shared {
         connect_timeout: Duration,
         key: Option<&str>,
     ) -> Result<Arc<Self>, BoxError> {
-        Self::unconnected_tls(endpoint, connect_timeout, key, None)
+        Self::unconnected_tls(endpoint, connect_timeout, key, None, None)
     }
 
     fn unconnected_tls(
@@ -528,6 +779,7 @@ impl Shared {
         connect_timeout: Duration,
         key: Option<&str>,
         tls: Option<GrpcTlsConfig>,
+        transport_hook: Option<TransportStateHook>,
     ) -> Result<Arc<Self>, BoxError> {
         let origin = origin_of(endpoint, tls.is_some())?;
         let tls = if let (Some("https"), Some(cfg)) = (origin.scheme_str(), tls) {
@@ -548,7 +800,52 @@ impl Shared {
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
+            transport_hook,
+            notify_lock: Mutex::new(()),
+            pinned: None,
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
         }))
+    }
+
+    fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
+        if let Some(hook) = &self.transport_hook {
+            let _g = self.notify_lock.lock();
+            match end {
+                Some(e) if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match state {
+                    TransportState::Failed if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
+                    TransportState::Connected
+                        if !e.closed.load(Ordering::Acquire)
+                            && !e.failed_reported.load(Ordering::Acquire)
+                            && !e.confirmed.swap(true, Ordering::AcqRel) => {}
+                    _ => return,
+                },
+                Some(_) => return,
+                None => {
+                    if let (TransportState::Failed, Some(l)) = (state, self.live()) {
+                        l.end.confirmed.store(true, Ordering::Release);
+                    }
+                }
+            }
+            hook(state);
+        }
+    }
+
+    fn new_pinned(&self, conn: Connection) -> Arc<Self> {
+        Arc::new(Self {
+            origin: self.origin.clone(),
+            authorization: self.authorization.clone(),
+            connect_timeout: self.connect_timeout,
+            tls: None,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            pinned: Some(conn),
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
+        })
     }
 
     fn live(&self) -> Option<Connection> {
@@ -562,7 +859,7 @@ impl Shared {
     /// has room for a stream (h2 queues the call behind the peer's
     /// concurrency limit here, no error), else the one a dial under the
     /// call gives.
-    async fn ready(&self) -> Result<Connection, BoxError> {
+    async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
         if let Some(mut live) = self.live() {
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
@@ -575,7 +872,7 @@ impl Shared {
         Ok(connection)
     }
 
-    async fn connected(&self) -> Result<Connection, BoxError> {
+    async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let dials_before = self.dials.load(Ordering::Acquire);
         let mut last_dial = self.dial.lock().await;
         if let Some(mut live) = self.live() {
@@ -602,14 +899,28 @@ impl Shared {
     }
 
     /// Dials the origin and publishes the connection to the clones.
-    async fn dial(&self) -> Result<Connection, BoxError> {
-        let connection =
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await?;
+    async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
+        let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
+        let dial_deadline = RequestDeadline::after(self.connect_timeout);
+        #[cfg(feature = "test-util")]
+        let dialled = if let Some(custom_dial) = &self.custom_dial {
+            custom_dial(dial_deadline, owner).await
+        } else {
+            connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), None, owner).await
+        };
+        #[cfg(not(feature = "test-util"))]
+        let dialled =
+            connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), None, owner).await;
+        let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
         let previous = self
             .live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
+        fence(Ordering::SeqCst);
+        if connection.end.closed.load(Ordering::Acquire) {
+            self.notify(Some(&connection.end), TransportState::Failed);
+        }
         if previous.is_some() {
             info!(
                 "re-dialled {} after its connection ended",
@@ -627,6 +938,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
+    confirm: Option<Weak<Shared>>,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -645,10 +957,36 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
+    let confirm = confirm.filter(|_| {
+        !end.confirmed.load(Ordering::Acquire)
+            && parts.status == 200
+            && !stream.is_end_stream()
+            && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
+                matches!(
+                    Code::from_bytes(s.as_bytes()),
+                    Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Aborted
+                )
+            })
+    });
+    let allow_compressed = confirm.is_some()
+        && parts
+            .headers
+            .get("grpc-encoding")
+            .is_some_and(|v| v != "identity");
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
-    Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
+    let body = RecvBody {
+        stream,
+        write,
+        end,
+        confirm,
+        framing: GrpcFraming {
+            allow_compressed,
+            ..Default::default()
+        },
+    };
+    Ok(Response::from_parts(parts, body))
 }
 
 enum Unwritten {
@@ -799,10 +1137,22 @@ impl http_body::Body for RecvBody {
                 .flow_control()
                 .release_capacity(data.len())
                 .map_err(|e| this.end.failure(e))?;
+            if this.confirm.is_some() && !data.is_empty() {
+                this.framing.feed(&data);
+            }
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
             Some(mut trailers) => {
+                if this.framing.is_complete()
+                    && trailers
+                        .get(&GRPC_STATUS)
+                        .is_some_and(|s| Code::from_bytes(s.as_bytes()) == Code::Ok)
+                {
+                    if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
+                        shared.notify(Some(&this.end), TransportState::Connected);
+                    }
+                }
                 redact_grpc_status(&mut trailers);
                 Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }

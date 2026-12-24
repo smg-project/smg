@@ -23,13 +23,13 @@ use engine_zmq_client::{
     ConnectedEngine, EngineId,
 };
 use futures::Stream;
-use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerType};
+use openai_protocol::worker::WorkerType;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto, vllm_proto as vllm};
 use tracing::warn;
 
 use crate::{
     abort_status::engine_abort_status,
-    client::declared_worker_type,
+    client::{declared_worker_type, ObservedRankLoad},
     context_window::admit_prompt,
     fanout::fan_out_n,
     pin_yield::PinYieldNote,
@@ -705,13 +705,13 @@ impl TokenSpeedHandshakes {
 /// by.
 pub(crate) fn loads_by_rank(
     ranks: &RankIndices,
-    load_of: impl Fn(u32) -> Option<SchedulerLoadSnapshot>,
-) -> Vec<SchedulerLoadSnapshot> {
+    load_of: impl Fn(u32) -> Option<ObservedRankLoad>,
+) -> Vec<ObservedRankLoad> {
     (0..ranks.len())
         .filter_map(|rank| {
             let rank = u32::try_from(rank).ok()?;
             let mut load = load_of(ranks.index_of(rank)?)?;
-            load.dp_rank = i32::try_from(rank).ok()?;
+            load.snapshot.dp_rank = i32::try_from(rank).ok()?;
             Some(load)
         })
         .collect()
@@ -2003,26 +2003,42 @@ pub(crate) mod tests {
 
     #[test]
     fn loads_are_numbered_by_rank_not_by_engine_index() {
+        use openai_protocol::worker::SchedulerLoadSnapshot;
+
         let load_of = |index: u32| {
-            (index != 7).then(|| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(index).unwrap(),
-                num_running_reqs: i32::try_from(index).unwrap() * 10,
-                ..Default::default()
+            let waiting = match index {
+                0 => None,
+                1 => Some(0),
+                _ => Some(u64::from(index) * 100),
+            };
+            (index != 7).then(|| ObservedRankLoad {
+                snapshot: SchedulerLoadSnapshot {
+                    dp_rank: i32::try_from(index).unwrap(),
+                    num_running_reqs: i32::try_from(index).unwrap() * 10,
+                    ..Default::default()
+                },
+                waiting_uncached_tokens: waiting,
             })
         };
-        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32)> {
+        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32, Option<u64>)> {
             loads_by_rank(&ranks, load_of)
                 .into_iter()
-                .map(|load| (load.dp_rank, load.num_running_reqs))
+                .map(|load| {
+                    (
+                        load.snapshot.dp_rank,
+                        load.snapshot.num_running_reqs,
+                        load.waiting_uncached_tokens,
+                    )
+                })
                 .collect()
         };
         assert_eq!(
             running_by_rank(RankIndices::new(vec![1, 0])),
-            vec![(0, 10), (1, 0)]
+            vec![(0, 10, Some(0)), (1, 0, None)]
         );
         assert_eq!(
             running_by_rank(RankIndices::new(vec![4, 7, 3])),
-            vec![(0, 40), (2, 30)]
+            vec![(0, 40, Some(400)), (2, 30, Some(300))]
         );
     }
 

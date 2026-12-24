@@ -60,6 +60,7 @@ pub struct Encoders(Option<Box<Named>>);
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
+    overload_lifted: bool,
     send: Option<Owed>,
     #[cfg(feature = "follower")]
     host_placed: Option<Box<HostPlaced>>,
@@ -81,7 +82,7 @@ fn take_room() -> Box<Named> {
 #[cold]
 #[inline(never)]
 fn take_room_slow() -> Box<Named> {
-    Encoders::room(Box::default(), false, None)
+    Encoders::room(Box::default(), false, false, None)
 }
 
 impl Named {
@@ -90,6 +91,7 @@ impl Named {
         let Self {
             workers,
             one,
+            overload_lifted,
             send,
             #[cfg(feature = "follower")]
             host_placed,
@@ -102,6 +104,7 @@ impl Named {
             return false;
         }
         *one = false;
+        *overload_lifted = false;
         *send = None;
         true
     }
@@ -111,6 +114,7 @@ impl Named {
         let Self {
             workers,
             one,
+            overload_lifted,
             send,
             #[cfg(feature = "follower")]
             host_placed,
@@ -119,7 +123,7 @@ impl Named {
         if host_placed.is_some() {
             return false;
         }
-        workers.is_empty() && !*one && send.is_none()
+        workers.is_empty() && !*one && !*overload_lifted && send.is_none()
     }
 }
 
@@ -268,22 +272,66 @@ impl PinOwed {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DropTarget(pub(super) &'static InProcess, pub(super) (WorkerId, u16));
+
+impl fmt::Debug for DropTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DropTarget").field(&self.1).finish()
+    }
+}
+
 #[derive(Debug)]
 enum Owed {
     Counts(SendOwed),
     Table(PinOwed),
+    DropOnly(DropTarget),
 }
 
 impl Encoders {
+    #[cfg(feature = "follower")]
     #[must_use]
-    pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool) -> Self {
-        Self(Some(Self::room(workers.into_boxed_slice(), one, None)))
+    pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool, overload_lifted: bool) -> Self {
+        Self(Some(Self::room(
+            workers.into_boxed_slice(),
+            one,
+            overload_lifted,
+            None,
+        )))
     }
 
-    fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<Owed>) -> Box<Named> {
+    pub(crate) fn set_workers(
+        &mut self,
+        workers: Vec<Arc<dyn Worker>>,
+        one: bool,
+        overload_lifted: bool,
+    ) {
+        let named = self
+            .0
+            .get_or_insert_with(|| Self::room(Box::default(), false, false, None));
+        named.workers = workers.into_boxed_slice();
+        named.one = one;
+        named.overload_lifted = overload_lifted;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_flight_drop(door: &'static InProcess, rank: (WorkerId, u16)) -> Self {
+        let mut named = take_room();
+        named.send = Some(Owed::DropOnly(DropTarget(door, rank)));
+        Self(Some(named))
+    }
+
+    fn room(
+        workers: Box<[Arc<dyn Worker>]>,
+        one: bool,
+        overload_lifted: bool,
+        send: Option<Owed>,
+    ) -> Box<Named> {
         Box::new(Named {
             workers,
             one,
+            overload_lifted,
             send,
             #[cfg(feature = "follower")]
             host_placed: None,
@@ -294,7 +342,7 @@ impl Encoders {
     fn host_placed(&mut self) -> &mut HostPlaced {
         let named = self
             .0
-            .get_or_insert_with(|| Self::room(Box::default(), false, None));
+            .get_or_insert_with(|| Self::room(Box::default(), false, false, None));
         named.host_placed.get_or_insert_with(Box::default)
     }
 
@@ -334,6 +382,7 @@ impl Encoders {
         Self(Some(Self::room(
             Box::default(),
             false,
+            false,
             Some(Owed::Counts(send)),
         )))
     }
@@ -359,6 +408,7 @@ impl Encoders {
             _ => return None,
         };
         named.one = false;
+        named.overload_lifted = false;
         let _ = ROOM.try_with(|slot| slot.replace(Some(named)));
         Some(send)
     }
@@ -443,6 +493,7 @@ impl Encoders {
             .is_some_and(|named| match named.send.as_ref() {
                 Some(Owed::Counts(send)) => send.owes == Owes::Send,
                 Some(Owed::Table(pin)) => pin.owes == Owes::Send,
+                Some(Owed::DropOnly(_)) => false,
                 None => false,
             })
     }
@@ -465,6 +516,7 @@ impl Encoders {
                 (pin.stated.worker, stated_rank(&worker.metadata().spec)),
                 None,
             )),
+            Owed::DropOnly(target) => Some((target.0, target.1, None)),
         }
     }
 
@@ -504,6 +556,14 @@ impl Encoders {
     #[must_use]
     pub fn one(&self) -> bool {
         self.0.as_deref().is_some_and(|named| named.one)
+    }
+
+    /// Whether this decision lifted the overload veto to pick the encoders: false where the
+    /// caller's constraints had already lifted it
+    /// ([`EncodePlaced::overload_lifted`](crate::engine::EncodePlaced::overload_lifted)).
+    #[must_use]
+    pub fn overload_lifted(&self) -> bool {
+        self.0.as_deref().is_some_and(|named| named.overload_lifted)
     }
 }
 
@@ -662,7 +722,14 @@ impl Placement<'_> {
             }
             None => {
                 let share = pick.map_or_else(Share::default, |pick| pick.share_at(index));
-                owes((target.id, target.dp_rank)).stating(share)
+                let mut encoders = owes((target.id, target.dp_rank)).stating(share);
+                if decode.is_some()
+                    && encoders.0.is_none()
+                    && super::placed::is_unobservable(worker.as_ref())
+                {
+                    encoders = Encoders::in_flight_drop(engine.object, (target.id, target.dp_rank));
+                }
+                encoders
             }
         };
         debug_assert_eq!(
@@ -811,6 +878,11 @@ impl Placement<'_> {
         }
     }
 
+    pub(super) fn reads_in_flight(&self) -> bool {
+        self.in_flight_target()
+            .is_some_and(|(door, ..)| door.reads_in_flight())
+    }
+
     pub(super) fn in_flight_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
@@ -834,13 +906,10 @@ impl Placement<'_> {
         Some((door, target))
     }
 
-    /// For a booked in-process single placement, returns the engine door and
+    /// For a booked in-process placement, returns the engine door and
     /// admission booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
     /// can pair its primary guard with the standing booking before dispatch.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
-        if self.decode.is_some() {
-            return None;
-        }
         let held = self.held.guard()?;
         let door = *held.door()?;
         let leased = held.lease()?;
@@ -929,7 +998,9 @@ impl Placement<'_> {
         // than the pair's first decision read.
         let first = held.decode_session();
         let prefill = &self.worker;
-        let (decode, key) = InProcess::decode_placed(held, request, prefill, self.named, counted)?;
+        let encode_overload = self.encoders.overload_lifted();
+        let (decode, key) =
+            InProcess::decode_placed(held, request, prefill, self.named, counted, encode_overload)?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row: the taken decode's end is told nobody unless the
         // call's holder reads its row (`Self::tells_decode`).
@@ -1011,9 +1082,6 @@ impl Placement<'_> {
     /// (or via [`Self::guard_ahead`]) instead of constructing a raw one.
     #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
     pub fn guard(&mut self, key: Option<&str>) -> WorkerLoadGuard {
-        if self.decode.is_some() {
-            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
-        }
         let unsent = match self.held.guard() {
             Some(held) => held.is_unsent(),
             None => self.encoders.owes_send(),
@@ -1039,7 +1107,7 @@ impl Placement<'_> {
             let hold = target.and_then(|(door, (worker, rank), lease)| {
                 InProcess::primary_guard_added(door, worker, rank, lease)
             });
-            self.sent(Side::Single);
+            self.sent(self.decode.as_ref().map_or(Side::Single, |_| Side::Prefill));
             if let Some(hold) = hold {
                 return guard.keeping_with_release(Box::new(hold));
             }
@@ -1062,9 +1130,6 @@ impl Placement<'_> {
     /// back to the booking.
     #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
     pub fn guard_ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
-        if self.decode.is_some() {
-            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
-        }
         let unsent = match self.held.guard() {
             Some(held) => held.is_unsent(),
             None => self.encoders.owes_send(),

@@ -223,10 +223,16 @@ impl<'a> ModelMetadata<'a> {
     }
 }
 
-/// Decoder-side facts about one media item that prompt replacements may need.
+/// Decoder-side facts about one media item that prompt replacements and video timestamps read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaItemInfo {
     pub video_sampling: Option<VideoSamplingInfo>,
+    /// Effective sampling rate (fps) recorded by the video decoder, used when `video_sampling` is
+    /// absent (such as FFmpeg rate-resampling fallback).
+    pub video_sample_fps: Option<f64>,
+    /// Unpadded decoded frame count before temporal-patch padding, used to clamp the final group
+    /// when `video_sampling` is absent.
+    pub video_frame_count: Option<usize>,
 }
 
 /// Builds the prompt replacements of a preprocessed batch of one modality from its items' facts
@@ -417,6 +423,20 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
+    /// Per-video frame times in seconds for families whose prefill reads them: one entry per
+    /// video in `preprocessed`, each `Some(ts)` with `grid_t` finite seconds, or `None` for a
+    /// clip only where the family's prefill lays that clip out without stamps. Returns `Ok(None)`
+    /// for families without per-frame video timestamps.
+    fn video_timestamps(
+        &self,
+        _metadata: &ModelMetadata,
+        _preprocessed: &PreprocessedEncoderInputs,
+        _media: &[MediaItemInfo],
+        _preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        Ok(None)
+    }
+
     /// Legacy map read only by the default of [`Self::encoder_field_layouts_for`]; a caller asks
     /// that method, not this one.
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
@@ -605,6 +625,7 @@ mod tests {
                     source_fps: 30.0,
                     frame_indices: vec![0, 15],
                 }),
+                ..MediaItemInfo::default()
             },
         ];
 

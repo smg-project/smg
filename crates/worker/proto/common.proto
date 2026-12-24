@@ -35,6 +35,15 @@ message SubscribeKvEventsRequest {
   // by load and keeps no KV index. A servicer that predates the field
   // streams its events too; such a subscriber drops them.
   bool loads_only = 3;
+  // The subscriber takes stores in KvBlocksStored's flat form instead of
+  // blocks with token_ids. A servicer that predates the field, or does not
+  // implement it, sends blocks: the subscriber reads either, per store.
+  bool content_hashes_only = 4;
+  // Publisher incarnation the subscriber's `start_sequence_number` came from
+  // (0 = legacy subscriber or unknown incarnation). When non-zero and
+  // different from the relay's current incarnation, the relay rejects the
+  // stale cursor with OUT_OF_RANGE so the subscriber clears and resyncs.
+  uint64 publisher_incarnation = 5;
 }
 
 message KvEventBatch {
@@ -49,6 +58,20 @@ message KvEventBatch {
   // The engine's load as the servicer knows it when it sends this batch (see
   // EngineLoad); absent from servicers that predate the field.
   EngineLoad load = 8;
+  // Non-zero identity of the publisher incarnation that produced this batch
+  // (0 = legacy servicer). Changes on servicer or publisher restart so
+  // subscribers clear old-life blocks instead of applying a new life's
+  // batches onto them.
+  uint64 publisher_incarnation = 9;
+  // True when the sender stored this batch or sends it again (a catch-up, the
+  // window since a snapshot's cut that a late joiner reads, or an engine
+  // replay): its timestamp is older than its send for a reason other than
+  // delivery, so a subscriber observes no lag for it. A slow subscriber's
+  // refill adds no mark of its own, so real delivery lag is still observed,
+  // and a refilled batch keeps the mark it had. The batches that reach a
+  // snapshot's first subscriber through the live channel get no mark either.
+  // Unset from servicers that predate it.
+  bool replayed = 10;
 }
 
 // The servicer's load record, attached to every KvEventBatch it streams so a
@@ -269,13 +292,26 @@ message KvBlocksStored {
   // Request context that stored the blocks (attribution only).
   optional string session_id = 10;
   // Cache namespace: LoRA adapter and cache salt the block hashes were
-  // computed under. Consumers fold them into their own content hashes.
+  // computed under. Consumers fold them into content hashes derived from
+  // `blocks`; in the flat form `content_hashes` already includes them.
   optional string lora_name = 11;
   optional string cache_salt = 12;
   // The cache groups that hold the blocks after this store, bit i for the
   // engine's group i, from a publisher that reports a boundary once for
   // every group; group_idx then names the lowest group the store is about.
   optional uint64 group_mask = 13;
+  // Flat form for content_hashes_only subscribers, sent with `blocks` empty
+  // (never mixed with non-empty `blocks`). `block_hashes` and `content_hashes`
+  // are parallel: `content_hashes[i]` is block `i`'s XXH3-64 over its
+  // `token_ids` (4 little-endian bytes each) via
+  // `kv_index::salt::content_hash_with_seed` seeded by
+  // `kv_index::salt::namespace_seed(lora_name, cache_salt)` (base
+  // `XXH3_SEED = 1337`). `content_hashes` is empty when the blocks carry no
+  // `token_ids` (a cache group's store); otherwise it matches `block_hashes`
+  // in length. `block_size` is tokens per block, 0 when unknown.
+  repeated sfixed64 block_hashes = 14;
+  repeated fixed64 content_hashes = 15;
+  uint32 block_size = 16;
 }
 
 // One entry of an engine's per-block `extra_keys`: the inputs beyond token

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     document::{spec::PolicySpec, API_VERSION},
-    engine::framework::Engine,
+    engine::{framework::Engine, view::LoadRow},
 };
 
 const NOW_MICROS: u64 = 10_000_000;

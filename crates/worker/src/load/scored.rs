@@ -1,0 +1,557 @@
+use std::{
+    collections::BTreeSet,
+    mem::{align_of, size_of},
+    num::{NonZeroU32, NonZeroU64},
+    ptr,
+    sync::{Arc, LazyLock, Weak},
+    time::Instant,
+};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+
+use crate::{
+    identity::{
+        basic::Worker,
+        running_window::{StatedWindow, WindowAccumulator},
+    },
+    worker::{LoadReportSource, WorkerLoadResponse},
+};
+
+pub(super) const SCORED_ROW_PAGE: usize = 16;
+
+static LOAD_CLOCK_ANCHOR: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Signed microseconds (high 54 bits) and sub-microsecond nanoseconds `0..1000` (low 10 bits)
+/// from the process-wide load-clock anchor to `at`, or `None` outside `i64` range. Subtracting
+/// two packed values borrows across bit 10 when the remainder is smaller, so `diff >> 10` gives
+/// exact whole microseconds with no division.
+#[inline]
+pub fn load_clock_packed(at: Instant) -> Option<i64> {
+    let anchor = *LOAD_CLOCK_ANCHOR;
+    let (micros, rem_ns): (i64, i64) = if at >= anchor {
+        let d = at.duration_since(anchor);
+        let m = i64::try_from(d.as_micros()).ok()?;
+        let r = i64::from(d.subsec_nanos() % 1_000);
+        (m, r)
+    } else {
+        let d = anchor.duration_since(at);
+        let m = i64::try_from(d.as_micros()).ok()?;
+        let r = i64::from(d.subsec_nanos() % 1_000);
+        if r == 0 {
+            (m.checked_neg()?, 0)
+        } else {
+            (m.checked_add(1)?.checked_neg()?, 1_000 - r)
+        }
+    };
+    let min_micros = (i64::MIN >> 10) + 1;
+    let max_micros = i64::MAX >> 10;
+    if micros < min_micros || micros > max_micros {
+        return None;
+    }
+    Some((micros << 10) | rem_ns)
+}
+
+struct UrlSlots {
+    by_url: FxHashMap<Arc<str>, Weak<LoadKeyLease>>,
+    free: BTreeSet<u32>,
+    next: u32,
+}
+
+static URL_SLOTS: LazyLock<Mutex<UrlSlots>> = LazyLock::new(|| {
+    Mutex::new(UrlSlots {
+        by_url: FxHashMap::default(),
+        free: BTreeSet::new(),
+        next: 0,
+    })
+});
+
+#[derive(Debug)]
+struct LoadKeyLease {
+    url: Arc<str>,
+    slot: Option<NonZeroU32>,
+}
+
+impl Drop for LoadKeyLease {
+    fn drop(&mut self) {
+        let mut table = URL_SLOTS.lock();
+        if let Some(entry) = table.by_url.get(self.url.as_ref()) {
+            if entry.strong_count() == 0 && ptr::eq(entry.as_ptr(), self) {
+                table.by_url.remove(self.url.as_ref());
+            }
+        }
+        if let Some(slot) = self.slot {
+            table.free.insert(slot.get() - 1);
+            while table.next > 0 && table.free.last() == Some(&(table.next - 1)) {
+                table.free.pop_last();
+                table.next -= 1;
+            }
+        }
+        if table.by_url.is_empty() && table.by_url.capacity() > 64 {
+            table.by_url.shrink_to_fit();
+        }
+    }
+}
+
+/// Dense slot handle assigned to one worker URL while any worker, pool, or snapshot holds it.
+#[derive(Clone, Debug)]
+pub struct LoadKey {
+    slot: Option<NonZeroU32>,
+    lease: Arc<LoadKeyLease>,
+}
+
+impl LoadKey {
+    /// Return the shared slot handle for `url`, reusing any live handle or lowest freed slot.
+    pub fn for_url(url: &str) -> Self {
+        let mut table = URL_SLOTS.lock();
+        if let Some(lease) = table.by_url.get(url).and_then(Weak::upgrade) {
+            return Self {
+                slot: lease.slot,
+                lease,
+            };
+        }
+        let slot = if let Some(reused) = table.free.pop_first() {
+            NonZeroU32::new(reused + 1)
+        } else if let Some(next) = table.next.checked_add(1) {
+            table.next = next;
+            NonZeroU32::new(next)
+        } else {
+            None
+        };
+        let shared_url: Arc<str> = Arc::from(url);
+        let lease = Arc::new(LoadKeyLease {
+            url: Arc::clone(&shared_url),
+            slot,
+        });
+        table.by_url.insert(shared_url, Arc::downgrade(&lease));
+        Self { slot, lease }
+    }
+
+    /// One-based slot index in [`ScoredRowTable`], or `None` if slots are exhausted.
+    #[inline(always)]
+    pub const fn slot(&self) -> Option<NonZeroU32> {
+        self.slot
+    }
+
+    /// Worker URL this key is bound to.
+    #[inline]
+    pub fn url(&self) -> &str {
+        &self.lease.url
+    }
+}
+
+/// Precomputed per-worker load summary owned by [`super::state::LoadSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScoredSummary {
+    pub running: u32,
+    pub queued: u32,
+    pub waiting_uncached_tokens: u32,
+    pub gen_rate: u32,
+    pub resident_tokens: u32,
+    pub max_running: u32,
+    pub prefill_rate: u32,
+    pub kv_usage_permille: u16,
+    pub active_kv_permille: u16,
+    pub queue_complete: bool,
+    pub resident_counted: bool,
+    pub source: LoadReportSource,
+}
+
+impl ScoredSummary {
+    /// Summarize `report`'s current ranks with the oldest rank sample instant (or `sampled_at`).
+    pub fn from_report(report: &WorkerLoadResponse, sampled_at: Instant) -> (Self, Instant) {
+        let mut oldest: Option<Instant> = None;
+        let mut counted: usize = 0;
+        let mut running: i64 = 0;
+        let mut queued: i64 = 0;
+        let mut uncached: i64 = 0;
+        let mut kv_usage = 0.0f64;
+        let mut active_kv = 0.0f64;
+        let mut gen_rate = 0.0f64;
+        let mut prefill_rate: Option<f64> = Some(0.0);
+        let mut resident: Option<i128> = Some(0);
+        let mut window = WindowAccumulator::default();
+        let mut queue_ranks_ok = true;
+        let (mut queue_ranks, mut last_rank) = (0u64, -1i32);
+        let (mut queue_ordered, mut queue_distinct) = (true, true);
+
+        for rank in report.current_ranks() {
+            counted += 1;
+            let own = rank.sampled_at.unwrap_or(sampled_at);
+            oldest = Some(oldest.map_or(own, |prev| prev.min(own)));
+            if queue_ranks_ok {
+                let id = rank.dp_rank;
+                queue_ranks_ok = id >= 0
+                    && rank.worker.is_none()
+                    && !rank.is_placeholder
+                    && rank.num_running_reqs >= 0
+                    && rank.num_waiting_reqs >= 0
+                    && rank.num_waiting_uncached_tokens >= 0
+                    // A missing count or token measurement can appear as zero.
+                    && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+                // Ordinary rows can be reordered. An ordered listing can prove uniqueness
+                // at any rank number; unordered listings outside the bitset stay unknown.
+                queue_ordered &= last_rank < id;
+                last_rank = id;
+                if (0..64).contains(&id) {
+                    let bit = 1u64 << id;
+                    queue_distinct &= queue_ranks & bit == 0;
+                    queue_ranks |= bit;
+                } else {
+                    queue_distinct = false;
+                }
+            }
+            running += i64::from(rank.num_running_reqs);
+            queued += i64::from(rank.num_waiting_reqs);
+            uncached += i64::from(rank.num_waiting_uncached_tokens);
+            window.push(rank.max_running_requests);
+            kv_usage += rank.token_usage;
+            active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+            prefill_rate = prefill_rate
+                .zip(
+                    rank.prefill_throughput
+                        .filter(|rate| rate.is_finite() && *rate > 0.0),
+                )
+                .map(|(sum, rate)| sum + rate);
+            if rank.num_running_reqs > 0 {
+                gen_rate += rank.gen_throughput;
+            }
+            resident = resident
+                .zip(rank.num_resident_tokens)
+                .map(|(sum, count)| sum + i128::from(count));
+        }
+
+        // A rank out of the current ones counts as one the report left out.
+        let complete = report.lists_every_rank() && counted == report.loads.len();
+        let max_running = if complete {
+            match window.finish() {
+                StatedWindow::Known(w) => w,
+                StatedWindow::None | StatedWindow::Incomplete => 0,
+            }
+        } else {
+            0
+        };
+        let queue_complete = complete
+            && !report.dp_rank_count_unverified
+            && usize::try_from(report.dp_rank_count).ok() == Some(counted)
+            && queue_ranks_ok
+            && (queue_ordered || queue_distinct);
+        let resident = if complete { resident } else { None };
+        let prefill_rate = if complete {
+            clamp_rate(prefill_rate.unwrap_or(0.0))
+        } else {
+            0
+        };
+        let ranks = counted.max(1) as f64;
+        let summary = Self {
+            running: narrow(running),
+            queued: narrow(queued),
+            waiting_uncached_tokens: narrow(uncached),
+            gen_rate: clamp_rate(gen_rate),
+            resident_tokens: resident.map_or(0, narrow),
+            max_running,
+            prefill_rate,
+            kv_usage_permille: permille(kv_usage / ranks),
+            active_kv_permille: permille(active_kv / ranks),
+            queue_complete,
+            // Counted when the report is complete and every rank it lists sends it.
+            resident_counted: resident.is_some(),
+            source: report.source,
+        };
+        (summary, oldest.unwrap_or(sampled_at))
+    }
+}
+
+#[inline]
+fn narrow(count: impl Into<i128>) -> u32 {
+    u32::try_from(count.into().max(0)).unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn permille(ratio: f64) -> u16 {
+    (ratio * 1000.0).round().clamp(0.0, 1000.0) as u16
+}
+
+#[inline]
+fn clamp_rate(rate: f64) -> u32 {
+    if rate.is_finite() && rate > 0.0 {
+        // Zero says no rate: cut to it, a rate under one token a second
+        // would drain its row at the mean rate of the row's peers.
+        rate.clamp(1.0, f64::from(u32::MAX)) as u32
+    } else {
+        0
+    }
+}
+
+/// One worker's precomputed scored load entry in [`super::state::LoadSnapshot`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ScoredRow {
+    pub publication: NonZeroU64,
+    /// Packed timestamp since the load-clock anchor ([`load_clock_packed`]), or `i64::MIN` if out
+    /// of range.
+    pub oldest_packed: i64,
+    pub summary: ScoredSummary,
+    pub decode_slot: Option<NonZeroU32>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+pub(super) struct ScoredRowCell {
+    pub(super) source_addr: usize,
+    pub(super) row: ScoredRow,
+}
+
+// Keep every cell in one 64-byte cache line so page indexing shifts by 6 instead of multiplying.
+const _: () =
+    assert!(size_of::<Option<ScoredRowCell>>() == 64 && align_of::<Option<ScoredRowCell>>() == 64);
+
+impl ScoredRowCell {
+    #[inline(always)]
+    fn matches_worker(&self, worker: &dyn Worker) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.source_addr == 0 {
+            return true;
+        }
+        self.source_addr == (worker as *const dyn Worker as *const () as usize)
+    }
+
+    #[inline(always)]
+    fn matches_arc(&self, worker: &Arc<dyn Worker>) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.source_addr == 0 {
+            return true;
+        }
+        self.source_addr == (Arc::as_ptr(worker) as *const () as usize)
+    }
+}
+
+#[inline(always)]
+const fn row_pos(slot: NonZeroU32) -> (usize, usize) {
+    let i = (slot.get() - 1) as usize;
+    (i / SCORED_ROW_PAGE, i % SCORED_ROW_PAGE)
+}
+
+type ScoredRowPage = [Option<ScoredRowCell>; SCORED_ROW_PAGE];
+
+/// Sparse copy-on-write column of precomputed scored rows indexed by [`LoadKey::slot`].
+#[derive(Clone, Default)]
+pub(super) struct ScoredRows {
+    pages: Arc<Vec<Option<Arc<ScoredRowPage>>>>,
+}
+
+impl ScoredRows {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    #[inline(always)]
+    pub(super) fn table(&self) -> ScoredRowTable<'_> {
+        ScoredRowTable { pages: &self.pages }
+    }
+
+    #[inline]
+    pub(super) fn get_by_slot(&self, slot: Option<NonZeroU32>) -> Option<&ScoredRow> {
+        let (page_idx, offset) = row_pos(slot?);
+        let page = self.pages.get(page_idx)?.as_deref()?;
+        page[offset].as_ref().map(|cell| &cell.row)
+    }
+
+    pub(super) fn set(&mut self, slot: Option<NonZeroU32>, cell: ScoredRowCell) {
+        let Some(slot) = slot else {
+            return;
+        };
+        let (page_idx, offset) = row_pos(slot);
+        let pages = Arc::make_mut(&mut self.pages);
+        if page_idx >= pages.len() {
+            pages.resize(page_idx + 1, None);
+        }
+        let page = pages[page_idx].get_or_insert_with(|| Arc::new([None; SCORED_ROW_PAGE]));
+        Arc::make_mut(page)[offset] = Some(cell);
+    }
+
+    pub(super) fn clear(&mut self, slot: Option<NonZeroU32>) {
+        let Some(slot) = slot else {
+            return;
+        };
+        let (page_idx, offset) = row_pos(slot);
+        let present = self
+            .pages
+            .get(page_idx)
+            .and_then(|page| page.as_deref())
+            .is_some_and(|page| page[offset].is_some());
+        if !present {
+            return;
+        }
+        let pages = Arc::make_mut(&mut self.pages);
+        if let Some(page) = pages[page_idx].as_mut() {
+            let cells = Arc::make_mut(page);
+            cells[offset] = None;
+            if cells.iter().all(Option::is_none) {
+                pages[page_idx] = None;
+                while pages.last().is_some_and(Option::is_none) {
+                    pages.pop();
+                }
+            }
+        }
+    }
+}
+
+/// Borrowed view of [`super::state::LoadSnapshot`]'s precomputed scored-load column.
+#[derive(Clone, Copy)]
+pub struct ScoredRowTable<'a> {
+    pages: &'a [Option<Arc<ScoredRowPage>>],
+}
+
+impl<'a> ScoredRowTable<'a> {
+    /// Precomputed scored row for `key`, verified against `worker`'s incarnation.
+    #[inline(always)]
+    pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<&'a ScoredRow> {
+        let (page_idx, offset) = row_pos(key.slot()?);
+        let page = self.pages.get(page_idx)?.as_deref()?;
+        let cell = page[offset].as_ref()?;
+        cell.matches_worker(worker).then_some(&cell.row)
+    }
+
+    /// Like [`Self::get`], taking `&Arc<dyn Worker>` so unsourced test snapshots skip dereferencing
+    /// the trait-object fat pointer.
+    #[inline(always)]
+    pub fn get_arc(self, key: &LoadKey, worker: &Arc<dyn Worker>) -> Option<&'a ScoredRow> {
+        let (page_idx, offset) = row_pos(key.slot()?);
+        let page = self.pages.get(page_idx)?.as_deref()?;
+        let cell = page[offset].as_ref()?;
+        cell.matches_arc(worker).then_some(&cell.row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn load_key_shares_slot_reuses_freed_and_survives_concurrent_drop_race() {
+        let a1 = LoadKey::for_url("http://scored-key-a:8000");
+        let a2 = LoadKey::for_url("http://scored-key-a:8000");
+        let b = LoadKey::for_url("http://scored-key-b:8000");
+        assert_eq!(a1.slot(), a2.slot());
+        assert_ne!(a1.slot(), b.slot());
+        assert_eq!(a1.url(), "http://scored-key-a:8000");
+        drop(a1);
+        let a3 = LoadKey::for_url("http://scored-key-a:8000");
+        assert_eq!(a2.slot(), a3.slot());
+        drop(a2);
+        drop(a3);
+        let c = LoadKey::for_url("http://scored-key-c:8000");
+        assert_ne!(c.slot(), b.slot());
+        drop(b);
+        drop(c);
+
+        // Hammer concurrent recreate/drop on the same URL from multiple threads.
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                thread::spawn(|| {
+                    for _ in 0..500 {
+                        let k = LoadKey::for_url("http://scored-key-race:8000");
+                        assert!(k.slot().is_some());
+                        assert_eq!(k.url(), "http://scored-key-race:8000");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().is_ok());
+        }
+    }
+
+    #[test]
+    fn load_clock_packed_matches_duration_since_across_sub_microsecond_boundaries() {
+        use std::time::Duration;
+
+        let base = Instant::now();
+        let origins: Vec<Instant> = [0u64, 1, 500, 999, 1_000, 1_001, 2_345]
+            .into_iter()
+            .filter_map(|ns| base.checked_sub(Duration::from_nanos(ns)))
+            .chain(
+                [1u64, 333, 999, 1_000, 1_500]
+                    .into_iter()
+                    .map(|ns| base + Duration::from_nanos(ns)),
+            )
+            .collect();
+        let samples: Vec<Instant> = [0u64, 1, 499, 999, 1_000, 1_001, 1_999, 2_000, 3_777]
+            .into_iter()
+            .filter_map(|ns| base.checked_sub(Duration::from_nanos(ns)))
+            .chain(
+                [1u64, 500, 999, 1_000, 1_001, 2_500]
+                    .into_iter()
+                    .map(|ns| base + Duration::from_nanos(ns)),
+            )
+            .collect();
+        for origin in &origins {
+            let op = load_clock_packed(*origin).expect("origin in range");
+            for sample in &samples {
+                let sp = load_clock_packed(*sample).expect("sample in range");
+                let diff = sp.checked_sub(op).expect("no overflow");
+                let got = if diff <= 0 { 0 } else { (diff as u64) >> 10 };
+                let want = u64::try_from(sample.saturating_duration_since(*origin).as_micros())
+                    .unwrap_or(u64::MAX);
+                assert_eq!(got, want, "origin={origin:?} sample={sample:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scored_rows_cow_preserves_older_snapshot_and_cleans_empty_pages() {
+        let k1 = LoadKey::for_url("http://scored-cow-1:8000");
+        let now_packed = load_clock_packed(Instant::now()).unwrap_or(0);
+        let mut s1 = ScoredRows::default();
+        s1.set(
+            k1.slot(),
+            ScoredRowCell {
+                source_addr: 42,
+                row: ScoredRow {
+                    publication: NonZeroU64::MIN,
+                    oldest_packed: now_packed,
+                    summary: ScoredSummary {
+                        running: 3,
+                        ..ScoredSummary::default()
+                    },
+                    decode_slot: None,
+                },
+            },
+        );
+        let mut s2 = s1.clone();
+        s2.set(
+            k1.slot(),
+            ScoredRowCell {
+                source_addr: 42,
+                row: ScoredRow {
+                    publication: NonZeroU64::MIN.saturating_add(1),
+                    oldest_packed: now_packed,
+                    summary: ScoredSummary {
+                        running: 9,
+                        ..ScoredSummary::default()
+                    },
+                    decode_slot: None,
+                },
+            },
+        );
+        assert_eq!(
+            s1.get_by_slot(k1.slot()).map(|r| r.summary.running),
+            Some(3)
+        );
+        assert_eq!(
+            s2.get_by_slot(k1.slot()).map(|r| r.summary.running),
+            Some(9)
+        );
+        s2.clear(k1.slot());
+        assert!(s2.get_by_slot(k1.slot()).is_none());
+        assert!(s2.is_empty());
+        assert_eq!(
+            s1.get_by_slot(k1.slot()).map(|r| r.summary.running),
+            Some(3)
+        );
+    }
+}

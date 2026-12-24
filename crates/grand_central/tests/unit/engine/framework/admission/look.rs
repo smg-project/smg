@@ -28,12 +28,23 @@ use crate::{
 
 thread_local! {
     static AT_THE_LOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static AT_THE_REOPEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn run_the_look_step() {
     if let Some(mut step) = AT_THE_LOOK.with(RefCell::take) {
         step();
     }
+}
+
+pub(crate) fn run_the_reopen_step() {
+    if let Some(step) = AT_THE_REOPEN.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_reopen(step: impl FnOnce() + 'static) {
+    AT_THE_REOPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
@@ -89,6 +100,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let victim = Part {
             tokens: 4096,
             uncached: filed,
+            output: 0,
         };
         assert!(room.pick(1, 0, victim), "the victim");
         let listed = admitted.list_placed(
@@ -101,10 +113,11 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let sent = Part {
             tokens: 4096,
             uncached: 0,
+            output: 0,
         };
         let moved = admitted.sent_booked(
             (0, Key::Seed(1)),
-            (FIRST, false),
+            FIRST,
             (room.ids[0], 0),
             (sent, Some(held)),
         );
@@ -113,6 +126,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let other = Part {
             tokens: rest,
             uncached: rest,
+            output: 0,
         };
         assert!(room.pick(2, 0, other), "the rest");
         assert_eq!(room.first().0, 8192.0, "full");
@@ -153,6 +167,7 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     let victim = Part {
         tokens: 2,
         uncached: 0,
+        output: 0,
     };
     let target = Target {
         id: room.ids[0],
@@ -190,6 +205,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     let large = Part {
         tokens: 1 << 30,
         uncached: 0,
+        output: 0,
     };
     let target = Target {
         id: room.ids[0],
@@ -236,6 +252,7 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
     let estimate = Part {
         tokens: 6,
         uncached: 0,
+        output: 0,
     };
     let listed = room
         .admitted
@@ -290,6 +307,7 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         let pair = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let listed = admitted.list_placed(
             load_limits,
@@ -371,6 +389,7 @@ impl Paired {
         let pair = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let pools = FIRST | DECODES;
         let limits = &room.load_limits;
@@ -397,6 +416,7 @@ impl Paired {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         self.room.load_limits.put_out(0, Some((part, pools)))
     }
@@ -449,4 +469,81 @@ fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
         }
         assert_eq!(paired.put_out(3, DECODES), None, "{under_way}");
     }
+}
+
+#[test]
+fn a_concurrent_first_report_filling_a_rule_stops_preemption() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mixed = load_limit(
+        &[
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ],
+        4.0,
+        Some(&tally),
+    );
+    let local = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        putting_out(),
+        |_| vec![mixed, local],
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&LoadSnapshot::default(), start);
+    let sent = start + Duration::from_secs(1);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    room.send(&tally, 0, victim.tokens, sent);
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let reported_at = sent + Duration::from_secs(1);
+    let mut full = one_rank_load_reqs_only(0, 0.0, 0.0);
+    full.loads[0].num_running_reqs = 4;
+    full.sampled_at = Some(reported_at);
+    let snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), full)]);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            room.admitted.reported(&snapshot, &room.clock, reported_at);
+            mark.set(true);
+        });
+    });
+    assert_eq!(
+        room.load_limits.put_out(0, None),
+        None,
+        "a concurrent first report filling the mixed rule must prevent preemption"
+    );
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(fired.get(), "the concurrent report must run inside reopens");
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "the victim stayed listed"
+    );
 }

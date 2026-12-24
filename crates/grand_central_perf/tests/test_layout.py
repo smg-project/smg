@@ -1,7 +1,8 @@
 """A layout change outside every decision's path moves no decision's count.
 
 Set IN_PROCESS to the executable from a grand-central-perf build, with valgrind and nm on the path.
-CELLS names cells in the place of every gated one, and JOBS the counted runs at a time.
+CELLS names cells in the place of every gated one, JOBS the counted runs at a time, and
+LAYOUT_VIOLATIONS an optional path that records confirmed layout violations.
 """
 
 import os
@@ -51,6 +52,14 @@ def moved_line(name, groups, decisions):
         shown = [round(middle / decisions, 1) for middle in middles]
         return f"{name}: {shown}"
     return None
+
+
+def record_violation(message):
+    """Append a confirmed layout violation to LAYOUT_VIOLATIONS when set."""
+    path = os.environ.get("LAYOUT_VIOLATIONS")
+    if path:
+        with Path(path).open("a", encoding="utf-8") as out:
+            out.write(f"{message}\n")
 
 
 def instructions(line):
@@ -105,14 +114,22 @@ class GatedCells(unittest.TestCase):
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
 class Layout(unittest.TestCase):
     def test_the_bench_defines_the_short_compare_of_its_own(self):
-        symbols = subprocess.run(
+        run = subprocess.run(
             ["nm", "--defined-only", os.environ["IN_PROCESS"]],
             capture_output=True,
             text=True,
-            check=True,
-        ).stdout
-        defined = set(re.findall(r"(?m) T (\w+)$", symbols))
-        self.assertEqual({"memcmp", "bcmp"} - defined, set(), "the bench links the library's")
+        )
+        if run.returncode != 0:
+            detail = (run.stderr.strip() or run.stdout.strip())[-400:]
+            raise AssertionError(f"nm exited {run.returncode}: {detail}")
+        defined = set(re.findall(r"(?m) T (\w+)$", run.stdout))
+        if not defined:
+            detail = "\n".join(s[-200:] for s in (run.stderr.strip(), run.stdout.strip()) if s)
+            raise AssertionError(f"nm produced no defined text symbols: {detail}")
+        missing = {"memcmp", "bcmp"} - defined
+        if missing:
+            record_violation(f"the bench links the library's: missing {sorted(missing)}")
+        self.assertEqual(missing, set(), "the bench links the library's")
 
     @unittest.skipUnless(shutil.which("valgrind"), "requires valgrind")
     def test_strings_planted_outside_a_decisions_path_move_no_gated_count(self):
@@ -146,10 +163,18 @@ class Layout(unittest.TestCase):
                 moved.append(line)
         unread = sorted({cell["name"] for cell, _, _ in cells} - set(steady))
         print(f"\n{len(steady)} of {len(cells)} cells are steady and read; the others: {unread}")
-        self.assertFalse(moved, f"counts under plants {PLANTS} of:\n" + "\n".join(moved))
+        if moved:
+            print(f"moved under plants {PLANTS}:\n" + "\n".join(moved))
         # A run that reads few cells shows nothing.
         self.assertGreaterEqual(2 * len(steady), len(cells))
+        if moved:
+            message = f"counts under plants {PLANTS} of:\n" + "\n".join(moved)
+            record_violation(message)
+            self.fail(message)
 
 
 if __name__ == "__main__":
+    violations = os.environ.get("LAYOUT_VIOLATIONS")
+    if violations:
+        Path(violations).unlink(missing_ok=True)
     unittest.main()

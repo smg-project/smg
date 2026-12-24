@@ -436,14 +436,14 @@ impl SglangScheduler for MockScheduler {
             let mut info = sg::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
             if super::own_tokenizer(&self.cfg) {
-                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+                info.tokenizer_path = self.cfg.advertised_tokenizer_path().to_string();
             }
             return Ok(Response::new(info));
         }
         let context_length = self.cfg.context_length.min(i32::MAX as u32) as i32;
         let mut info = sg::GetModelInfoResponse {
             model_path: self.cfg.model_id.clone(),
-            tokenizer_path: self.cfg.tokenizer_path.clone(),
+            tokenizer_path: self.cfg.advertised_tokenizer_path().to_string(),
             is_generation: true,
             preferred_sampling_params: String::new(),
             weight_version: "mock".to_string(),
@@ -572,7 +572,7 @@ impl SglangScheduler for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }

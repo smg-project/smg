@@ -1,24 +1,98 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
+use serde::Deserialize;
 use serde_yaml::Value;
 
 use super::*;
 
-fn cell_specs(root: &Path) -> Vec<PathBuf> {
+/// Mirrors `Cell::not_under` (`crates/gateway_e2e/src/cell.rs`) and `Step::Spec(SpecChange)`
+/// (`cell/step.rs`, `cell/spec_change.rs`); keep keys aligned with the harness schema.
+#[derive(Deserialize)]
+struct CellManifest {
+    not_under: Option<Vec<NotUnderEntry>>,
+    script: Option<Vec<ScriptStep>>,
+}
+
+#[derive(Deserialize)]
+struct NotUnderEntry {
+    file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ScriptStep {
+    spec: Option<SpecStep>,
+}
+
+#[derive(Deserialize)]
+struct SpecStep {
+    file: String,
+    #[serde(default)]
+    refused: bool,
+}
+
+struct CollectedSpecs {
+    paths: Vec<PathBuf>,
+    not_under: usize,
+    script: usize,
+}
+
+fn cell_files(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    let mut missing_manifests = Vec::new();
     let mut open = vec![root.to_path_buf()];
     while let Some(dir) = open.pop() {
         for entry in std::fs::read_dir(&dir).expect("a readable folder") {
             let path = entry.expect("a folder entry").path();
             if path.is_dir() {
                 open.push(path);
-            } else if path.file_name().is_some_and(|name| name == "spec.yaml") {
+            } else if path.file_name().is_some_and(|name| name == "cell.yaml") {
                 found.push(path);
+            } else if path.file_name().is_some_and(|name| name == "spec.yaml")
+                && !path.with_file_name("cell.yaml").is_file()
+            {
+                missing_manifests.push(path);
             }
         }
     }
+    missing_manifests.sort();
+    assert!(
+        missing_manifests.is_empty(),
+        "spec.yaml without sibling cell.yaml: {missing_manifests:#?}"
+    );
     found.sort();
     found
+}
+
+fn cell_specs(root: &Path) -> CollectedSpecs {
+    let mut found = BTreeSet::new();
+    let mut not_under = 0;
+    let mut script = 0;
+    for cell in cell_files(root) {
+        let dir = cell.parent().expect("a cell folder");
+        found.insert(dir.join("spec.yaml"));
+        let text = std::fs::read_to_string(&cell).expect("a readable cell");
+        let manifest: CellManifest = serde_yaml::from_str(&text).expect("a cell in YAML");
+        for entry in manifest.not_under.into_iter().flatten() {
+            if let Some(file) = entry.file {
+                not_under += 1;
+                found.insert(dir.join(file));
+            }
+        }
+        for step in manifest.script.into_iter().flatten() {
+            if let Some(spec) = step.spec.filter(|spec| !spec.refused) {
+                script += 1;
+                found.insert(dir.join(spec.file));
+            }
+        }
+    }
+    CollectedSpecs {
+        paths: found.into_iter().collect(),
+        not_under,
+        script,
+    }
 }
 
 fn reads_the_overloaded_gauge(node: &Value) -> bool {
@@ -50,16 +124,99 @@ fn started(path: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn refused_specs(specs: &[PathBuf]) -> Vec<String> {
+    specs
+        .iter()
+        .filter_map(|path| started(path).err().map(|why| format!("{path:?}: {why}")))
+        .collect()
+}
+
 #[test]
 fn every_end_to_end_cell_spec_starts_the_gateway() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gateway_e2e/cells");
     let specs = cell_specs(&root);
-    assert!(!specs.is_empty(), "the cells are found under {root:?}");
-    let refused: Vec<String> = specs
-        .iter()
-        .filter_map(|path| started(path).err().map(|why| format!("{path:?}: {why}")))
-        .collect();
+    assert!(
+        !specs.paths.is_empty(),
+        "the cells are found under {root:?}"
+    );
+    assert!(
+        specs.not_under > 0,
+        "not_under specs are collected under {root:?}"
+    );
+    assert!(
+        specs.script > 0,
+        "accepted script specs are collected under {root:?}"
+    );
+    let refused = refused_specs(&specs.paths);
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+const VALID_SPEC: &str = "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: round-robin\nbindings:\n  - match: { model: \"*\" }\n    profile: rr\n";
+
+#[test]
+fn a_broken_not_under_spec_is_refused() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let cell = dir.path().join("sample");
+    std::fs::create_dir(&cell).expect("a cell folder");
+    let broken = format!("{VALID_SPEC}view:\n  max_report_age_ms: 1000\n");
+    std::fs::write(cell.join("spec.yaml"), VALID_SPEC).expect("write spec.yaml");
+    std::fs::write(cell.join("not-under-broken.yaml"), broken).expect("write not_under spec");
+    std::fs::write(
+        cell.join("cell.yaml"),
+        "shows: broken not_under spec is caught\nnot_under:\n  - file: not-under-broken.yaml\n",
+    )
+    .expect("write cell.yaml");
+
+    let specs = cell_specs(dir.path());
+    assert_eq!(specs.not_under, 1);
+    let refused = refused_specs(&specs.paths);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert!(
+        refused[0].contains("not-under-broken.yaml"),
+        "{}",
+        refused[0]
+    );
+}
+
+#[test]
+fn script_spec_steps_check_accepted_and_skip_refused() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let cell = dir.path().join("sample");
+    std::fs::create_dir(&cell).expect("a cell folder");
+    let broken = "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: round-robin\nbindings:\n  - match: { model: \"*\" }\n    profile: missing\n";
+    std::fs::write(cell.join("spec.yaml"), VALID_SPEC).expect("write spec.yaml");
+    std::fs::write(cell.join("spec-2.yaml"), broken).expect("write spec-2.yaml");
+    std::fs::write(cell.join("refused.yaml"), broken).expect("write refused.yaml");
+    std::fs::write(
+        cell.join("cell.yaml"),
+        "shows: accepted script spec is checked while refused spec is skipped\nscript:\n  - spec: { file: spec-2.yaml }\n  - spec: { file: refused.yaml, refused: true }\n",
+    )
+    .expect("write cell.yaml");
+
+    let specs = cell_specs(dir.path());
+    assert_eq!(specs.script, 1);
+    assert!(
+        !specs
+            .paths
+            .iter()
+            .any(|path| path.ends_with("refused.yaml")),
+        "{:#?}",
+        specs.paths
+    );
+    let refused = refused_specs(&specs.paths);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert!(refused[0].contains("spec-2.yaml"), "{}", refused[0]);
+}
+
+#[test]
+#[should_panic(expected = "spec.yaml without sibling cell.yaml")]
+fn a_spec_without_a_cell_manifest_fails_discovery() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let cell = dir.path().join("orphan");
+    std::fs::create_dir(&cell).expect("a cell folder");
+    std::fs::write(cell.join("spec.yaml"), VALID_SPEC).expect("write spec.yaml");
+
+    let _ = cell_files(dir.path());
 }
 
 /// Every cell runs under Grand Central with its own spec, where no worker
@@ -67,9 +224,8 @@ fn every_end_to_end_cell_spec_starts_the_gateway() {
 #[test]
 fn no_cell_reads_the_overloaded_gauge() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gateway_e2e/cells");
-    let reading: Vec<PathBuf> = cell_specs(&root)
+    let reading: Vec<PathBuf> = cell_files(&root)
         .into_iter()
-        .map(|spec| spec.with_file_name("cell.yaml"))
         .filter(|cell| {
             let text = std::fs::read_to_string(cell).expect("a readable cell");
             let script: Value = serde_yaml::from_str(&text).expect("a cell in YAML");

@@ -259,7 +259,7 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
         let read = table.fill(
             &request(prompt, 7, NOW),
             None,
-            false,
+            (false, Eligible::All),
             &mut buffers,
             &mut column,
             table.column.len(),

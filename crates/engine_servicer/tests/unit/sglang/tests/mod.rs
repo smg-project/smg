@@ -53,8 +53,8 @@ use super::{native::PreparedRequest, *};
 use crate::{
     kv_events::{LoadFromState, LoadSource},
     testing::{
-        assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
-        next_batch, reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, bound_port, captured_logs, grpc_channel,
+        handshake_address, http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, ServicerError,
@@ -101,15 +101,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -451,12 +442,7 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = SglangServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let channel = Channel::from_shared(format!("http://{}", server.address()))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut health = HealthClient::new(channel);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
     let status = |response: tonic_health::pb::HealthCheckResponse| response.status;
     let check = HealthCheckRequest {
         service: SERVICE_NAME.to_string(),
@@ -465,9 +451,7 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
         status(health.check(check.clone()).await.unwrap().into_inner()),
         ServingStatus::NotServing as i32
     );
-    let mut client = SglangSchedulerClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
     let before = client
         .health_check(sg::HealthCheckRequest {})
         .await
@@ -2919,9 +2903,7 @@ async fn startup_timeout_keeps_the_server_up_and_reports_the_error() {
     );
     assert!(!server.engine_ready());
     assert!(server.running());
-    let mut client = SglangSchedulerClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
     let health = client
         .health_check(sg::HealthCheckRequest {})
         .await
@@ -4467,6 +4449,7 @@ async fn sglang_lone_nonzero_rank_keeps_configured_running_window() {
     let load = batch.load.expect("EngineLoad");
     assert_eq!(load.max_running_requests, 64);
     assert_eq!(load.dp_rank_mask, Some(0b10));
+    drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -5747,6 +5730,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
     );
 
+    drop(kv_stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -6124,5 +6108,6 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
         wave2_stale.age_ms
     );
 
+    drop((wave2, loads_stream));
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

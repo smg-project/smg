@@ -1,35 +1,43 @@
-use axum::http;
+use axum::{http, response::Response};
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::{Tool, ToolChoice, ToolChoiceValue, ToolReference, Usage},
+    profile::ProviderProfile,
     responses::{
         self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseReasoningContent,
         ResponseUsage, ResponsesRequest,
     },
 };
 use serde_json::{json, Value};
-use smg_mcp::{McpToolSession, ToolExecutionOutput};
+use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionOutput};
 use tracing::{trace, warn};
 
+use super::conversions;
 pub(super) use crate::routers::grpc::common::responses::utils::McpToolCallLimit;
 use crate::{
     middleware::TenantRequestMeta,
     observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::{
-            mcp_utils::prepare_hosted_dispatch_args,
+            mcp_utils::{is_gateway_managed, prepare_hosted_dispatch_args},
             openai_bridge::{self, ResponseFormat},
         },
+        error,
         grpc::{
             common::responses::{
+                ensure_mcp_connection,
                 history::current_input_items,
+                load_history_mapped,
                 streaming::OutputItemKind,
                 tool_call_limit,
                 utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+                LoadedHistory, ResponsesContext,
             },
             context::SharedComponents,
             regular::stages::reading,
+            utils,
         },
+        inference_pool::scope_of_meta,
     },
 };
 
@@ -47,11 +55,82 @@ pub(super) struct ToolLoopState {
     thought_key: Option<Option<&'static str>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResponsesProfile {
+    pub provider: ProviderProfile,
+    pub prompt_effort: Option<&'static str>,
+}
+
 pub(super) struct ResponsesCallContext {
     pub headers: Option<http::HeaderMap>,
+    /// The admitted canonical model id, also the bounded label for late turn errors.
     pub model_id: String,
+    /// The provider profile the route selected when it resolved `model_id`.
+    pub profile: ResponsesProfile,
     pub response_id: Option<String>,
     pub tenant_request_meta: TenantRequestMeta,
+}
+
+impl ResponsesCallContext {
+    fn check_pool(&self, ctx: &ResponsesContext) -> Result<(), Response> {
+        ctx.pipeline
+            .check_inference_pool_scope(Some(&self.tenant_request_meta), &self.model_id)
+    }
+
+    pub(super) async fn load_and_connect(
+        &self,
+        ctx: &ResponsesContext,
+        request: &ResponsesRequest,
+        tenant: Option<&str>,
+    ) -> Result<(LoadedHistory, Option<Vec<McpServerBinding>>), Response> {
+        let loaded = match load_history_mapped(ctx.history_stores(), request, tenant).await {
+            Ok(loaded) => loaded,
+            Err(response) => {
+                if response.status() == http::StatusCode::BAD_REQUEST {
+                    self.check_pool(ctx)?;
+                }
+                return Err(response);
+            }
+        };
+        // History and inline tool declarations can both add MCP servers. Check the same
+        // tools we are about to bind, before a connection or the first tool turn.
+        let tools = loaded.request.tools.as_deref();
+        if scope_of_meta(Some(&self.tenant_request_meta)).is_some()
+            && tools
+                .unwrap_or_default()
+                .iter()
+                .any(|tool| is_gateway_managed(&ctx.mcp_orchestrator, tool))
+        {
+            self.check_pool(ctx)?;
+        }
+        let (uses_mcp, servers) =
+            ensure_mcp_connection(&ctx.mcp_orchestrator, &ctx.mcp_format_registry, tools).await?;
+        Ok((loaded, uses_mcp.then_some(servers)))
+    }
+
+    pub(super) fn to_chat(
+        &self,
+        ctx: &ResponsesContext,
+        loaded: &LoadedHistory,
+    ) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), Response> {
+        match conversions::responses_to_chat_mapped(
+            &loaded.request,
+            &loaded.input_item_indices,
+            self.profile,
+        ) {
+            Ok(converted) => Ok(converted),
+            Err(e) => {
+                // Only a failed conversion needs a substitute for worker selection.
+                self.check_pool(ctx)?;
+                warn!(
+                    function = "to_chat",
+                    error = %e,
+                    "Failed to convert ResponsesRequest to ChatCompletionRequest"
+                );
+                Err(utils::reported(error::bad_request(e.code(), e.to_string())))
+            }
+        }
+    }
 }
 
 impl ToolLoopState {

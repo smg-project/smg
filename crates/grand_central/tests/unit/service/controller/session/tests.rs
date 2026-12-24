@@ -360,7 +360,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 }),
                 needs: None,
                 hashing: Vec::new(),
-                decide_window: 128,
+                decide_window: 1_024,
                 max_decide_streams: 256,
                 grace_period_ms: 10_000,
                 dispatch_ttl_ms: 5_000,

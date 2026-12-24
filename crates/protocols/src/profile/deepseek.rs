@@ -110,33 +110,39 @@ fn vendor_alias(effort: &str) -> Option<&'static str> {
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    normalize_thinking(req);
+    drop_forced_choice_without_tools(req);
+}
+
+pub(super) fn normalize_thinking(req: &mut ChatCompletionRequest) {
     // The vendor's API reads `adaptive` as `enabled` (measured 2026-12-16 on
     // both versions: each effort renders `enabled`'s prompt, and `none` keeps
     // thinking on), so the request reads as `enabled` from here on.
     if let Some(thinking) = req.thinking.as_mut() {
         if thinking.r#type == Some(ThinkingType::Adaptive) {
+            req.profile_rewrites.get_or_insert_default().adaptive = true;
             thinking.r#type = Some(ThinkingType::Enabled);
         }
-        if let Some(effort) = thinking.effort.as_mut() {
-            if let Some(level) = vendor_alias(effort) {
-                *effort = level.into();
-            }
-        }
     }
-    if let Some(effort) = req.reasoning_effort.as_mut() {
-        if let Some(level) = vendor_alias(effort) {
-            *effort = level.into();
-        }
-    }
-    drop_forced_choice_without_tools(req);
+    super::map_chat_efforts(req, vendor_alias);
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.
     let enabled = thinking_enabled(req);
-    let kwargs = req.chat_template_kwargs.get_or_insert_default();
-    if kwargs.get("thinking").is_none_or(Value::is_null) {
-        kwargs.insert("thinking".into(), Value::Bool(enabled));
-    }
+    let before = match &req.chat_template_kwargs {
+        None => super::ThinkingBeforeProjection::NoKwargs,
+        Some(kwargs) => match kwargs.get("thinking") {
+            None => super::ThinkingBeforeProjection::Missing,
+            Some(Value::Null) => super::ThinkingBeforeProjection::Null,
+            Some(_) => return,
+        },
+    };
+    req.profile_rewrites
+        .get_or_insert_default()
+        .projected_thinking = Some(before);
+    req.chat_template_kwargs
+        .get_or_insert_default()
+        .insert("thinking".into(), Value::Bool(enabled));
 }
 
 /// DeepSeek's API reads a forced tool choice as `auto` on a request without

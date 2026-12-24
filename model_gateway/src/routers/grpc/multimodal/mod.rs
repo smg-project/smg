@@ -72,8 +72,8 @@ pub(crate) use capability::{
 #[cfg(test)]
 pub(crate) use config::tests::{hub_answering, HubEnv};
 pub(crate) use config::{
-    load_image_preprocessor_config, load_video_preprocessor_config, MultimodalComponents,
-    MultimodalConfigRegistry, MultimodalModelConfig,
+    load_image_preprocessor_config, load_video_preprocessor_config, multimodal_config_from_tekken,
+    MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig,
 };
 pub(crate) use detect::{media_plan_chat, media_plan_chat_as_rendered, media_plan_messages};
 pub(crate) use encoder_budget::engine_encoder_budget;
@@ -418,6 +418,9 @@ pub(crate) struct PrecomputedMultimodalIntermediate {
     /// Wire key of the primary encoder tensor when the model's forward does not take
     /// `pixel_values` (DeepSeek-V4.1 takes `patches`); `None` keeps the default name.
     pub encoder_input_key: Option<String>,
+    /// Per-video temporal-group timestamps in seconds for families that carry explicit video
+    /// timestamps to the encoder/prefill pipeline; `None` for images and non-timestamped families.
+    pub video_timestamps: Option<Vec<Option<Vec<f64>>>>,
 }
 
 pub(crate) fn record_decoder_availability() -> (bool, bool) {

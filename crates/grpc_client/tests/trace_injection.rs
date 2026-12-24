@@ -10,15 +10,16 @@ mod common;
 use common::{generate_request, spawn_mock, spawn_sglang_mock, MockState, TRACE_HEADER};
 
 const TRACE_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+const UNSAMPLED_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
 
-struct ProbeInjector;
+struct ProbeInjector(&'static str);
 
 impl TraceInjector for ProbeInjector {
     fn inject(
         &self,
         metadata: &mut MetadataMap,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        metadata.insert(TRACE_HEADER, MetadataValue::from_static(TRACE_PARENT));
+        metadata.insert(TRACE_HEADER, MetadataValue::from_static(self.0));
         Ok(())
     }
 }
@@ -27,8 +28,11 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 async fn traced_client() -> Result<(VllmEngineClient, Arc<MockState>), Failure> {
     let (endpoint, state) = spawn_mock().await?;
-    let client =
-        VllmEngineClient::connect_with_trace_injector(&endpoint, Arc::new(ProbeInjector)).await?;
+    let client = VllmEngineClient::connect_with_trace_injector(
+        &endpoint,
+        Arc::new(ProbeInjector(TRACE_PARENT)),
+    )
+    .await?;
     Ok((client, state))
 }
 
@@ -54,20 +58,24 @@ async fn generate_framed_carries_the_trace_context() {
 }
 
 #[tokio::test]
-async fn the_sglang_framed_generate_carries_the_trace_context() {
-    let (endpoint, state) = spawn_sglang_mock().await.unwrap();
-    let client =
-        SglangSchedulerClient::connect_with_trace_injector(&endpoint, Arc::new(ProbeInjector))
-            .await
-            .unwrap();
-    let _stream = client
-        .generate_framed(sglang_proto::GenerateRequest {
-            request_id: "traced-sglang".to_string(),
-            ..Default::default()
-        })
+async fn the_sglang_framed_generate_preserves_sampled_and_unsampled_parents() {
+    for parent in [TRACE_PARENT, UNSAMPLED_PARENT] {
+        let (endpoint, state) = spawn_sglang_mock().await.unwrap();
+        let client = SglangSchedulerClient::connect_with_trace_injector(
+            &endpoint,
+            Arc::new(ProbeInjector(parent)),
+        )
         .await
         .unwrap();
-    assert_eq!(state.traced(), carried("Generate"));
+        let _stream = client
+            .generate_framed(sglang_proto::GenerateRequest {
+                request_id: "traced-sglang".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.traced(), [("Generate", Some(parent.to_owned()))]);
+    }
 }
 
 #[tokio::test]

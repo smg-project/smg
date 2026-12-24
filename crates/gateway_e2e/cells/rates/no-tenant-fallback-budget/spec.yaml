@@ -1,0 +1,25 @@
+# Per-tenant budget of 2 requests a minute, enforced, with a named override
+# of 5 for `header:vip`. Requests with no tenant share one fallback budget
+# of the parent limit's 2 requests a minute.
+apiVersion: smg.policy/v1
+plans:
+  pd-pair: { pairing: strict, decode: with-prefill }
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: false
+        requests_per_minute: 2
+        mode: enforce
+        tenants:
+          "header:vip":
+            requests_per_minute: 5
+tenants:
+  "header:vip": {}
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: default, decode: default }
+    admission: rpm

@@ -1,0 +1,14 @@
+# Process-local locks cannot protect ports between selection and binding.
+# Run gateway scheduler and ZMQ cases and engine signal tests alone.
+[[profile.default.overrides]]
+filter = 'binary(=serial_tests) | binary(=sigterm) | binary(=signal_cleanup)'
+threads-required = 'num-test-threads'
+
+# Run renderer tests and the DeepSeek vocabulary reader one at a time.
+# Writers share .part filenames and publish tokenizer.json before config.json.
+[test-groups.tokenizer-cache]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary(=render_tests) | test(=huggingface::tests::segment::the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments)'
+test-group = 'tokenizer-cache'

@@ -195,6 +195,10 @@ impl Targets {
         self.placing &= Placing::MASK;
     }
 
+    pub(crate) fn keep_overlap(&mut self, overlap: Overlap) {
+        self.overlap = overlap;
+    }
+
     /// States the class of a pick whose overlap is stated: its code, above the placing's bits.
     #[cfg(feature = "in-process")]
     pub(crate) fn classed(&mut self, bits: u8) {
