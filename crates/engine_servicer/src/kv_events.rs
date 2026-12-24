@@ -622,6 +622,57 @@ pub(crate) use load_source::{LoadSample, LoadSource};
 #[cfg(feature = "test-util")]
 pub use load_source::{LoadSample, LoadSource};
 
+#[cfg(any(test, feature = "test-util"))]
+mod frame_transport {
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use tonic::Status;
+
+    /// Raw multipart ZMQ message frames for live PUB/SUB or DEALER replay hops.
+    pub type FrameMessage = Vec<Bytes>;
+
+    /// Live PUB/SUB frame stream backed by an in-process [`ZmqFrameTransport`].
+    pub trait SubFrameStream: Send {
+        /// Receive `[topic, sequence (8 bytes, big-endian), payload]`; must be cancel-safe
+        /// (dropped when replay priming wins `select!`) and pend, never err, once exhausted
+        /// (the relay treats `Err` as transient and retries every 100 ms).
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
+    }
+
+    /// Per-page DEALER replay frame stream backed by an in-process [`ZmqFrameTransport`].
+    pub trait ReplayFrameStream: Send {
+        /// Receive 3 frames (SGLang) or 4 (vLLM), whose last two frames are 8-byte big-endian
+        /// sequence and payload; sequence `[0xff; 8]` ends the page.
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
+    }
+
+    /// In-process seam replacing `KvEventRelay`'s ZMQ SUB and DEALER replay sockets.
+    pub trait ZmqFrameTransport: Send + Sync + 'static {
+        /// Subscribe applying the `topic` prefix filter (`split_frames` never reads frame 0);
+        /// `Err` is permanent.
+        fn subscribe(
+            &self,
+            endpoint: &str,
+            topic: &str,
+        ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>>;
+
+        /// Open one replay page asked from `from`; pending past the page timeout fails the page.
+        fn open_replay(
+            &self,
+            endpoint: &str,
+            from: u64,
+        ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>>;
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub use frame_transport::{FrameMessage, ReplayFrameStream, SubFrameStream, ZmqFrameTransport};
+
+#[cfg(any(test, feature = "test-util"))]
+tokio::task_local! {
+    static TASK_TRANSPORT: Arc<dyn ZmqFrameTransport>;
+}
+
 impl LoadSample {
     /// Build a load sample stamped as measured now on Tokio's clock.
     pub fn measured_now(record: common::EngineLoad) -> Self {
@@ -1527,6 +1578,8 @@ pub struct KvEventRelay {
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
     load_revoked: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-util"))]
+    transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
 
 impl Drop for KvEventRelay {
@@ -1570,7 +1623,35 @@ impl KvEventRelay {
         Self::new_with_capacity(config, capacity)
     }
 
+    /// Create a relay backed by an in-process [`ZmqFrameTransport`] instead of ZMQ sockets.
+    /// `None` keeps the default live channel capacity; `Some(0)` panics.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_transport(
+        config: RelayConfig,
+        live_capacity: Option<usize>,
+        transport: Arc<dyn ZmqFrameTransport>,
+    ) -> Arc<Self> {
+        Self::build(
+            config,
+            live_capacity.unwrap_or_else(live_channel_capacity),
+            Some(transport),
+        )
+    }
+
     fn new_with_capacity(config: RelayConfig, live_capacity: usize) -> Arc<Self> {
+        Self::build(
+            config,
+            live_capacity,
+            #[cfg(any(test, feature = "test-util"))]
+            None,
+        )
+    }
+
+    fn build(
+        config: RelayConfig,
+        live_capacity: usize,
+        #[cfg(any(test, feature = "test-util"))] transport: Option<Arc<dyn ZmqFrameTransport>>,
+    ) -> Arc<Self> {
         assert!(
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
@@ -1594,6 +1675,8 @@ impl KvEventRelay {
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
             load_revoked: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-util"))]
+            transport,
         })
     }
 
@@ -1726,11 +1809,21 @@ impl KvEventRelay {
             let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
+            let task = run(config, index, shared, live, prime_request, load_source);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
             )]
-            let handle = tokio::spawn(run(config, index, shared, live, prime_request, load_source));
+            let handle = {
+                #[cfg(any(test, feature = "test-util"))]
+                if let Some(transport) = self.transport.clone() {
+                    tokio::spawn(TASK_TRANSPORT.scope(transport, task))
+                } else {
+                    tokio::spawn(task)
+                }
+                #[cfg(not(any(test, feature = "test-util")))]
+                tokio::spawn(task)
+            };
             tasks.push(handle);
         }
     }
@@ -2618,7 +2711,7 @@ async fn run(
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
-    let mut socket = match connect(&source.endpoint, topic).await {
+    let mut socket = match LiveSub::connect(&source.endpoint, topic).await {
         Ok(socket) => {
             shared.global().subscribed += 1;
             socket
@@ -3366,27 +3459,7 @@ async fn replay_page(
     idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut dealer = DealerSocket::new();
-    match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(format!("could not connect to replay {endpoint}: {error}")),
-        Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
-    }
-    let mut request = ZmqMessage::from(Vec::new());
-    request.push_back(from.to_be_bytes().to_vec().into());
-    match tokio::time::timeout(left(), dealer.send(request)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return Err(format!(
-                "could not send the replay request to {endpoint}: {error}"
-            ))
-        }
-        Err(_) => {
-            return Err(format!(
-                "could not send the replay request to {endpoint} in time"
-            ))
-        }
-    }
+    let mut session = ReplaySession::open(endpoint, from, timeout, deadline).await?;
     let mut batches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut expected = from;
     loop {
@@ -3394,7 +3467,7 @@ async fn replay_page(
         if wait.is_zero() {
             return Ok((batches, PageEnd::Open));
         }
-        let reply = match tokio::time::timeout(wait, dealer.recv()).await {
+        let reply = match tokio::time::timeout(wait, session.recv()).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => return Err(format!("replay from {endpoint} failed: {error}")),
             Err(_) => return Ok((batches, PageEnd::Open)),
@@ -3411,13 +3484,13 @@ async fn replay_page(
         let (Some(sequence), Some(payload)) = (sequence, payload) else {
             return Err(format!("malformed replay reply from {endpoint}"));
         };
-        if sequence.as_ref() == &END_SEQUENCE[..] {
+        if sequence == &END_SEQUENCE[..] {
             return Ok((batches, PageEnd::Marker));
         }
         if sequence.len() != 8 {
             return Err(format!("malformed replay sequence from {endpoint}"));
         }
-        let sequence = low64_big_endian(sequence.as_ref());
+        let sequence = low64_big_endian(sequence);
         if sequence < expected {
             continue;
         }
@@ -3434,6 +3507,128 @@ async fn replay_page(
         expected = sequence + 1;
         if until.is_some_and(|until| sequence >= until) {
             return Ok((batches, PageEnd::Until));
+        }
+    }
+}
+
+enum RawFrames {
+    Zmq(ZmqMessage),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(FrameMessage),
+}
+
+impl RawFrames {
+    fn len(&self) -> usize {
+        match self {
+            Self::Zmq(message) => message.len(),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(frames) => frames.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Zmq(message) => message.get(index).map(AsRef::as_ref),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(frames) => frames.get(index).map(AsRef::as_ref),
+        }
+    }
+}
+
+enum LiveSub {
+    Zmq(SubSocket),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(Box<dyn SubFrameStream>),
+}
+
+impl LiveSub {
+    async fn connect(endpoint: &str, topic: &str) -> Result<Self, Status> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
+            return transport
+                .subscribe(endpoint, topic)
+                .await
+                .map(Self::Custom)
+                .map_err(|status| {
+                    Status::failed_precondition(format!(
+                        "SubscribeKvEvents: could not subscribe to {endpoint}: {}",
+                        status.message()
+                    ))
+                });
+        }
+        connect(endpoint, topic).await.map(Self::Zmq)
+    }
+
+    async fn recv(&mut self) -> Result<RawFrames, String> {
+        match self {
+            Self::Zmq(socket) => socket
+                .recv()
+                .await
+                .map(RawFrames::Zmq)
+                .map_err(|error| error.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(stream) => stream.recv().await.map(RawFrames::Custom),
+        }
+    }
+}
+
+enum ReplaySession {
+    Zmq(DealerSocket),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(Box<dyn ReplayFrameStream>),
+}
+
+impl ReplaySession {
+    async fn open(
+        endpoint: &str,
+        from: u64,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, String> {
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
+            return match tokio::time::timeout(
+                timeout.min(left()),
+                transport.open_replay(endpoint, from),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => Ok(Self::Custom(stream)),
+                Ok(Err(error)) => Err(format!("could not open replay {endpoint}: {error}")),
+                Err(_) => Err(format!("could not open replay {endpoint} in time")),
+            };
+        }
+        let mut dealer = DealerSocket::new();
+        match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(format!("could not connect to replay {endpoint}: {error}"))
+            }
+            Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
+        }
+        let mut request = ZmqMessage::from(Vec::new());
+        request.push_back(from.to_be_bytes().to_vec().into());
+        match tokio::time::timeout(left(), dealer.send(request)).await {
+            Ok(Ok(())) => Ok(Self::Zmq(dealer)),
+            Ok(Err(error)) => Err(format!(
+                "could not send the replay request to {endpoint}: {error}"
+            )),
+            Err(_) => Err(format!(
+                "could not send the replay request to {endpoint} in time"
+            )),
+        }
+    }
+
+    async fn recv(&mut self) -> Result<RawFrames, String> {
+        match self {
+            Self::Zmq(dealer) => dealer
+                .recv()
+                .await
+                .map(RawFrames::Zmq)
+                .map_err(|error| error.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(stream) => stream.recv().await.map(RawFrames::Custom),
         }
     }
 }
@@ -3512,13 +3707,10 @@ async fn connect(endpoint: &str, topic: &str) -> Result<SubSocket, Status> {
     }
 }
 
-fn split_frames(message: &ZmqMessage) -> Option<(u64, &[u8])> {
-    if message.len() < 3 {
-        return None;
-    }
+fn split_frames(message: &RawFrames) -> Option<(u64, &[u8])> {
     let sequence = message.get(1)?;
     let payload = message.get(2)?;
-    Some((low64_big_endian(sequence), payload.as_ref()))
+    Some((low64_big_endian(sequence), payload))
 }
 
 #[cfg(test)]

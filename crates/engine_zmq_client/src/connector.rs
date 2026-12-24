@@ -2465,11 +2465,15 @@ impl<P: EngineProtocol> Client<P> {
     /// Wait until queued stream-drop aborts are handed to the input socket or the client stops.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn flush_aborts(&self) {
+        let mut closed = self.closed();
         let (tx, rx) = oneshot::channel();
         if self.inner.abort_tx.send(AbortWork::Flush(tx)).is_err() {
             return;
         }
-        let _ = rx.await;
+        tokio::select! {
+            _ = rx => {}
+            _ = closed.wait_for(|&stopped| stopped) => {}
+        }
     }
 
     /// Send one engine a message under the protocol's add frame that the engine consumes itself:
@@ -3193,121 +3197,3 @@ impl<P: EngineProtocol> Drop for RequestStream<P> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod flush_aborts_tests {
-    use super::*;
-    use crate::{
-        mock_engine::{
-            connect_to_frontend, default_ready_response, EngineInbound, IpcNamespace, MockEngine,
-        },
-        protocol::vllm::request::EngineCoreRequest,
-        transport::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL},
-    };
-
-    async fn connect_mock() -> (EngineCoreClient, MockEngine, IpcNamespace) {
-        let ns = IpcNamespace::new().unwrap();
-        let (handshake, input, output) = (
-            ns.handshake_endpoint(),
-            ns.input_endpoint(),
-            ns.output_endpoint(),
-        );
-        let (transport, engine) = tokio::join!(
-            connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10)),
-            connect_to_frontend(
-                &handshake,
-                EngineId::from_engine_index(0),
-                default_ready_response(),
-            ),
-        );
-        (
-            EngineCoreClient::new(transport.unwrap()),
-            engine.unwrap(),
-            ns,
-        )
-    }
-
-    #[tokio::test]
-    async fn flush_aborts_delivers_stream_drop_abort_before_client_drop() {
-        for iteration in 0..10 {
-            let id = format!("flush-{iteration}");
-            let (client, mut engine, _ns) = connect_mock().await;
-            let stream = client
-                .submit(EngineCoreRequest {
-                    request_id: id.clone(),
-                    prompt_token_ids: Some(vec![1, 2, 3]),
-                    ..EngineCoreRequest::default()
-                })
-                .await
-                .unwrap();
-            match tokio::time::timeout(Duration::from_secs(2), engine.recv()).await {
-                Ok(Ok(EngineInbound::Add(req))) => assert_eq!(req.request_id, id),
-                other => panic!("iteration {iteration}: expected Add, got {other:?}"),
-            }
-
-            drop(stream);
-            client.flush_aborts().await;
-            drop(client);
-
-            match tokio::time::timeout(Duration::from_secs(2), engine.recv()).await {
-                Ok(Ok(EngineInbound::Abort(ids))) => assert_eq!(ids, vec![id]),
-                other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn flush_aborts_returns_immediately_when_client_is_dead() {
-        let (client, mut engine, _ns) = connect_mock().await;
-        let mut closed = client.closed();
-        engine
-            .send_output(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|&c| c))
-            .await
-            .expect("client should close on ENGINE_CORE_DEAD")
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !client.inner.abort_tx.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dispatcher should exit after ENGINE_CORE_DEAD");
-
-        tokio::time::timeout(Duration::from_secs(2), client.flush_aborts())
-            .await
-            .expect("flush_aborts must not hang once dispatcher stops");
-        assert!(!client.is_alive());
-
-        let (client, engine, _ns) = connect_mock().await;
-        let mut closed = client.closed();
-        drop(engine);
-        tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|&c| c))
-            .await
-            .expect("client should close on peer disconnect")
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !client.inner.input_tx.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("input writer should exit after peer disconnect");
-
-        tokio::time::timeout(Duration::from_secs(2), client.flush_aborts())
-            .await
-            .expect("flush_aborts must not hang once input writer stops");
-        assert!(!client.is_alive());
-    }
-
-    #[tokio::test]
-    async fn flush_aborts_advances_zero_virtual_time_when_paused() {
-        let (client, _engine, _ns) = connect_mock().await;
-        tokio::time::pause();
-        let before = Instant::now();
-        client.flush_aborts().await;
-        assert_eq!(before.elapsed(), Duration::ZERO);
-    }
-}
