@@ -69,8 +69,7 @@ Every stored block names its parent, so each worker's blocks form chains and a f
 a trie keyed by block hash. `ChainIndex` compresses that trie into **runs**: maximal consecutive
 stretches on one chain whose set of holding workers is identical at every position.
 
-- **Shared hashes:** each position stores one content hash and one engine hash, shared by every
-  worker that holds it.
+- **Shared hashes:** each position stores one content hash, shared by every worker that holds it.
 - **Coverage bitset + partial table:** each run holds a coverage bitset (one bit per worker slot)
   plus a table of partial holders—`(worker, cutoff)` entries for workers holding a prefix of the
   run. A worker is in the bitset or in the partial table, never both.
@@ -124,9 +123,8 @@ or new child).
   and published with a release store, so a new chain takes no lock on the root.
 - **Retry on split:** a walk whose plan is invalidated by a concurrent split gives up and restarts
   from the parent block.
-- **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
-  first differing position on mismatch; the content hash at landing is checked, and a store failing
-  it falls back to placing by content, block by block.
+- **Window matching:** store walks match runs directly by content hash (`match_run`), bounding
+  lock-free scans to the worker's already-held prefix.
 - **Lock-free recycling and size classes:** dead run headers, reference-counted hash arrays (shared
   across runs left by a split), and child tables return to lock-free free lists. Run IDs carry a
   generation so stale pointers to reused IDs are recognized. Hash arrays use size classes a quarter
@@ -165,9 +163,9 @@ the lanes assigned to it.
 
 ### Memory layout and lifecycle
 
-- **Block hashes:** `16 B` per distinct block on a chain (content hash + engine hash, rounded to an
-  arena size class with an 8-word minimum), shared by every worker holding it.
-- **Run slab:** `48 B` slab slot (`32 B` reader-hot `Run` header + `16 B` writer-side `RunWriter`
+- **Block hashes:** `8 B` per distinct block on a chain (content hash, rounded to an arena size
+  class with an 8-word minimum), shared by every worker holding it.
+- **Run slab:** `44 B` slab slot (`32 B` reader-hot `Run` header + `12 B` writer-side `RunWriter`
   in parallel arrays) plus coverage words (`1` word while `<= 64` workers are interned, expanding
   new and touched slab chunks to `max_workers.div_ceil(64)` words from worker 65).
 - **Child tables:** one open-addressing table per branching run, allocated in the word arena.
@@ -268,13 +266,12 @@ driver thread). Each `apply_stored` or `apply_removed` call counts as one batch.
 
 Per-block footprint varies ~5× by workload shape across three components:
 
-1. **`WordArena` (`8 MiB` chunks):** two `AtomicU64` arrays per run (`content` + `engine` hashes)
-   behind 1 shared header word (2 single-header arrays if a pair outgrows a chunk), minimum class
-   8 words each (`1 + 2 × 8 = 17` words = `136 B/run` floor even on 4-block runs), plus
+1. **`WordArena` (`8 MiB` chunks):** one `AtomicU64` content-hash array per run behind 1 header
+   word, minimum class 8 words (`1 + 8 = 9` words = `72 B/run` floor even on 4-block runs), plus
    open-addressing child tables (`>= 48 B`) on branching runs.
-2. **`RunSlab` (`1,024`-run chunks):** `32 B Run + 16 B RunWriter = 48 B/run` plus coverage
-   words—`1` word (`56 B/run` total) while `<= 64` workers are interned, expanding new chunks (and
-   lazily extending touched existing chunks) to `16` words (`176 B/run` total at
+2. **`RunSlab` (`1,024`-run chunks):** `32 B Run + 12 B RunWriter = 44 B/run` plus coverage
+   words—`1` word (`52 B/run` total) while `<= 64` workers are interned, expanding new chunks (and
+   lazily extending touched existing chunks) to `16` words (`172 B/run` total at
    `max_workers = 1024`) from the 65th worker.
 3. **Per-worker `ChainBlockMap`:** parallel `keys` + `vals` doubling at 3/4 load—**`12 B/slot`
    compact** while `run_id < 2^20` (`1,048,576`) and `offset < 4096`, permanently widening to
@@ -290,8 +287,8 @@ Net RSS (`VmRSS` minus harness generator overhead, `cap_refusals = 0`) scales li
   both tail-first and hash/hole eviction modes.
 
 Each row below reports the ceiling set by its **first binding limit** (`20 GiB` RSS, the compact
-lane-map transition at `2^20` runs/shard, or the per-shard root child cap of `12,582,912` distinct
-first blocks):
+lane-map transition at `2^20` runs/shard, or—in the earlier 64-root measurement—the `12,582,912`
+root-child cap):
 
 | Workload (`max_workers = 1024`, 1S unless noted) | Workers | Measured Net RSS (`B/live` / `B/mem`) | First Binding Limit | Reachable Distinct `blocks_live` | Reachable Fleet Memberships | Fleet HBM (`5` / `20 MiB/blk`, 70B 16t / 64t) |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
@@ -301,8 +298,8 @@ first blocks):
 | **Multi-turn branching** (`4–16b + 4 dec`, 1.42× share) | 64 | `105.4` / `74.3` | `20 GiB` RSS | **`204M`** | **`289M`** | `1,378` / `5,510 TiB` |
 | **Multi-turn branching** (`4–16b + 4 dec`, 1.54×–1.62× share) | 512–1024 | `128.7–128.9` / `79.5–83.6` | `20 GiB` RSS | **`167M`** | **`257M–270M`** | `1,225–1,288` / `4,901–5,150 TiB` |
 | **Multi-turn branching, 10 shards** (`<= 64w/shard`, `-21%` RSS at `17.3M` mem) | 512 | `68.2`† / **`66.3`** | Compact lmap (`< 2^20` runs/shard, `~5.4 GiB`; widens past this) | `~84M`† | `~87M` | `~414` / `~1,656 TiB` |
-| **Adversarial unique 4-block** (`4–4b`, 0% share) | 512–1024 | `136.8–139.2` / `136.8–139.2` | Root cap (`12.58M` roots, `~6.4–6.5 GiB`) | **`50.3M`** | **`50.3M`** | `240` / `960 TiB` |
-| **Adversarial 4-block + holes** (`4–4b`, 50% share, `28M` push) | 512 | `214.0` / `87.6` | Root cap (`12.58M` roots, `~14.5 GiB` on 1 shard)‡ | **`~73M`** | **`~178M`** | `~848` / `~3,393 TiB` |
+| **Adversarial unique 4-block** (`4–4b`, 0% share) | 512–1024 | `136.8–139.2` / `136.8–139.2` | Measured at 64 roots (`12.58M` cap, `~6.4–6.5 GiB`); needs re-measure at 512 roots‡ | **`50.3M`** | **`50.3M`** | `240` / `960 TiB` |
+| **Adversarial 4-block + holes** (`4–4b`, 50% share, `28M` push) | 512 | `214.0` / `87.6` | Measured at 64 roots (`12.58M` cap, `~14.5 GiB`); needs re-measure at 512 roots‡ | **`~73M`** | **`~178M`** | `~848` / `~3,393 TiB` |
 
 Capacity notes:
 
@@ -314,12 +311,12 @@ Capacity notes:
   memberships (at the measured `8.05`-block mean run length, `~5.4 GiB` RSS), lane maps widen to
   `16 B/slot`, so `66.3 B/mem` does not carry linearly to 20 GiB (the 1-word slab saving persists).
   `blocks_live` sums per-shard distinct blocks, so cross-shard shared prefixes count once per shard.
-- **‡ Adversarial 4-block root cap:** in the 1-shard `4–4b` 50%-share benchmark (`28.0M` live
-  blocks, `4.84M` live root children), the `12,582,912` root cap binds at `~73M` distinct / `~178M`
-  memberships (`~14.5 GiB` RSS).
-- **‡ Lifting the root cap:** with fewer distinct root first blocks on 1 shard, `20 GiB` RSS at
-  `214.0` / `87.6 B` holds up to `100M` distinct blocks / `245M` memberships (`1,169` /
-  `4,677 TiB` HBM); sharding also multiplies the root cap by `S`.
+- **‡ Adversarial 4-block rows:** those two rows were measured under the prior 64-root layout
+  (`12,582,912` root-child cap). With 512 dedicated root shards (`512 × 196,608 = 100,663,296`
+  aggregate root-table capacity, bounded earlier by the `67,108,863` usable run-slab slots), the
+  root-child cap no longer binds first; those rows need re-measuring against `20 GiB` RSS and
+  the slab limit (at `214.0` / `87.6 B`, `20 GiB` RSS holds up to `100M` distinct blocks / `245M`
+  memberships, `1,169` / `4,677 TiB` HBM).
 
 ### Caveats and operational limits
 
@@ -333,19 +330,21 @@ Capacity notes:
   budgets for **peak burst HWM plus lane-map doubling headroom**, not steady-state average.
 - **65th-worker slab step:** interning the 65th worker (`id = 64`) on a shard switches new
   `RunChunk`s (and lazily extends existing 1-word chunks on writes from workers `>= 64`) from `1`
-  coverage word (`56 B/run`) to `max_workers.div_ceil(64)` words (`176 B/run` at
-  `max_workers = 1024`), a `3.14×` slab step on short runs.
+  coverage word (`52 B/run`) to `max_workers.div_ceil(64)` words (`172 B/run` at
+  `max_workers = 1024`), a `3.31×` slab step on short runs.
 - **Wide lane-map step (`2^20` runs or `4096` offset):** reaching `run_id = 1,048,576` (`2^20`) or
   `offset >= 4096` permanently widens affected workers' `ChainBlockMap` from `12` to `16 B/slot`
   (`+33%` lane-map RAM).
 - **Per-shard hard caps:** stores past any limit below are declined with
   `ApplyError::ArenaCapReached` and increment `cap_refusals`:
-  - **Per-run child cap:** `196,608` live children (`2^18` table slots at 3/4 load), capping
-    distinct root first blocks across 64 root shards at `64 × 196,608 = 12,582,912` and distinct
-    live continuations off any single hot shared prefix (such as a system prompt) at `196,608` on
-    one shard.
-  - **Run slab cap:** `RUN_DIR × RUN_CHUNK = 2^26 = 67,108,864` run slots per shard (`64` reserved
-    for root shards), which can bind before the arena on hole-heavy short-run workloads.
+  - **Per-run child cap:** `196,608` live children (`2^18` table slots at 3/4 load), giving
+    `512 × 196,608 = 100,663,296` aggregate root-child capacity across 512 root shards (bounded
+    earlier by the `67,108,863` usable run-slab slots below) and `196,608` distinct live
+    continuations off any single hot shared prefix (such as a system prompt) on one shard.
+  - **Run slab cap:** `RUN_DIR × RUN_CHUNK = 2^26 = 67,108,864` run slots per shard (`1` reserved
+    at slot `0`, leaving `67,108,863` usable non-root run IDs; the 512 root shards live in
+    dedicated slots outside the slab), which can bind before the arena on hole-heavy short-run
+    workloads.
   - **Arena and single-run caps:** `WordArena` caps at `32 GiB` (`4,096 × 8 MiB` chunks) per shard,
     and a single run caps at `815,559` blocks.
 - **1-shard shared-prefix write ceiling:** concurrent writers on one hot chain saturate at
@@ -580,7 +579,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_arena_chunk_bytes` | Whole `8 MiB` chunks held from the allocator (retained once taken) |
 | `smg_kv_index_slab_bytes` | Bytes `RunSlab` holds from the allocator |
 | `smg_kv_index_moved_hashes` | Cumulative stores that moved a held engine hash to another place in `ChainIndex` |
-| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block |
+| `smg_kv_index_engine_conflicts` | Cumulative stored blocks a worker placed onto a position it already holds under another engine hash (a twin, or a hash moved from elsewhere) |
 | `smg_kv_index_cap_refusals` | Stores declined because a run's child table or hash array would outgrow an arena chunk, or the arena or run slab is at its end |
 
 #### Event stream and liveness
@@ -596,7 +595,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_event_batches_total{disposition}` | KV-event batches by disposition |
 | `smg_kv_event_gaps_total{outcome}` | Sequence gaps by settlement outcome |
 | `smg_kv_event_resyncs_total{reason}` | Stream rank resyncs by trigger reason |
-| `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks) |
+| `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks and replayed batches) |
 | `smg_kv_event_degraded_ranks` | Ranks currently marked degraded after an unreplayed gap |
 | `smg_kv_event_subscriptions_total` | Total KV-event stream subscriptions |
 | `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`) |

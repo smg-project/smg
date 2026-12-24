@@ -319,7 +319,7 @@ fn fine_class_28_word_hash_arrays_recycle_and_bound_in_place_appends() {
     let first = chain_blocks(1, 25);
     index.apply_stored(w, &first, None, &mut map).unwrap();
     let at_25 = index.stats().arena_bytes;
-    assert_eq!(at_25 - empty, table_bytes(2) + hash_array_bytes(28));
+    assert_eq!(at_25 - empty, hash_array_bytes(28));
 
     index.apply_cleared(w, &mut map);
     assert!(index.is_empty());

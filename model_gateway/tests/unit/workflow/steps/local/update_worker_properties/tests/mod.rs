@@ -2413,3 +2413,53 @@ async fn partial_update_failure_retires_already_replaced_rank_stalls() {
     assert!(!replaced0.runtime_state().unwrap().engine_stalled());
     monitor.stop().await;
 }
+
+#[tokio::test]
+async fn priority_only_update_preserves_discovered_models_flag_on_external_worker() {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://ext-discovered-update:8000")
+            .runtime_type(RuntimeType::External)
+            .status(WorkerStatus::Ready)
+            .priority(10)
+            .models(vec![
+                ModelCard::new("gpt-4o").with_alias("gpt-4o-2024-08-06"),
+                ModelCard::new("gpt-4o-mini"),
+            ])
+            .discovered_models(true)
+            .build(),
+    );
+    assert!(worker.metadata().has_discovered_models());
+
+    let app_context = make_app_context(&[Arc::clone(&worker)]);
+    let snapshot = snapshot_of(&app_context, std::slice::from_ref(&worker));
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: Some(25),
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: None,
+        },
+        worker_url: worker.url().to_owned(),
+        app_context: Some(Arc::clone(&app_context)),
+        workers_to_update: Some(vec![Arc::clone(&worker)]),
+        updated_workers: None,
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: Some(snapshot),
+    };
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+    let updated = app_context
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("updated worker remains registered");
+    assert_eq!(updated.priority(), 25);
+    assert!(
+        updated.metadata().has_discovered_models(),
+        "priority-only PATCH /workers/{{id}} must preserve discovered_models on external workers"
+    );
+}

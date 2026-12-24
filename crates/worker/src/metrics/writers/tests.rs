@@ -1434,18 +1434,3 @@ fn init_kv_event_series_describes_and_seeds_member_joined_at_zero() {
         );
     }
 }
-
-#[test]
-fn describe_series_documents_same_worker_engine_conflicts() {
-    let rendered = render_with_recorder(|| {
-        describe_series();
-        Metrics::set_kv_index_chain_stats("m", &KvIndexChainStats::default());
-    });
-    let expected = "# HELP smg_kv_index_engine_conflicts Stored blocks a worker placed onto a \
-                    position it already holds under another engine hash (a twin, or a hash moved \
-                    from elsewhere) (cumulative), by model";
-    assert!(
-        rendered.lines().any(|line| line == expected),
-        "missing {expected} in:\n{rendered}"
-    );
-}

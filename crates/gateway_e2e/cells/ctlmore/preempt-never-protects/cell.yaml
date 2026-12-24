@@ -1,8 +1,8 @@
 shows: Under a controller a request of a queue that may put others out waits behind a placed request of a queue written never, and both end by their turn.
 
 not_under:
-  - file: not-under-count-only.yaml
-    why: Under count-only nobody waits, so `high` is placed beside `ahead` and ends before it.
+  - file: not-under-unqueued.yaml
+    why: Under a scheduler whose queue only holds priority -100, `high` (band 100) never waits, so it is placed beside `ahead` and ends before it.
 
 controller: { replicas: [lead] }
 

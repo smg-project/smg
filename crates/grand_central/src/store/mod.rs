@@ -25,6 +25,8 @@ pub use journal::{Journal, Position};
 pub use leases::{
     DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, PickRecord, Sides,
 };
+#[cfg(any(all(test, feature = "worker-host"), feature = "controller"))]
+pub(crate) use memory::RestoredSpec;
 pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats};
 #[cfg(feature = "controller")]
 pub(crate) use memory::{DecodeIssue, Listed};
