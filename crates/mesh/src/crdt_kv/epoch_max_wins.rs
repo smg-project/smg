@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use super::{operation::Operation, replica::ReplicaId};
+use crate::transport::limits::MAX_STREAM_CHUNK_BYTES;
 
 /// Fixed application payload size: 8-byte epoch + 8-byte count.
 pub const EPOCH_MAX_WINS_ENCODED_LEN: usize = 16;
@@ -87,6 +88,32 @@ fn decode_raw_epoch_count(bytes: &[u8]) -> Option<EpochCount> {
 /// Caps a decoded shard so a hostile peer cannot force a multi-MB allocation via a forged
 /// `live_points` length prefix.
 const MAX_SHARD_BYTES: u64 = 64 * 1024;
+
+/// Fits a relayed tombstone's logical `Remove` and 40-byte marker in one `CrdtBatch` (`<= MAX_MESSAGE_SIZE`).
+pub(super) const MAX_EPOCH_MAX_WINS_KEY_BYTES: usize = (MAX_STREAM_CHUNK_BYTES - 160) / 2;
+
+/// Fixed prefix for relayed tombstone markers. A 40-byte marker can't decode as a non-empty
+/// shard (one `LivePoint` alone takes 48 bytes) or as a 16-byte raw payload, so pre-upgrade
+/// peers drop the marker while applying its paired `Remove`.
+const TOMBSTONE_MARKER_MAGIC: [u8; 16] = *b"\xffSMG_EMW_TOMB_V1";
+const TOMBSTONE_MARKER_LEN: usize = 16 + 8 + 16;
+
+fn encode_tombstone_marker(v: RateLimitVersion) -> Vec<u8> {
+    let mut buf = TOMBSTONE_MARKER_MAGIC.to_vec();
+    buf.extend_from_slice(&v.timestamp.to_be_bytes());
+    buf.extend_from_slice(&v.replica_id.to_bytes());
+    buf
+}
+
+fn decode_tombstone_marker(bytes: &[u8]) -> Option<RateLimitVersion> {
+    if bytes.len() != TOMBSTONE_MARKER_LEN || !bytes.starts_with(&TOMBSTONE_MARKER_MAGIC) {
+        return None;
+    }
+    Some(RateLimitVersion::new(
+        u64::from_be_bytes(bytes[16..24].try_into().ok()?),
+        ReplicaId::from_bytes(bytes[24..40].try_into().ok()?),
+    ))
+}
 
 fn encode_shard(shard: &RateLimitShard) -> Option<Vec<u8>> {
     bincode::serialize(shard).ok()
@@ -222,10 +249,17 @@ impl RateLimitState {
         }
     }
 
-    fn into_operation(self, key: String) -> Option<Operation> {
+    fn newest_version(&self) -> Option<RateLimitVersion> {
+        match self {
+            Self::Live(shard) => shard.newest_live_version(),
+            Self::Tombstone(version) => Some(*version),
+        }
+    }
+
+    pub(super) fn into_operation(self, key: String, wire: RateLimitVersion) -> Option<Operation> {
         match self {
             Self::Live(shard) => {
-                let live_version = shard.newest_live_version()?;
+                let live_version = shard.newest_live_version()?.max(wire);
                 Some(Operation::insert(
                     key,
                     encode_shard(&shard)?,
@@ -233,6 +267,12 @@ impl RateLimitState {
                     live_version.replica_id,
                 ))
             }
+            Self::Tombstone(v) if wire > v => Some(Operation::insert(
+                key,
+                encode_tombstone_marker(v),
+                wire.timestamp,
+                wire.replica_id,
+            )),
             Self::Tombstone(version) => Some(Operation::remove(
                 key,
                 version.timestamp,
@@ -246,6 +286,9 @@ pub(super) fn state_from_insert_value(
     value: &[u8],
     version: RateLimitVersion,
 ) -> Option<RateLimitState> {
+    if let Some(tombstone) = decode_tombstone_marker(value) {
+        return (tombstone < version).then_some(RateLimitState::Tombstone(tombstone));
+    }
     if let Some(shard) = decode_shard(value) {
         return Some(RateLimitState::Live(shard));
     }
@@ -257,11 +300,32 @@ pub(super) fn state_from_insert_value(
     })
 }
 
-pub(super) fn compact_operations<'a>(
+pub(crate) fn relayed_tombstone_remove(op: &Operation) -> Option<Operation> {
+    let Operation::Insert { key, value, .. } = op else {
+        return None;
+    };
+    let logical = decode_tombstone_marker(value)?;
+    let wire = RateLimitVersion::new(op.timestamp(), op.replica_id());
+    (key.len() <= MAX_EPOCH_MAX_WINS_KEY_BYTES && logical < wire)
+        .then(|| Operation::remove(key.clone(), logical.timestamp, logical.replica_id))
+}
+
+pub(super) fn op_exceeds_tombstone(op: &Operation, tombstone: RateLimitVersion) -> bool {
+    let version = RateLimitVersion::new(op.timestamp(), op.replica_id());
+    match op {
+        Operation::Remove { .. } => version > tombstone,
+        Operation::Insert { value, .. } => state_from_insert_value(value, version)
+            .and_then(|state| state.newest_version())
+            .is_some_and(|newest| newest > tombstone),
+    }
+}
+
+pub(super) fn compact_state<'a>(
     operations: impl IntoIterator<Item = &'a Operation>,
-) -> Option<Operation> {
+) -> Option<(String, RateLimitState, RateLimitVersion)> {
     let mut key = None;
     let mut state: Option<RateLimitState> = None;
+    let mut max_wire_version: Option<RateLimitVersion> = None;
 
     for operation in operations {
         key.get_or_insert_with(|| operation.key().to_string());
@@ -284,13 +348,24 @@ pub(super) fn compact_operations<'a>(
                 ..
             } => RateLimitState::Tombstone(RateLimitVersion::new(*timestamp, *replica_id)),
         };
+        let wire = RateLimitVersion::new(operation.timestamp(), operation.replica_id());
+        max_wire_version = Some(max_wire_version.map_or(wire, |cur| cur.max(wire)));
         state = Some(match state {
             Some(current) => current.merge(operation_state)?,
             None => operation_state,
         });
     }
 
-    state.and_then(|state| state.into_operation(key?))
+    let (state, max) = (state?, max_wire_version?);
+    let wire = state.newest_version().map_or(max, |v| v.max(max));
+    Some((key?, state, wire))
+}
+
+pub(super) fn compact_operations<'a>(
+    operations: impl IntoIterator<Item = &'a Operation>,
+) -> Option<Operation> {
+    let (key, state, wire) = compact_state(operations)?;
+    state.into_operation(key, wire)
 }
 
 #[cfg(test)]

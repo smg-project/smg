@@ -150,3 +150,80 @@ fn an_eviction_bounds_every_tree_and_hands_each_over_once_bounded() {
         13 + NODE_WEIGHT
     );
 }
+
+#[test]
+fn remove_tenant_where_preserves_kept_models_and_purges_others() {
+    let trees = ModelTrees::new(2);
+    for model in [
+        "kept",
+        "purged-both",
+        "purged-string-only",
+        "purged-token-only",
+    ] {
+        if model != "purged-token-only" {
+            for worker in ["w1", "w2"] {
+                trees
+                    .string_tree_or_new(model)
+                    .insert_text("prompt", worker);
+            }
+        }
+        if model != "purged-string-only" {
+            for worker in ["w1", "w2"] {
+                trees
+                    .token_tree_or_new(model)
+                    .insert_tokens(&[1, 2], worker);
+            }
+        }
+    }
+
+    trees.remove_tenant_where(&tenant("w1"), |model| model == "kept");
+
+    let kept_strings = trees.string_tree("kept").unwrap().get_tenant_char_count();
+    let kept_tokens = trees.token_tree("kept").unwrap().get_tenant_token_counts();
+    assert_eq!(
+        kept_strings.get("w1"),
+        Some(&(6 + NODE_WEIGHT)),
+        "kept model string tree must retain w1"
+    );
+    assert_eq!(
+        kept_tokens.get("w1"),
+        Some(&2),
+        "kept model token tree must retain w1"
+    );
+    assert_eq!(kept_strings.get("w2"), Some(&(6 + NODE_WEIGHT)));
+    assert_eq!(kept_tokens.get("w2"), Some(&2));
+
+    for model in ["purged-both", "purged-string-only"] {
+        let chars = trees.string_tree(model).unwrap().get_tenant_char_count();
+        assert_eq!(
+            chars.get("w1"),
+            None,
+            "string tree for {model} must purge w1"
+        );
+        assert_eq!(chars.get("w2"), Some(&(6 + NODE_WEIGHT)));
+    }
+    for model in ["purged-both", "purged-token-only"] {
+        let tokens = trees.token_tree(model).unwrap().get_tenant_token_counts();
+        assert_eq!(
+            tokens.get("w1"),
+            None,
+            "token tree for {model} must purge w1"
+        );
+        assert_eq!(tokens.get("w2"), Some(&2));
+    }
+
+    trees.remove_tenant_where(&tenant("w2"), |model| {
+        let _ = trees.string_tree_or_new(&format!("reentrant-{model}"));
+        let _ = trees.token_tree_or_new(&format!("reentrant-{model}"));
+        true
+    });
+    assert_eq!(
+        trees
+            .string_tree("purged-both")
+            .unwrap()
+            .get_tenant_char_count()
+            .get("w2"),
+        Some(&(6 + NODE_WEIGHT)),
+        "keeping all models must leave every tree untouched"
+    );
+}

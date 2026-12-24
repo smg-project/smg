@@ -11,7 +11,7 @@ use crate::{
     crdt_kv::{Operation, OperationLog, ReplicaId},
     kv::{StreamConfig, StreamRouting},
     service::gossip::StreamAck,
-    transport::sync_stream::build_heartbeat,
+    transport::{crdt_batch::build_crdt_batches, sync_stream::build_heartbeat},
     MergeStrategy,
 };
 
@@ -84,7 +84,7 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
     assert_eq!(outcome, RoundOutcome::Sent);
     assert_eq!(
         kinds(&mut rx),
-        [StreamMessageType::StreamBatch, StreamMessageType::CrdtBatch]
+        [StreamMessageType::CrdtBatch, StreamMessageType::StreamBatch]
     );
 
     send_round(
@@ -140,7 +140,7 @@ fn a_round_before_the_peer_is_known_sends_the_ops_but_keeps_the_batch() {
     );
     assert_eq!(
         kinds(&mut rx),
-        [StreamMessageType::StreamBatch, StreamMessageType::CrdtBatch]
+        [StreamMessageType::CrdtBatch, StreamMessageType::StreamBatch]
     );
 }
 
@@ -209,8 +209,8 @@ fn a_full_sink_drops_the_rest_of_the_stream_batches_and_the_ops_still_go_out() {
     );
     assert_eq!(
         kinds(&mut rx),
-        [StreamMessageType::StreamBatch, StreamMessageType::CrdtBatch],
-        "the first stream batch and, in the same round, the ops"
+        [StreamMessageType::CrdtBatch, StreamMessageType::StreamBatch],
+        "the ops and, in the same round, the first stream batch"
     );
 
     // The round counted as consumed (at-most-once): the same Arc is not re-sent.
@@ -224,6 +224,68 @@ fn a_full_sink_drops_the_rest_of_the_stream_batches_and_the_ops_still_go_out() {
         &sink,
     );
     assert_eq!(kinds(&mut rx), [StreamMessageType::CrdtBatch]);
+}
+
+struct FullForCrdtBatches {
+    inner: mpsc::Sender<StreamMessage>,
+}
+
+impl StreamSink for FullForCrdtBatches {
+    fn try_send(&self, msg: StreamMessage) -> Result<(), SinkError> {
+        if msg.message_type() == StreamMessageType::CrdtBatch {
+            return Err(SinkError::Full);
+        }
+        StreamSink::try_send(&self.inner, msg)
+    }
+}
+
+#[test]
+fn send_round_emits_crdt_batches_before_stream_batches() {
+    let (tx, mut rx) = mpsc::channel::<StreamMessage>(16);
+    let acked = RwLock::new(CrdtWatermark::new());
+    let mut state = SenderState::default();
+    let mut seq = counter();
+    let batch = round(&[("td:x", b"delta")], &[], vec![op("tree:clear:w1", 7)]);
+
+    let outcome = send_round(
+        &mut state,
+        &batch,
+        Some("peer"),
+        &acked,
+        "me",
+        &mut seq,
+        &tx,
+    );
+    assert_eq!(outcome, RoundOutcome::Sent);
+    assert_eq!(
+        kinds(&mut rx),
+        [StreamMessageType::CrdtBatch, StreamMessageType::StreamBatch],
+        "same-round CRDT updates must precede same-round stream deltas"
+    );
+}
+
+#[test]
+fn send_round_skips_stream_batches_when_crdt_batch_is_backpressured() {
+    let (tx, mut rx) = mpsc::channel::<StreamMessage>(16);
+    let sink = FullForCrdtBatches { inner: tx };
+    let acked = RwLock::new(CrdtWatermark::new());
+    let mut state = SenderState::default();
+    let batch = round(&[("td:x", b"delta")], &[], vec![op("tree:clear:w1", 7)]);
+
+    let outcome = send_round(
+        &mut state,
+        &batch,
+        Some("peer"),
+        &acked,
+        "me",
+        &mut counter(),
+        &sink,
+    );
+    assert_eq!(outcome, RoundOutcome::Sent);
+    assert!(
+        kinds(&mut rx).is_empty(),
+        "stream deltas must not overtake a backpressure-dropped CRDT batch"
+    );
 }
 
 fn frame(kind: StreamMessageType, payload: Option<StreamPayload>, sequence: u64) -> StreamMessage {

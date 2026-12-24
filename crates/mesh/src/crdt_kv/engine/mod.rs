@@ -10,6 +10,14 @@ pub(super) use lww::LwwEngine;
 pub(super) use rate_limit::RateLimitEngine;
 
 pub(super) trait NamespaceCrdtEngine: Send + Sync {
+    fn is_epoch_max_wins(&self) -> bool {
+        false
+    }
+
+    fn accepts_key(&self, _key: &str) -> bool {
+        true
+    }
+
     fn put_local(&self, key: &str, value: Vec<u8>) -> Option<Vec<u8>>;
 
     /// Returns prior live bytes only if the delete removed the live value, otherwise `None`.

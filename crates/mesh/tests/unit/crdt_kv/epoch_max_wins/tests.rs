@@ -34,6 +34,10 @@ fn public_decode_accepts_raw_epoch_count_payload() {
         decode(&encode(1, 2)),
         Some(EpochCount { epoch: 1, count: 2 })
     );
+    assert_eq!(
+        decode(&encode(0, 0)),
+        Some(EpochCount { epoch: 0, count: 0 })
+    );
 }
 
 #[test]
@@ -229,4 +233,46 @@ fn compact_operations_skips_malformed_inserts() {
         panic!("tombstone should remain after skipping malformed insert");
     };
     assert_eq!(timestamp, 110);
+}
+
+#[test]
+fn compact_operations_preserves_wire_version_above_logical_tombstone() {
+    let key = "rl:global:node-a".to_string();
+    let relayed_live = Operation::insert(key.clone(), stored(6, 0, 90), 103, ReplicaId::new());
+    let tomb_replica = ReplicaId::new();
+    let remove = Operation::remove(key.clone(), 101, tomb_replica);
+
+    let compacted = compact_operations([relayed_live, remove.clone()].iter())
+        .expect("tombstone compacts with bump");
+    let Operation::Insert {
+        ref value,
+        timestamp,
+        ..
+    } = compacted
+    else {
+        panic!("tombstone under higher wire version must encode as delivery marker insert");
+    };
+    assert_eq!(timestamp, 103);
+    assert_eq!(decode(value), None);
+    assert_eq!(decode_shard(value), None);
+    assert_eq!(relayed_tombstone_remove(&compacted), Some(remove));
+    let logical = RateLimitVersion::new(101, tomb_replica);
+    assert_eq!(
+        state_from_insert_value(value, RateLimitVersion::new(timestamp, ReplicaId::new())),
+        Some(RateLimitState::Tombstone(logical))
+    );
+    assert_eq!(
+        state_from_insert_value(value, logical),
+        None,
+        "marker whose logical boundary is not below wire version must be rejected"
+    );
+    assert_eq!(
+        relayed_tombstone_remove(&Operation::insert(key, value.clone(), 101, tomb_replica)),
+        None
+    );
+    assert!(!op_exceeds_tombstone(&compacted, logical));
+    assert!(op_exceeds_tombstone(
+        &compacted,
+        RateLimitVersion::new(100, tomb_replica)
+    ));
 }

@@ -3,7 +3,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::crdt_kv::operation::{CrdtChange, Operation, OperationLog};
 
@@ -33,11 +33,11 @@ impl OpLogKeeper {
     /// `DashMap::len` scans all shards.
     pub(super) fn append(
         &self,
+        log: &mut OperationLog,
         op: Operation,
         tracked_keys: impl FnOnce() -> usize,
         fold: impl Fn(&[Operation]) -> Option<Operation>,
     ) {
-        let mut log = self.log.write();
         log.append(op);
         self.generation.fetch_add(1, Ordering::Release);
         if log.len() > 64 && log.len() > Self::compact_trigger(tracked_keys()) {
@@ -58,10 +58,10 @@ impl OpLogKeeper {
     /// Never truncate here (see `OperationLog::truncate_oldest_over_threshold`).
     pub(super) fn merge_batch(
         &self,
+        log: &mut OperationLog,
         ops: &[Operation],
         fold: impl Fn(&[Operation]) -> Option<Operation>,
     ) {
-        let mut log = self.log.write();
         for op in ops {
             log.append(op.clone());
         }
@@ -69,10 +69,13 @@ impl OpLogKeeper {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn retain(&self, keep: impl FnMut(&Operation) -> bool) {
-        let mut log = self.log.write();
+    pub(super) fn retain(&self, log: &mut OperationLog, keep: impl FnMut(&Operation) -> bool) {
         log.retain_ops(keep);
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn write(&self) -> RwLockWriteGuard<'_, OperationLog> {
+        self.log.write()
     }
 
     pub(super) fn read(&self) -> RwLockReadGuard<'_, OperationLog> {

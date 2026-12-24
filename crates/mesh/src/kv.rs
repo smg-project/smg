@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use crate::{
-    crdt_kv::{CrdtOrMap, MergeStrategy, Operation, OperationLog},
+    crdt_kv::{CrdtOrMap, CrdtWatermark, MergeStrategy, Operation, OperationLog},
     transport::chunk_assembler::ChunkAssembler,
 };
 
@@ -199,7 +199,7 @@ impl DrainRegistry {
 
 fn subscriber_capacity_for_prefix(prefix: &str) -> usize {
     match prefix {
-        "worker:" => 1000,
+        "worker:" | "tree:clear:" => 1000,
         "policy:" => 100,
         "rl:" => 100,
         "config:" => 100,
@@ -231,7 +231,9 @@ impl CrdtNamespace {
     /// `rl:` can normalize the input.
     pub fn put(&self, key: &str, value: Vec<u8>) {
         assert_key_in_prefix(key, &self.prefix);
-        self.store.insert(key.to_string(), value);
+        if self.store.try_insert(key.to_string(), value).is_none() {
+            return;
+        }
         let canonical = self.store.get(key);
         self.subscriber_registry
             .notify(key, canonical.map(|v| vec![Bytes::from(v)]));
@@ -247,7 +249,9 @@ impl CrdtNamespace {
     /// versions.
     pub fn delete(&self, key: &str) {
         assert_key_in_prefix(key, &self.prefix);
-        self.store.remove(key);
+        if self.store.try_remove(key).is_none() {
+            return;
+        }
         self.subscriber_registry.notify(key, None);
     }
 
@@ -545,15 +549,13 @@ impl MeshKV {
 
     /// Notify only on live value changes, with the canonical value as in [`CrdtNamespace::put`].
     /// Replaying the same operations with the same IDs produces no duplicate events.
-    pub(crate) fn merge_crdt_ops(&self, ops: Vec<Operation>) {
-        let mut log = OperationLog::new();
-        for op in ops {
-            log.append(op);
-        }
-        for change in self.store.merge(&log) {
+    pub(crate) fn merge_crdt_ops(&self, ops: Vec<Operation>) -> CrdtWatermark {
+        let (changes, ack) = self.store.merge_ops(&ops);
+        for change in changes {
             self.subscriber_registry
                 .notify(&change.key, change.value.map(|v| vec![Bytes::from(v)]));
         }
+        ack
     }
 
     pub fn is_prefix_configured(&self, prefix: &str) -> bool {

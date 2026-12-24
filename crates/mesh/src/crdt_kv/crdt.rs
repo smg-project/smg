@@ -8,6 +8,7 @@ use super::{
     merge_strategy::MergeStrategy,
     operation::{CrdtChange, Operation, OperationLog},
     replica::{LamportClock, ReplicaId},
+    watermark::CrdtWatermark,
 };
 
 pub const DEFAULT_TOMBSTONE_GRACE: Duration = Duration::from_secs(300);
@@ -94,12 +95,24 @@ impl CrdtOrMap {
 
     // Keep local writes crate-private so external callers must use CrdtNamespace::put
     // or delete. Both assert that the key matches the handle's registered prefix.
-    pub(crate) fn insert(&self, key: String, value: Vec<u8>) -> Option<Vec<u8>> {
-        self.engine_for_key(&key).put_local(&key, value)
+    pub(crate) fn try_insert(&self, key: String, value: Vec<u8>) -> Option<Option<Vec<u8>>> {
+        let e = self.engine_for_key(&key);
+        e.accepts_key(&key).then(|| e.put_local(&key, value))
     }
 
+    pub(crate) fn try_remove(&self, key: &str) -> Option<Option<Vec<u8>>> {
+        let e = self.engine_for_key(key);
+        e.accepts_key(key).then(|| e.delete_local(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, key: String, value: Vec<u8>) -> Option<Vec<u8>> {
+        self.try_insert(key, value).flatten()
+    }
+
+    #[cfg(test)]
     pub(crate) fn remove(&self, key: &str) -> Option<Vec<u8>> {
-        self.engine_for_key(key).delete_local(key)
+        self.try_remove(key).flatten()
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
@@ -161,11 +174,17 @@ impl CrdtOrMap {
 
     /// Combines all engines' retained operations into one gossip log.
     pub fn get_operation_log(&self) -> OperationLog {
-        let mut ops = Vec::new();
+        let (mut ops, mut lww) = (Vec::new(), Vec::new());
         for engine in self.all_engines() {
-            ops.extend(engine.export_ops());
+            if engine.is_epoch_max_wins() {
+                ops.extend(engine.export_ops());
+            } else {
+                lww.extend(engine.export_ops());
+            }
         }
-        OperationLog::from_operations(ops)
+        let emw_ops = ops.len();
+        ops.extend(lww);
+        OperationLog::from_operations(ops, emw_ops)
     }
 
     /// A mutation between reading the generation sum and rebuilding can leave the snapshot ahead of
@@ -190,9 +209,13 @@ impl CrdtOrMap {
     /// Merges a peer's log into every engine and returns all resulting changes, so callers notify
     /// subscribers once for the whole merge.
     pub fn merge(&self, log: &OperationLog) -> Vec<CrdtChange> {
+        self.merge_ops(log.operations()).0
+    }
+
+    pub(crate) fn merge_ops(&self, ops: &[Operation]) -> (Vec<CrdtChange>, CrdtWatermark) {
         debug!(
             "Merging {} operations into replica {}",
-            log.len(),
+            ops.len(),
             self.replica_id
         );
 
@@ -200,19 +223,25 @@ impl CrdtOrMap {
         let default_idx = engines.len();
         let mut buckets: Vec<Vec<Operation>> = (0..=default_idx).map(|_| Vec::new()).collect();
 
-        for op in log.operations() {
+        for op in ops {
             let idx = engines
                 .iter()
                 .position(|(prefix, _)| op.key().starts_with(prefix.as_str()))
                 .unwrap_or(default_idx);
+            let engine = engines.get(idx).map_or(&self.default_engine, |(_, e)| e);
+            if !engine.accepts_key(op.key()) {
+                continue;
+            }
             buckets[idx].push(op.clone());
         }
 
+        let mut ack = CrdtWatermark::new();
         let mut changes = Vec::new();
         for (idx, ops) in buckets.into_iter().enumerate() {
             if ops.is_empty() {
                 continue;
             }
+            ack.merge_max(&CrdtWatermark::from_ops(&ops));
             let engine = if idx == default_idx {
                 Arc::clone(&self.default_engine)
             } else {
@@ -220,7 +249,7 @@ impl CrdtOrMap {
             };
             changes.extend(engine.apply_remote_ops(ops));
         }
-        changes
+        (changes, ack)
     }
 }
 
