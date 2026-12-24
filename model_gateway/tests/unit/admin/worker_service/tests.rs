@@ -1876,7 +1876,7 @@ async fn cancelling_create_worker_with_delete_cancel_mark_leaves_no_mark_in_both
         "cancelling POST A after DELETE must drop all mark_holders counts"
     );
 
-    // Order B: POST cancels before cancel_registration finishes checking the URL.
+    // Order B: the POST is cancelled before the DELETE starts.
     let url_b = "grpc://10.0.0.56:8000";
     let mut post_b = Box::pin(service.create_worker(worker_spec(url_b)));
     assert!(

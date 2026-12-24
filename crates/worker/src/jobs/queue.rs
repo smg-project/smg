@@ -456,6 +456,12 @@ impl<H: JobHost> JobQueue<H> {
         job: H::Job,
         claim: ClaimGuard<'_, H>,
     ) -> Result<(), String> {
+        debug_assert!(
+            std::ptr::eq(claim.queue, self)
+                && claim.url == job.key()
+                && claim.job_type == job.job_type(),
+            "a claim is submitted to its own queue with the job it was taken for"
+        );
         self.submit_inner(job, Some(claim), None).await
     }
 
@@ -466,8 +472,9 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Claims the URL's entry for a job of `job_type` unless a job of `guard_type` (of any type
     /// for `None`) is in flight there. A registration's entry can be overwritten by a plain
-    /// submission, so a claim guarded on registrations also yields to a counted one. The claim
-    /// of a registration comes back with its count.
+    /// submission and go with that job's end, so a claim guarded on registrations or on any job
+    /// also yields to a counted registration. The claim of a registration comes back with its
+    /// count.
     fn claim_entry(
         status_map: &DashMap<String, JobStatus>,
         active_registrations: &Arc<DashMap<String, usize>>,
@@ -484,7 +491,9 @@ impl<H: JobHost> JobQueue<H> {
             }
             entry => entry,
         };
-        if guard_type == Some(H::Job::REGISTRATION_TYPE) && active_registrations.contains_key(url) {
+        if guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
+            && active_registrations.contains_key(url)
+        {
             return None;
         }
         let reg_guard = (job_type == H::Job::REGISTRATION_TYPE)
@@ -657,6 +666,8 @@ impl<H: JobHost> JobQueue<H> {
                 ended_by_delete: &ended_by_delete,
             };
             let result = host.execute(&job, &run).await;
+            // As in `process_job`: the count goes before the status and the mark are ended.
+            drop(reg_guard.take());
             if let (Some(id), Err(error)) = (&own_id, &result) {
                 Self::keep_own_failure(
                     status_map,
@@ -675,7 +686,6 @@ impl<H: JobHost> JobQueue<H> {
             if let Some(id) = own_id {
                 Self::end_mark(status_map, cancelled_before_start, &id);
             }
-            drop(reg_guard.take());
         }
     }
 
@@ -826,7 +836,8 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Drops the cancel mark and all holder counts for an abandoned id whose job never started.
+    /// Drops the cancel mark and every holder's count for an id whose job was never queued; a
+    /// queued job reads its mark when it starts.
     pub fn retire_cancel_mark(&self, id: &WorkerId) {
         let holders = self.mark_holders.entry(id.clone());
         self.cancelled_before_start.remove(id);
@@ -887,6 +898,10 @@ impl<H: JobHost> JobQueue<H> {
                     ended_by_delete: &ended_by_delete,
                 };
                 let result = host.execute(&job, &run).await;
+                // The registration is over. Its count goes before its status and its cancel mark
+                // are ended below: a `DELETE` that still finds one of the two finds a job that
+                // takes its mark.
+                drop(reg_guard);
                 let duration = start.elapsed();
                 if let (Some(id), Err(error)) = (&own_id, &result) {
                     Self::keep_own_failure(
@@ -906,7 +921,6 @@ impl<H: JobHost> JobQueue<H> {
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
-                drop(reg_guard);
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, result);
                 Self::run_kept(
                     &worker_url,

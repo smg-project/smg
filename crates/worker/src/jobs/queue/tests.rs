@@ -355,7 +355,9 @@ struct Hooked {
 }
 
 impl QueueJob for Hooked {
-    const REGISTRATION_TYPE: &'static str = "Other";
+    // No `Hooked` job is a registration: these cases end a job by removing its entry while it
+    // still runs, and a counted registration would outlast that.
+    const REGISTRATION_TYPE: &'static str = "Registration";
 
     fn job_type(&self) -> &'static str {
         if self.removal {
@@ -986,10 +988,10 @@ async fn a_counted_registration_keeps_its_url_after_another_job_takes_its_entry(
         host: _host,
         queue,
         mut started,
-        release: _release,
+        release,
     } = ScriptQueue::<Work>::new(false);
     let url = Work::Other("parked").key().to_string();
-    let _parked = queue
+    let parked = queue
         .claim_guard_if_idle(&Work::Other("parked"))
         .expect("an idle URL is claimed");
 
@@ -1016,6 +1018,135 @@ async fn a_counted_registration_keeps_its_url_after_another_job_takes_its_entry(
         Ok(false),
         "a job that yields to registrations yields to the counted one"
     );
+
+    // The plain job ends and its entry goes with it. The URL has no entry now, and the count
+    // alone says that the registration is still in flight.
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue.get_status(&url).is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the plain job ended");
+    assert_eq!(
+        queue.submit_unless_in_flight(Work::Removal("idle")).await,
+        Ok(false),
+        "a job that yields to any job yields to the counted registration"
+    );
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("kept")).await,
+        Ok(false),
+        "a deferred job is kept behind the counted registration"
+    );
+
+    // The kept job has its turn when the claim goes.
+    drop(parked);
+    assert!(matches!(next(&mut started).await, Work::Removal("kept")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_counted_registration_is_a_job_in_flight_without_a_status_entry() {
+    let ScriptQueue {
+        host: _host, queue, ..
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let jobs: &dyn WorkerJobs = &*queue;
+    let add = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new("http://worker:8000")),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let url = add.key().to_string();
+    let claim = queue
+        .claim_guard_if_idle(&add)
+        .expect("an idle URL is claimed");
+    // As after a plain job wrote its entry over the claim and ended.
+    queue.status_map.remove(&url);
+
+    assert!(
+        jobs.job_in_flight(&url),
+        "the counted registration is a job in flight"
+    );
+    drop(claim);
+    assert!(!jobs.job_in_flight(&url));
+}
+
+struct CountAtFailure {
+    queue: OnceLock<Weak<JobQueue<Self>>>,
+    counted: Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl JobHost for CountAtFailure {
+    type Job = Work;
+    const NAME: &'static str = "CountAtFailure";
+
+    async fn execute(self: &Arc<Self>, _job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
+        Err("job refused".to_string())
+    }
+
+    fn failed(&self, job: &Work) {
+        let queue = self.queue.get().and_then(Weak::upgrade).expect("the queue");
+        let counted = queue.has_registration_in_flight(job.key());
+        self.counted.lock().unwrap().push(counted);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registrations_count_goes_before_its_failure_is_told() {
+    let host = Arc::new(CountAtFailure {
+        queue: OnceLock::new(),
+        counted: Mutex::default(),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+    let add = Work::Other("fails");
+    let url = add.key().to_string();
+
+    // Through the dispatcher.
+    let claim = queue
+        .claim_guard_if_idle(&add)
+        .expect("an idle URL is claimed");
+    queue.submit_guarded(add.clone(), claim).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while host.counted.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the job failed");
+
+    // As a kept turn.
+    JobQueue::<CountAtFailure>::keep(&queue.kept, &url, add);
+    JobQueue::run_kept(
+        &url,
+        &host,
+        &queue.status_map,
+        &queue.active_registrations,
+        &queue.kept,
+        &queue.cancelled_before_start,
+    )
+    .await;
+
+    assert_eq!(
+        *host.counted.lock().unwrap(),
+        [false, false],
+        "the count is gone when the host is told, so before the job's status and mark are ended"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "a claim is submitted to its own queue with the job it was taken for")]
+async fn a_claim_submitted_with_another_job_panics_in_a_debug_build() {
+    let ScriptQueue {
+        host: _host, queue, ..
+    } = ScriptQueue::<Work>::new(false);
+    let claim = queue
+        .claim_guard_if_idle(&Work::Other("claimed"))
+        .expect("an idle URL is claimed");
+    let _ = queue.submit_guarded(Work::Removal("another"), claim).await;
 }
 
 #[tokio::test(start_paused = true)]
