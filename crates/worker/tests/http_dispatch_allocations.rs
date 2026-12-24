@@ -6,12 +6,23 @@ mod counting_alloc;
 use std::{hint::black_box, sync::Arc};
 
 use counting_alloc::calls_of;
-use smg_worker::http_dispatch::{HttpDispatchGate, HttpDrainState};
+use smg_worker::{
+    connection::engine::NoConnector,
+    http_dispatch::{HttpDispatch, HttpDrainState},
+    identity::builder::BasicWorkerBuilder,
+    registry::{RoutingSnapshot, WorkerRegistry},
+};
 
 #[test]
 fn http_dispatch_admission_ownership_and_refusal_do_not_allocate() {
-    let gate = HttpDispatchGate::new(1);
-    let selected = || Arc::clone(black_box(&gate));
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = BasicWorkerBuilder::<NoConnector>::new("http://dispatch:8000").build();
+    let id = registry.register(Arc::new(worker)).unwrap();
+    let snapshot = registry.global_generation();
+    let HttpDispatch::Tracked(gate) = snapshot.http_dispatch_at(0).unwrap() else {
+        panic!("expected a tracked HTTP registration");
+    };
+    let selected = || Arc::clone(black_box(gate));
     let streamed = || {
         let handoff = selected().try_reserve().unwrap();
         let upload = handoff.fork_upload();
@@ -26,7 +37,7 @@ fn http_dispatch_admission_ownership_and_refusal_do_not_allocate() {
         0,
         "abandoned handoff"
     );
-    gate.fence();
+    registry.remove(&id).unwrap();
     assert_eq!(gate.state(), HttpDrainState::Drained);
     assert_eq!(calls_of(|| assert!(selected().try_reserve().is_none())), 0);
 }

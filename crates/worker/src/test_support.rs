@@ -24,6 +24,7 @@ use crate::{
         ZmqLink,
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    http_dispatch::{HttpDispatch, HttpDispatchGate},
     identity::{
         basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
@@ -31,8 +32,7 @@ use crate::{
     },
     load::monitor::{self, LoadConsumer},
     model_card::ModelCard,
-    registry,
-    registry::Generation,
+    registry::{self, Generation, RoutingPool, RoutingSnapshot},
     runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
@@ -92,6 +92,25 @@ pub fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
         .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
+}
+
+#[expect(
+    clippy::panic,
+    reason = "a test assertion: the selected worker must have a gate in this snapshot"
+)]
+pub fn tracked_http_gate<'a>(
+    snapshot: &'a RoutingSnapshot,
+    worker: &Arc<dyn Worker>,
+) -> &'a Arc<HttpDispatchGate> {
+    let pool = RoutingPool::HttpRegular;
+    let binding = snapshot
+        .pool_member_index(pool)
+        .and_then(|index| index.position_of(snapshot.pool(pool), worker))
+        .map(|position| snapshot.http_dispatch_at(position));
+    let Some(Ok(HttpDispatch::Tracked(gate))) = binding else {
+        panic!("missing tracked binding for {}", worker.url());
+    };
+    gate
 }
 
 pub fn worker_with_model_aliases(

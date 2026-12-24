@@ -8,7 +8,7 @@ pub const UNKNOWN_MODEL_ID: &str = "unknown";
 pub mod connection;
 pub mod health;
 #[cfg(feature = "runtime")]
-pub mod http_dispatch;
+pub use registry::dispatch::http as http_dispatch;
 pub mod identity;
 pub mod inference_pool;
 #[cfg(feature = "runtime")]

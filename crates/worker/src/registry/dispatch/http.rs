@@ -3,16 +3,52 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use uuid::Uuid;
+
+mod column;
+
+pub(in crate::registry) use column::HttpDispatchColumn;
+pub(super) use column::HttpDispatchSlots;
+
+use crate::{
+    identity::basic::Worker,
+    registry::{Generation, RoutingPool, WorkerRegistry},
+    worker::WorkerStatus,
+};
+
+impl<G: Generation> WorkerRegistry<G> {
+    /// Identifies the registry that issued the HTTP dispatch gate's registration revision.
+    pub fn http_dispatch_instance_id(&self) -> Uuid {
+        {
+            let this = &self;
+            this.registration_instance_id
+        }
+    }
+}
+
+/// The admission rule for one position in a published regular HTTP pool.
+#[derive(Debug, Clone)]
+pub enum HttpDispatch {
+    /// Each send must reserve on the gate issued to this registration.
+    Tracked(Arc<HttpDispatchGate>),
+    /// An external provider in the regular HTTP pool is not tracked.
+    Exempt,
+}
+
+/// A missing binding does not authorize a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("missing HTTP dispatch binding")]
+pub struct MissingHttpDispatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpDrainState {
-    /// The gate is still open or a reserved send hasn't finished its first poll.
+    /// Admission is open or temporarily paused, or a send hasn't finished its first poll.
     Pending,
     /// No new sends can start, but at least one request is still in progress.
     Stopped,
     /// No new sends can start. All sends, uploads and response bodies have ended.
     Drained,
-    /// The worker was replaced before draining began. The gateway can't confirm completion.
+    /// The worker was replaced before a permanent fence. The gateway can't confirm completion.
     Superseded,
 }
 
@@ -20,7 +56,9 @@ pub enum HttpDrainState {
 enum AdmissionState {
     /// The router can reserve a send to this registration.
     Open,
-    /// Only sends reserved before the drain or removal may proceed.
+    /// An ordinary drain blocks new sends until the same registration recovers.
+    Paused,
+    /// Only sends reserved before the permanent fence may proceed.
     Fenced,
     /// A replacement closed this gate before the drain could.
     Superseded,
@@ -69,7 +107,7 @@ impl DispatchState {
 
     fn drain_state(&self) -> HttpDrainState {
         match self.admission {
-            AdmissionState::Open => HttpDrainState::Pending,
+            AdmissionState::Open | AdmissionState::Paused => HttpDrainState::Pending,
             AdmissionState::Superseded => HttpDrainState::Superseded,
             AdmissionState::Fenced => match (self.pre_handoff, self.active) {
                 (0, 0) => HttpDrainState::Drained,
@@ -89,16 +127,38 @@ pub struct HttpDispatchGate {
 
 impl HttpDispatchGate {
     pub fn new(registration_revision: u64) -> Arc<Self> {
+        Self::with_admission(registration_revision, AdmissionState::Open)
+    }
+
+    fn with_admission(registration_revision: u64, admission: AdmissionState) -> Arc<Self> {
         Arc::new(Self {
             registration_revision,
             inner: Mutex::new(DispatchState {
-                admission: AdmissionState::Open,
+                admission,
                 pre_handoff: 0,
                 active: 0,
             }),
         })
     }
 
+    /// Creates a gate only for non-external workers in the regular HTTP pool.
+    pub(super) fn for_regular_worker(
+        worker: &dyn Worker,
+        next_revision: impl FnOnce() -> u64,
+    ) -> Option<Arc<Self>> {
+        if !RoutingPool::HttpRegular.matches(worker) || RoutingPool::External.matches(worker) {
+            return None;
+        }
+        let admission = if worker.status() == WorkerStatus::Draining {
+            AdmissionState::Paused
+        } else {
+            AdmissionState::Open
+        };
+        Some(Self::with_admission(next_revision(), admission))
+    }
+
+    /// Identifies this registration within its issuing registry, independently of the
+    /// worker's mutable runtime revision.
     pub fn registration_revision(&self) -> u64 {
         self.registration_revision
     }
@@ -111,18 +171,46 @@ impl HttpDispatchGate {
         Some(HttpDispatchHandoff { gate: Some(self) })
     }
 
-    pub fn fence(&self) {
-        self.close(AdmissionState::Fenced);
+    /// Registry lifecycle writes hold the worker ID's mutation lock, including across
+    /// `resume_after`'s status write. Snapshot readers only reserve and observe the gate.
+    pub(super) fn pause(&self) {
+        self.set_admission(AdmissionState::Paused);
     }
 
-    /// If draining already began, keep tracking the old registration until its work ends.
-    pub fn supersede(&self) {
-        self.close(AdmissionState::Superseded);
+    /// Keep the worker ID's mutation lock, but release the gate lock before publishing
+    /// status. Admission stays paused until the write completes.
+    pub(super) fn resume_after(&self, publish: impl FnOnce()) -> bool {
+        let admission = self.inner.lock().admission;
+        if matches!(
+            admission,
+            AdmissionState::Fenced | AdmissionState::Superseded
+        ) {
+            return false;
+        }
+        publish();
+        if admission == AdmissionState::Paused {
+            self.set_admission(AdmissionState::Open);
+        }
+        true
     }
 
-    fn close(&self, admission: AdmissionState) {
+    /// Permanently stop new reservations under the worker ID's mutation lock.
+    pub(super) fn fence(&self) {
+        self.set_admission(AdmissionState::Fenced);
+    }
+
+    /// Retire this registration under the worker ID's mutation lock on replacement.
+    /// An existing permanent fence stays in effect as outstanding requests finish.
+    pub(super) fn supersede(&self) {
+        self.set_admission(AdmissionState::Superseded);
+    }
+
+    fn set_admission(&self, admission: AdmissionState) {
         let mut state = self.inner.lock();
-        if state.admission == AdmissionState::Open {
+        if matches!(
+            state.admission,
+            AdmissionState::Open | AdmissionState::Paused
+        ) {
             state.admission = admission;
         }
     }
@@ -213,6 +301,54 @@ mod tests {
         gate.supersede();
         assert!(gate.clone().try_reserve().is_none());
         assert_eq!(gate.state(), Drained);
+    }
+
+    #[test]
+    fn http_dispatch_idle_pause_is_reversible_but_never_proves_a_drain() {
+        let gate = HttpDispatchGate::new(1);
+        gate.pause();
+        assert_eq!(gate.state(), Pending);
+        assert!(gate.clone().try_reserve().is_none());
+        assert!(gate.resume_after(|| assert!(gate.clone().try_reserve().is_none())));
+        assert!(gate.try_reserve().is_some());
+    }
+
+    #[test]
+    fn http_dispatch_pause_and_recovery_preserve_existing_owners() {
+        let gate = HttpDispatchGate::new(1);
+        let first = gate.clone().try_reserve().unwrap();
+        gate.pause();
+        let upload = first.fork_upload();
+        assert!(gate.clone().try_reserve().is_none());
+        assert!(gate.resume_after(|| assert_eq!(gate.state(), Pending)));
+        let second = gate.clone().try_reserve().unwrap().first_polled();
+        gate.pause();
+        gate.fence();
+        assert_eq!(gate.state(), Pending);
+        assert!(gate.clone().try_reserve().is_none());
+        drop(first);
+        assert_eq!(gate.state(), Stopped);
+        drop(second);
+        assert_eq!(gate.state(), Stopped);
+        drop(upload);
+        assert_eq!(gate.state(), Drained);
+    }
+
+    #[test]
+    fn http_dispatch_neither_terminal_state_allows_recovery() {
+        for terminal in [Drained, Superseded] {
+            let gate = HttpDispatchGate::new(1);
+            gate.pause();
+            if terminal == Drained {
+                gate.fence();
+            } else {
+                gate.supersede();
+            }
+            gate.pause();
+            assert!(!gate.resume_after(|| panic!("published a terminal gate's recovery")));
+            assert_eq!(gate.state(), terminal);
+            assert!(gate.try_reserve().is_none());
+        }
     }
 
     #[test]

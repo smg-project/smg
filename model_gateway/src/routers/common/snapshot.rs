@@ -13,7 +13,10 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
+    registry::{
+        self, Generation, Publication, PublishedModelAlias, Routed, RoutedGeneration,
+        RoutingSnapshot,
+    },
 };
 use symphony::grammar::GrammarStart;
 
@@ -99,6 +102,14 @@ impl ModelWorkerSnapshot {
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
             served_models: None,
+        }
+    }
+
+    /// A policy refresh leaves both the routing pools and published model cards unchanged.
+    fn with_fresh_caches(&self) -> Self {
+        Self {
+            served_models: self.served_models.clone(),
+            ..Self::from_routing(Arc::clone(&self.routing))
         }
     }
 
@@ -287,7 +298,31 @@ impl Deref for ModelWorkerSnapshot {
     }
 }
 
+impl RoutedGeneration for ModelWorkerSnapshot {
+    fn routing(&self) -> &RoutingSnapshot {
+        Self::routing(self)
+    }
+
+    fn from_model(_: &str, routing: RoutingSnapshot) -> Self {
+        Self::from_routing(Arc::new(routing))
+    }
+
+    fn from_fleet(
+        routing: RoutingSnapshot,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Self {
+        let served = ServedModels::of(routing.members(), &aliases());
+        let mut fleet = Self::from_routing(Arc::new(routing));
+        fleet.served_models = Some(Arc::new(served));
+        fleet
+    }
+}
+
 impl Generation for ModelWorkerSnapshot {
+    fn publication() -> impl Publication<Self> {
+        Routed
+    }
+
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::new(members)
     }
@@ -296,20 +331,22 @@ impl Generation for ModelWorkerSnapshot {
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        let mut fleet =
-            Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
-        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
-        Some(fleet)
+        Some(Self::from_fleet(
+            RoutingSnapshot::of_fleet(Arc::clone(members)),
+            aliases,
+        ))
     }
 
     fn again(&self) -> Self {
-        Self::from_routing(Arc::clone(&self.routing))
+        self.with_fresh_caches()
+    }
+
+    fn again_model(&self, _: &str) -> Option<Self> {
+        Some(self.with_fresh_caches())
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
-        let mut fleet = self.again();
-        fleet.served_models.clone_from(&self.served_models);
-        Some(fleet)
+        Some(self.with_fresh_caches())
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {

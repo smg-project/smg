@@ -426,6 +426,8 @@ fn basic_worker_readiness_observer_publish_helpers_defer_past_publish_lock() {
 
 #[test]
 fn basic_worker_readiness_observer_defers_past_registry_mutation_lock() {
+    use crate::test_support::tracked_http_gate;
+
     let (tx, rx) = mpsc::sync_channel(1);
     let handle = thread::spawn(move || {
         let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
@@ -435,6 +437,8 @@ fn basic_worker_readiness_observer_defers_past_registry_mutation_lock() {
         let id = registry
             .register(Arc::clone(&worker_dyn))
             .expect("register worker");
+        let snapshot = registry.global_generation();
+        let gate = tracked_http_gate(&snapshot, &worker_dyn);
         let rt = worker.runtime_state().expect("basic worker runtime");
 
         #[derive(Debug)]
@@ -448,7 +452,11 @@ fn basic_worker_readiness_observer_defers_past_registry_mutation_lock() {
             fn on_readiness_changed(&self) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let ready = self.registry.with_current_worker(&self.worker, || {
-                    self.worker.routing_state().eligible_ignoring_overload()
+                    let ready = self.worker.routing_state().eligible_ignoring_overload();
+                    let snapshot = self.registry.global_generation();
+                    let current = tracked_http_gate(&snapshot, &self.worker);
+                    assert_eq!(Arc::clone(current).try_reserve().is_some(), ready);
+                    ready
                 });
                 self.observed.lock().push(ready);
             }
@@ -536,6 +544,7 @@ fn basic_worker_readiness_observer_defers_past_registry_mutation_lock() {
         );
         assert_eq!(trans.calls.load(Ordering::SeqCst), 2);
         assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(Arc::clone(gate).try_reserve().is_some());
         drop(trans_guard);
 
         let spy_replace = Arc::new(RegistrySpy {
