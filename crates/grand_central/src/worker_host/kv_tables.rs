@@ -132,6 +132,12 @@ impl Drop for Lent<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AdmitFacts {
+    pub(super) batch: BatchFacts,
+    pub(super) clears_cache: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AdmitNote {
     pub(super) resync: Option<ResyncReason>,
@@ -139,10 +145,20 @@ pub(super) struct AdmitNote {
     pub(super) missed: u64,
 }
 
+#[cfg(test)]
 fn admitted<B: Blocks>(
     cursor: &mut RankCursor,
     blocks: &mut B,
     facts: BatchFacts,
+) -> Result<AdmitNote, BatchOutcome> {
+    admitted_with(cursor, blocks, facts, facts.clears)
+}
+
+fn admitted_with<B: Blocks>(
+    cursor: &mut RankCursor,
+    blocks: &mut B,
+    facts: BatchFacts,
+    clears_cache: bool,
 ) -> Result<AdmitNote, BatchOutcome> {
     if let Some(chunk) = facts.snapshot {
         cursor.resync_to(
@@ -153,7 +169,12 @@ fn admitted<B: Blocks>(
         return Ok(AdmitNote::default());
     }
     let pending = cursor.pending_gap();
-    match cursor.admit(facts.sequence, facts.clears, facts.publisher_incarnation) {
+    match cursor.admit_clear(
+        facts.sequence,
+        facts.clears,
+        clears_cache,
+        facts.publisher_incarnation,
+    ) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
         BatchAdmission::Replay { expected } => Err(BatchOutcome::Gap {
             expected,
@@ -487,6 +508,10 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache: facts.clears,
+        };
         self.admit_noted_cached(id, rank, &mut None, facts, body).0
     }
 
@@ -499,6 +524,10 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache: facts.clears,
+        };
         self.admit_noted_cached(id, rank, cached, facts, body).0
     }
 
@@ -508,7 +537,7 @@ impl KvTables {
         id: WorkerId,
         rank: u16,
         cached: &mut Option<CachedLane>,
-        facts: BatchFacts,
+        facts: AdmitFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.rank == rank) {
@@ -541,7 +570,7 @@ impl KvTables {
     fn admit_locked(
         &self,
         lane: &mut Lane,
-        facts: BatchFacts,
+        facts: AdmitFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         let Lane {
@@ -554,7 +583,7 @@ impl KvTables {
             return (BatchOutcome::Skipped, AdmitNote::default());
         };
         *heard = true;
-        let note = match admitted(cursor, held, facts) {
+        let note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
             Ok(note) => note,
             Err(outcome) => return (outcome, AdmitNote::default()),
         };

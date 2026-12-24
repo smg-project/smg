@@ -486,8 +486,10 @@ prefix missing from replay is marked in the snapshot, keeping that rank degraded
   own apply path into both the index and `ReferenceIndexer`.
 - **Per-rank admission:** keeps one cursor per `(worker, dp_rank)`:
   - Contiguous batches apply; duplicates skip.
-  - A gap triggers one replay request and is otherwise settled: a small gap keeps blocks and marks
-    the rank degraded; a large gap clears the worker.
+  - A gap triggers one replay request and is otherwise settled: a small gap keeps blocks and a
+    large gap clears the worker; either way the rank is marked degraded unless the batch carries an
+    effective cache clear. On a standalone row, whose ranks share one index, a large gap or an
+    effective clear also marks degraded every other rank whose blocks or pending replay it drops.
   - Publisher restarts clear worker state; `OUT_OF_RANGE` and `DATA_LOSS` reset everything;
     snapshot chunks apply as a resync.
 

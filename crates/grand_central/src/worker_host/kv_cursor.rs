@@ -21,8 +21,8 @@ pub enum BatchAdmission {
     Restart,
     /// On the first gap, reconnect from `expected`. Leave this batch for replay.
     Replay { expected: u64 },
-    /// A gap while replay is pending loses `missed` batches. Clear the rank if `cleared`,
-    /// otherwise retain its state as degraded. Then apply the batch.
+    /// A gap while replay is pending loses `missed` batches. Clear the rank if `cleared`, and
+    /// mark it degraded unless the batch clears the cache; then apply the batch.
     Unrecovered { missed: u64, cleared: bool },
 }
 
@@ -43,9 +43,22 @@ impl RankCursor {
         }
     }
 
+    #[cfg(test)]
+    pub fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> BatchAdmission {
+        self.admit_clear(seq, clears, clears, incarnation)
+    }
+
     /// What to do with the batch numbered `seq` ([`BatchAdmission`]); the first batch may start
     /// anywhere. A non-zero `incarnation` that differs from the observed one restarts the rank.
-    pub fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> BatchAdmission {
+    /// `restart_clear`: the batch has an unowned clear, so at or below the cursor it is a restart.
+    /// `clears_cache`: it has a clear the index applies (any owner but `kvcr`).
+    pub(super) fn admit_clear(
+        &mut self,
+        seq: u64,
+        restart_clear: bool,
+        clears_cache: bool,
+        incarnation: u64,
+    ) -> BatchAdmission {
         let fresh = std::mem::replace(&mut self.fresh, false);
         if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
             self.resync_to(seq, false, incarnation);
@@ -61,11 +74,14 @@ impl RankCursor {
             self.applied = Some(seq);
             self.track_incarnation(incarnation);
             self.replay = None;
+            if clears_cache {
+                self.degraded = false;
+            }
             return BatchAdmission::Apply;
         }
         if seq <= last {
             // Replay starts at the next expected sequence, so a lower 0 or 1 signals counter reset.
-            let restarted = clears
+            let restarted = restart_clear
                 || (fresh && seq < last)
                 || (seq <= 1 && seq < last)
                 || seq + RESTART_WINDOW <= last;
@@ -86,7 +102,7 @@ impl RankCursor {
         let missed = seq - expected;
         let cleared = missed > GAP_CLEAR_THRESHOLD;
         self.replay = None;
-        self.degraded = !cleared;
+        self.degraded = !clears_cache;
         self.applied = Some(seq);
         self.track_incarnation(incarnation);
         BatchAdmission::Unrecovered { missed, cleared }

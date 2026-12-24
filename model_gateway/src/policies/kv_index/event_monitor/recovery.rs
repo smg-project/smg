@@ -42,6 +42,8 @@ pub(crate) struct RankState {
     replay: Option<PendingReplay>,
     degraded: bool,
     fresh: bool,
+    /// The rank placed blocks in its worker's index since that index was last empty.
+    holds: bool,
 }
 
 impl RankState {
@@ -71,6 +73,32 @@ impl RankState {
         self.degraded
     }
 
+    pub(crate) fn note_stored(&mut self) {
+        self.holds = true;
+    }
+
+    pub(crate) fn clear_holds(&mut self) {
+        self.holds = false;
+    }
+
+    /// The index this rank stores into was emptied. Unless the rank's `own` batch did it, a rank
+    /// that held blocks there is now degraded.
+    pub(crate) fn index_emptied(&mut self, own: bool) {
+        if std::mem::take(&mut self.holds) && !own {
+            self.degraded = true;
+        }
+    }
+
+    /// Starts the rank over after a sibling's large gap emptied the index. Keeps `incarnation` so
+    /// a later restart still fires, and marks a `counted` rank degraded if it held blocks, had a
+    /// pending replay, or was already degraded.
+    pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool) {
+        let degraded = counted && (self.holds || self.degraded || self.replay.is_some());
+        self.reset_sequence();
+        self.holds = false;
+        self.degraded = degraded;
+    }
+
     pub(crate) fn clear_pending_replay(&mut self) {
         self.replay = None;
         self.degraded = false;
@@ -93,10 +121,27 @@ impl RankState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> Admission {
+        self.admit_with(seq, clears, clears, true, incarnation)
+    }
+
+    /// What to do with the batch numbered `seq`. `restart_clear`: it has an unowned clear, so at
+    /// or below the cursor it is a restart. `clears_cache`: it has a clear the index applies (any
+    /// owner but `kvcr`). `indexed`: the worker's index takes the batch; no other lifts `degraded`.
+    pub(crate) fn admit_with(
+        &mut self,
+        seq: u64,
+        restart_clear: bool,
+        clears_cache: bool,
+        indexed: bool,
+        incarnation: u64,
+    ) -> Admission {
         let fresh = std::mem::replace(&mut self.fresh, false);
         if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
+            let degraded = self.degraded && !indexed;
             self.resync_to(seq, incarnation);
+            self.degraded = degraded;
             return Admission::Restart;
         }
         match self.cursor {
@@ -104,18 +149,24 @@ impl RankState {
                 self.cursor = Cursor::Live(seq);
                 self.track_incarnation(incarnation);
                 self.replay = None;
+                if indexed && clears_cache {
+                    self.degraded = false;
+                }
                 Admission::Apply
             }
             Cursor::Live(last) if seq == last + 1 => {
                 self.cursor = Cursor::Live(seq);
                 self.track_incarnation(incarnation);
                 self.replay = None;
+                if indexed && clears_cache {
+                    self.degraded = false;
+                }
                 Admission::Apply
             }
             Cursor::Live(last) if seq <= last => {
                 // Replays never reach below `cursor + 1`, so 0 or 1 under a cursor of 2 or
                 // more is a restarted counter, not a late duplicate.
-                let restarted = clears
+                let restarted = restart_clear
                     || (fresh && seq < last)
                     || (seq <= 1 && seq < last)
                     || seq + RESTART_WINDOW <= last;
@@ -123,7 +174,9 @@ impl RankState {
                     self.cursor = Cursor::Live(seq);
                     self.track_incarnation(incarnation);
                     self.replay = None;
-                    self.degraded = false;
+                    if indexed {
+                        self.degraded = false;
+                    }
                     Admission::Restart
                 } else {
                     Admission::Stale
@@ -144,7 +197,7 @@ impl RankState {
                         let missed = seq - expected;
                         let cleared = missed > GAP_CLEAR_THRESHOLD;
                         self.replay = None;
-                        self.degraded = !cleared;
+                        self.degraded = !(indexed && clears_cache);
                         self.cursor = Cursor::Live(seq);
                         self.track_incarnation(incarnation);
                         Admission::Unrecovered { missed, cleared }
@@ -177,6 +230,7 @@ impl RankState {
         self.incarnation = 0;
         self.replay = None;
         self.degraded = false;
+        self.holds = false;
     }
 }
 
