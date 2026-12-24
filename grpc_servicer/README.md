@@ -969,14 +969,16 @@ the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
 the distribution's metadata at start-up without importing it;
-`xgrammar-0.1.33` from that release on; absent for another backend. The
-deprecated Python servicer does not pin xgrammar under `auto`, so it reports
-`xgrammar-0.1.33` under `xgrammar` alone. A router sends a strict tool's
-grammar under `tool_choice: "auto"` only to a worker that reports
-`xgrammar-0.1.33`. It spells an `older` worker's structural tags without
-`optional`, `plus` and `star`, the same language, instead of a compile-time
-refusal per request; a `token` node stays as derived, so a table that writes
-single-token markers still meets the older compiler's refusal.
+`xgrammar-0.1.33` from that release on; absent for another backend, and for
+a vLLM engine without a tokenizer or with a diffusion model. The deprecated
+Python servicer does not pin xgrammar under `auto`, so it reports
+`xgrammar-0.1.33` under `xgrammar` alone. Under `constrained_decoding:
+requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
+only to a worker that reports `xgrammar-0.1.33`. It spells an `older` worker's
+structural tags without `optional`, `plus` and `star`, the same language,
+instead of a compile-time refusal per request; a `token` node stays as
+derived, so a table that writes single-token markers still meets the older
+compiler's refusal.
 
 #### CUDA-graph capture cap
 
