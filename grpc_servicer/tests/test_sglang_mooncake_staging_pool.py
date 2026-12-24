@@ -1525,10 +1525,14 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     slab_ref7 = weakref.ref(pool7._buffer)
     pool_ref7 = weakref.ref(pool7)
     try:
-        with _isolate_epd_logger():
-            del mm7_0
-            gc.collect()
-            asyncio.run(pool7.aclose(timeout=0.03))
+        with _isolate_epd_logger() as epd_logger:
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger=epd_logger.name):
+                del mm7_0
+                gc.collect()
+                asyncio.run(pool7.aclose(timeout=0.03))
+            assert "close timed out after" in caplog.text
+            assert "2 slot(s) still in flight" in caplog.text
             assert len(pool7._pinned_failed_slots) == 1
             assert pool7.in_flight_slots == 2
             assert engine7.deregister_calls == []
@@ -1546,6 +1550,110 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
             epd_encoder._PINNED_FAILED_SLABS.clear()
     gc.collect()
     assert slab_ref7() is None
+
+    # 7. Late post-aclose permanent pin: both leases outlast aclose() with nothing pinned yet;
+    #    slot 0 pins only after aclose() returns, and pin-time drain quarantine still retains the
+    #    slab across encoder+pool GC without another close()/aclose().
+    engine8 = _FakeMooncakeEngine()
+    enc8 = _make_fake_encoder(engine8, device="cuda:0")
+    enc8._stage_embedding_batch = lambda batch: batch
+    pool8 = epd_encoder._install_mooncake_staging_pool(enc8)
+    assert pool8 is not None
+    src8_0 = _FakeByteTensor(bytearray(b"0" * 256), 0, 256, dev7, dtype="f32")
+    src8_1 = _FakeByteTensor(bytearray(b"1" * 256), 0, 256, dev7, dtype="f32")
+    mm8_0 = SimpleNamespace(req_id="late-pin-0", embedding=src8_0, _mr_ptr=None)
+    mm8_1 = SimpleNamespace(req_id="late-pin-1", embedding=src8_1, _mr_ptr=None)
+    enc8._register_shared_mr(mm8_0, src8_0)
+    enc8._register_shared_mr(mm8_1, src8_1)
+    slab_ref8 = weakref.ref(pool8._buffer)
+    pool_ref8 = weakref.ref(pool8)
+    try:
+        with _isolate_epd_logger():
+            asyncio.run(pool8.aclose(timeout=0.02))
+            assert len(pool8._pinned_failed_slots) == 0
+            del mm8_0
+            gc.collect()  # poll 1 (via _drain_deferred_nonblocking)
+            enc8._deregister_shared_mr(mm8_1)  # poll 2 (via release)
+            assert pool8.in_flight_slots == 1  # poll 3 -> closing shortcut pins + quarantines
+            assert len(pool8._pinned_failed_slots) == 1
+            caplog.clear()
+        del mm8_1, enc8, pool8
+        gc.collect()
+        assert pool_ref8() is None
+        assert slab_ref8() is not None, (
+            "slab pinned via post-aclose drain must survive encoder+pool GC"
+        )
+        assert engine8.deregister_calls == []
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+    gc.collect()
+    assert slab_ref8() is None
+
+    # 8. Exception during try_alloc() tensor slicing after a slot permanently pins must still
+    #    quarantine the slab and never leave _slab_pinned_globally set without inserting it.
+    slice_gate = {"fail": False}
+
+    class _ExplodingSliceByteTensor(_FakeByteTensor):
+        def __getitem__(self, slc):
+            if slice_gate["fail"]:
+                raise RuntimeError("injected slice error during try_alloc")
+            return super().__getitem__(slc)
+
+    torch9 = SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        device=_FakeDevice,
+        no_grad=nullcontext,
+        empty=lambda size, dtype="uint8", device="cpu": _ExplodingSliceByteTensor(
+            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
+        ),
+        get_device_module=lambda kind: cuda_mod7 if kind == "cuda" else SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch9)
+    real_monotonic9 = epd_encoder.time.monotonic
+    fake_now9 = [5000.0]
+    monkeypatch.setattr(epd_encoder.time, "monotonic", lambda: fake_now9[0])
+    engine9 = _FakeMooncakeEngine()
+    enc9 = _make_fake_encoder(engine9, device="cuda:0")
+    enc9._stage_embedding_batch = lambda batch: batch
+    pool9 = epd_encoder._install_mooncake_staging_pool(enc9)
+    assert pool9 is not None
+    src9 = _FakeByteTensor(bytearray(b"9" * 256), 0, 256, dev7, dtype="f32")
+    mm9 = SimpleNamespace(req_id="slice-fail-0", embedding=src9, _mr_ptr=None)
+    enc9._register_shared_mr(mm9, src9)
+    slab_ref9 = weakref.ref(pool9._buffer)
+    pool_ref9 = weakref.ref(pool9)
+    try:
+        with _isolate_epd_logger():
+            del mm9
+            gc.collect()  # fail 1 at t=5000.0
+            fake_now9[0] += 0.005
+            assert pool9.in_flight_slots == 1  # fail 2
+            fake_now9[0] += epd_encoder._STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS + 0.01
+            slice_gate["fail"] = True
+            with pytest.raises(RuntimeError, match="injected slice error during try_alloc"):
+                pool9.try_alloc(256)  # fail 3 pins slot 0, then slicing raises
+            monkeypatch.setattr(epd_encoder.time, "monotonic", real_monotonic9)
+            assert any(s is slab_ref9() for s in epd_encoder._PINNED_FAILED_SLABS), (
+                "slab must be quarantined even when try_alloc() raises during slicing"
+            )
+            pool9.close()
+            asyncio.run(pool9.aclose(timeout=0.02))
+            caplog.clear()
+        del enc9, pool9
+        gc.collect()
+        assert pool_ref9() is None
+        assert slab_ref9() is not None, (
+            "slab must survive close()/aclose()+GC after try_alloc() slicing exception"
+        )
+        assert engine9.deregister_calls == []
+    finally:
+        monkeypatch.setattr(epd_encoder.time, "monotonic", real_monotonic9)
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+    gc.collect()
+    assert slab_ref9() is None
 
 
 def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(

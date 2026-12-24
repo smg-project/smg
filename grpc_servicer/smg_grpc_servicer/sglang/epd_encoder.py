@@ -1291,38 +1291,46 @@ class MooncakeStagingPool:
             return None
         result = None
         teardown_base = None
-        with self._lock:
-            query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
-            if self._closing or self._buffer is None:
-                teardown_base = self._check_teardown_locked()
-            else:
-                for _attempt in range(2):
-                    for idx, (off, length) in enumerate(self._segments_free):
-                        if length >= aligned:
-                            raw_view = self._buffer[off : off + nbytes]
-                            if length == aligned:
-                                self._segments_free.pop(idx)
-                            else:
-                                self._segments_free[idx] = (off + aligned, length - aligned)
-                            slot_id = self._next_slot_id
-                            self._next_slot_id += 1
-                            self._inflight[slot_id] = (off, aligned)
-                            self._total_inflight += aligned
-                            self.hits += 1
-                            result = (raw_view, self.base + off, slot_id)
+        query_errors = []
+        parked = []
+        pinned = []
+        pinned_slab = None
+        try:
+            with self._lock:
+                query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
+                if self._closing or self._buffer is None:
+                    teardown_base = self._check_teardown_locked()
+                else:
+                    for _attempt in range(2):
+                        for idx, (off, length) in enumerate(self._segments_free):
+                            if length >= aligned:
+                                raw_view = self._buffer[off : off + nbytes]
+                                if length == aligned:
+                                    self._segments_free.pop(idx)
+                                else:
+                                    self._segments_free[idx] = (off + aligned, length - aligned)
+                                slot_id = self._next_slot_id
+                                self._next_slot_id += 1
+                                self._inflight[slot_id] = (off, aligned)
+                                self._total_inflight += aligned
+                                self.hits += 1
+                                result = (raw_view, self.base + off, slot_id)
+                                break
+                        if result is not None or not self._deferred_releases:
                             break
-                    if result is not None or not self._deferred_releases:
-                        break
-                    more_errors, more_parked, more_pinned, more_slab = self._drain_deferred_locked()
-                    query_errors.extend(more_errors)
-                    parked.extend(more_parked)
-                    pinned.extend(more_pinned)
-                    if more_slab is not None:
-                        pinned_slab = more_slab
-        self._log_drain_events(query_errors, parked, pinned, pinned_slab)
-        if teardown_base is not None:
-            self._teardown_registered_buffer(teardown_base)
-        self._drain_deferred_nonblocking()
+                        more_errors, more_parked, more_pinned, more_slab = (
+                            self._drain_deferred_locked()
+                        )
+                        query_errors.extend(more_errors)
+                        parked.extend(more_parked)
+                        pinned.extend(more_pinned)
+                        if more_slab is not None:
+                            pinned_slab = more_slab
+        finally:
+            self._log_drain_events(query_errors, parked, pinned, pinned_slab)
+            if teardown_base is not None:
+                self._teardown_registered_buffer(teardown_base)
+            self._drain_deferred_nonblocking()
         return result
 
     def acquire_lease(self, slot_id, *, event=None):
@@ -1358,10 +1366,8 @@ class MooncakeStagingPool:
         with self._lock:
             if slot_id in self._inflight:
                 self._pinned_failed_slots.add(slot_id)
-                pinned_buffer = self._take_slab_to_pin_locked()
-        if pinned_buffer is not None:
-            with _PINNED_FAILED_SLABS_LOCK:
-                _PINNED_FAILED_SLABS.append(pinned_buffer)
+                pinned_buffer = self._slab_to_quarantine_locked()
+        self._quarantine_slab(pinned_buffer)
         self._drain_deferred_nonblocking()
 
     def _drain_deferred_locked(self):
@@ -1404,7 +1410,7 @@ class MooncakeStagingPool:
                         self._pinned_failed_slots.add(slot_id)
                         permanently_pinned.append((slot_id, next_fails, err))
                         if pinned_slab is None:
-                            pinned_slab = self._take_slab_to_pin_locked()
+                            pinned_slab = self._slab_to_quarantine_locked()
                     else:
                         retry_at = (
                             min(
@@ -1440,7 +1446,7 @@ class MooncakeStagingPool:
                         self._pinned_failed_slots.add(slot_id)
                         permanently_pinned.append((slot_id, 1, err))
                         if pinned_slab is None:
-                            pinned_slab = self._take_slab_to_pin_locked()
+                            pinned_slab = self._slab_to_quarantine_locked()
                     else:
                         retry_at = (
                             failed_at + _STAGING_POOL_POLL_INTERVAL_SECONDS
@@ -1459,9 +1465,7 @@ class MooncakeStagingPool:
 
     def _log_drain_events(self, query_errors, newly_parked, permanently_pinned, pinned_slab=None):
         """Log parked orphans and query faults and quarantine failed slabs outside ``self._lock``."""
-        if pinned_slab is not None:
-            with _PINNED_FAILED_SLABS_LOCK:
-                _PINNED_FAILED_SLABS.append(pinned_slab)
+        self._quarantine_slab(pinned_slab)
         for slot_id in newly_parked:
             logger.warning(
                 "Mooncake staging slot %d on %s was dropped before its device copy completed; "
@@ -1513,12 +1517,20 @@ class MooncakeStagingPool:
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
 
-    def _take_slab_to_pin_locked(self):
-        """Return ``self._buffer`` once so the caller can pin it for the process lifetime."""
+    def _slab_to_quarantine_locked(self):
+        """Return ``self._buffer`` when it still needs process-lifetime quarantine."""
         if not self._slab_pinned_globally and self._buffer is not None:
-            self._slab_pinned_globally = True
             return self._buffer
         return None
+
+    def _quarantine_slab(self, slab):
+        """Insert ``slab`` into process-lifetime quarantine once, strictly outside ``self._lock``."""
+        if slab is None:
+            return
+        with _PINNED_FAILED_SLABS_LOCK:
+            if not any(existing is slab for existing in _PINNED_FAILED_SLABS):
+                _PINNED_FAILED_SLABS.append(slab)
+        self._slab_pinned_globally = True
 
     def _teardown_registered_buffer(self, base):
         """Deregister the pre-registered slab outside the pool lock and drop the tensor on success."""
@@ -1553,10 +1565,8 @@ class MooncakeStagingPool:
                     self._buffer = None
                 else:
                     self._deregister_failed = True
-                    pinned_buffer = self._take_slab_to_pin_locked()
-            if pinned_buffer is not None:
-                with _PINNED_FAILED_SLABS_LOCK:
-                    _PINNED_FAILED_SLABS.append(pinned_buffer)
+                    pinned_buffer = self._slab_to_quarantine_locked()
+            self._quarantine_slab(pinned_buffer)
             del released_buffer
             self._drain_deferred_nonblocking()
 
@@ -1613,7 +1623,7 @@ class MooncakeStagingPool:
                 and teardown_base is None
                 and (self._pinned_failed_slots & set(self._inflight))
             ):
-                pinned_slab = self._take_slab_to_pin_locked()
+                pinned_slab = self._slab_to_quarantine_locked()
         self._log_drain_events(query_errors, parked, pinned, pinned_slab)
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
@@ -1647,7 +1657,7 @@ class MooncakeStagingPool:
                     )
                 )
                 if pinned_slab is None and teardown_base is None and pinned_remaining:
-                    pinned_slab = self._take_slab_to_pin_locked()
+                    pinned_slab = self._slab_to_quarantine_locked()
             self._log_drain_events(query_errors, parked, pinned, pinned_slab)
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
