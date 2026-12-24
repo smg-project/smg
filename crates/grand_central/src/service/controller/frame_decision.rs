@@ -30,7 +30,7 @@ use crate::{
         },
         decision_engine::DecisionRefused,
         explain::shadow::Shadowed,
-        framework::{EncodeItems, EncodePlaced, NumberHolds},
+        framework::{EncodeItems, EncodePlaced, NumberHolds, VisionPlaces},
         in_process::{
             self,
             named_worker::{self, Reached, ReachedPair},
@@ -1164,7 +1164,7 @@ fn decide_named_pair(
     let find = || found_by(spec, frame, read, Phase::Prefill);
     let (sides, taken) = sides_named(spec, frame, find);
     if sides == [false; 2] {
-        return decided(front, &maker, three, &asker, now, room);
+        return decided(front, &maker, three, None, &asker, now, room);
     }
     // A pair's decision writes no items, so the room the answer reads is emptied and names no
     // encoder of an earlier frame.
@@ -1227,7 +1227,7 @@ fn decide_named_pair(
                 Some(at) => spec.engine().lifts_prefills_at(at),
             };
             let Some(decodes) = named_worker::opened(&pair, counted, None, lifts) else {
-                return decided(front, &maker, three, &asker, now, room);
+                return decided(front, &maker, three, None, &asker, now, room);
             };
             let lent = PairLists {
                 decode_places: Some(&decodes),
@@ -1245,7 +1245,7 @@ fn decide_named_pair(
                 Some(_) => named_worker::decode_alone_answer,
                 None => |decision| decision,
             };
-            let (decision, said) = decided(front, &maker, three, &asker, now, room)?;
+            let (decision, said) = decided(front, &maker, three, Some(&stated), &asker, now, room)?;
             return Ok((answer(decision), said));
         }
     };
@@ -1264,11 +1264,11 @@ fn decide_named_pair(
                 None => named_worker::held_answer,
             };
             let maker = maker.over(lists);
-            let (decision, said) = decided(front, &maker, three, &asker, now, room)?;
+            let (decision, said) = decided(front, &maker, three, Some(&stated), &asker, now, room)?;
             Ok((held_answer(decision), said))
         }
         ReachedPair::NoWorker(side) => Ok((missed(side), None)),
-        ReachedPair::NoneToCount => decided(front, &maker, three, &asker, now, room),
+        ReachedPair::NoneToCount => decided(front, &maker, three, None, &asker, now, room),
     }
 }
 
@@ -1282,13 +1282,21 @@ fn decided<const NAMES: bool>(
     front: Loaded<'_, '_>,
     maker: &FrameRequest<'_, false, NAMES>,
     three: Option<Three<'_, '_>>,
+    vision_places: Option<&VisionPlaces<'_>>,
     asker: &Asker,
     now: Instant,
     room: &mut [Option<Shadowed>; 2],
 ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
     match three {
         Some(Three { items, placed, .. }) => front
-            .decide_encode_without_lease(maker, items, placed, Some(asker), now, Some(room))
+            .decide_encode_without_lease_vision(
+                maker,
+                (items, vision_places),
+                placed,
+                Some(asker),
+                now,
+                Some(room),
+            )
             .map(|decision| (decision, None)),
         None => front.decide_without_lease_beside(maker, Some(asker), now, Some(room)),
     }

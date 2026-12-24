@@ -376,7 +376,13 @@ async fn an_absent_manifest_is_unreadable_not_empty() {
         Some(Roles::Regular),
     )
     .unwrap();
-    let err = read_manifest(&config).await.unwrap_err();
+    let err = read_manifest(
+        &config,
+        DoorSettings::default(),
+        TestHost::without_a_queue().as_ref(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, ManifestError::Unreadable { .. }), "{err}");
     assert_eq!(err.metric_reason(), series::SNAPSHOT_ERROR_UNREADABLE);
 }
@@ -463,6 +469,136 @@ async fn one_entry_the_door_refuses_refuses_its_manifest_whole() {
     for part in ["adm1n", "s3cret", "127.0.0.1"] {
         assert!(!logs_contain(part), "a line names '{part}'");
     }
+}
+
+#[tokio::test]
+async fn grpcs_entries_are_accepted_when_host_supports_grpcs() {
+    use smg_worker::{
+        identity::basic::Worker,
+        jobs::WorkerJobs,
+        registry::{WorkerId, WorkerOrigin},
+        worker::WorkerSpec,
+    };
+
+    struct GrpcsHost(Arc<TestHost>);
+
+    impl DiscoveryHost for GrpcsHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.0.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.0.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.0.stamp(spec);
+            spec.api_key = None;
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.0.jobs()
+        }
+
+        fn supports_grpcs(&self) -> bool {
+            true
+        }
+    }
+
+    let raw = br#"{"version": 1, "workers": [{"url": "grpcs://127.0.0.1:9000"}]}"#;
+    let err = parse_manifest(raw, Roles::Regular).unwrap_err();
+    assert!(err.contains("grpcs:// workers are not supported"), "{err}");
+
+    let workers = parse_manifest_under(
+        raw,
+        Roles::Regular,
+        DoorSettings::default().with_grpcs(true),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].endpoint.render(), "grpcs://127.0.0.1:9000");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workers.json");
+    std::fs::write(&path, raw).unwrap();
+    let config =
+        FileProviderConfig::new(path, Duration::from_secs(60), Some(Roles::Regular)).unwrap();
+    let mut discovery =
+        FileDiscovery::new(config, Arc::new(GrpcsHost(TestHost::without_a_queue())));
+    discovery.reread().await;
+    assert_eq!(
+        listed(&discovery),
+        Some(vec!["grpcs://127.0.0.1:9000".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn keyed_host_rejects_grpcs_manifest_and_keeps_last_good_snapshot() {
+    use smg_worker::{
+        identity::{basic::Worker, metadata::KEYED_GRPC_NEEDS_TLS},
+        jobs::WorkerJobs,
+        registry::{WorkerId, WorkerOrigin},
+        worker::WorkerSpec,
+    };
+
+    struct KeyedGrpcsHost(Arc<TestHost>);
+
+    impl DiscoveryHost for KeyedGrpcsHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.0.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.0.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.0.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.0.jobs()
+        }
+
+        fn supports_grpcs(&self) -> bool {
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workers.json");
+    std::fs::write(&path, manifest(r#"{"url": "http://127.0.0.1:8000"}"#)).unwrap();
+    let config =
+        FileProviderConfig::new(path.clone(), Duration::from_secs(60), Some(Roles::Regular))
+            .unwrap();
+    let mut discovery = FileDiscovery::new(
+        config,
+        Arc::new(KeyedGrpcsHost(TestHost::without_a_queue())),
+    );
+    discovery.reread().await;
+    assert_eq!(
+        listed(&discovery),
+        Some(vec!["http://127.0.0.1:8000".to_string()])
+    );
+
+    let grpcs_raw = manifest(r#"{"url": "grpcs://127.0.0.1:9000"}"#);
+    let err = parse_manifest_under(
+        grpcs_raw.as_bytes(),
+        Roles::Regular,
+        DoorSettings::default().with_grpcs(true),
+        |spec| spec.api_key = Some("host-key".to_string()),
+    )
+    .unwrap_err();
+    assert!(err.contains(KEYED_GRPC_NEEDS_TLS), "{err}");
+
+    std::fs::write(&path, grpcs_raw).unwrap();
+    discovery.reread().await;
+    assert_eq!(
+        listed(&discovery),
+        Some(vec!["http://127.0.0.1:8000".to_string()]),
+        "keyed host must reject grpcs:// during manifest validation so the last good snapshot survives ({KEYED_GRPC_NEEDS_TLS})"
+    );
 }
 
 #[tokio::test]

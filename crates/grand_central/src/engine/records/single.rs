@@ -111,7 +111,7 @@ impl PoolRecords {
         clippy::too_many_arguments,
         reason = "one decision's inputs and the calling thread's two buffers"
     )]
-    fn draw<const AGAIN: bool>(
+    fn draw<const AGAIN: bool, const PLACES: bool>(
         &self,
         engine: &Engine,
         drawn: Drawn,
@@ -190,7 +190,7 @@ impl PoolRecords {
             write_slow = move |fixed: &Candidate, row: &mut Candidate| singly_ref.write(fixed, row);
             &mut write_slow
         };
-        engine.decide_drawn_with::<AGAIN>(
+        engine.decide_drawn_as::<AGAIN, PLACES>(
             drawn,
             facts,
             unsaid,
@@ -267,6 +267,96 @@ impl PoolRecords {
             cx,
             scratch,
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs and the calling thread's buffers"
+    )]
+    fn draw_places<const ASKED: bool, const AGAIN: bool>(
+        &self,
+        engine: &Engine,
+        drawn: Drawn,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+        buffers: &mut Buffers,
+    ) -> Decision {
+        if cx
+            .places
+            .is_some_and(|places| engine.draws_places(drawn, places.len()))
+        {
+            return self.draw::<AGAIN, true>(
+                engine,
+                drawn,
+                workers,
+                live,
+                facts,
+                unsaid,
+                cx,
+                &mut buffers.rows,
+                &mut buffers.scratch,
+            );
+        }
+        if AGAIN && facts.named.is_some_and(|named| named.asks_again()) {
+            buffers.scratch.forget_draw();
+            return Decision::again();
+        }
+        if engine.folds(drawn) {
+            return self.held::<ASKED>(engine, workers, live, facts, cx, buffers);
+        }
+        let (rows, pool_facts, scratch) = buffers.write_whole(self, workers, live);
+        self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one canary draw's inputs and the calling thread's buffers"
+    )]
+    fn draw_canary_places(
+        &self,
+        engine: &Engine,
+        drawn: Drawn,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+        buffers: &mut Buffers,
+    ) -> Option<Decision> {
+        if !cx
+            .places
+            .is_some_and(|places| engine.draws_places(drawn, places.len()))
+        {
+            return None;
+        }
+        let (rows, written, mark, scratch) = buffers.stamped(self.len());
+        let singly = Singly::new(self, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+            singly.write_once(fixed, row, written, mark);
+        };
+        let mut widen = || {
+            if !singly.has_reported.get() {
+                singly.convert_whole();
+            }
+        };
+        Some(engine.decide_drawn_as::<false, true>(
+            drawn,
+            facts,
+            unsaid,
+            &self.fixed,
+            rows,
+            &mut write,
+            &mut widen,
+            cx,
+            scratch,
+        ))
     }
 
     #[inline(never)]
@@ -458,32 +548,31 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
-        if AGAIN
-            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
-            && facts.named.is_some_and(|named| named.asks_again())
-        {
-            scratch.forget_draw();
-            return Decision::again();
-        }
-        if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; `Engine::decide_drawn_with` asks no such
-            // test of its own.
-            if cx.places.is_none() {
-                return pool.draw::<AGAIN>(
-                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+        if let Some(drawn) = drawn {
+            if !drawn.claims() {
+                if cx.places.is_none() {
+                    return pool.draw::<AGAIN, false>(
+                        engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                    );
+                }
+                return pool.draw_places::<ASKED, AGAIN>(
+                    engine, drawn, workers, live, facts, &unsaid, cx, buffers,
                 );
             }
-            if engine.folds(drawn) {
-                return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
+            if AGAIN && facts.named.is_some_and(|named| named.asks_again()) {
+                scratch.forget_draw();
+                return Decision::again();
             }
-        } else if cx.places.is_none() {
-            if let Some(decision) = drawn.and_then(|drawn| {
-                pool.claim(
+            if cx.places.is_none() {
+                if let Some(decision) = pool.claim(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-                )
-            }) {
-                return decision;
+                ) {
+                    return decision;
+                }
             }
+        } else if AGAIN && facts.named.is_some_and(|named| named.asks_again()) {
+            scratch.forget_draw();
+            return Decision::again();
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -575,7 +664,7 @@ fn by_canary_as<const VETOED: bool>(
                                 &mut write_slow
                             }
                         };
-                        return engine.decide_drawn_with::<false>(
+                        return engine.decide_drawn_as::<false, false>(
                             drawn,
                             facts,
                             &unsaid,
@@ -586,6 +675,11 @@ fn by_canary_as<const VETOED: bool>(
                             cx,
                             scratch,
                         );
+                    }
+                    if let Some(decision) = pool.draw_canary_places(
+                        engine, drawn, workers, live, facts, &unsaid, cx, buffers,
+                    ) {
+                        return decision;
                     }
                 } else if cx.places.is_none() {
                     if let Some(decision) = pool.claim(

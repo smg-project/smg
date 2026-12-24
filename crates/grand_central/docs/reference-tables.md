@@ -162,7 +162,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `encode-vision` | The request has an image or a video, and no registered encoder that could otherwise serve it accepts images. |
 | `decode-vision` | The decode worker must accept images, and no pair that an encoder serves has such a decode worker. |
 | `ec-compatible` | No registered encoder can hand its output to a prefill worker of a pair. |
-| `wires` | No worker serves a protocol that the gateway speaks, or none has the runtime that the request needs. |
+| `wires` | No worker serves a protocol the gateway speaks, none matches the needed runtime, or only `grpcs://` workers remain for a stream without `x-smg-grpc-tls: 1`. |
 | `vision` | The request has an image or a video, and no worker accepts images. |
 | `references` | No worker processes the media references with the requested options. |
 | `pipeline` | The workers that process media by reference all use another pipeline than the request needs. |

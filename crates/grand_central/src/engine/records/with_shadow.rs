@@ -260,7 +260,7 @@ fn draw_shadow(
             singly.convert_whole();
         }
     };
-    let decided = engine.decide_drawn_with::<false>(
+    let decided = engine.decide_drawn_as::<false, false>(
         drawn.live(),
         facts,
         unsaid,

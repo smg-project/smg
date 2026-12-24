@@ -12,7 +12,7 @@ use super::{
 use crate::{
     engine::{
         decision_engine::DecisionRefused,
-        framework::{EncodeItems, EncodePlaced, Lent, PAIR_CANARIES},
+        framework::{EncodeItems, EncodePlaced, Lent, VisionPlaces, PAIR_CANARIES},
         in_process::{made::Answered, pair::pair_turns, Loaded},
         prefills_full, EncodeLists, PairLists, WorkerLists,
     },
@@ -44,6 +44,7 @@ impl Drop for Kept {
     }
 }
 
+#[cfg(test)]
 pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -52,17 +53,35 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
+    ask_vision::<RULE, TURNLESS>(engine, request, lists, items, None, lent, call)
+}
+
+fn ask_vision<'a, const RULE: bool, const TURNLESS: bool>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+    items: EncodeItems<'_>,
+    vision_places: Option<&VisionPlaces<'_>>,
+    lent: &WorkerLists<'_>,
+    call: &mut Call,
+) -> Result<Option<Placement<'a>>, Unplaced> {
     PLACED.with(|placed| match placed.try_borrow_mut() {
-        Ok(mut placed) => {
-            asked::<RULE, TURNLESS>(engine, request, lists, items, lent, call, &mut placed)
-        }
+        Ok(mut placed) => asked::<RULE, TURNLESS>(
+            engine,
+            request,
+            lists,
+            (items, vision_places),
+            lent,
+            call,
+            &mut placed,
+        ),
         // A stage placed this request from inside a decision of this thread: its encoders take a
         // list of their own.
         Err(_) => asked::<RULE, TURNLESS>(
             engine,
             request,
             lists,
-            items,
+            (items, vision_places),
             lent,
             call,
             &mut EncodePlaced::new(),
@@ -74,7 +93,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
-    items: EncodeItems<'_>,
+    (items, vision_places): (EncodeItems<'_>, Option<&VisionPlaces<'_>>),
     lent: &WorkerLists<'_>,
     call: &mut Call,
     placed: &mut EncodePlaced,
@@ -94,7 +113,14 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         now
     };
     let mut whole = None;
-    let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
+    let decided = engine.decide_encode_into_vision(
+        &made,
+        (items, vision_places),
+        placed,
+        clock,
+        Some(&made),
+        &mut whole,
+    );
     let answered = Kept(made.encoders.take());
     // A panic of the route's rule at the question of where the prompt goes is the caller's.
     if let Some(panic) = made.panicked.take() {
@@ -194,9 +220,9 @@ pub(super) fn place<'a>(
             }
             return held_first::<false>(engine, request, lists, items, call);
         }
-        return asks::<true, false>(engine, request, lists, items, &request.lists, call);
+        return asks::<true, false>(engine, request, lists, items, None, &request.lists, call);
     }
-    asks::<false, false>(engine, request, lists, items, &request.lists, call)
+    asks::<false, false>(engine, request, lists, items, None, &request.lists, call)
 }
 
 #[inline(never)]
@@ -248,11 +274,11 @@ fn held_asks<'a>(
         if nobody {
             return asks_turnless(engine, request, lists, items, call);
         }
-        return asks::<true, false>(engine, request, lists, items, &request.lists, call);
+        return asks::<true, false>(engine, request, lists, items, None, &request.lists, call);
     };
     let held = EncodeLists { pair, ..*lists };
     let lent = WorkerLists::Encode(held);
-    asks::<true, false>(engine, request, &held, items, &lent, call)
+    asks::<true, false>(engine, request, &held, items, None, &lent, call)
 }
 
 #[inline(never)]
@@ -269,7 +295,7 @@ fn asks_turnless<'a>(
         ..*lists
     };
     let lent = WorkerLists::Encode(stated);
-    asks::<true, true>(engine, request, lists, items, &lent, call)
+    asks::<true, true>(engine, request, lists, items, None, &lent, call)
 }
 
 pub(super) fn unnamed<'a>(
@@ -283,7 +309,7 @@ pub(super) fn unnamed<'a>(
     if pair::nobody_named(engine, request, &lists.pair, ruled_out) {
         return asks_turnless(engine, request, lists, items, call);
     }
-    asks::<true, false>(engine, request, lists, items, &request.lists, call)
+    asks::<true, false>(engine, request, lists, items, None, &request.lists, call)
 }
 
 pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
@@ -291,17 +317,26 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
     items: EncodeItems<'_>,
+    vision_places: Option<&VisionPlaces<'_>>,
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let shed = match ask::<RULE, TURNLESS>(engine, request, lists, items, lent, call) {
+    let shed = match ask_vision::<RULE, TURNLESS>(
+        engine,
+        request,
+        lists,
+        items,
+        vision_places,
+        lent,
+        call,
+    ) {
         Ok(Some(placement)) => return Ok(placement),
         Ok(None) => None,
         Err(shed) if pair::goes_to_the_rule(request, &lists.pair, call, &shed) => Some(shed),
         Err(unplaced) => return Err(unplaced),
     };
     let next = |lent: &WorkerLists<'_>, call: &mut Call| {
-        asks::<RULE, false>(engine, request, lists, items, lent, call)
+        asks::<RULE, false>(engine, request, lists, items, vision_places, lent, call)
     };
     if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
         let _ = Lent::left();

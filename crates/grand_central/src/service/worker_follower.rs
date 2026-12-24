@@ -361,9 +361,11 @@ impl LinkKeeper {
         objects: Arc<Objects<G>>,
         after_event: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        objects.follow_workers();
         objects.follow_overload();
         let link = Link::idle();
         link.state_breaker_settings(objects.breaker_settings());
+        link.state_grpc_tls(objects.supports_grpc_tls());
         if let Some(engine) = settings.engine {
             link.read_spec_from(engine.digest_in_force());
             engine.affinity().set_told_block_sizes(link.hashing());

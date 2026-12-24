@@ -568,6 +568,7 @@ fn the_first_lend_and_fill_read_no_published_state() {
         reach: Reach {
             wires: Default::default(),
             from: Reachability::Any,
+            tls: false,
         },
     };
     let engine = engine();
@@ -873,6 +874,7 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
                 reach: Reach {
                     wires: Default::default(),
                     from: Reachability::Any,
+                    tls: false,
                 },
             };
             let _guard = enter_staged(
@@ -1080,6 +1082,7 @@ fn concurrent_try_cut_staged_and_lent_serialize_initialization() {
             reach: Reach {
                 wires: Default::default(),
                 from: Reachability::Any,
+                tls: false,
             },
         };
         vec![Some(stated); fleet.members().len()].into_boxed_slice()
@@ -1280,6 +1283,7 @@ fn removal_mismatch_skips_cut_parts_and_clones_when_advancing() {
         reach: Reach {
             wires: Default::default(),
             from: Reachability::Any,
+            tls: false,
         },
     };
     let counts_before: Vec<usize> = stale_fleet
@@ -1439,10 +1443,12 @@ fn same_count_reach_mismatch_retains_cut_parts_for_fallback() {
     let local_reach = Reach {
         wires: Default::default(),
         from: Reachability::Gateway(GatewayId(7)),
+        tls: false,
     };
     let any_reach = Reach {
         wires: Default::default(),
         from: Reachability::Any,
+        tls: false,
     };
     let _ = Members::take_cut_parts_calls();
     let _ = Members::take_staged_reach_misses();

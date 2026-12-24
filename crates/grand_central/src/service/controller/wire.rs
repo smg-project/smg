@@ -72,6 +72,7 @@ pub(crate) struct Checked {
     session_key: u64,
     rare: u8,
     no_ticket: bool,
+    dials_tls: bool,
     named: Option<u32>,
     demands: Demands,
     body_tokens: u32,
@@ -140,6 +141,7 @@ impl Checked {
             session_key,
             rare,
             no_ticket: !holds,
+            dials_tls: false,
             named: request.named_worker,
             demands,
             body_tokens: request.body_tokens,
@@ -154,6 +156,14 @@ impl Checked {
     pub(crate) const fn say_no_ticket(&mut self) {
         self.rare &= !TICKET;
         self.no_ticket = true;
+    }
+
+    pub(crate) const fn say_dials_tls(&mut self) {
+        self.dials_tls = true;
+    }
+
+    pub(crate) const fn dials_tls(&self) -> bool {
+        self.dials_tls
     }
 
     pub(crate) fn model(&self) -> &str {

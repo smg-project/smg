@@ -176,6 +176,39 @@ fn draw_two_open(
     Some(misses)
 }
 
+fn draw_two_places(
+    draw: &mut Draw,
+    candidates: &[Candidate],
+    places: &[u32],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+) -> bool {
+    if places.len() < DRAW_FROM {
+        return false;
+    }
+    let mut refused = 0;
+    let mut next = |except: Option<usize>| {
+        let n = places.len() - usize::from(except.is_some());
+        while refused < DRAW_BOUND && n != 0 {
+            let mut idx = draw.below(n);
+            idx += usize::from(except.is_some_and(|taken| idx >= taken));
+            if candidates.get(places[idx] as usize).is_some_and(&mut *keep) {
+                return Some(idx);
+            }
+            refused += 1;
+        }
+        None
+    };
+    let Some(first) = next(None) else {
+        return false;
+    };
+    let Some(second) = next(Some(first)) else {
+        return false;
+    };
+    kept.extend([places[first], places[second]]);
+    true
+}
+
 /// Draw two distinct uniform positions from the next two values. Requires `n >= 2`.
 fn two_below(draw: &mut Draw, n: usize) -> (usize, usize) {
     let a = draw.below(n);
@@ -301,6 +334,21 @@ impl Picker for PowerOfTwo {
         draw_two_kept(draw, candidates, keep, kept, None).is_some()
     }
 
+    fn draws_places(&self, places: usize) -> bool {
+        places >= DRAW_FROM
+    }
+
+    fn draw_first_places(
+        &self,
+        candidates: &[Candidate],
+        places: &[u32],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+    ) -> bool {
+        draw_two_places(draw, candidates, places, keep, kept)
+    }
+
     #[cfg(feature = "in-process")]
     fn draw_first_open(
         &self,
@@ -365,6 +413,21 @@ impl Picker for PowerOfTwoCountFirst {
         draw: &mut Draw,
     ) -> bool {
         draw_two_kept(draw, candidates, keep, kept, None).is_some()
+    }
+
+    fn draws_places(&self, places: usize) -> bool {
+        places >= DRAW_FROM
+    }
+
+    fn draw_first_places(
+        &self,
+        candidates: &[Candidate],
+        places: &[u32],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+    ) -> bool {
+        draw_two_places(draw, candidates, places, keep, kept)
     }
 
     #[cfg(feature = "in-process")]

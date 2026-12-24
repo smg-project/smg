@@ -242,8 +242,8 @@ pub(super) struct EncoderClasses {
 }
 
 impl EncoderClasses {
-    /// Membership is read over every encoder even under `places`: it says what the model takes,
-    /// and a place only what this request may reach.
+    /// Membership starts over every encoder even under `places`: it says what the model takes, and
+    /// a place only what this request may reach, until [`Self::narrow_members`] narrows it.
     #[inline(always)]
     pub(super) fn read(
         &mut self,
@@ -348,6 +348,30 @@ impl EncoderClasses {
     pub(super) fn opened(&self) -> &[u32] {
         &self.opened
     }
+
+    /// Replaces the whole-list set behind [`Self::serves`] with `places` until the next
+    /// [`Self::read`]; nothing after the vision block reads [`Self::serves`].
+    pub(super) fn narrow_members(
+        &mut self,
+        encoders: &[Candidate],
+        facts: &[EncoderFacts],
+        places: &[u32],
+        takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
+    ) {
+        super::places::debug_assert_ascending(places);
+        self.member.reset(encoders.len() + 1);
+        self.far_member.clear();
+        for &at in places {
+            let at = at as usize;
+            let (Some(row), Some(of)) = (encoders.get(at), facts.get(at)) else {
+                break;
+            };
+            if of.class != 0 && takes(at, row, *of) && !self.member.insert(of.class) {
+                self.far_member.push(of.class);
+            }
+        }
+        self.far_member.sort_unstable();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -410,6 +434,42 @@ impl DecodeClasses {
     #[inline(always)]
     pub(super) fn holds_vision(&self, class: u32) -> bool {
         holds(&self.vision, &self.far_vision, class)
+    }
+
+    /// Replaces the whole-list set behind [`Self::holds_vision`] with `places` until the next
+    /// [`Self::fill`]; nothing after the vision block reads [`Self::holds_vision`].
+    pub(super) fn fill_vision(
+        &mut self,
+        decodes: &[Candidate],
+        places: &[u32],
+        table: &PairTable<'_>,
+    ) -> bool {
+        super::places::debug_assert_ascending(places);
+        let tabled = !table.is_empty();
+        let width = if tabled {
+            table.width()
+        } else {
+            decodes.len() + 1
+        };
+        self.vision.reset(width);
+        self.far_vision.clear();
+        let mut any = false;
+        for &at in places {
+            let Some(row) = decodes.get(at as usize) else {
+                break;
+            };
+            if !row.vision || row.pair_class == 0 {
+                continue;
+            }
+            if self.vision.insert(row.pair_class) {
+                any = true;
+            } else if !tabled {
+                self.far_vision.push(row.pair_class);
+                any = true;
+            }
+        }
+        self.far_vision.sort_unstable();
+        any
     }
 }
 

@@ -263,7 +263,9 @@ fn the_draw_steps_aside_for_a_request_held_to_places() {
 #[cfg(feature = "in-process")]
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "a request held to places is asked no draw over rows written when asked")]
+#[should_panic(
+    expected = "a request held to places is asked a draw over written rows only when its picker draws places"
+)]
 fn a_written_draw_handed_a_request_held_to_places_stops_a_debug_build() {
     let engine = stock("random", true);
     let fixed = pool(4 * DRAW_FROM as u32);
@@ -289,7 +291,9 @@ fn a_written_draw_handed_a_request_held_to_places_stops_a_debug_build() {
 #[cfg(feature = "in-process")]
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "a request held to places is asked no draw over rows written when asked")]
+#[should_panic(
+    expected = "a request held to places is asked a draw over written rows only when its picker draws places"
+)]
 fn a_written_four_alike_draw_handed_a_request_held_to_places_stops_a_debug_build() {
     let engine = serde_json::from_str::<PolicySpec>(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":{"best":{"sample":16}}}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
@@ -641,5 +645,224 @@ fn a_request_held_to_the_one_place_it_tried_is_handed_it_again() {
         let mut scratch = Scratch::new();
         let decision = engine.decide(&request, &of(&rows), &rows, &cx, &mut scratch);
         assert_eq!(named(&decision), [5], "{name}");
+    }
+}
+
+#[test]
+fn a_custom_picker_joining_named_rows_over_places_never_selects_excluded_holders() {
+    #[cfg(all(debug_assertions, feature = "in-process"))]
+    use super::super::KEEP_DRAWN_ROWS;
+    use super::super::{Draw, TieBand};
+    use crate::engine::decision::{Target, Targets};
+
+    #[cfg(all(debug_assertions, feature = "in-process"))]
+    struct KeepDrawnRowsGuard(bool);
+
+    #[cfg(all(debug_assertions, feature = "in-process"))]
+    impl Drop for KeepDrawnRowsGuard {
+        fn drop(&mut self) {
+            KEEP_DRAWN_ROWS.with(|keep| keep.set(self.0));
+        }
+    }
+
+    #[derive(Debug)]
+    struct JoinedPlacesPicker;
+
+    impl Lifecycle for JoinedPlacesPicker {}
+
+    impl Picker for JoinedPlacesPicker {
+        fn name(&self) -> &'static str {
+            "best"
+        }
+
+        fn draws_first(&self) -> bool {
+            true
+        }
+
+        fn draws_places(&self, places: usize) -> bool {
+            places >= DRAW_FROM
+        }
+
+        fn joined_by_named(&self) -> bool {
+            true
+        }
+
+        fn draw_first_places(
+            &self,
+            candidates: &[Candidate],
+            places: &[u32],
+            keep: &mut dyn FnMut(&Candidate) -> bool,
+            kept: &mut Vec<u32>,
+            _draw: &mut Draw,
+        ) -> bool {
+            for &pos in places {
+                if candidates.get(pos as usize).is_some_and(&mut *keep) {
+                    kept.push(pos);
+                    if kept.len() == 2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn pick(
+            &self,
+            _facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _scores: &[f32],
+            _band: TieBand,
+            out: &mut Targets,
+        ) {
+            if let Some(&pos) = kept.iter().max() {
+                let c = &candidates[pos as usize];
+                out.push(Target {
+                    id: c.id,
+                    position: c.position,
+                    dp_rank: c.dp_rank,
+                    pair: None,
+                });
+            }
+        }
+    }
+
+    let profile = bare("joined-places", vec![], Box::new(JoinedPlacesPicker));
+    let engine = Engine::new(vec![profile], vec![single(None)], 1, Needs::default());
+    let rows = pool(32);
+    let places: Vec<u32> = (0..16).collect();
+    let cx = stating(&places);
+
+    let excluded_holders = [AffinityHolder {
+        row: 16,
+        overlap_blocks: 8,
+        predicted_blocks: 8,
+    }];
+    let excluded_warming = [17];
+    let mixed_holders = [
+        AffinityHolder {
+            row: 12,
+            overlap_blocks: 8,
+            predicted_blocks: 8,
+        },
+        AffinityHolder {
+            row: 16,
+            overlap_blocks: 8,
+            predicted_blocks: 8,
+        },
+    ];
+    let mixed_warming = [14, 17];
+
+    let cases: [(&str, AffinityRows<'_>, u32); 3] = [
+        (
+            "excluded holder and warming",
+            AffinityRows {
+                holders: &excluded_holders,
+                warming: &excluded_warming,
+                ..AffinityRows::default()
+            },
+            1,
+        ),
+        (
+            "excluded warming only",
+            AffinityRows {
+                holders: &[],
+                warming: &excluded_warming,
+                ..AffinityRows::default()
+            },
+            1,
+        ),
+        (
+            "mixed in-places and excluded named rows",
+            AffinityRows {
+                holders: &mixed_holders,
+                warming: &mixed_warming,
+                ..AffinityRows::default()
+            },
+            14,
+        ),
+    ];
+
+    for (label, named_rows, expected) in cases {
+        let req = RequestFacts {
+            named: Some(named_rows),
+            ..facts(7)
+        };
+        let mut scratch = Scratch::new();
+        let decision = engine.decide(&req, &of(&rows), &rows, &cx, &mut scratch);
+        assert!(decision.trace().drew_first(), "{label}: decide drew first");
+        assert_eq!(
+            named(&decision),
+            [expected],
+            "{label}: decide must never select named rows outside places"
+        );
+
+        #[cfg(feature = "in-process")]
+        {
+            let unsaid = of(&rows);
+            let drawn = engine
+                .drawn_for(&req, &unsaid, rows.len())
+                .expect("joined picker draws");
+            let mut check_written = |keep_drawn_rows: bool, again: bool| {
+                let mut buf_rows = vec![Candidate::default(); rows.len()];
+                let mut touched = Vec::new();
+                let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                    touched.push(fixed.position);
+                    *row = *fixed;
+                };
+                #[cfg(debug_assertions)]
+                let _keep_guard =
+                    KeepDrawnRowsGuard(KEEP_DRAWN_ROWS.with(|keep| keep.replace(keep_drawn_rows)));
+                let written_decision = if again {
+                    engine.decide_drawn::<true>(
+                        drawn,
+                        &req,
+                        &unsaid,
+                        &rows,
+                        &mut buf_rows,
+                        &mut write,
+                        &cx,
+                        &mut scratch,
+                    )
+                } else {
+                    engine.decide_drawn::<false>(
+                        drawn,
+                        &req,
+                        &unsaid,
+                        &rows,
+                        &mut buf_rows,
+                        &mut write,
+                        &cx,
+                        &mut scratch,
+                    )
+                };
+                assert!(
+                    written_decision.trace().drew_first(),
+                    "{label} (keep_drawn_rows={keep_drawn_rows}, again={again}): decide_drawn drew first"
+                );
+                assert_eq!(
+                    named(&written_decision),
+                    [expected],
+                    "{label} (keep_drawn_rows={keep_drawn_rows}, again={again}): decide_drawn must never select named rows outside places"
+                );
+                assert_eq!(
+                    written_decision
+                        .pick()
+                        .and_then(|pick| pick.targets.first())
+                        .map(|target| target.id),
+                    Some(rows[expected as usize].id),
+                    "{label} (keep_drawn_rows={keep_drawn_rows}, again={again}): decide_drawn picked a written row in places"
+                );
+                assert!(
+                    touched.iter().all(|pos| places.contains(pos)),
+                    "{label} (keep_drawn_rows={keep_drawn_rows}, again={again}): decide_drawn must not write named rows outside places: {touched:?}"
+                );
+            };
+            for again in [false, true] {
+                #[cfg(debug_assertions)]
+                check_written(false, again);
+                check_written(true, again);
+            }
+        }
     }
 }

@@ -80,6 +80,7 @@ There are two ways to fill the list:
 - Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
   Add `--pd-disaggregation` or `--epd-disaggregation` for disaggregated discovery roles.
   [Worker discovery](service.md#worker-discovery) lists each provider's flags.
+  With `--ca-cert-paths` and optional `--client-cert-path`, it dials `grpcs://` workers over TLS for registration, health, loads and cache events.
 - Register each worker: call `RegisterWorker` on the control listener.
   Use a gRPC client of your own for registration with [the controller's contract](../contracts/grand_central.proto).
   [The controller's wire test](../tests/controller_cases/decisions.rs) shows the call in Rust.
@@ -152,6 +153,9 @@ What else changes on the gateway:
 - Give those settings to the controller.
   The controller takes `--load-monitor-interval`, `--load-monitor-interval-ms`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
   A worker that a call registers states its health check settings in that call.
+- Followed HTTPS workers trust `--ca-cert-paths` beside the host's trust store, with no client certificate or API key.
+  Followed gateways without gRPC TLS support cannot dial `grpcs://` workers yet.
+  They skip `grpcs://` rows locally, and the controller withholds them unless `Decide` states `x-smg-grpc-tls: 1`.
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
   Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.
@@ -396,6 +400,7 @@ It refuses a spec with a written `scheduler`, at its start and when the controll
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
 | Route to a gRPC engine requiring an API key | Discovery cannot share the key with gateways. It refuses the registration. A worker registered through `RegisterWorker` gets no key, including for cache events. |
+| Dial a followed `grpcs://` worker from a gateway | Controller discovery dials `grpcs://` workers with `--ca-cert-paths` and optional mTLS. Gateways without gRPC TLS skip them locally, and the controller withholds them from decisions. |
 | Write or roll back a spec by gRPC call | The controller serves reads and dry runs only. Edit `--spec-file` to change the spec. |
 | Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
 

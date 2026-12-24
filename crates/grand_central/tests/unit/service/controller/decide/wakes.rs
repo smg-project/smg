@@ -211,7 +211,7 @@ async fn a_stream_polled_again_asks_no_side_that_woke_nothing() {
     let (frames, inbound) = mpsc::channel::<Result<proto::DecideRequest, Status>>(4);
     let asked = Arc::new(AtomicU32::new(0));
     let inbound = Counted(ReceiverStream::new(inbound), Arc::clone(&asked));
-    let mut stream = match serve(Arc::clone(&bed.shared), &told(NAME), inbound) {
+    let mut stream = match serve(Arc::clone(&bed.shared), &told(NAME), false, inbound) {
         Ok(stream) => stream,
         Err(status) => panic!("a present gateway's stream opens: {status:?}"),
     };
@@ -304,6 +304,7 @@ async fn a_second_answer_in_the_queue_leaves_at_the_next_poll_with_no_wake_betwe
     let mut stream = match serve(
         Arc::clone(&bed.shared),
         &told(NAME),
+        false,
         ReceiverStream::new(inbound),
     ) {
         Ok(stream) => stream,

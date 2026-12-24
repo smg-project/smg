@@ -17,7 +17,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
         decision_engine::DecisionRefused,
-        framework::{Canary, EncodeItems, NumberHolds, ShedOver},
+        framework::{Canary, EncodeItems, NumberHolds, ShedOver, VisionPlaces},
         in_process::{call::ASKS, lists::LentList, request::WorkerRule, Loaded},
         view::Phase,
         Demands, EncodeLists, PairLists, WorkerLists,
@@ -518,6 +518,7 @@ trait Beside<'a>: Copy {
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         held_to: PairLists<'_>,
+        vision_places: &VisionPlaces<'_>,
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced>;
 
@@ -560,6 +561,7 @@ impl<'a> Beside<'a> for Alone {
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         held_to: PairLists<'_>,
+        _: &VisionPlaces<'_>,
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced> {
         let lent = WorkerLists::Pair(held_to);
@@ -618,6 +620,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         }
         // A text that is no number reaches no decode, where a decision counts.
         call.named_decode.set(named.unwrap_or(u32::MAX));
+        let vision_places = [counted[0].0, counted[1].0];
         let held_to = EncodeLists {
             pair: PairLists {
                 prefill_places: prefills.as_deref().or(stated),
@@ -627,8 +630,15 @@ impl<'a> Beside<'a> for Three<'_, '_> {
             ..*lists
         };
         let lent = WorkerLists::Encode(held_to);
-        let placed =
-            super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, &mut call);
+        let placed = super::encode::asks::<true, false>(
+            engine,
+            request,
+            &held_to,
+            items,
+            Some(&vision_places),
+            &lent,
+            &mut call,
+        );
         let over = call.shed_over.get();
         placed.map_err(|unplaced| match unplaced {
             Unplaced::NoWorkers if !call.past_encoder => missed(call.unsent),
@@ -647,6 +657,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         held_to: PairLists<'_>,
+        vision_places: &VisionPlaces<'_>,
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced> {
         let (lists, items) = self;
@@ -655,7 +666,15 @@ impl<'a> Beside<'a> for Three<'_, '_> {
             ..*lists
         };
         let lent = WorkerLists::Encode(held_to);
-        super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, call)
+        super::encode::asks::<true, false>(
+            engine,
+            request,
+            &held_to,
+            items,
+            Some(vision_places),
+            &lent,
+            call,
+        )
     }
 
     fn held(self, unplaced: Unplaced, call: &Call) -> Unplaced {
@@ -693,7 +712,14 @@ fn named<'a, B: Beside<'a>>(
     let reached = reached_pair(lists, counted, named, request.admits, steers);
     let unruled = || reached_pair(lists, counted, named, None, steers);
     let ruled_out = || !matches!(unruled(), ReachedPair::NoneToCount);
-    held_pair(engine, request, lists, beside, (reached, &ruled_out), call)
+    held_pair(
+        engine,
+        request,
+        lists,
+        beside,
+        (reached, &ruled_out, &stated),
+        call,
+    )
 }
 
 #[derive(Debug)]
@@ -814,7 +840,7 @@ fn held_pair<'a, B: Beside<'a>>(
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
     beside: B,
-    (reached, ruled_out): (ReachedPair, &dyn Fn() -> bool),
+    (reached, ruled_out, vision_places): (ReachedPair, &dyn Fn() -> bool, &VisionPlaces<'_>),
     mut call: Call,
 ) -> Result<Placement<'a>, Unplaced> {
     let places = match reached {
@@ -828,7 +854,13 @@ fn held_pair<'a, B: Beside<'a>>(
         PairPlaces::Both(..) => super::Named::Both,
         PairPlaces::Prefill(..) => super::Named::Prefill,
     };
-    let placed = beside.asks(engine, request, lists.held_to(&places), &mut call);
+    let placed = beside.asks(
+        engine,
+        request,
+        lists.held_to(&places),
+        vision_places,
+        &mut call,
+    );
     placed.map_err(|unplaced| beside.held(unplaced, &call))
 }
 

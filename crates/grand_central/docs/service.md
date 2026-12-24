@@ -364,19 +364,19 @@ The stock image holds neither command, so the provider cannot start there: run i
   No PEM prints.
 
 - A CA file is held to its kind there.
-  One that holds no certificate, or a certificate that does not read, is refused under `--ca-cert-paths` with its path.
+  One that holds no certificate, a certificate that does not read, or malformed PEM framing is refused under `--ca-cert-paths` with its path.
 
 - A certificate and a key that make no identity are refused at the start, under `--client-cert-path`.
 
-- The controller dials every worker its discovery finds over HTTP with them.
-  It presents the certificate, and it verifies the worker's certificate against the CAs beside the roots of the host's trust store.
+- The controller dials every discovered HTTP worker with them, trusting the CAs beside host roots.
+  For discovered `grpcs://` workers, `--ca-cert-paths` turns on TLS using those CAs alone, with optional `--client-cert-path`.
+  Combining `--api-key` with `grpcs://` fails manifest validation so the last good snapshot stands.
 
-- A registration's dials carry them, and so do the health probes and the load polls behind it.
-  A gRPC worker's channel is clear text and takes neither.
+- A registration's dials carry them, and so do the health probes, load polls, load pushes and cache-event streams behind it.
   A worker that a `RegisterWorker` call registered is dialed without them.
 
 - Start every replica with the same files, as with the worker key.
-  A standby builds the object of each found worker's row with a client that holds what its own start gave.
+  A standby builds the object of each found worker's row with a client and gRPC connector that hold what its own start gave.
 
 - A replica started without them dials found workers without them.
   A worker that requires mTLS refuses those dials: while such a replica leads, the probes of those workers fail and no new one is registered.
@@ -881,6 +881,9 @@ It builds the protocol and the clients, and no part of the controller.
 
 - A gRPC worker of the list gets each advertised model's tokenizer from its `tokenizer_path` or `model_path` label, else `--tokenizer-path` or `--model-path`, else its `model_id` label or that model's ID.
   If loading that source fails, the gateway fetches the worker's bundle via `GetTokenizer`.
+
+- The gateway has no gRPC TLS connector yet, so `--ca-cert-paths` reaches followed HTTP workers alone.
+  Followed `grpcs://` rows stay out of local fallback, and the controller withholds them unless the `Decide` stream sends `x-smg-grpc-tls: 1`.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.

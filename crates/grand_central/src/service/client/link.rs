@@ -138,7 +138,20 @@ impl SpecPushes {
 impl Link {
     /// Readers wait without a bound, so the link's own keepalive ends a session gone silent.
     pub async fn connect(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
+        Self::connect_with_grpc_tls(endpoint, gateway_id, false).await
+    }
+
+    /// Like [`Link::connect`], advertising `x-smg-grpc-tls: 1` on `Decide` (and every later
+    /// [`Link::redial`]) when `dials_grpc_tls` is true. Pass
+    /// [`Objects::supports_grpc_tls`](crate::worker_host::Objects::supports_grpc_tls) of the
+    /// `Objects` the host's watcher writes, as `LinkKeeper` does.
+    pub async fn connect_with_grpc_tls(
+        endpoint: Endpoint,
+        gateway_id: &str,
+        dials_grpc_tls: bool,
+    ) -> Result<Self, Error> {
         let link = Self::idle();
+        link.state_grpc_tls(dials_grpc_tls);
         link.redial(endpoint, gateway_id).await?;
         Ok(link)
     }
@@ -153,6 +166,13 @@ impl Link {
     /// each later hello states.
     pub fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
         self.shared.state_breaker_settings(settings);
+    }
+
+    /// Sets whether later dials advertise `x-smg-grpc-tls: 1` on their `Decide` stream. Pass
+    /// [`Objects::supports_grpc_tls`](crate::worker_host::Objects::supports_grpc_tls) of the
+    /// `Objects` the host's watcher writes, as `LinkKeeper` does.
+    pub fn state_grpc_tls(&self, enabled: bool) {
+        self.shared.state_grpc_tls(enabled);
     }
 
     pub(crate) fn read_spec_from(&self, running: Arc<DigestInForce>) {
@@ -197,7 +217,8 @@ impl Link {
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);
-        let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
+        let decisions =
+            Decide::opened(&mut stub, requests, shared.dials_grpc_tls(), ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
             Some(_) => Ok(()),
             None => Err(shared.unstarted(session)),

@@ -369,6 +369,7 @@ impl Controller {
             .discovery
             .as_ref()
             .map(DiscoverySettings::found_dial)
+            .transpose()?
             .unwrap_or_default();
         #[cfg(not(feature = "discovery"))]
         let found = worker_objects::FoundDial::default();

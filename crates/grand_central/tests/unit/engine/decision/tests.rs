@@ -1095,6 +1095,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         ),
         (
             "src/service/protocol.rs:",
+            ": the constant GRPC_TLS_ENTRY spells \"x-smg-grpc-tls\"",
+        ),
+        (
+            "src/service/protocol.rs:",
             ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
         ),
         (

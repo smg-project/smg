@@ -683,7 +683,7 @@ fn held_debug_assert_catches_mismatched_join_places() {
     );
     let _ = table.held(
         ASKER,
-        usize::from(HTTP.bits()),
+        list.listed().ids.as_ptr().addr() | usize::from(HTTP.bits()),
         Some(&[1, 3]),
         vetoes,
         list.listed(),

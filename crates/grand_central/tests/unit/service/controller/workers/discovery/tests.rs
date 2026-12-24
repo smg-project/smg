@@ -2075,4 +2075,6 @@ async fn a_leading_controller_registers_epd_workers_from_a_file_manifest_with_ep
     assert_eq!(decode.facts.bootstrap_port, None);
     Ok(())
 }
+
+mod grpcs_tls;
 mod written_rows;

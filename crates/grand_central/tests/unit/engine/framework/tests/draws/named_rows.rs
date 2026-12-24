@@ -182,7 +182,7 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         &facts,
         &AffinityRows::default(),
         &pool,
-        &mut |_: &Candidate| true,
+        &mut |_, _: &Candidate| true,
         &mut kept,
     );
     assert_eq!(mean, (4.0, false));
@@ -198,7 +198,8 @@ fn the_join_passes_over_a_row_named_past_the_pool() {
         ..AffinityRows::default()
     };
     let mut asked = Vec::new();
-    let mut keep = |row: &Candidate| {
+    let mut keep = |at: u32, row: &Candidate| {
+        assert_eq!(at, row.position);
         asked.push(row.position);
         row.health.healthy
     };

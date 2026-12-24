@@ -83,7 +83,10 @@ use crate::{
     },
 };
 use crate::{
-    engine::{framework::contained, view::WorkerId},
+    engine::{
+        framework::contained,
+        view::{WireModes, WorkerId},
+    },
     store::{
         GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
         WorkerRow,
@@ -417,14 +420,17 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
 pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     connector: Option<Arc<dyn EngineConnector>>,
+    found_connector: Option<Arc<dyn EngineConnector>>,
     found: Option<String>,
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     http_clients: Option<Arc<WorkerHttpClientCache>>,
     http2_probe_slot: OnceLock<Arc<LazyHttpClient>>,
     breaker: Option<CircuitBreakerConfig>,
     host_local_unchecked: bool,
+    follow_grpc_tls: bool,
     /// Zero, which names no controller's gateway, until a watcher tells one.
     own_gateway: AtomicU64,
+    following: AtomicBool,
     model_aliases: HashMap<String, String>,
     overload_defaults: Option<OverloadThresholds>,
     defaults_on: AtomicBool,
@@ -470,6 +476,14 @@ impl<G> Objects<G> {
         self
     }
 
+    /// Opt a following host into dialing `grpcs://` workers over TLS; enable only when the host's
+    /// inference path also dials that connector.
+    #[must_use]
+    pub fn with_followed_grpc_tls(mut self, enabled: bool) -> Self {
+        self.follow_grpc_tls = enabled;
+        self
+    }
+
     /// Without this no object states a threshold; with it a row's own stand, and `defaults` fill
     /// the signals it names none for unless it states an external runtime or overload is off.
     #[must_use]
@@ -500,13 +514,16 @@ impl<G: Generation> Objects<G> {
         Self {
             registry,
             connector: None,
+            found_connector: None,
             found: None,
             found_clients: None,
             http_clients: None,
             http2_probe_slot: OnceLock::new(),
             breaker: None,
             host_local_unchecked: false,
+            follow_grpc_tls: false,
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
+            following: AtomicBool::new(false),
             model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
@@ -527,6 +544,11 @@ impl<G: Generation> Objects<G> {
             #[cfg(feature = "controller")]
             idle: Arc::default(),
         }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn follow_workers(&self) {
+        self.following.store(true, Release);
     }
 
     pub(crate) fn follow_overload(&self) {
@@ -582,14 +604,39 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a host's watcher tells it")
     )]
     pub(crate) fn follow_as(&self, own: GatewayId) {
+        self.following.store(true, Release);
         self.own_gateway.store(own.0, Release);
     }
 
-    fn dials_row(&self, from: Reachability) -> bool {
+    fn row_connector(&self, row: &WorkerRow) -> Option<&Arc<dyn EngineConnector>> {
+        let found = matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY);
+        self.found_connector
+            .as_ref()
+            .filter(|_| found)
+            .or(self.connector.as_ref())
+    }
+
+    fn reaches_row(&self, from: Reachability) -> bool {
         match (from, self.own_gateway.load(Acquire)) {
             (Reachability::Any, _) => true,
             (Reachability::Gateway(only), own) => own == GatewayId::LOCAL.0 || own == only.0,
         }
+    }
+
+    fn dials_grpc_wire(&self, row: &WorkerRow) -> bool {
+        !needs_grpc_tls(dial_address(&row.facts), row.facts.wire_modes)
+            || (self.follow_grpc_tls && self.row_connector(row).is_some_and(|c| c.supports_tls()))
+    }
+
+    fn dials_row(&self, row: &WorkerRow) -> bool {
+        self.reaches_row(row.facts.reachable_from)
+            && (!self.following.load(Acquire) || self.dials_grpc_wire(row))
+    }
+
+    /// Whether this follower's connector and inference path are enabled to dial `grpcs://` workers.
+    #[must_use]
+    pub fn supports_grpc_tls(&self) -> bool {
+        self.follow_grpc_tls && self.connector.as_ref().is_some_and(|c| c.supports_tls())
     }
 
     /// Read after a load of the store's world, a no says every row a holder's write took out of
@@ -609,6 +656,16 @@ impl<G: Generation> Objects<G> {
     #[must_use]
     pub fn with_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
         self.connector = Some(connector);
+        self
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands it")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
+        self.found_connector = Some(connector);
         self
     }
 
@@ -656,7 +713,7 @@ impl<G: Generation> Objects<G> {
 
     #[cfg(feature = "discovery")]
     pub(crate) fn registration_connector(&self) -> Arc<dyn EngineConnector> {
-        match &self.connector {
+        match self.found_connector.as_ref().or(self.connector.as_ref()) {
             Some(handed) => Arc::clone(handed),
             None => Arc::new(smg_grpc_client::engine_port::GrpcConnector),
         }
@@ -910,9 +967,7 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
         let held = self.held.read();
-        held.objects
-            .get(&row)
-            .map(|(_, laid)| Reach::of(&laid.remainder))
+        held.objects.get(&row).map(|(_, laid)| laid.stated.reach)
     }
 
     #[cfg(feature = "in-process")]
@@ -924,7 +979,7 @@ impl<G: Generation> Objects<G> {
         let held = self.held.read();
         let row = *held.by_object.get(&place_of(object))?;
         let (_, laid) = held.objects.get(&row)?;
-        Some((row, Reach::of(&laid.remainder)))
+        Some((row, laid.stated.reach))
     }
 
     #[cfg(feature = "follower")]
@@ -1174,7 +1229,7 @@ impl<G: Generation> Objects<G> {
     }
 
     fn restate(&self, row: &WorkerRow) {
-        let dialed = self.dials_row(row.facts.reachable_from);
+        let dialed = self.dials_row(row);
         let held = &mut *self.held.write();
         let standing = held.objects.get(&row.id);
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
@@ -1244,13 +1299,13 @@ impl<G: Generation> Objects<G> {
             worker = worker.circuit_breaker_config(settings.clone());
         }
         let mut worker = worker.connect_signal_tx(self.registry.connect_signal_sender());
-        if let Some(connector) = &self.connector {
-            worker = worker.engine_connector(Arc::clone(connector));
-        }
         let found = match &row.maker {
             Registrant::Provider(by) if by.provider() == DISCOVERY => Some(by.key()),
             _ => None,
         };
+        if let Some(connector) = self.row_connector(row) {
+            worker = worker.engine_connector(Arc::clone(connector));
+        }
         if let (Some(original), Some(credential)) = (found, &self.found) {
             worker = worker.discovery_api_key(original, credential);
         }
@@ -1310,7 +1365,7 @@ impl<G: Generation> Objects<G> {
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }
-        if !self.dials_row(row.facts.reachable_from) {
+        if !self.dials_row(row) {
             self.put_alone(row, object, beside);
             return;
         }
@@ -1448,6 +1503,15 @@ impl<G: Generation> Objects<G> {
             stated,
         };
         self.held.write().replace(row.id, Some((id, laid)));
+    }
+}
+
+fn needs_grpc_tls(url: &str, wire_modes: WireModes) -> bool {
+    use smg_worker::identity::endpoint::Scheme;
+    match Scheme::split_from(url) {
+        Some((Scheme::Grpcs, _)) => true,
+        Some((Scheme::Https, _)) => wire_modes.contains(WireModes::GRPC),
+        _ => false,
     }
 }
 
@@ -1722,7 +1786,7 @@ impl Objects<Members> {
 #[cfg(feature = "in-process")]
 impl<G: Generation> Objects<G> {
     pub(super) fn stated_of(&self, row: &RowRemainder, worker: &dyn Worker) -> Stated {
-        let reach = Reach::of(row);
+        let reach = Reach::of(row).with_tls(needs_grpc_tls(worker.base_url(), row.wire_modes));
         if TypeId::of::<G>() != TypeId::of::<Members>() {
             return Stated {
                 facts: FixedFacts::default(),

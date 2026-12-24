@@ -104,3 +104,101 @@ fn a_served_pair_without_vision_ahead_leaves_the_question_of_vision_open() {
     }];
     assert_eq!(bed.placed(), ((1, 1), vec![0], false));
 }
+
+#[test]
+fn optional_vision_checks_only_reachable_compatible_pairs_while_decode_images_stays_mandatory() {
+    let stock = engine();
+    let open = Constraints::default();
+    let first = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    let mut bed = Bed::new();
+    bed.references = true;
+    bed.facts = vec![EncoderFacts {
+        references: true,
+        ..pushing(1)
+    }];
+    bed.decodes = vec![
+        Candidate {
+            vision: false,
+            ..row(0, Role::Decode, 1, 0)
+        },
+        row(1, Role::Decode, 1, 9),
+    ];
+    let (facts, _) = bed.asked();
+    let (decision, placed) =
+        decide_under(&bed, &stock, &facts, bed.pools(), [&open, &first, &open]);
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(placed.encoders().len(), 1);
+
+    bed.decode_images = true;
+    let (facts, _) = bed.asked();
+    let (decision, _) = decide_under(&bed, &stock, &facts, bed.pools(), [&open, &first, &open]);
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, "places"));
+
+    let mut incompatible_prefill = Bed::new();
+    incompatible_prefill.references = true;
+    incompatible_prefill.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    incompatible_prefill.prefill_classes = vec![1, 1];
+    incompatible_prefill.facts = vec![EncoderFacts {
+        references: true,
+        ..pushing(1)
+    }];
+    incompatible_prefill.decodes = vec![
+        Candidate {
+            vision: false,
+            ..row(0, Role::Decode, 1, 0)
+        },
+        row(1, Role::Decode, 2, 0),
+    ];
+    let (facts, _) = incompatible_prefill.asked();
+    let (decision, _) = decide_under(
+        &incompatible_prefill,
+        &stock,
+        &facts,
+        incompatible_prefill.pools(),
+        [&first, &open, &open],
+    );
+    assert_eq!(pair_of(&decision), (0, 0));
+
+    let mut unreachable_encoder = Bed::new();
+    unreachable_encoder.references = true;
+    unreachable_encoder.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    unreachable_encoder.prefill_classes = vec![1, 2];
+    unreachable_encoder.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 0)];
+    unreachable_encoder.facts = vec![
+        EncoderFacts {
+            references: true,
+            ..pushing(1)
+        },
+        EncoderFacts {
+            references: true,
+            ..pushing(2)
+        },
+    ];
+    unreachable_encoder.decodes = vec![
+        Candidate {
+            vision: false,
+            ..row(0, Role::Decode, 1, 0)
+        },
+        row(1, Role::Decode, 2, 0),
+    ];
+    let (facts, _) = unreachable_encoder.asked();
+    let (decision, placed) = decide_under(
+        &unreachable_encoder,
+        &stock,
+        &facts,
+        unreachable_encoder.pools(),
+        [&open, &open, &first],
+    );
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(
+        placed
+            .encoders()
+            .iter()
+            .map(|t| t.position)
+            .collect::<Vec<_>>(),
+        [0]
+    );
+}

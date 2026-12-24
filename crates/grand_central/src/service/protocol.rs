@@ -99,6 +99,10 @@ pub(crate) const TAKES_TICKETS: u32 = 3;
 /// Metadata key for the caller's name on listeners that accept self-reported identities.
 pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 
+/// Metadata key on `Decide` streams (`x-smg-grpc-tls: 1`) advertising that the gateway dials
+/// `grpcs://` workers over TLS; without it, the controller withholds `grpcs://` workers.
+pub const GRPC_TLS_ENTRY: &str = "x-smg-grpc-tls";
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
 

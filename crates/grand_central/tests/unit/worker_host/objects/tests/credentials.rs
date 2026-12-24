@@ -1,7 +1,42 @@
-use smg_worker::connection::http_client::WorkerHttpClientSettings;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use smg_worker::{
+    connection::{
+        engine::{EngineConnection, EngineConnector, ZmqLink},
+        http_client::WorkerHttpClientSettings,
+    },
+    worker::RuntimeType,
+};
 
 use super::*;
 use crate::{engine::WireModes, store::HttpVersion};
+
+#[derive(Debug)]
+struct StubConnector(bool);
+
+#[async_trait]
+impl EngineConnector for StubConnector {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Err("stub".to_owned())
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err("stub".to_owned())
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Err("stub".to_owned())
+    }
+
+    fn supports_tls(&self) -> bool {
+        self.0
+    }
+}
 
 const KEY_A: &str = "key-a";
 
@@ -232,6 +267,372 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
             assert_eq!(speaks_http2(other), Some(false), "{other}, switch {switch}");
         }
         assert_eq!(speaks_http2(D), None, "a gRPC row, switch {switch}");
+    }
+}
+
+#[test]
+fn a_found_rows_object_takes_the_hosts_found_connector_and_no_other_row_does() {
+    let plain: Arc<dyn EngineConnector> = Arc::new(StubConnector(false));
+    let found: Arc<dyn EngineConnector> = Arc::new(StubConnector(true));
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry))
+        .with_connector(Arc::clone(&plain))
+        .with_found_connector(Arc::clone(&found));
+    #[cfg(feature = "discovery")]
+    assert!(Arc::ptr_eq(&objects.registration_connector(), &found));
+    let store = MemoryStore::new();
+    let stranger = Registrant::provider("cluster", C).expect("a whole maker");
+    for (url, maker) in [
+        (A, found_by_discovery(A)),
+        (B, Registrant::Control),
+        (C, stranger),
+    ] {
+        let stated = WorkerFacts {
+            wire_modes: WireModes::GRPC,
+            ..facts(url, 1)
+        };
+        objects.upsert(&store, stated, maker);
+    }
+    let conn_of = |url: &str| {
+        registry
+            .get_by_url(url)
+            .expect("an object")
+            .engine_connector()
+            .expect("a connector")
+    };
+    assert!(Arc::ptr_eq(&conn_of(A), &found));
+    assert!(Arc::ptr_eq(&conn_of(B), &plain));
+    assert!(Arc::ptr_eq(&conn_of(C), &plain));
+}
+
+#[test]
+fn a_follower_without_tls_keeps_grpcs_rows_out_of_its_registry_across_restate_replace_and_remove() {
+    let grpcs = "grpcs://10.0.0.1:50051";
+    let plain_grpc = "grpc://10.0.0.2:50051";
+    let https_http = "https://10.0.0.3:8443";
+    let row_facts = |url: &str, wire_modes, model: &str, incarnation| WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
+        incarnation,
+        wire_modes,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects =
+        Objects::new(Arc::clone(&registry)).with_connector(Arc::new(StubConnector(false)));
+    objects.follow_as(GatewayId(7));
+    let store = MemoryStore::new();
+
+    let tls_row = objects
+        .upsert(
+            &store,
+            row_facts(grpcs, WireModes::GRPC, "served", 1),
+            found_by_discovery(grpcs),
+        )
+        .expect("grpcs row written");
+    let MembershipChange::Registered { .. } = tls_row else {
+        panic!("expected Registered, got {tls_row:?}");
+    };
+    objects.upsert(
+        &store,
+        row_facts(plain_grpc, WireModes::GRPC, "served", 1),
+        found_by_discovery(plain_grpc),
+    );
+    objects.upsert(
+        &store,
+        row_facts(https_http, WireModes::HTTP, "served", 1),
+        found_by_discovery(https_http),
+    );
+
+    assert!(registry.get_by_url(grpcs).is_none());
+    assert!(registry.get_by_url(plain_grpc).is_some());
+    assert!(registry.get_by_url(https_http).is_some());
+    assert!(!objects.supports_grpc_tls());
+
+    let mut restated = objects.row_under(grpcs).expect("held alone");
+    restated.admitted_at += Duration::from_secs(1);
+    objects.restate(&restated);
+    assert!(registry.get_by_url(grpcs).is_none());
+
+    let replaced = objects
+        .upsert(
+            &store,
+            row_facts(grpcs, WireModes::GRPC, "served", 2),
+            found_by_discovery(grpcs),
+        )
+        .expect("grpcs row replaced");
+    let MembershipChange::Replaced { new: tls_id2, .. } = replaced else {
+        panic!("expected Replaced, got {replaced:?}");
+    };
+    assert!(registry.get_by_url(grpcs).is_none());
+
+    let rev = objects.row_under(grpcs).expect("new row").revision;
+    objects.remove(&store, tls_id2, rev);
+    assert!(registry.get_id_by_url_or_reservation(grpcs).is_none());
+}
+
+#[test]
+fn a_follower_gates_grpcs_registration_and_advertisement_on_inference_capability() {
+    let grpcs = "grpcs://10.0.0.1:50051";
+    let stated = WorkerFacts {
+        key: grpcs.to_owned(),
+        engine: grpcs.to_owned(),
+        incarnation: 1,
+        wire_modes: WireModes::GRPC,
+        models: vec!["served".to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+
+    // A TLS connector without inference-path opt-in must not register or advertise grpcs://.
+    let gated_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let gated_objects =
+        Objects::new(Arc::clone(&gated_registry)).with_connector(Arc::new(StubConnector(true)));
+    gated_objects.follow_as(GatewayId(8));
+    let gated_store = MemoryStore::new();
+    gated_objects.upsert(&gated_store, stated.clone(), found_by_discovery(grpcs));
+    assert!(
+        !gated_objects.supports_grpc_tls(),
+        "TLS connector alone must not advertise gRPC TLS without inference opt-in"
+    );
+    assert!(
+        gated_registry.get_by_url(grpcs).is_none(),
+        "TLS connector alone must not register followed grpcs:// worker without inference opt-in"
+    );
+
+    // Enabling inference opt-in with a TLS connector enables both registration and advertisement.
+    let tls_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let tls_objects = Objects::new(Arc::clone(&tls_registry))
+        .with_connector(Arc::new(StubConnector(true)))
+        .with_followed_grpc_tls(true);
+    tls_objects.follow_as(GatewayId(9));
+    let tls_store = MemoryStore::new();
+    tls_objects.upsert(&tls_store, stated.clone(), found_by_discovery(grpcs));
+    assert!(tls_objects.supports_grpc_tls());
+    assert!(tls_registry.get_by_url(grpcs).is_some());
+
+    // Opt-in alone with a plain connector must stay non-TLS.
+    let plain_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let plain_objects = Objects::new(Arc::clone(&plain_registry))
+        .with_connector(Arc::new(StubConnector(false)))
+        .with_followed_grpc_tls(true);
+    plain_objects.follow_as(GatewayId(10));
+    let plain_store = MemoryStore::new();
+    plain_objects.upsert(&plain_store, stated, found_by_discovery(grpcs));
+    assert!(!plain_objects.supports_grpc_tls());
+    assert!(plain_registry.get_by_url(grpcs).is_none());
+}
+
+#[test]
+fn a_ranks_tls_classification_follows_its_dial_address_not_its_registration_key() {
+    let tls_engine_key = "grpc://10.0.0.10:50051@0";
+    let tls_engine = "grpcs://10.0.0.10:50051";
+    let plain_engine_key = "grpcs://10.0.0.11:50051@0";
+    let plain_engine = "grpc://10.0.0.11:50051";
+
+    let rank = |key: &str, engine: &str| WorkerFacts {
+        wire_modes: WireModes::GRPC,
+        models: vec!["served".to_owned()],
+        ..rank_facts(key, engine, 0)
+    };
+
+    let follower_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let follower =
+        Objects::new(Arc::clone(&follower_registry)).with_connector(Arc::new(StubConnector(false)));
+    follower.follow_as(GatewayId(9));
+    let follower_store = MemoryStore::new();
+    follower.upsert(
+        &follower_store,
+        rank(tls_engine_key, tls_engine),
+        found_by_discovery(tls_engine_key),
+    );
+    follower.upsert(
+        &follower_store,
+        rank(plain_engine_key, plain_engine),
+        found_by_discovery(plain_engine_key),
+    );
+    assert!(
+        follower_registry.get_by_url(tls_engine_key).is_none(),
+        "rank with grpc:// key but grpcs:// engine must stay out of non-TLS follower registry"
+    );
+    assert!(
+        follower_registry.get_by_url(plain_engine_key).is_some(),
+        "rank with grpcs:// key but grpc:// engine must enter non-TLS follower registry"
+    );
+
+    #[cfg(feature = "in-process")]
+    {
+        let controller_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let controller = Objects::new(Arc::clone(&controller_registry))
+            .with_connector(Arc::new(StubConnector(true)));
+        let controller_store = MemoryStore::new();
+        let tls_id = controller
+            .upsert(
+                &controller_store,
+                rank(tls_engine_key, tls_engine),
+                found_by_discovery(tls_engine_key),
+            )
+            .expect("tls engine rank")
+            .id();
+        let plain_id = controller
+            .upsert(
+                &controller_store,
+                rank(plain_engine_key, plain_engine),
+                found_by_discovery(plain_engine_key),
+            )
+            .expect("plain engine rank")
+            .id();
+        assert!(
+            controller.reach_of(tls_id).expect("tls reach").tls,
+            "rank with grpcs:// engine must be classified as TLS on controller"
+        );
+        assert!(
+            !controller.reach_of(plain_id).expect("plain reach").tls,
+            "rank with grpc:// engine must be classified as plaintext on controller"
+        );
+
+        #[cfg(feature = "controller")]
+        {
+            use crate::{engine::view::Role, worker_host::reach::Projected};
+
+            let gen = controller_registry
+                .model_generation("served")
+                .expect("served generation");
+            let list_reach = controller.reach(&gen, Role::Single);
+            let mut hold = None;
+            let Projected::Narrowed(places, undialed) =
+                list_reach.project(GatewayId(9), None, None, false, &mut hold)
+            else {
+                panic!("expected narrowed non-TLS view over mixed ranks");
+            };
+            assert_eq!(undialed, 1);
+            assert_eq!(places.len(), 1);
+            let workers = controller.lent(&gen, Role::Single).workers;
+            assert_eq!(workers[places[0] as usize].url(), plain_engine_key);
+        }
+    }
+}
+
+#[test]
+fn mixed_http_grpc_ranks_with_https_engine_require_grpc_tls() {
+    let mixed_key = "grpcs://10.0.0.12:50051@0";
+    let mixed_engine = "https://10.0.0.12:50051";
+    let http_only_key = "https://10.0.0.13:8000@0";
+    let http_only_engine = "https://10.0.0.13:8000";
+
+    let rank = |key: &str, engine: &str, wire_modes: WireModes| WorkerFacts {
+        wire_modes,
+        models: vec!["served".to_owned()],
+        ..rank_facts(key, engine, 0)
+    };
+    let mixed_facts = rank(
+        mixed_key,
+        mixed_engine,
+        WireModes::HTTP.union(WireModes::GRPC),
+    );
+    let http_facts = rank(http_only_key, http_only_engine, WireModes::HTTP);
+
+    let follower_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let follower =
+        Objects::new(Arc::clone(&follower_registry)).with_connector(Arc::new(StubConnector(false)));
+    follower.follow_as(GatewayId(11));
+    let follower_store = MemoryStore::new();
+    follower.upsert(
+        &follower_store,
+        mixed_facts.clone(),
+        found_by_discovery(mixed_key),
+    );
+    follower.upsert(
+        &follower_store,
+        http_facts.clone(),
+        found_by_discovery(http_only_key),
+    );
+    assert!(
+        follower_registry.get_by_url(mixed_key).is_none(),
+        "mixed HTTP|GRPC rank with https:// engine must stay out of non-TLS follower registry"
+    );
+    assert!(
+        follower_registry.get_by_url(http_only_key).is_some(),
+        "HTTP-only rank with https:// engine must enter non-TLS follower registry"
+    );
+
+    let tls_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let tls_follower = Objects::new(Arc::clone(&tls_registry))
+        .with_connector(Arc::new(StubConnector(true)))
+        .with_followed_grpc_tls(true);
+    tls_follower.follow_as(GatewayId(12));
+    let tls_store = MemoryStore::new();
+    tls_follower.upsert(
+        &tls_store,
+        mixed_facts.clone(),
+        found_by_discovery(mixed_key),
+    );
+    assert!(
+        tls_registry.get_by_url(mixed_key).is_some(),
+        "TLS-capable follower must register mixed HTTP|GRPC rank with https:// engine"
+    );
+
+    #[cfg(feature = "in-process")]
+    {
+        let controller_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let controller = Objects::new(Arc::clone(&controller_registry))
+            .with_connector(Arc::new(StubConnector(true)));
+        let controller_store = MemoryStore::new();
+        let mixed_id = controller
+            .upsert(
+                &controller_store,
+                mixed_facts,
+                found_by_discovery(mixed_key),
+            )
+            .expect("mixed rank")
+            .id();
+        let http_id = controller
+            .upsert(
+                &controller_store,
+                http_facts,
+                found_by_discovery(http_only_key),
+            )
+            .expect("http-only rank")
+            .id();
+        assert!(
+            controller.reach_of(mixed_id).expect("mixed reach").tls,
+            "mixed HTTP|GRPC rank with https:// engine must be classified as TLS on controller"
+        );
+        assert!(
+            !controller.reach_of(http_id).expect("http reach").tls,
+            "HTTP-only rank with https:// engine must stay non-TLS on controller"
+        );
+
+        #[cfg(feature = "controller")]
+        {
+            use crate::{engine::view::Role, worker_host::reach::Projected};
+
+            let gen = controller_registry
+                .model_generation("served")
+                .expect("served generation");
+            let list_reach = controller.reach(&gen, Role::Single);
+            let mut hold = None;
+            let Projected::Narrowed(places, undialed) =
+                list_reach.project(GatewayId(11), None, None, false, &mut hold)
+            else {
+                panic!("expected narrowed non-TLS view excluding mixed HTTP|GRPC rank");
+            };
+            assert_eq!(undialed, 1);
+            assert_eq!(places.len(), 1);
+            let workers = controller.lent(&gen, Role::Single).workers;
+            assert_eq!(workers[places[0] as usize].url(), http_only_key);
+            assert!(matches!(
+                list_reach.project(GatewayId(11), Some(WireModes::GRPC), None, false, &mut hold),
+                Projected::Emptied(_, 2)
+            ));
+            assert!(matches!(
+                list_reach.project(GatewayId(12), None, None, true, &mut hold),
+                Projected::Whole
+            ));
+        }
     }
 }
 

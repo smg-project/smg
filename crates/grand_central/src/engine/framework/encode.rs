@@ -34,6 +34,9 @@ use crate::{
 #[path = "../../../tests/unit/engine/framework/encode/tests/mod.rs"]
 mod tests;
 
+/// Transport-reachable `[prefill, decode]` places before target-worker narrowing.
+pub(crate) type VisionPlaces<'a> = [Option<&'a [u32]>; 2];
+
 /// The encode pool of a pair decision: the model's encoders, open or not, and the columns the
 /// encode side reads, each by a row's index in its pool.
 #[derive(Clone, Copy, Default)]
@@ -565,6 +568,60 @@ fn light(rows: &[Candidate], limit: impl Fn(usize) -> u32, among: &mut Vec<u32>)
     among.extend((0u32..).zip(rows).filter(takes).map(|(at, _)| at));
 }
 
+#[inline(never)]
+fn reachable_vision(
+    side: &mut EncodeScratch,
+    pools: PairPools<'_>,
+    encode: &EncodePool<'_>,
+    needs: bool,
+    wanted: &Wanted<'_>,
+    [prefill_reach, decode_reach, encode_reach]: [Option<&[u32]>; 3],
+) -> bool {
+    if let Some(places) = decode_reach {
+        if !side
+            .decode_classes
+            .fill_vision(pools.decodes, places, &pools.table)
+        {
+            return false;
+        }
+    }
+    if needs {
+        if let Some(places) = encode_reach {
+            side.encoders
+                .narrow_members(encode.encoders, encode.facts, places, |at, row, of| {
+                    wanted.takes(at, row, of)
+                });
+        }
+    }
+    let class_of = |at: usize| encode.prefill_classes.get(at).copied().unwrap_or(0);
+    let pairs_vision = |at: usize, row: &Candidate| {
+        (!needs || side.encoders.serves(class_of(at)))
+            && pools
+                .table
+                .of(&row.pair_class)
+                .iter()
+                .any(|&class| side.decode_classes.holds_vision(class))
+    };
+    match prefill_reach {
+        None => pools
+            .prefills
+            .iter()
+            .enumerate()
+            .any(|(at, row)| pairs_vision(at, row)),
+        Some(places) => {
+            super::places::debug_assert_ascending(places);
+            places
+                .iter()
+                .copied()
+                .map_while(|at| {
+                    let at = at as usize;
+                    Some((at, pools.prefills.get(at)?))
+                })
+                .any(|(at, row)| pairs_vision(at, row))
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn turned_away(reason: ShedReason, stage: &'static str, bare: Trace) -> Decision {
@@ -603,6 +660,7 @@ impl Engine {
             decode_cx,
             encode_cx,
             None,
+            None,
             scratch,
             placed,
             &mut decision,
@@ -626,6 +684,7 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         encode_cx: &Constraints<'_>,
         unmet: Option<(UnmetDemand, PairSide)>,
+        vision_places: Option<&VisionPlaces<'_>>,
         scratch: &mut Scratch,
         placed: &mut EncodePlaced,
         room: &mut Decision,
@@ -640,8 +699,20 @@ impl Engine {
         // Its word of the pair is this decision's too: one an earlier decision left goes here.
         side.pair_under = None;
         self.encode_pair(
-            facts, pool, pools, encode, items, cx, decode_cx, encode_cx, unmet, scratch, &mut side,
-            placed, room,
+            facts,
+            pool,
+            pools,
+            encode,
+            items,
+            cx,
+            decode_cx,
+            encode_cx,
+            unmet,
+            vision_places,
+            scratch,
+            &mut side,
+            placed,
+            room,
         );
         scratch.encode = Some(side);
         if room.pick().is_none() {
@@ -664,6 +735,7 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         encode_cx: &Constraints<'_>,
         unmet: Option<(UnmetDemand, PairSide)>,
+        vision_places: Option<&VisionPlaces<'_>>,
         scratch: &mut Scratch,
         side: &mut EncodeScratch,
         placed: &mut EncodePlaced,
@@ -824,11 +896,9 @@ impl Engine {
                 return;
             }
         }
-        let encoders = &side.encoders;
         let class_of = |at: usize| encode.prefill_classes.get(at).copied().unwrap_or(0);
         let (mut any_pair, mut any_served, mut any_vision) = (false, false, false);
-        let every_open = || encoders.every_open(encode.prefill_classes);
-        let ahead = (needs && !images).then(&every_open);
+        let ahead = (needs && !images).then(|| side.encoders.every_open(encode.prefill_classes));
         let (decodes, prefills): (&[Candidate], &[Candidate]) = match ahead {
             Some(true) => (&[], &[]),
             _ => (pools.decodes, pools.prefills),
@@ -840,7 +910,7 @@ impl Engine {
             let listed = pools.table.of(&row.pair_class);
             if listed.iter().any(|&class| decode_classes.holds(class)) {
                 any_pair = true;
-                if !needs || encoders.serves(class_of(at)) {
+                if !needs || side.encoders.serves(class_of(at)) {
                     any_served = true;
                     if !images {
                         break;
@@ -868,12 +938,34 @@ impl Engine {
             *room = gap(PLACES);
             return;
         }
-        let vision = items.decode_images || (items.references && pixels && any_vision);
-        let every_prefill = !needs || ahead.unwrap_or_else(&every_open);
+        let vision = if items.decode_images {
+            true
+        } else if items.references && pixels && any_vision {
+            let [prefill_reach, decode_reach] = vision_places
+                .copied()
+                .unwrap_or([cx.places, decode_cx.places]);
+            let encode_reach = encode_cx.places.filter(|_| needs);
+            if prefill_reach.is_none() && decode_reach.is_none() && encode_reach.is_none() {
+                true
+            } else {
+                reachable_vision(
+                    side,
+                    pools,
+                    &encode,
+                    needs,
+                    &wanted,
+                    [prefill_reach, decode_reach, encode_reach],
+                )
+            }
+        } else {
+            false
+        };
+        let every_prefill =
+            !needs || ahead.unwrap_or_else(|| side.encoders.every_open(encode.prefill_classes));
         let (mut cx, mut decode_cx) = (cx, decode_cx);
         let (prefill_held, decode_held);
         if !every_prefill {
-            let open = encoders.open();
+            let open = side.encoders.open();
             let serves = |at: u32| open.holds(class_of(at as usize));
             let whole = pools.prefills.len();
             let admitted = admitted_places(&mut side.prefill_places, whole, cx.places, serves);
@@ -926,7 +1018,7 @@ impl Engine {
         let chosen = pick.targets.first().map(|target| target.position as usize);
         let class = chosen.map_or(0, class_of);
         let mut form = EncodeHandoff::None;
-        let kept = encoders.opened().iter().filter_map(|&at| {
+        let kept = side.encoders.opened().iter().filter_map(|&at| {
             let at = at as usize;
             let (row, of) = (encode.encoders.get(at)?, encode.facts.get(at)?);
             (of.class == class).then(|| {

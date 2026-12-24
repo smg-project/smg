@@ -1,9 +1,11 @@
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
+use smg_worker::load::state::LoadSnapshot;
+
 use super::{
     super::{
-        demanding, holder, pair::shadow_kinds, pairs_of, shed_of, staged, stand, Shed, GATEWAY,
-        OTHER,
+        demanding, holder, pair::shadow_kinds, pairs_of, shed_of, staged, stand, taken_at, Checked,
+        Part, Shed, GATEWAY, OTHER,
     },
     decided_on, encode_frame, encoders_of, filed_encode, served_encode,
 };
@@ -20,7 +22,8 @@ use crate::{
                 encode::{frame_of, member_facts, member_stating, Stated, ENCODED, PUSHING},
                 written_ready,
             },
-            frame_decision::FrameBuffers,
+            frame_decision::{decide_encode, FrameBuffers},
+            wire,
         },
         proto,
     },
@@ -988,4 +991,222 @@ fn a_named_encode_frame_with_a_profile_override_is_judged_by_the_named_profile()
         shed_at(&store, &objects, ask(7, 1, b"nobody"), now).0,
         declined
     );
+}
+
+fn answered_tls(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    dials_tls: bool,
+    now: Instant,
+) -> Result<Named, Shed> {
+    let mut request = Checked::new(frame).expect("a frame the record holds");
+    if dials_tls {
+        request.say_dials_tls();
+    }
+    let mut frames = FrameBuffers::default();
+    let own = Part::default();
+    let loads = Arc::new(LoadSnapshot::default());
+    let decision = {
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store
+            .deciding(|world| {
+                decide_encode(store, world, objects, &taken, &mut frames, &loads, &own)
+            })
+            .expect("the engine decides")
+            .0
+    };
+    let (id, placed) = frames.answered(request, &decision);
+    let answer = wire::decided(id, 1, &decision, None, placed, None, None);
+    match decision.pick() {
+        Some(_) => Ok((pairs_of(&decision), encoders_of(answer.encode.as_ref()))),
+        None => Err(shed_of(&decision)),
+    }
+}
+
+fn grpc_member(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    scheme: &str,
+    name: &str,
+    role: Role,
+    vision: bool,
+    references: bool,
+) -> WorkerId {
+    let stated = Stated {
+        wires: WireModes::GRPC,
+        vision,
+        ..PUSHING
+    };
+    let mut facts = member_facts(ENCODED, (name, role), stated, DemandFacts::default());
+    facts.key = format!("{scheme}://{name}:50051");
+    facts.engine = facts.key.clone();
+    facts.engine_kind = "vllm".to_owned();
+    if role == Role::Encode {
+        facts.encode.references = references;
+    }
+    written_ready(store, objects, facts)
+}
+
+#[test]
+fn an_unreachable_tls_vision_decoder_does_not_reject_a_reachable_plaintext_decoder_on_optional_vision(
+) {
+    let now = Instant::now();
+    let places = Some((ShedReason::NoEndpoints, "places"));
+    for (prefill_policy, decode_policy) in
+        [(RING, RING), ("round_robin", RING), (RING, "round_robin")]
+    {
+        let store = store_under(prefill_policy, decode_policy);
+        let objects = holder(&store);
+        let p0 = grpc_member(&store, &objects, "grpc", "p0", Role::Prefill, false, false);
+        let e0 = grpc_member(&store, &objects, "grpc", "e0", Role::Encode, true, true);
+        let d_plain = grpc_member(
+            &store,
+            &objects,
+            "grpc",
+            "d-plain",
+            Role::Decode,
+            false,
+            false,
+        );
+        let d_tls = grpc_member(
+            &store,
+            &objects,
+            "grpcs",
+            "d-tls",
+            Role::Decode,
+            true,
+            false,
+        );
+
+        for (keys, expected_encoders) in [(1, vec![e0]), (0, Vec::new())] {
+            let frame = beside_pixels(naming(encode_frame(1, keys), 0), false);
+            assert_eq!(
+                answered_tls(&store, &objects, frame, false, now),
+                Ok((vec![(p0, d_plain)], expected_encoders)),
+                "{prefill_policy}/{decode_policy}, keys={keys}: target 0 picks reachable plaintext decoder"
+            );
+        }
+        let unnamed = beside_pixels(encode_frame(2, 1), false);
+        assert_eq!(
+            answered_tls(&store, &objects, unnamed, false, now),
+            Ok((vec![(p0, d_plain)], vec![e0])),
+            "{prefill_policy}/{decode_policy}: unnamed optional vision picks reachable plaintext decoder"
+        );
+        let past = beside_pixels(naming(encode_frame(3, 1), 1), false);
+        assert_eq!(
+            answered_tls(&store, &objects, past, false, now),
+            Err(MISSED),
+            "{prefill_policy}/{decode_policy}: target 1 is past the single reachable pair"
+        );
+
+        let mandatory_named = to_images(naming(encode_frame(4, 1), 0));
+        assert_eq!(
+            answered_tls(&store, &objects, mandatory_named, false, now),
+            Err(MISSED),
+            "{prefill_policy}/{decode_policy}: decode_images=true still refuses non-vision plaintext decoder"
+        );
+        let mandatory_unnamed = to_images(encode_frame(5, 1));
+        assert_eq!(
+            answered_tls(&store, &objects, mandatory_unnamed, false, now),
+            Err(places),
+            "{prefill_policy}/{decode_policy}: unnamed decode_images=true refuses non-vision plaintext decoder"
+        );
+
+        let tls_unnamed = beside_pixels(encode_frame(6, 1), false);
+        assert_eq!(
+            answered_tls(&store, &objects, tls_unnamed, true, now),
+            Ok((vec![(p0, d_tls)], vec![e0])),
+            "{prefill_policy}/{decode_policy}: TLS-capable gateway still prefers reachable TLS vision decoder"
+        );
+        if (prefill_policy, decode_policy) == ("round_robin", RING) {
+            let tls_named = beside_pixels(naming(encode_frame(7, 1), 0), false);
+            assert_eq!(
+                answered_tls(&store, &objects, tls_named, true, now),
+                Ok((vec![(p0, d_tls)], vec![e0])),
+                "TLS-capable decode-named target 0 picks reachable TLS vision decoder"
+            );
+            let tls_past = beside_pixels(naming(encode_frame(8, 1), 1), false);
+            assert_eq!(
+                answered_tls(&store, &objects, tls_past, true, now),
+                Err(MISSED)
+            );
+        }
+    }
+
+    // With another reachable plaintext vision decoder present, optional vision is still decided
+    // before applying the worker target number so targeting the blind decoder is refused.
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let p0 = grpc_member(&store, &objects, "grpc", "p0", Role::Prefill, false, false);
+    let p1 = grpc_member(&store, &objects, "grpc", "p1", Role::Prefill, false, false);
+    let e0 = grpc_member(&store, &objects, "grpc", "e0", Role::Encode, true, true);
+    let d_plain = grpc_member(
+        &store,
+        &objects,
+        "grpc",
+        "d-plain",
+        Role::Decode,
+        false,
+        false,
+    );
+    let d_plain_vision = grpc_member(
+        &store,
+        &objects,
+        "grpc",
+        "d-plain-vision",
+        Role::Decode,
+        true,
+        false,
+    );
+    grpc_member(
+        &store,
+        &objects,
+        "grpcs",
+        "d-tls",
+        Role::Decode,
+        true,
+        false,
+    );
+    let generation = objects
+        .registry()
+        .model_generation(ENCODED)
+        .expect("model generation");
+    let prefill_order: Vec<WorkerId> = objects
+        .lent(&generation, Role::Prefill)
+        .workers
+        .iter()
+        .map(|w| if w.url() == "grpc://p0:50051" { p0 } else { p1 })
+        .collect();
+    let decode_order: Vec<WorkerId> = objects
+        .lent(&generation, Role::Decode)
+        .workers
+        .iter()
+        .filter(|w| !w.url().starts_with("grpcs://"))
+        .map(|w| {
+            if w.url() == "grpc://d-plain-vision:50051" {
+                d_plain_vision
+            } else {
+                d_plain
+            }
+        })
+        .collect();
+    assert_eq!(decode_order.len(), 2);
+    for (number, (&prefill, &decode)) in prefill_order.iter().zip(&decode_order).enumerate() {
+        let frame = beside_pixels(naming(encode_frame(9, 1), number as u32), false);
+        let got = answered_tls(&store, &objects, frame, false, now);
+        if decode == d_plain {
+            assert_eq!(
+                got,
+                Err(MISSED),
+                "target {number} naming blind decoder must still shed when a reachable vision decoder exists"
+            );
+        } else {
+            assert_eq!(
+                got,
+                Ok((vec![(prefill, d_plain_vision)], vec![e0])),
+                "target {number} naming reachable vision decoder must succeed"
+            );
+        }
+    }
 }

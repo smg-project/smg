@@ -129,6 +129,7 @@ fn decide_in_room(bed: &Bed, engine: &Engine, placed: &mut EncodePlaced, room: &
         &cx,
         &cx,
         None,
+        None,
         &mut Scratch::new(),
         placed,
         room,

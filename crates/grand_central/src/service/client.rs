@@ -24,7 +24,7 @@ use crate::service::{
     },
     protocol::{
         frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
-        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
+        GRPC_TLS_ENTRY, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
     },
 };
 
@@ -412,7 +412,7 @@ impl Decide {
     /// A controller refuses the open where no session of the gateway stands.
     async fn open(stub: &mut Stub, window: u32, wait: Duration) -> Result<Self, Error> {
         let (requests, queued) = mpsc::channel(1);
-        let answers = Self::opened(stub, ReceiverStream::new(queued), wait).await?;
+        let answers = Self::opened(stub, ReceiverStream::new(queued), false, wait).await?;
         Ok(Self {
             requests,
             answers,
@@ -423,10 +423,17 @@ impl Decide {
     async fn opened(
         stub: &mut Stub,
         requests: impl Stream<Item = DecideRequest> + Send + 'static,
+        dials_tls: bool,
         wait: Duration,
     ) -> Result<Streaming<DecideAnswer>, Error> {
+        let mut request = Request::new(requests);
+        if dials_tls {
+            request
+                .metadata_mut()
+                .insert(GRPC_TLS_ENTRY, AsciiMetadataValue::from_static("1"));
+        }
         Ok(
-            answered("the decide stream's open", wait, stub.decide(requests))
+            answered("the decide stream's open", wait, stub.decide(request))
                 .await??
                 .into_inner(),
         )
@@ -720,6 +727,9 @@ impl Client {
 
     /// State a hard demand only where [`Client::welcome`] chose protocol 2 or later, as an older
     /// controller would decide among the workers the demand rules out.
+    /// Its `Decide` stream never advertises `x-smg-grpc-tls: 1`, so the controller withholds
+    /// `grpcs://` workers; use [`Link::connect_with_grpc_tls`] or [`Link::state_grpc_tls`] to opt
+    /// in.
     pub async fn decide(&mut self, mut request: DecideRequest) -> Result<Answer, Error> {
         let cut = fit(&mut request)?;
         let wait = self.wait;

@@ -421,8 +421,8 @@ Each refusal that prints "is not in this build" has an item here.
   A named standby that is gone has no claim.
   `Leader` says who took.
 
-- TLS on a gRPC worker's channel.
-  The channel is clear text, so the client identity and the private CAs of a controller's start reach its HTTP workers alone.
+- TLS on a gateway's gRPC workers (standalone or followed) or `RegisterWorker` rows.
+  A controller's discovered `grpcs://` workers use `--ca-cert-paths` and optional `--client-cert-path`; gateways without gRPC TLS support skip followed `grpcs://` rows locally, and the controller withholds them from decisions.
 
 - A second sessions rule named by one binding.
   A prefill-decode pair with `manual` on one side beside a side the sticky override places would need one.
