@@ -1485,8 +1485,11 @@ impl BasicWorker {
         })
     }
 
-    pub(crate) fn notify_stall_changed(&self) {
-        self.publish_state();
+    pub(crate) fn notify_stall_changed(
+        &self,
+        in_flight: Option<crate::runtime::RoutingMutationGuard>,
+    ) {
+        self.publish_state_with(in_flight);
         self.signal_liveness();
     }
 

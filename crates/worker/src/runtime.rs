@@ -963,7 +963,8 @@ pub struct WorkerRuntime {
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
-    unreachable_since_ms: Mutex<u64>,
+    queued_failures: AtomicUsize,
+    unreachable_state: Mutex<UnreachableState>,
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
@@ -1096,9 +1097,10 @@ const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
 
 const TRANSPORT_FAILED_BIT: u64 = 1;
 const FAILURE_QUEUED_BIT: u64 = 1 << 1;
-const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT;
-const FAILURE_SEQ_SHIFT: u32 = 2;
-const FAILURE_SEQ_BITS: u32 = 31;
+const REQUEST_FAILED_BIT: u64 = 1 << 2;
+const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT | REQUEST_FAILED_BIT;
+const FAILURE_SEQ_SHIFT: u32 = 3;
+const FAILURE_SEQ_BITS: u32 = 30;
 const FAILURE_SEQ_STEP: u64 = 1 << FAILURE_SEQ_SHIFT;
 const FAILURE_SEQ_MASK: u64 = ((1u64 << FAILURE_SEQ_BITS) - 1) << FAILURE_SEQ_SHIFT;
 const CONTACT_EPOCH_SHIFT: u32 = FAILURE_SEQ_SHIFT + FAILURE_SEQ_BITS;
@@ -1112,6 +1114,60 @@ fn bump_failure_seq(cur: u64) -> u64 {
 
 fn advance_epoch_word(cur: u64) -> u64 {
     (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UnreachableState {
+    since_ms: u64,
+    request_only: bool,
+}
+
+impl UnreachableState {
+    const NONE: Self = Self {
+        since_ms: u64::MAX,
+        request_only: false,
+    };
+
+    fn refreshed(self, now: u64, request_only: bool) -> Self {
+        let now = now.min(u64::MAX - 1);
+        let since_ms = if self.since_ms == u64::MAX {
+            now
+        } else {
+            self.since_ms.max(now)
+        };
+        Self {
+            since_ms,
+            request_only,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFailureOutcome {
+    Superseded,
+    Refreshed,
+    Installed(Option<StallReason>),
+}
+
+/// Keeps `FAILURE_QUEUED_BIT` raised until the last queued failure finishes or unwinds.
+pub(crate) struct QueuedFailureGuard<'a> {
+    rt: &'a WorkerRuntime,
+    observed_epoch: u64,
+}
+
+impl Drop for QueuedFailureGuard<'_> {
+    fn drop(&mut self) {
+        if self.rt.queued_failures.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _ = self
+                .rt
+                .contact_state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (self.rt.queued_failures.load(Ordering::SeqCst) == 0
+                        && cur & FAILURE_QUEUED_BIT != 0)
+                        .then_some(cur & !FAILURE_QUEUED_BIT)
+                });
+        }
+    }
 }
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
@@ -1441,7 +1497,8 @@ impl WorkerRuntime {
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
             contact_state: AtomicU64::new(0),
-            unreachable_since_ms: Mutex::new(u64::MAX),
+            queued_failures: AtomicUsize::new(0),
+            unreachable_state: Mutex::new(UnreachableState::NONE),
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
@@ -1522,36 +1579,43 @@ impl WorkerRuntime {
     }
 
     pub fn note_transport_failure(&self) {
-        let _g = self.unreachable_since_ms.lock();
+        let mut state = self.unreachable_state.lock();
         self.contact_state
             .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 bump_failure_seq(cur) | TRANSPORT_FAILED_BIT
             });
+        state.request_only = false;
     }
 
     pub(crate) fn contact_failure_seq(&self) -> u64 {
         self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK
     }
 
-    pub(crate) fn queue_contact_failure(&self) -> u64 {
-        self.contact_state
-            .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                bump_failure_seq(cur) | FAILURE_QUEUED_BIT
-            })
-            & CONTACT_EPOCH_MASK
+    pub(crate) fn queue_contact_failure(&self) -> QueuedFailureGuard<'_> {
+        self.queued_failures.fetch_add(1, Ordering::SeqCst);
+        let observed_epoch =
+            self.contact_state
+                .update(Ordering::SeqCst, Ordering::Acquire, |cur| {
+                    bump_failure_seq(cur) | FAILURE_QUEUED_BIT
+                })
+                & CONTACT_EPOCH_MASK;
+        QueuedFailureGuard {
+            rt: self,
+            observed_epoch,
+        }
     }
 
     pub(crate) fn note_contact_failure(
         &self,
         stall: Duration,
-        observed_epoch: u64,
+        queued: QueuedFailureGuard<'_>,
     ) -> Option<Option<StallReason>> {
-        let mut since = self.unreachable_since_ms.lock();
+        let observed_epoch = queued.observed_epoch;
+        let mut state = self.unreachable_state.lock();
         if self
             .contact_state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
-                    .then_some((cur & !FAILURE_QUEUED_BIT) | TRANSPORT_FAILED_BIT)
+                ((cur & CONTACT_EPOCH_MASK) == observed_epoch).then_some(cur | TRANSPORT_FAILED_BIT)
             })
             .is_err()
         {
@@ -1559,12 +1623,27 @@ impl WorkerRuntime {
         }
         let prev = self.stall_reason();
         if prev == Some(StallReason::Unreachable) {
-            *since = super::health::liveness::now_ms();
+            *state = state.refreshed(super::health::liveness::now_ms(), false);
             return None;
         }
         if self.contact_age() < stall {
             return None;
         }
+        self.commit_unreachable_if_epoch(
+            &mut state,
+            prev,
+            observed_epoch,
+            UnreachableState::NONE.refreshed(super::health::liveness::now_ms(), false),
+        )
+    }
+
+    fn commit_unreachable_if_epoch(
+        &self,
+        state: &mut UnreachableState,
+        prev: Option<StallReason>,
+        observed_epoch: u64,
+        next: UnreachableState,
+    ) -> Option<Option<StallReason>> {
         // Hold `publish_lock` across the provisional check and commit while keeping the provisional
         // bit private from lock-free `stall_reason()` readers.
         let _publish = self.publish_lock.lock();
@@ -1582,24 +1661,80 @@ impl WorkerRuntime {
         }
         #[cfg(test)]
         tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeCommit);
-        self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
+        self.stall
+            .swap(StallReason::Unreachable as u8, Ordering::AcqRel);
+        *state = next;
         Some(prev)
     }
 
+    pub(crate) fn note_request_transport_failure(
+        &self,
+        now: u64,
+        queued: QueuedFailureGuard<'_>,
+    ) -> RequestFailureOutcome {
+        let observed_epoch = queued.observed_epoch;
+        let mut state = self.unreachable_state.lock();
+        let Ok(prev_word) =
+            self.contact_state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
+                        .then_some(cur | REQUEST_FAILED_BIT)
+                })
+        else {
+            return RequestFailureOutcome::Superseded;
+        };
+        let monitor_pending = prev_word & TRANSPORT_FAILED_BIT != 0;
+        let prev = self.stall_reason();
+        if prev == Some(StallReason::Unreachable) {
+            *state = state.refreshed(now, state.request_only && !monitor_pending);
+            return RequestFailureOutcome::Refreshed;
+        }
+        let next = UnreachableState::NONE.refreshed(now, !monitor_pending);
+        match self.commit_unreachable_if_epoch(&mut state, prev, observed_epoch, next) {
+            Some(prev) => RequestFailureOutcome::Installed(prev),
+            None => RequestFailureOutcome::Superseded,
+        }
+    }
+
+    /// Clears a standing `Unreachable` veto when no transport failure is active. Callers must hold
+    /// `liveness_lock` and record contact first. Returns `Some(was_request_only)`.
+    pub(crate) fn clear_unreachable_locked(&self) -> Option<bool> {
+        let mut state = self.unreachable_state.lock();
+        if self.stall_reason() != Some(StallReason::Unreachable) || self.contact_failure_active() {
+            return None;
+        }
+        let was_request_only = state.request_only;
+        self.set_stall_locked(&mut state, None)
+            .then_some(was_request_only)
+    }
+
     pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
-        let mut since = self.unreachable_since_ms.lock();
+        let mut state = self.unreachable_state.lock();
         if trial.is_zero()
             || self.stall_reason() != Some(StallReason::Unreachable)
-            || Self::age_of(*since) < trial
+            || Self::age_of(state.since_ms) < trial
         {
             return false;
         }
-        self.contact_state
-            .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
-        self.set_stall_locked(&mut since, None)
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur & FAILURE_QUEUED_BIT == 0)
+                    .then_some(cur & !(TRANSPORT_FAILED_BIT | REQUEST_FAILED_BIT))
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.set_stall_locked(&mut state, None)
     }
 
     pub fn transport_failure_pending(&self) -> bool {
+        self.contact_state.load(Ordering::Acquire) & (TRANSPORT_FAILED_BIT | REQUEST_FAILED_BIT)
+            != 0
+    }
+
+    pub(crate) fn monitor_failure_pending(&self) -> bool {
         self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
     }
 
@@ -1621,20 +1756,22 @@ impl WorkerRuntime {
         self.stall.load(Ordering::Acquire) != 0
     }
 
-    fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
+    fn set_stall_locked(&self, state: &mut UnreachableState, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |r| r as u8);
         if self.stall.swap(next, Ordering::AcqRel) & STALL_REASON_MASK == next {
             return false;
         }
-        *since = (reason == Some(StallReason::Unreachable))
-            .then(super::health::liveness::now_ms)
-            .unwrap_or(u64::MAX);
+        *state = if reason == Some(StallReason::Unreachable) {
+            UnreachableState::NONE.refreshed(super::health::liveness::now_ms(), false)
+        } else {
+            UnreachableState::NONE
+        };
         true
     }
 
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
-        self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
+        self.set_stall_locked(&mut self.unreachable_state.lock(), reason)
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -2010,6 +2147,7 @@ impl WorkerRuntime {
     pub(crate) fn note_token_contact_at(&self, now: u64) {
         if self.last_contact_ms.load(Ordering::Relaxed) >= now
             && self.contact_state.load(Ordering::Acquire) & FAILURE_BITS == 0
+            && !self.has_stall_or_provisional()
         {
             return;
         }
@@ -2994,16 +3132,16 @@ pub(crate) mod tests {
 
     impl WorkerRuntime {
         pub(crate) fn unreachable_age(&self) -> Option<Duration> {
-            let since = *self.unreachable_since_ms.lock();
+            let since = self.unreachable_state.lock().since_ms;
             (since != u64::MAX).then(|| Self::age_of(since))
         }
 
         pub(crate) fn set_unreachable_since_for_test(&self, ms: u64) {
-            *self.unreachable_since_ms.lock() = ms;
+            self.unreachable_state.lock().since_ms = ms;
         }
 
-        pub(crate) fn lock_stall_for_test(&self) -> MutexGuard<'_, u64> {
-            self.unreachable_since_ms.lock()
+        pub(crate) fn lock_stall_for_test(&self) -> parking_lot::MappedMutexGuard<'_, u64> {
+            MutexGuard::map(self.unreachable_state.lock(), |state| &mut state.since_ms)
         }
 
         pub(crate) fn set_progress_stamps_for_test(&self, ms: u64) {
@@ -3019,6 +3157,22 @@ pub(crate) mod tests {
         pub(crate) fn failure_queued_for_test(&self) -> bool {
             self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
         }
+    }
+
+    #[test]
+    fn contact_state_bit_layout_partitions_u64() {
+        assert_eq!(
+            FAILURE_BITS | FAILURE_SEQ_MASK | CONTACT_EPOCH_MASK,
+            u64::MAX
+        );
+        assert_eq!(FAILURE_BITS & FAILURE_SEQ_MASK, 0);
+        assert_eq!(FAILURE_BITS & CONTACT_EPOCH_MASK, 0);
+        assert_eq!(FAILURE_SEQ_MASK & CONTACT_EPOCH_MASK, 0);
+        let word = bump_failure_seq(0) | REQUEST_FAILED_BIT | FAILURE_QUEUED_BIT;
+        let advanced = advance_epoch_word(word);
+        assert_eq!(advanced & FAILURE_BITS, 0);
+        assert_eq!(advanced & FAILURE_SEQ_MASK, word & FAILURE_SEQ_MASK);
+        assert_eq!(advanced & CONTACT_EPOCH_MASK, CONTACT_EPOCH_STEP);
     }
 
     #[test]
