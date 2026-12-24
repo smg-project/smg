@@ -976,8 +976,10 @@ impl RelayCounts {
         self.undecodable_batches += other.undecodable_batches;
         self.publisher_gaps += other.publisher_gaps;
         self.gap_batches_recovered += other.gap_batches_recovered;
-        self.gap_batches_lost += other.gap_batches_lost;
-        self.unknown_before_start += other.unknown_before_start;
+        self.gap_batches_lost = self.gap_batches_lost.saturating_add(other.gap_batches_lost);
+        self.unknown_before_start = self
+            .unknown_before_start
+            .saturating_add(other.unknown_before_start);
         self.primed_batches += other.primed_batches;
         self.publisher_restarts += other.publisher_restarts;
         self.live_duplicates += other.live_duplicates;
@@ -1148,13 +1150,15 @@ impl RankRecord {
         let Some(last) = self.cursor else {
             return Admission::Accept;
         };
-        if seq == last + 1 {
-            return Admission::Accept;
-        }
-        if seq > last + 1 {
-            return Admission::Gap {
-                from: last + 1,
-                to: seq - 1,
+        if seq > last {
+            let next = last + 1;
+            return if seq == next {
+                Admission::Accept
+            } else {
+                Admission::Gap {
+                    from: next,
+                    to: seq - 1,
+                }
             };
         }
         let restart = |reason| Admission::Restart { reason, last };
@@ -1312,7 +1316,7 @@ impl GlobalState {
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
-        record.counts.gap_batches_lost += lost;
+        record.counts.gap_batches_lost = record.counts.gap_batches_lost.saturating_add(lost);
         let cleared = lost > GAP_CLEAR_THRESHOLD;
         if cleared {
             self.state.clear_rank(dp_rank);
@@ -1375,7 +1379,9 @@ impl AllRanks<'_> {
     }
 
     fn unknown_before(&self) -> u64 {
-        self.ranks.iter().map(|r| r.unknown_before()).sum()
+        self.ranks
+            .iter()
+            .fold(0, |total, rank| total.saturating_add(rank.unknown_before()))
     }
 
     fn oldest(&self) -> Option<u64> {
@@ -2803,7 +2809,10 @@ impl Relaying<'_> {
     fn record_start(&self, unknown_before: u64, primed: u64) -> RelayCounts {
         {
             let mut record = self.rank();
-            record.counts.unknown_before_start += unknown_before;
+            record.counts.unknown_before_start = record
+                .counts
+                .unknown_before_start
+                .saturating_add(unknown_before);
             record.counts.primed_batches += primed;
         }
         self.shared.counts()
@@ -3150,7 +3159,7 @@ impl Relaying<'_> {
                         first_known = Some(sequence);
                     }
                     if expected < sequence {
-                        filled.lost += sequence - expected;
+                        filled.lost = filled.lost.saturating_add(sequence - expected);
                         self.lose(expected, sequence - 1);
                     }
                     self.relay(sequence, &payload);
@@ -3159,9 +3168,12 @@ impl Relaying<'_> {
                 }
             }
         }
-        filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
+        filled.unknown_before =
+            first_known.map_or_else(|| (to - from).saturating_add(1), |first| first - from);
         if expected <= to {
-            filled.lost += to + 1 - expected;
+            filled.lost = filled
+                .lost
+                .saturating_add((to - expected).saturating_add(1));
             self.lose(expected, to);
         }
         self.rank().counts.gap_batches_recovered += filled.recovered;
@@ -3528,3 +3540,7 @@ pub(crate) mod golden;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/sequence_overflow_tests.rs"]
+mod sequence_overflow_tests;
