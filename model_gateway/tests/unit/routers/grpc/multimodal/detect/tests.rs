@@ -1029,3 +1029,33 @@ fn a_clip_in_a_system_message_takes_the_requests_frame_count() {
         assert_eq!(clips, ["https://example.com/a.mp4"]);
     }
 }
+
+#[test]
+fn a_plan_matches_deepseek_v41_prompt_order_across_an_empty_tool_calls_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(
+        &path,
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    let messages = serde_json::json!([
+        {"role": "user", "content": "take two screenshots"},
+        calls(&["a", "b"]),
+        calls(&[]),
+        result("b", image("B")),
+        result("a", image("A"))
+    ]);
+    for model in ["agent-7", "deepseek-ai/DeepSeek-V4.1-Flash-1214"] {
+        let (in_prompt, in_plan) =
+            images_of(&tokenizer, model, "<｜deepseek_image｜>", messages.clone());
+        assert_eq!(in_prompt, vec!["A", "B"], "{model}");
+        assert_eq!(in_plan.unwrap(), vec!["A", "B"], "{model}");
+    }
+}

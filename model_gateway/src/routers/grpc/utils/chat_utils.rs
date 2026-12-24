@@ -1382,13 +1382,17 @@ fn process_content_format_keyed(
                     ..
                 } = message
                 {
-                    several_calls |= calls.len() > 1;
-                    let thought_beside_calls = !calls.is_empty()
-                        && reasoning
+                    if calls.is_empty() {
+                        // Drop empty tool_calls for templates, matching vLLM's postprocessing.
+                        obj.remove("tool_calls");
+                    } else {
+                        several_calls |= calls.len() > 1;
+                        let thought_beside_calls = reasoning
                             .text
                             .as_deref()
                             .is_some_and(|text| !text.is_empty());
-                    hand_thought_beside_calls(obj, thought_beside_calls, &table, call_turns);
+                        hand_thought_beside_calls(obj, thought_beside_calls, &table, call_turns);
+                    }
                 }
             }
 

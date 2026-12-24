@@ -5853,3 +5853,172 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         "{tool_turn:?}"
     );
 }
+
+#[test]
+fn empty_tool_calls_list_is_omitted_from_the_template_message() {
+    let xlam_qwen = r"{%- for message in messages -%}
+{%- if 'tool_calls' in message -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- if message['tool_calls'] -%}{{- '[' -}}{%- for tc in message.tool_calls -%}{{- tc.function | tojson -}}{%- endfor -%}{{- ']' -}}
+{%- elif message['content'] -%}{{- message['content'] | trim -}}
+{%- else -%}{{- '[]\n' -}}{%- endif -%}
+{{- '<|im_end|>' -}}
+{%- else -%}
+{{- '<|im_start|>' + message['role'] + '\n' + message['content'] | trim + '<|im_end|>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    let xlam_llama = r"{%- for message in messages -%}
+{%- if 'tool_calls' in message -%}
+{{- '<|start_header_id|>assistant<|end_header_id|>\n\n' -}}
+{%- if message['tool_calls'] -%}{{- '[' -}}{%- for tc in message.tool_calls -%}{{- tc.function | tojson -}}{%- endfor -%}{{- ']<|eot_id|>' -}}
+{%- elif message['content'] -%}{{- message['content'] | trim + '<|eot_id|>' -}}
+{%- else -%}{{- '[]\n<|eot_id|>' -}}{%- endif -%}
+{%- else -%}
+{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] | trim + '<|eot_id|>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|start_header_id|>assistant<|end_header_id|>\n\n' -}}{%- endif -%}";
+
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "Salesforce/xLAM-2-1b-fc-r",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "user", "content": "Still there?"}
+        ]
+    }))
+    .unwrap();
+    // Wire representation keeps the caller's empty list intact.
+    assert_eq!(
+        serde_json::to_value(&request.messages[1]).unwrap()["tool_calls"],
+        json!([])
+    );
+
+    let values =
+        process_content_format(&request.messages, ChatTemplateContentFormat::String, None).unwrap();
+    assert!(values[1].get("tool_calls").is_none(), "{}", values[1]);
+
+    for (template, expected) in [
+        (
+            xlam_qwen,
+            "<|im_start|>user\nHi.<|im_end|><|im_start|>assistant\n<|im_end|>\
+             <|im_start|>user\nStill there?<|im_end|><|im_start|>assistant\n",
+        ),
+        (
+            xlam_llama,
+            "<|start_header_id|>user<|end_header_id|>\n\nHi.<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nStill there?<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"chat_template": template}).to_string(),
+        )
+        .unwrap();
+        let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+        let rendered = process_chat_messages(&request, tok.as_ref(), None).unwrap();
+        assert_eq!(rendered.text, expected);
+    }
+
+    let with_call: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "Salesforce/xLAM-2-1b-fc-r",
+        "messages": [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "c1", "content": "Sunny."}
+        ]
+    }))
+    .unwrap();
+    let call_values =
+        process_content_format(&with_call.messages, ChatTemplateContentFormat::String, None)
+            .unwrap();
+    assert_eq!(call_values[1]["tool_calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn continue_final_message_keeps_tool_calls_through_process_chat_messages() {
+    let lfm25 = r#"{%- macro parse_content(content) -%}
+{%- if content is string -%}{{- content -}}
+{%- else -%}{%- for p in content -%}{%- if p['type'] == 'text' -%}{{- p['text'] -}}{%- endif -%}{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- for message in messages -%}
+{{- '<|im_start|>' + message.role + '\n' -}}
+{%- if message.role == 'assistant' -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = false -%}
+{%- if message.content is defined -%}
+{%- set content = parse_content(message.content) -%}
+{%- if message.tool_calls is defined and content.endswith(_cfm_tag) -%}
+{%- set _has_cfm = true -%}
+{{- content[:(content | length) - (_cfm_tag | length)] -}}
+{%- else -%}{{- content -}}{%- endif -%}
+{%- endif -%}
+{%- if message.tool_calls is defined -%}
+{{- '<|tool_call_start|>[' -}}
+{%- for tc in message.tool_calls -%}{{- tc['function']['name'] + '(' -}}
+{%- for k, v in tc['function']['arguments'].items() -%}{{- k + "='" + v + "'" -}}{%- if not loop.last -%}{{- ', ' -}}{%- endif -%}{%- endfor -%}
+{{- ')' -}}{%- if not loop.last -%}{{- ', ' -}}{%- endif -%}{%- endfor -%}
+{{- ']<|tool_call_end|>' -}}
+{%- endif -%}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- parse_content(message.content) + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template": lfm25}).to_string(),
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "LiquidAI/LFM2.5-230M",
+        "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "Checking now.",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                }]
+            }
+        ],
+        "add_generation_prompt": false,
+        "continue_final_message": true
+    }))
+    .unwrap();
+    let rendered = process_chat_messages(&request, tok.as_ref(), None).unwrap();
+    assert!(rendered.continued_final_message);
+    assert_eq!(
+        rendered.text,
+        "<|im_start|>user\nWeather in Paris?<|im_end|>\n\
+         <|im_start|>assistant\nChecking now.\
+         <|tool_call_start|>[get_weather(city='Paris')]<|tool_call_end|>"
+    );
+}

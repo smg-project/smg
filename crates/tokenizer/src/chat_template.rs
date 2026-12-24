@@ -1075,7 +1075,7 @@ pub struct ChatTemplateParams<'a> {
     pub now: Option<DateTime<FixedOffset>>,
     /// Leave the final message open for the model to continue, as
     /// transformers' `continue_final_message` does: the conversation is
-    /// rendered with that message and cut right after its text. Not
+    /// rendered with that message and cut right after its text or moved-marker tool calls. Not
     /// compatible with `add_generation_prompt`. Where the template cannot
     /// continue the message, its text follows the generation prompt instead
     /// (`ChatTemplateOutput::continued_final_message` says which happened),
@@ -5148,40 +5148,182 @@ fn final_text(message: &JsonValue) -> Option<&str> {
     .as_str()
 }
 
+fn final_text_mut(message: &mut JsonValue) -> Option<&mut String> {
+    match match message.get_mut("content")? {
+        JsonValue::Array(parts) => parts.iter_mut().rev().find_map(|p| p.get_mut("text"))?,
+        content => content,
+    } {
+        JsonValue::String(text) => Some(text),
+        _ => None,
+    }
+}
+
 /// Append `marker` to the text the final message is continued from.
 fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
-    let text = match message.get_mut("content") {
-        Some(JsonValue::Array(parts)) => parts.iter_mut().rev().find_map(|p| p.get_mut("text")),
-        content => content,
-    };
-    let Some(JsonValue::String(text)) = text else {
-        return Err(anyhow!("the final message has no text to continue"));
-    };
+    let text = final_text_mut(message)
+        .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
     text.push_str(marker);
     Ok(())
 }
 
-/// Cut a rendering of the tagged conversation right after the continued
-/// text: at `marker`, and also past the whitespace before it when the
-/// template trimmed the marker's trailing space. The text must end right
-/// there (whitespace aside), so the cut belongs to the final message;
-/// transformers only checks that the text appears somewhere in the prompt.
-fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Result<String> {
-    let tag_at = rendered
-        .rfind(marker.trim_end())
-        .filter(|&at| {
-            rendered[..at]
-                .trim_end_matches(python_isspace)
-                .ends_with(text.trim_matches(python_isspace))
-        })
-        .ok_or_else(|| anyhow!("the final message does not appear in the rendered chat"))?;
-    let cut = if rendered[tag_at..].starts_with(marker) {
-        tag_at
+/// Replace the last non-whitespace character of `message`'s continued text
+/// with an ASCII letter, keeping trailing whitespace and character length.
+fn flip_last_non_space(message: &mut JsonValue) -> Option<(char, char)> {
+    let text = final_text_mut(message)?;
+    let end = text.trim_end_matches(python_isspace).len();
+    let (at, orig) = text[..end].char_indices().next_back()?;
+    let alt = if orig == 'a' { 'b' } else { 'a' };
+    let mut buf = [0u8; 4];
+    text.replace_range(at..end, alt.encode_utf8(&mut buf));
+    Some((orig, alt))
+}
+
+fn flip_string(s: &mut String) -> bool {
+    let alt = if s.pop() == Some('a') { 'b' } else { 'a' };
+    s.push(alt);
+    true
+}
+
+fn call_target_mut(item: &mut JsonValue) -> &mut JsonValue {
+    if item["function"].is_object() {
+        &mut item["function"]
     } else {
-        rendered[..tag_at].trim_end_matches(python_isspace).len()
+        item
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LeafMode {
+    All,
+    Strings,
+    NonStrings,
+    One(usize),
+}
+
+fn mutate_json_leaves(value: &mut JsonValue, mode: LeafMode, seen: &mut usize) -> bool {
+    let pick = |is_str: bool, seen: &mut usize| {
+        let idx = *seen;
+        *seen += 1;
+        match mode {
+            LeafMode::All => true,
+            LeafMode::Strings => is_str,
+            LeafMode::NonStrings => !is_str,
+            LeafMode::One(target) => idx == target,
+        }
     };
-    rendered.truncate(cut);
-    Ok(rendered)
+    match value {
+        JsonValue::String(s) => pick(true, seen) && flip_string(s),
+        JsonValue::Bool(b) if pick(false, seen) => {
+            *b = !*b;
+            true
+        }
+        JsonValue::Number(n) if pick(false, seen) => {
+            let next = if n.as_f64() == Some(1.0) {
+                2
+            } else {
+                n.as_i64().map_or(1, |i| i.wrapping_add(1))
+            };
+            *value = JsonValue::from(next);
+            true
+        }
+        JsonValue::Array(items) => items
+            .iter_mut()
+            .fold(false, |acc, v| mutate_json_leaves(v, mode, seen) | acc),
+        JsonValue::Object(map) => map
+            .values_mut()
+            .fold(false, |acc, v| mutate_json_leaves(v, mode, seen) | acc),
+        _ => false,
+    }
+}
+
+/// Perturb leaves matching `mode` in one tool call's arguments without renaming the tool.
+fn mutate_call_args(call: &mut JsonValue, mode: LeafMode) -> bool {
+    let Some(args) = call_target_mut(call).get_mut("arguments") else {
+        return false;
+    };
+    let mut seen = 0;
+    let str_ok = matches!(mode, LeafMode::All | LeafMode::Strings | LeafMode::One(0));
+    match args {
+        JsonValue::String(raw) if raw.trim_start().starts_with(['{', '[']) => {
+            match serde_json::from_str::<JsonValue>(raw) {
+                Ok(mut parsed) => mutate_json_leaves(&mut parsed, mode, &mut seen)
+                    .then(|| serde_json::to_string(&parsed).ok())
+                    .flatten()
+                    .is_some_and(|s| {
+                        *raw = s;
+                        true
+                    }),
+                Err(_) => str_ok && flip_string(raw),
+            }
+        }
+        JsonValue::String(raw) => str_ok && flip_string(raw),
+        other => mutate_json_leaves(other, mode, &mut seen),
+    }
+}
+
+/// Flip one tool call's name (or id) in place, returning `(old_name, new_name)`.
+fn rename_call(call: &mut JsonValue) -> Option<(String, String)> {
+    if let Some(JsonValue::String(name)) = call_target_mut(call).get_mut("name") {
+        let old = name.clone();
+        flip_string(name);
+        return Some((old, name.clone()));
+    }
+    if let Some(JsonValue::String(id)) = call.get_mut("id") {
+        flip_string(id);
+        return Some((String::new(), String::new()));
+    }
+    None
+}
+
+fn rename_declared_tools(tools: &[JsonValue], old: &str, new: &str) -> Option<Vec<JsonValue>> {
+    if old.is_empty() || old.len() != new.len() {
+        return None;
+    }
+    let mut copy = tools.to_vec();
+    let mut changed = false;
+    for tool in &mut copy {
+        if let Some(JsonValue::String(name)) = call_target_mut(tool).get_mut("name") {
+            if name == old {
+                new.clone_into(name);
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(copy)
+}
+
+/// Cut at `marker`, or before the whitespace ahead of it when the template
+/// trimmed the marker's trailing space.
+fn marker_cut(rendered: &str, marker: &str) -> Option<(usize, usize)> {
+    let at = rendered.rfind(marker.trim_end())?;
+    let cut = if rendered[at..].starts_with(marker) {
+        at
+    } else {
+        rendered[..at].trim_end_matches(python_isspace).len()
+    };
+    Some((at, cut))
+}
+
+/// Cut a rendering of the tagged conversation right after the continued text
+/// (or behind its tool calls when `probe` confirms the template moved `marker`
+/// there). `Ok(None)` falls back; `Err` propagates only from `probe`.
+fn cut_at_final_message(
+    mut rendered: String,
+    text: &str,
+    marker: &str,
+    probe: impl FnOnce(&str) -> Result<bool>,
+) -> Result<Option<String>> {
+    let Some((tag_at, cut)) = marker_cut(&rendered, marker) else {
+        return Ok(None);
+    };
+    let ok = rendered[..tag_at]
+        .trim_end_matches(python_isspace)
+        .ends_with(text.trim_matches(python_isspace))
+        || probe(&rendered[..cut])?;
+    Ok(ok.then(|| {
+        rendered.truncate(cut);
+        rendered
+    }))
 }
 
 /// Render with the final message left open, following transformers'
@@ -5191,7 +5333,7 @@ fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Resul
 /// Where transformers raises instead (no text to continue, the template
 /// fails on the message, or the text never reaches the prompt, as with a
 /// template that renders no assistant turns), or would cut anywhere but
-/// right after the final message's text, the message is left out and
+/// right after the final message's text or moved-marker tool calls, the message is left out and
 /// its text appended after the generation prompt, which is how every
 /// continued message rendered before. Speech-recognition prompts rely on
 /// this: their forced-language prefill follows a generation prompt the
@@ -5226,6 +5368,12 @@ pub(crate) fn continue_final_message(
         return Err(anyhow!("no final message to continue"));
     };
     let marker = continuation_marker(messages, &params);
+    let calls = last["tool_calls"].as_array().filter(|c| !c.is_empty());
+    let params = ChatTemplateParams {
+        now: params.now.or_else(|| calls.is_some().then(render_instant)),
+        ..params
+    };
+    let mut probe_err = None;
     let continued = (|| {
         let text =
             final_text(last).ok_or_else(|| anyhow!("the final message has no text to continue"))?;
@@ -5237,9 +5385,176 @@ pub(crate) fn continue_final_message(
         };
         let mut tagged_messages = head.to_vec();
         tagged_messages.push(tagged);
-        let rendered = render(&tagged_messages, params)?;
-        cut_at_final_message(rendered, text, &marker)
+        let rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
+        cut_at_final_message(rendered, text, &marker, |before_cut| {
+            if calls.is_none() {
+                return Ok(false);
+            }
+            let mut probed_text = last.clone();
+            let Some((orig, alt)) = flip_last_non_space(&mut probed_text) else {
+                return Ok(false);
+            };
+            tag_final_message(&mut probed_text, &marker)?;
+            tagged_messages.pop();
+            tagged_messages.push(probed_text);
+            let p1 = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            let (_, cut1) = marker_cut(&p1, &marker)
+                .ok_or_else(|| anyhow!("continuation verification probe lost the marker"))?;
+            let pb1 = &p1[..cut1];
+            let mut p = before_cut
+                .bytes()
+                .zip(pb1.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while p > 0 && (!before_cut.is_char_boundary(p) || !pb1.is_char_boundary(p)) {
+                p -= 1;
+            }
+            let (ol, al) = (orig.len_utf8(), alt.len_utf8());
+            if !before_cut[p..].starts_with(orig)
+                || !pb1[p..].starts_with(alt)
+                || before_cut[p + ol..] != pb1[p + al..]
+            {
+                return Ok(false);
+            }
+            let text_end = p + ol;
+            let tail = &before_cut[text_end..];
+            if !before_cut[..text_end].ends_with(text.trim_matches(python_isspace))
+                || tail.trim_matches(python_isspace).is_empty()
+            {
+                return Ok(false);
+            }
+            let Some(calls_list) = calls else {
+                return Ok(false);
+            };
+            let trimmed = text.trim_matches(python_isspace);
+            let mut render_probe = |mut probed: JsonValue,
+                                    tools_override: Option<&[JsonValue]>|
+             -> Result<bool> {
+                tag_final_message(&mut probed, &marker)?;
+                tagged_messages.pop();
+                tagged_messages.push(probed);
+                let probe_params = match tools_override {
+                    Some(tools) => ChatTemplateParams {
+                        tools: Some(tools),
+                        prepared_tools: None,
+                        ..params
+                    },
+                    None => ChatTemplateParams { ..params },
+                };
+                let p2 = render(&tagged_messages, probe_params)?;
+                let (_, cut2) = marker_cut(&p2, &marker)
+                    .ok_or_else(|| anyhow!("continuation verification probe lost the marker"))?;
+                let pb2 = &p2[..cut2];
+                let prefix_ok = if tools_override.is_some() {
+                    pb2.get(..text_end).is_some_and(|h| h.ends_with(trimmed))
+                } else {
+                    pb2.starts_with(&before_cut[..text_end])
+                };
+                Ok(prefix_ok && &pb2[text_end..] != tail)
+            };
+            let mut call_changes_tail = |idx: usize| -> Result<bool> {
+                let mut first_err = None;
+                let record = |slot: &mut Option<anyhow::Error>, res: Result<bool>| match res {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        slot.get_or_insert(err);
+                        false
+                    }
+                };
+                let mut structural = last.clone();
+                if let Some(list) = structural["tool_calls"].as_array_mut() {
+                    if list.len() == 1 {
+                        list.push(list[0].clone());
+                    } else if idx < list.len() {
+                        list.remove(idx);
+                    }
+                    if record(&mut first_err, render_probe(structural, None)) {
+                        return Ok(true);
+                    }
+                }
+                let mut try_args = |mode: LeafMode| -> Result<bool> {
+                    let mut probed = last.clone();
+                    let Some(slot) = probed["tool_calls"]
+                        .as_array_mut()
+                        .and_then(|l| l.get_mut(idx))
+                    else {
+                        return Ok(false);
+                    };
+                    if !mutate_call_args(slot, mode) {
+                        return Ok(false);
+                    }
+                    render_probe(probed, None)
+                };
+                match try_args(LeafMode::All) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                        let modes = [LeafMode::Strings, LeafMode::NonStrings]
+                            .into_iter()
+                            .chain((0..8).map(LeafMode::One));
+                        if modes.into_iter().any(|m| matches!(try_args(m), Ok(true))) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                let mut named = last.clone();
+                let renamed = named["tool_calls"]
+                    .as_array_mut()
+                    .and_then(|l| l.get_mut(idx))
+                    .and_then(rename_call);
+                if let Some((old, new)) = renamed {
+                    let unique = calls_list.len() == 1
+                        || calls_list
+                            .iter()
+                            .filter(|c| {
+                                c["function"]["name"]
+                                    .as_str()
+                                    .or_else(|| c["name"].as_str())
+                                    == Some(old.as_str())
+                            })
+                            .count()
+                            == 1;
+                    let tools_copy = unique
+                        .then_some(params.tools)
+                        .flatten()
+                        .and_then(|t| rename_declared_tools(t, &old, &new));
+                    if record(&mut first_err, render_probe(named, tools_copy.as_deref())) {
+                        return Ok(true);
+                    }
+                }
+                first_err.map_or(Ok(false), Err)
+            };
+            const MAX_INDIVIDUAL_CALLS: usize = 8;
+            if calls_list.len() <= MAX_INDIVIDUAL_CALLS {
+                for idx in 0..calls_list.len() {
+                    if !call_changes_tail(idx)? {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                if !call_changes_tail(0)? || !call_changes_tail(calls_list.len() - 1)? {
+                    return Ok(false);
+                }
+                let mut middle = last.clone();
+                if let Some(list) = middle["tool_calls"].as_array_mut() {
+                    list.drain(1..list.len() - 1);
+                    if !render_probe(middle, None)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })
+        .map_err(|err| {
+            probe_err = Some(err);
+            anyhow!("")
+        })?
+        .ok_or_else(|| anyhow!("the final message does not appear in the rendered chat"))
     })();
+    if let Some(err) = probe_err {
+        return Err(err);
+    }
     let reason = match continued {
         Ok(prompt) => return Ok((prompt, true)),
         Err(reason) => reason,

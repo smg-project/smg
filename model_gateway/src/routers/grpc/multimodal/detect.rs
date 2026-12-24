@@ -213,7 +213,9 @@ fn tool_result_order(messages: &[ChatMessage], tokenizer: &dyn Tokenizer) -> Opt
             ChatMessage::Assistant {
                 tool_calls: Some(calls),
                 ..
-            } => ToolTurn::Calls(calls.iter().map(|call| call.id.as_str()).collect()),
+            } if !calls.is_empty() => {
+                ToolTurn::Calls(calls.iter().map(|call| call.id.as_str()).collect())
+            }
             _ => ToolTurn::Other,
         })
         .collect();
