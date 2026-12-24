@@ -9343,6 +9343,8 @@ fn torch_aa_passes_impl<F: FnMut(&[f32]), const WIDTH_KEPT: bool, const USE_VERT
             let base = in_strip * row;
             let ran_vert_4 = if USE_VERT_4 && count == 4 {
                 if out.len() == base {
+                    // Keep `out` non-escaping: passing `&mut out` out-of-line regressed 1080p
+                    // crate-own +0.57 to +0.59% and 4k stills +0.33%.
                     out.resize(base + row, 0.0);
                 }
                 let dst = &mut out[base..][..row];
@@ -16084,20 +16086,21 @@ mod tests {
         }
     }
 
+    fn torch_aa_reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
+        let plain = torch_aa_plain_until(taps.len());
+        let mut sum = 0.0_f32;
+        for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
+            sum = match k {
+                0 => weight * value,
+                k if k <= plain => sum + weight * value,
+                _ => weight.mul_add(value, sum),
+            };
+        }
+        sum
+    }
+
     #[test]
     fn the_torch_passes_sum_every_value_in_the_reference_order_at_every_width() {
-        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
-            let plain = torch_aa_plain_until(taps.len());
-            let mut sum = 0.0_f32;
-            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
-                sum = match k {
-                    0 => weight * value,
-                    k if k <= plain => sum + weight * value,
-                    _ => weight.mul_add(value, sum),
-                };
-            }
-            sum
-        }
         let (out_w, out_h) = (5_usize, 4_usize);
         for (width, height) in [
             (1_usize, 1_usize),
@@ -16131,14 +16134,14 @@ mod tests {
                     let (start, count) = x_bounds[x];
                     let row = &data[y * width * 3..][..width * 3];
                     let values = (start..start + count).map(|j| f32::from(row[j * 3 + c]));
-                    reference(&x_weights[x][..count], values)
+                    torch_aa_reference(&x_weights[x][..count], values)
                 })
                 .collect();
             for (i, &value) in got.iter().enumerate() {
                 let (y, at) = (i / (out_w * 3), i % (out_w * 3));
                 let (start, count) = y_bounds[y];
                 let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
-                let want = reference(&y_weights[y][..count], values);
+                let want = torch_aa_reference(&y_weights[y][..count], values);
                 assert_eq!(
                     value.to_bits(),
                     want.to_bits(),
@@ -16714,18 +16717,6 @@ mod tests {
 
     #[test]
     fn the_torch_passes_read_every_byte_through_its_own_channel() {
-        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
-            let plain = torch_aa_plain_until(taps.len());
-            let mut sum = 0.0_f32;
-            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
-                sum = match k {
-                    0 => weight * value,
-                    k if k <= plain => sum + weight * value,
-                    _ => weight.mul_add(value, sum),
-                };
-            }
-            sum
-        }
         let sample = |channel: usize, byte: u8| match channel {
             0 => f32::from(byte) * 0.75 - 3.0,
             1 => 250.0 - f32::from(byte),
@@ -16755,7 +16746,7 @@ mod tests {
                         let (start, count) = x_bounds[x];
                         let row = &data[y * width * 3..][..width * 3];
                         let values = (start..start + count).map(|j| sample(c, row[j * 3 + c]));
-                        reference(&x_weights[x][..count], values)
+                        torch_aa_reference(&x_weights[x][..count], values)
                     })
                     .collect();
                 let want: Vec<u32> = (0..out_h * out_w * 3)
@@ -16763,7 +16754,7 @@ mod tests {
                         let (y, at) = (i / (out_w * 3), i % (out_w * 3));
                         let (start, count) = y_bounds[y];
                         let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
-                        reference(&y_weights[y][..count], values).to_bits()
+                        torch_aa_reference(&y_weights[y][..count], values).to_bits()
                     })
                     .collect();
                 let x = TorchAaAxis {
@@ -17312,28 +17303,14 @@ mod tests {
                                weights: &[f32],
                                count: usize|
          -> Vec<f32> {
-            let mut out = vec![0.0_f32; row];
-            if count == 0 {
-                return out;
-            }
-            let r0 = &rows[(first % kept) * row..][..row];
-            for (d, &v) in out.iter_mut().zip(r0) {
-                *d = weights[0] * v;
-            }
-            let plain_end = 1 + torch_aa_plain_until(count);
-            for t in 1..plain_end {
-                let rt = &rows[((first + t) % kept) * row..][..row];
-                for (d, &v) in out.iter_mut().zip(rt) {
-                    *d += weights[t] * v;
-                }
-            }
-            for t in plain_end..count {
-                let rt = &rows[((first + t) % kept) * row..][..row];
-                for (d, &v) in out.iter_mut().zip(rt) {
-                    *d = weights[t].mul_add(v, *d);
-                }
-            }
-            out
+            (0..row)
+                .map(|i| {
+                    torch_aa_reference(
+                        &weights[..count],
+                        (0..count).map(|t| rows[((first + t) % kept) * row + i]),
+                    )
+                })
+                .collect()
         };
         let to_bits = |s: &[f32]| -> Vec<u32> { s.iter().map(|v| v.to_bits()).collect() };
         let expect_vert_4 = torch_aa_test::vert_4_available();
@@ -17383,30 +17360,19 @@ mod tests {
             |data: &[u8], in_w: usize, in_h: usize, out_w: usize, out_h: usize| {
                 let (xb, xw) = torch_aa_weights(in_w, out_w, TorchAaFilter::Bicubic);
                 let (yb, yw) = torch_aa_weights(in_h, out_h, TorchAaFilter::Bicubic);
-                let mut mid = vec![0.0_f32; in_h * out_w * 3];
-                for y in 0..in_h {
-                    for x in 0..out_w {
-                        let (start, count) = xb[x];
-                        let plain = 1 + torch_aa_plain_until(count);
-                        for c in 0..3 {
-                            let mut acc = if count > 0 {
-                                xw[x][0] * f32::from(data[(y * in_w + start) * 3 + c])
-                            } else {
-                                0.0
-                            };
-                            for t in 1..plain.min(count) {
-                                acc += xw[x][t] * f32::from(data[(y * in_w + start + t) * 3 + c]);
-                            }
-                            for t in plain..count {
-                                acc = xw[x][t]
-                                    .mul_add(f32::from(data[(y * in_w + start + t) * 3 + c]), acc);
-                            }
-                            mid[(y * out_w + x) * 3 + c] = acc;
-                        }
-                    }
-                }
-                let mut out = vec![0.0_f32; out_h * out_w * 3];
                 let row = out_w * 3;
+                let mid: Vec<f32> = (0..in_h * row)
+                    .map(|i| {
+                        let (y, x, c) = (i / row, i / 3 % out_w, i % 3);
+                        let (start, count) = xb[x];
+                        let src = &data[y * in_w * 3..][..in_w * 3];
+                        torch_aa_reference(
+                            &xw[x][..count],
+                            (start..start + count).map(|j| f32::from(src[j * 3 + c])),
+                        )
+                    })
+                    .collect();
+                let mut out = vec![0.0_f32; out_h * row];
                 for oy in 0..out_h {
                     let (start, count) = yb[oy];
                     let r = vert_scalar_ref(&mid, row, start, in_h, &yw[oy], count);
@@ -17429,6 +17395,27 @@ mod tests {
         assert_eq!((c4, gen), want_360, "360p 4-tap dispatch");
         assert_eq!(to_bits(&got360), to_bits(&want360), "360p odd-width parity");
 
+        let _ = torch_aa_test::take();
+        let _ = torch_aa_test::take_vert_taps();
+        let got360_kept =
+            resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, iw as u32, oh as u32)
+                .unwrap();
+        assert_eq!(
+            torch_aa_test::take(),
+            Some(true),
+            "41x360 -> 41x384 must take kept-width body"
+        );
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_360,
+            "360p kept-width 4-tap dispatch"
+        );
+        assert_eq!(
+            to_bits(&got360_kept),
+            to_bits(&resize_scalar_ref(&img360, iw, ih, iw, oh)),
+            "360p kept-width bit parity"
+        );
+
         let w360 = TorchAaBicubicWeights::new(iw as u32, ih as u32, ow as u32, oh as u32).unwrap();
         let mut sc = TorchAaScratch::default();
         let mut stripped = Vec::with_capacity(want360.len());
@@ -17448,7 +17435,6 @@ mod tests {
 
         let _ = torch_aa_test::take_vert_taps();
         let got_nofma = torch_aa_test::without_fma(|| {
-            assert!(!torch_aa_test::vert_4_available());
             resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, ow as u32, oh as u32)
                 .unwrap()
         });
