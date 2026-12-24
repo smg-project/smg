@@ -33,6 +33,7 @@ use super::{
     context_length::{context_window_refused, output_budget, pair_context_length},
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
+    request_execution::{plan_sub_requests_on, DecodeRooms},
     ContextRequirements,
 };
 #[cfg(test)]
@@ -516,10 +517,10 @@ struct SelectionInputs<'a> {
     wire: Option<WireConstraint>,
     model_id: &'a str,
     paid_admission: Option<Arc<str>>,
-    one_decode_room: bool,
+    decode_rooms: DecodeRooms,
 }
 
-fn posts_one_decode_room(request_type: &RequestType, prep: &PreparationOutput) -> bool {
+fn decode_rooms_of(request_type: &RequestType, prep: &PreparationOutput) -> DecodeRooms {
     let one_prompt = match prep {
         PreparationOutput::Chat { .. }
         | PreparationOutput::Messages { .. }
@@ -528,7 +529,13 @@ fn posts_one_decode_room(request_type: &RequestType, prep: &PreparationOutput) -
         PreparationOutput::Completion { items, .. } => items.len() == 1,
         PreparationOutput::Decisions { .. } | PreparationOutput::Embedding { .. } => false,
     };
-    one_prompt && request_type.sampling_n() <= 1
+    if !one_prompt {
+        DecodeRooms::Several
+    } else if request_type.sampling_n() <= 1 {
+        DecodeRooms::One
+    } else {
+        DecodeRooms::OneUnlessParallel
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -632,7 +639,7 @@ impl<'a> SelectionInputs<'a> {
             .tenant_request_meta
             .as_ref()
             .and_then(take_paid_admission);
-        let one_decode_room = posts_one_decode_room(&input.request_type, prep);
+        let decode_rooms = decode_rooms_of(&input.request_type, prep);
         Self {
             intermediate,
             media_refs,
@@ -652,7 +659,7 @@ impl<'a> SelectionInputs<'a> {
             wire,
             model_id,
             paid_admission,
-            one_decode_room,
+            decode_rooms,
         }
     }
 
@@ -708,7 +715,7 @@ impl<'a> SelectionInputs<'a> {
             missed: None,
             paid_admission: self.paid_admission.as_ref(),
             paid_admission_kept: None,
-            one_decode_room: self.one_decode_room,
+            decode_rooms: self.decode_rooms,
         }
     }
 }
@@ -1291,12 +1298,11 @@ impl WorkerSelectionStage {
                     None
                 };
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
-                let one_decode_room = matches!(
-                    plan,
-                    ExecutionPlan::PrefillDecode(req)
-                        | ExecutionPlan::EncodePrefillDecode { request: req }
-                        if req.sampling_n() <= 1
-                );
+                let decode_rooms = if plan_sub_requests_on(plan, Some(ctx.wire.runtime)) == 1 {
+                    DecodeRooms::One
+                } else {
+                    DecodeRooms::Several
+                };
                 let inputs = PlacementInputs {
                     text,
                     tokens,
@@ -1310,7 +1316,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
-                    one_decode_room,
+                    decode_rooms,
                     ..Default::default()
                 };
                 let pd_stated = ctx.pd_stated;
@@ -3068,7 +3074,7 @@ impl WorkerSelectionStage {
                 missed: None,
                 paid_admission,
                 paid_admission_kept: None,
-                one_decode_room: false,
+                decode_rooms: DecodeRooms::Several,
             },
             stated,
             answer,
@@ -7529,6 +7535,22 @@ mod tests {
             outcome.map(|()| selections_counted(&recorder))
         }
 
+        async fn reselect_recorded(
+            stage: &WorkerSelectionStage,
+            ctx: &mut DispatchContext,
+            plan: &ExecutionPlan,
+        ) -> Result<(u64, u64), Response> {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let turn =
+                placement::controller_answers_within(TEST_ANSWER_WAIT, stage.reselect(ctx, plan));
+            let mut turn = std::pin::pin!(turn);
+            let outcome = std::future::poll_fn(|cx| {
+                metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), cx))
+            })
+            .await;
+            outcome.map(|()| selections_counted(&recorder))
+        }
+
         async fn poll_pending<F: Future>(future: &mut std::pin::Pin<&mut F>) -> bool {
             use std::task::Poll;
             std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
@@ -8262,41 +8284,319 @@ mod tests {
         }
 
         #[test]
-        fn posts_one_decode_room_checks_prompt_count_and_sampling_n() {
+        fn a_sequential_pd_pair_with_two_samples_keeps_controller_pick_on_first_attempt_and_retry()
+        {
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8496", "grpc://127.0.0.1:8497"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "vllm");
+                    tell_labelled(
+                        &holder,
+                        &store,
+                        PAIR[1],
+                        Role::Decode,
+                        ("vllm", 0),
+                        Some(("max_running_requests", "1")),
+                    );
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        decode_worker.metadata().spec.runtime_type,
+                        RuntimeType::Vllm
+                    );
+                    assert_eq!(
+                        pd_admission::admission_window(decode_worker.as_ref()),
+                        Some(1)
+                    );
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let first_started = Instant::now();
+                    {
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        assert_eq!(ctx.input.request_type.sampling_n(), 2);
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("vllm n=2 kept on full decode");
+                        assert!(
+                            asked > 0 && own == 0,
+                            "first attempt kept controller pick: ({asked}, {own})"
+                        );
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                        assert_eq!(store.live(gw), 1);
+                    }
+                    released_before_ttl("first attempt lease released", &store, gw, first_started)
+                        .await;
+
+                    let retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(
+                            Box::new(vllm::GenerateRequest {
+                                sampling_params: Some(vllm::SamplingParams {
+                                    n: 2,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("vllm n=2 retry kept on full decode");
+                        assert!(
+                            asked > 0 && own == 0,
+                            "retry kept controller pick: ({asked}, {own})"
+                        );
+                        let (prefill, decode) = selected_pair(retry_ctx.workers.take());
+                        assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                        assert_eq!(store.live(gw), 1);
+                    }
+                    released_before_ttl("retry lease released", &store, gw, retry_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]),
+                        0
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_parallel_pd_pair_retry_with_two_samples_gives_up_full_one_slot_target() {
+            use smg_grpc_client::sglang_proto as sglang;
+
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8498", "grpc://127.0.0.1:8499"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, PAIR[1], "1");
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    let retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Sglang(
+                            Box::new(sglang::GenerateRequest {
+                                sampling_params: Some(sglang::SamplingParams {
+                                    n: 2,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Sglang));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("local fallback places retry");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "parallel n=2 retry must fall back locally: ({asked}, {own})"
+                        );
+                        let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+                    released_before_ttl("retry lease released", &store, gw, retry_started).await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn decode_rooms_matches_plan_sub_requests_on() {
             use openai_protocol::completion::CompletionRequest;
+            use smg_grpc_client::sglang_proto as sglang;
 
-            use crate::routers::grpc::context::{CompletionItem, EmbeddingInput};
+            use crate::routers::grpc::context::{
+                CompletionItem, EmbeddingInput, ExecutionPlanKind,
+            };
 
-            let gen_one: GenerateRequest =
-                serde_json::from_value(serde_json::json!({"model": MODEL, "text": "Hi"})).unwrap();
-            let gen_two: GenerateRequest = serde_json::from_value(serde_json::json!({
-                "model": MODEL,
-                "text": "Hi",
-                "sampling_params": { "n": 2 }
-            }))
-            .unwrap();
+            let gen_req = |n: u32| -> RequestType {
+                let req: GenerateRequest = serde_json::from_value(serde_json::json!({
+                    "model": MODEL,
+                    "text": "Hi",
+                    "sampling_params": { "n": n }
+                }))
+                .unwrap();
+                RequestType::Generate(Arc::new(req))
+            };
             let gen_prep = PreparationOutput::Generate {
                 original_text: Some("Hi".to_owned()),
                 token_ids: vec![1],
             };
-            assert!(posts_one_decode_room(
-                &RequestType::Generate(Arc::new(gen_one)),
-                &gen_prep
-            ));
-            assert!(!posts_one_decode_room(
-                &RequestType::Generate(Arc::new(gen_two)),
-                &gen_prep
-            ));
+            let vllm_proto = |n: u32| {
+                ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                    sampling_params: Some(vllm::SamplingParams {
+                        n,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            };
+            let sglang_proto = |n: u32| {
+                ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                    sampling_params: Some(sglang::SamplingParams {
+                        n,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            };
+
+            let cases = [
+                (
+                    "pd n=1 sequential",
+                    RuntimeType::Vllm,
+                    1,
+                    ExecutionPlan::PrefillDecode(vllm_proto(1)),
+                    true,
+                ),
+                (
+                    "pd n=1 parallel",
+                    RuntimeType::Sglang,
+                    1,
+                    ExecutionPlan::PrefillDecode(sglang_proto(1)),
+                    true,
+                ),
+                (
+                    "pd n=2 sequential",
+                    RuntimeType::Vllm,
+                    2,
+                    ExecutionPlan::PrefillDecode(vllm_proto(2)),
+                    true,
+                ),
+                (
+                    "pd n=2 parallel",
+                    RuntimeType::Sglang,
+                    2,
+                    ExecutionPlan::PrefillDecode(sglang_proto(2)),
+                    false,
+                ),
+                (
+                    "epd n=1 sequential",
+                    RuntimeType::Vllm,
+                    1,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: vllm_proto(1),
+                    },
+                    true,
+                ),
+                (
+                    "epd n=1 parallel",
+                    RuntimeType::Sglang,
+                    1,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: sglang_proto(1),
+                    },
+                    true,
+                ),
+                (
+                    "epd n=2 sequential",
+                    RuntimeType::Vllm,
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: vllm_proto(2),
+                    },
+                    true,
+                ),
+                (
+                    "epd n=2 parallel",
+                    RuntimeType::Sglang,
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: sglang_proto(2),
+                    },
+                    false,
+                ),
+            ];
+            for (name, runtime, n, plan, expected) in cases {
+                let first_one = decode_rooms_of(&gen_req(n), &gen_prep).is_one_on(runtime);
+                let plan_one = plan_sub_requests_on(&plan, Some(runtime)) == 1;
+                assert_eq!(first_one, expected, "{name}: first placement");
+                assert_eq!(plan_one, expected, "{name}: plan_sub_requests_on");
+            }
 
             let cmpl_one: CompletionRequest =
                 serde_json::from_value(serde_json::json!({"model": MODEL, "prompt": "Hi"}))
                     .unwrap();
-            let cmpl_two: CompletionRequest = serde_json::from_value(serde_json::json!({
-                "model": MODEL,
-                "prompt": "Hi",
-                "n": 2
-            }))
-            .unwrap();
             let item = || CompletionItem {
                 text: "Hi".to_owned(),
                 token_ids: vec![1],
@@ -8313,32 +8613,45 @@ mod tests {
                 items: Vec::new(),
                 joined_routing_text: None,
             };
-            assert!(posts_one_decode_room(
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &single_cmpl
-            ));
-            assert!(!posts_one_decode_room(
-                &RequestType::Completion(Arc::new(cmpl_two)),
-                &single_cmpl
-            ));
-            assert!(!posts_one_decode_room(
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &batch_cmpl
-            ));
-            assert!(!posts_one_decode_room(
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &empty_cmpl
-            ));
+            let batch_cases = [
+                (RuntimeType::Vllm, vec![vllm_proto(1), vllm_proto(1)]),
+                (RuntimeType::Sglang, vec![sglang_proto(1), sglang_proto(1)]),
+            ];
+            for (runtime, requests) in batch_cases {
+                let batch_plan = ExecutionPlan::Batch {
+                    kind: ExecutionPlanKind::PrefillDecode,
+                    shared_request_id: "batch".to_owned(),
+                    requests,
+                };
+                assert!(decode_rooms_of(
+                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                    &single_cmpl
+                )
+                .is_one_on(runtime));
+                let batch_first = decode_rooms_of(
+                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                    &batch_cmpl,
+                )
+                .is_one_on(runtime);
+                let batch_dispatch = plan_sub_requests_on(&batch_plan, Some(runtime)) == 1;
+                assert!(!batch_first);
+                assert_eq!(batch_first, batch_dispatch);
+                assert!(!decode_rooms_of(
+                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                    &empty_cmpl
+                )
+                .is_one_on(runtime));
+            }
             let embed = PreparationOutput::Embedding {
                 inputs: vec![EmbeddingInput {
                     text: Some("Hi".to_owned()),
                     token_ids: vec![1],
                 }],
             };
-            assert!(!posts_one_decode_room(
-                &RequestType::Completion(Arc::new(cmpl_one)),
-                &embed
-            ));
+            assert!(
+                !decode_rooms_of(&RequestType::Completion(Arc::new(cmpl_one)), &embed)
+                    .is_one_on(RuntimeType::Vllm)
+            );
         }
     }
 

@@ -101,7 +101,28 @@ fn plan_sub_requests(plan: &ExecutionPlan, workers: Option<&WorkerSelection>) ->
     )
 }
 
-fn plan_sub_requests_on(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> usize {
+/// Whether a pair request posts one local PD decode room on a given decode runtime, matching
+/// [`plan_sub_requests_on`] and [`pd_fanout_width`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DecodeRooms {
+    One,
+    OneUnlessParallel,
+    #[default]
+    Several,
+}
+
+impl DecodeRooms {
+    pub(crate) fn is_one_on(self, runtime: RuntimeType) -> bool {
+        match self {
+            Self::One => true,
+            Self::OneUnlessParallel => !PdProtocol::for_runtime(runtime)
+                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Parallel),
+            Self::Several => false,
+        }
+    }
+}
+
+pub(crate) fn plan_sub_requests_on(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> usize {
     let protocol = runtime.and_then(PdProtocol::for_runtime);
     let width = |request: &ProtoGenerateRequest| {
         protocol

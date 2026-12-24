@@ -696,3 +696,102 @@ async fn a_full_target_whose_decode_cannot_wait_is_skipped_for_a_waiting_alterna
     assert!(matches!(report(&mut peer).await, Frame::Released(_)));
     assert!(silent(&mut peer));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_counting_gate_asks_capacity_and_room_at_most_once_per_target() {
+    #[derive(Debug)]
+    struct CountingGate {
+        full_prefill: usize,
+        full_decode: usize,
+        capacity_asks: RefCell<Vec<usize>>,
+        room_asks: RefCell<Vec<usize>>,
+        wait_asks: RefCell<Vec<usize>>,
+    }
+
+    impl CountingGate {
+        fn new(full_prefill: usize, full_decode: usize) -> Self {
+            Self {
+                full_prefill,
+                full_decode,
+                capacity_asks: RefCell::default(),
+                room_asks: RefCell::default(),
+                wait_asks: RefCell::default(),
+            }
+        }
+    }
+
+    impl PairAdmission for CountingGate {
+        fn has_capacity(&self, prefill: usize) -> bool {
+            self.capacity_asks.borrow_mut().push(prefill);
+            prefill != self.full_prefill
+        }
+
+        fn has_room(&self, decode: usize) -> bool {
+            self.room_asks.borrow_mut().push(decode);
+            decode != self.full_decode
+        }
+
+        fn waits_for_room(&self, decode: usize) -> bool {
+            self.wait_asks.borrow_mut().push(decode);
+            true
+        }
+    }
+
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 2, 0, &peer).paired_with_all();
+
+    let single_full = CountingGate::new(9, 1);
+    let stated = PairHost::request("\u{1}", pair.lists(&single_full));
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let placement = placed.expect("full target kept");
+    assert_eq!(*single_full.capacity_asks.borrow(), [1]);
+    assert_eq!(*single_full.room_asks.borrow(), [1]);
+    assert_eq!(*single_full.wait_asks.borrow(), [1]);
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    let full_then_open = CountingGate::new(9, 1);
+    let stated = PairHost::request("\u{2}", pair.lists(&full_then_open));
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1), pair.rows(0)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let placement = placed.expect("open alternate kept");
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(0).1)));
+    assert_eq!(*full_then_open.capacity_asks.borrow(), [1, 0]);
+    assert_eq!(*full_then_open.room_asks.borrow(), [1, 0]);
+    assert!(full_then_open.wait_asks.borrow().is_empty());
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    let cap_fail_then_full = CountingGate::new(0, 1);
+    let stated = PairHost::request("\u{3}", pair.lists(&cap_fail_then_full));
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(0), pair.rows(1)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let placement = placed.expect("second target kept");
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(1).1)));
+    assert_eq!(*cap_fail_then_full.capacity_asks.borrow(), [0, 1]);
+    assert_eq!(*cap_fail_then_full.room_asks.borrow(), [1]);
+    assert_eq!(*cap_fail_then_full.wait_asks.borrow(), [1]);
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+    assert!(silent(&mut peer));
+}
