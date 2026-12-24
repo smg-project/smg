@@ -241,7 +241,9 @@ fn k3_tokenizer_answers_the_renderer_s_thinking_mode() {
 
 #[test]
 fn image_part_adds_exactly_one_anchor_token() {
-    let model_dir = common::ensure_kimi_k3_cached();
+    let Some(model_dir) = common::ensure_kimi_k3_cached() else {
+        return;
+    };
     let tok = TiktokenTokenizer::from_dir(&model_dir).expect("K3 tokenizer should load");
     let anchor = tok.token_to_id("<|media_pad|>").expect("anchor id");
     let sep = tok.token_to_id("<|sep|>").expect("sep id");
@@ -288,7 +290,9 @@ fn image_part_adds_exactly_one_anchor_token() {
 
 #[test]
 fn media_anchor_spelling_in_user_text_stays_text() {
-    let model_dir = common::ensure_kimi_k3_cached();
+    let Some(model_dir) = common::ensure_kimi_k3_cached() else {
+        return;
+    };
     let tok = TiktokenTokenizer::from_dir(&model_dir).expect("K3 tokenizer should load");
     let anchor = tok.token_to_id("<|media_pad|>").expect("anchor id");
     let ids = |content: Value| {
@@ -325,7 +329,9 @@ fn media_anchor_spelling_in_user_text_stays_text() {
 
 #[test]
 fn segment_encoding_matches_vendor_token_ids() {
-    let model_dir = common::ensure_kimi_k3_cached();
+    let Some(model_dir) = common::ensure_kimi_k3_cached() else {
+        return;
+    };
     let tok = TiktokenTokenizer::from_dir(&model_dir).expect("K3 tokenizer should load");
 
     let raw = fs::read_to_string(
@@ -396,7 +402,9 @@ fn segment_encoding_matches_vendor_token_ids() {
 /// seam does not happen (`" dog"` at the seam becomes `" "` + `"dog"`).
 #[test]
 fn long_text_encodes_in_the_checkpoint_windows() {
-    let model_dir = common::ensure_kimi_k3_cached();
+    let Some(model_dir) = common::ensure_kimi_k3_cached() else {
+        return;
+    };
     let tok = TiktokenTokenizer::from_dir(&model_dir).expect("K3 tokenizer should load");
     let text = "The quick brown fox jumps over the lazy dog. ".repeat(9_000);
     assert_eq!(text.chars().count(), 405_000);
