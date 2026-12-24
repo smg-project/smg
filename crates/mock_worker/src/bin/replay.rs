@@ -3007,6 +3007,14 @@ mod tests {
             format!("SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes")
         );
 
+        let three_quarters = MAX_SSE_EVENT_BYTES * 3 / 4;
+        let long_a = "a".repeat(three_quarters - 1 - 8);
+        let short_b = "b".repeat(MAX_SSE_EVENT_BYTES - three_quarters - 1 - 7);
+        let q1 = format!("{{\"a\":\"{long_a}\",");
+        let q2 = format!("\"b\":\"{short_b}\"}}");
+        assert_eq!((q1.len(), q2.len()), (786_431, 262_143));
+        assert_eq!((q1.len() + 1) + (q2.len() + 1), MAX_SSE_EVENT_BYTES);
+
         for eol in ["\n", "\r\n", "\r"] {
             let exact =
                 format!("data: {p1}{eol}data: {p2_exact}{eol}{eol}data: {{\"ok\":1}}{eol}{eol}");
@@ -3016,6 +3024,22 @@ mod tests {
                 vec![json!({"a": a_val, "b": b_val}), json!({"ok": 1})]
             );
             assert!(exact_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
+
+            let asym_exact = format!("data: {q1}{eol}data: {q2}{eol}{eol}");
+            let mut asym_reader = SseReader::default();
+            assert_eq!(
+                asym_reader.feed_vec(asym_exact.as_bytes()),
+                vec![json!({"a": long_a, "b": short_b})]
+            );
+            assert!(asym_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
+
+            let asym_short = format!("data: {q1}{eol}data: \"b\":\"x\"}}{eol}{eol}");
+            let mut short_reader = SseReader::default();
+            assert_eq!(
+                short_reader.feed_vec(asym_short.as_bytes()),
+                vec![json!({"a": long_a, "b": "x"})]
+            );
+            assert!(short_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
 
             let over = format!("data: {p1}{eol}data: {p2_over}{eol}{eol}");
             let (mut reader, mut got) = (SseReader::default(), Vec::new());
