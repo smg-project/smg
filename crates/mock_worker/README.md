@@ -29,7 +29,9 @@ Two modes:
   chunk with empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
-  by `GET /admin/requests`
+  by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
+  the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
+  `stop`)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
