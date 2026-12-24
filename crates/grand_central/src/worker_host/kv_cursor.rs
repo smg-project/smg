@@ -57,7 +57,7 @@ impl RankCursor {
             self.replay = None;
             return BatchAdmission::Apply;
         };
-        if seq == last + 1 {
+        if last.checked_add(1) == Some(seq) {
             self.applied = Some(seq);
             self.track_incarnation(incarnation);
             self.replay = None;
@@ -68,7 +68,7 @@ impl RankCursor {
             let restarted = clears
                 || (fresh && seq < last)
                 || (seq <= 1 && seq < last)
-                || seq + RESTART_WINDOW <= last;
+                || last.saturating_sub(seq) >= RESTART_WINDOW;
             if !restarted {
                 return BatchAdmission::Stale;
             }
@@ -133,3 +133,7 @@ impl RankCursor {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/worker_host/kv_cursor/tests.rs"]
+mod tests;
