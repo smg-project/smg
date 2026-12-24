@@ -105,7 +105,7 @@ impl DecodingLabels {
                 spec.labels.get(GrammarStart::LABEL).map(String::as_str),
             ),
             vocabulary: TagVocabulary::from_label(vocabulary),
-            compiles_tags: vocabulary == Some(TagVocabulary::CURRENT),
+            compiles_tags: vocabulary == Some(TagVocabulary::XGRAMMAR_0_1_33),
         }
     }
 }

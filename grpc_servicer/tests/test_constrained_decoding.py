@@ -184,18 +184,18 @@ def test_grammar_backend_entry_replaces_the_raw_argument():
 def test_structural_tag_vocabulary_is_older_below_the_first_release_with_the_nodes():
     # xgrammar 0.1.33 is the first release whose structural tags take the
     # optional, plus, star and token nodes; 0.1.32 refuses them at compile
-    # time, so the label says `older` below 0.1.33 and `current` from it on.
+    # time, so the label says `older` below 0.1.33 and `xgrammar-0.1.33` from it on.
     assert cd.XGRAMMAR_CURRENT_VOCABULARY_SINCE == (0, 1, 33)
     assert cd.structural_tag_vocabulary("xgrammar", "0.1.32") == cd.STRUCTURAL_TAG_VOCABULARY_OLDER
     assert cd.structural_tag_vocabulary("xgrammar", "0.1.25") == "older"
     assert cd.structural_tag_vocabulary("xgrammar", "0.1.32.post1") == "older"
-    assert cd.structural_tag_vocabulary("xgrammar", "0.1.33") == "current"
-    assert cd.structural_tag_vocabulary("xgrammar", "0.1.34") == "current"
-    assert cd.structural_tag_vocabulary("xgrammar", "0.2.7") == "current"
-    assert cd.structural_tag_vocabulary("xgrammar", "1.0.0") == "current"
+    assert cd.structural_tag_vocabulary("xgrammar", "0.1.33") == "xgrammar-0.1.33"
+    assert cd.structural_tag_vocabulary("xgrammar", "0.1.34") == "xgrammar-0.1.33"
+    assert cd.structural_tag_vocabulary("xgrammar", "0.2.7") == "xgrammar-0.1.33"
+    assert cd.structural_tag_vocabulary("xgrammar", "1.0.0") == "xgrammar-0.1.33"
     # A pre-release or a local build of the first release carries the nodes.
-    assert cd.structural_tag_vocabulary("xgrammar", "0.1.33rc1") == "current"
-    assert cd.structural_tag_vocabulary("xgrammar", "0.1.33.dev2+g1234567") == "current"
+    assert cd.structural_tag_vocabulary("xgrammar", "0.1.33rc1") == "xgrammar-0.1.33"
+    assert cd.structural_tag_vocabulary("xgrammar", "0.1.33.dev2+g1234567") == "xgrammar-0.1.33"
     # Nothing known: no xgrammar installed, or a version that does not parse.
     assert cd.structural_tag_vocabulary("xgrammar", "") == ""
     assert cd.structural_tag_vocabulary("xgrammar", "unknown") == ""
@@ -209,7 +209,7 @@ def test_structural_tag_vocabulary_applies_to_the_backends_that_run_xgrammar():
     # `none` enforces nothing: nothing is said for them.
     for backend in ("xgrammar", " XGrammar ", "auto", ""):
         assert cd.structural_tag_vocabulary(backend, "0.1.32") == "older", backend
-        current = "current" if backend else ""
+        current = "xgrammar-0.1.33" if backend else ""
         assert cd.structural_tag_vocabulary(backend, "0.2.7") == current, backend
     for backend in ("none", "llguidance", "guidance", "outlines", "lm-format-enforcer"):
         assert cd.structural_tag_vocabulary(backend, "0.1.32") == "", backend
@@ -250,7 +250,7 @@ def test_structural_tag_vocabulary_entry_writes_the_label_or_nothing(monkeypatch
     }
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     cd.structural_tag_vocabulary_entry(args, "xgrammar")
-    assert args["structural_tag_vocabulary"] == "current"
+    assert args["structural_tag_vocabulary"] == "xgrammar-0.1.33"
     # Another backend on an older xgrammar: nothing to say, and a stale key is cleared.
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     cd.structural_tag_vocabulary_entry(args, "llguidance")

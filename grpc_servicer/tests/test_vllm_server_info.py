@@ -152,7 +152,7 @@ def test_get_server_info_reports_where_the_engine_starts_a_grammar(legacy):
     ("backend", "installed", "label"),
     [
         ("xgrammar", "0.1.32", "older"),
-        ("xgrammar", "0.1.33", "current"),
+        ("xgrammar", "0.1.33", "xgrammar-0.1.33"),
         ("guidance", "0.1.32", ""),
         ("auto", "0.1.32", "older"),
         ("auto", "0.1.33", ""),

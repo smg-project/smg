@@ -346,7 +346,7 @@ worker's spec wins over the report.
 |---|---|---|
 | `constrained_decoding` | `requested`, `always` | Reads as `requested`: a grammar only when the request asks for one, by a forced call, a JSON answer or a strict tool the model may call. Another value fails the registration. |
 | `constrained_decoding_start` | `first_token`, `after_reasoning` | Names no start. Another value reads the same. |
-| `structural_tag_vocabulary` | `older`, `current` | Takes the current vocabulary, but a strict tool gets no grammar under `auto`: only `current` says that the engine compiles one. Another value reads the same, so setting one turns that grammar off. |
+| `structural_tag_vocabulary` | `older`, `xgrammar-0.1.33` | Takes the current vocabulary, but a strict tool gets no grammar under `auto`: only `xgrammar-0.1.33` (that release or a later one) says that the engine compiles one. Another value reads the same, so setting one turns that grammar off. |
 
 `constrained_decoding_start` says where the engine starts a grammar on a
 prompt that leaves the model inside its thought. A forced tool call or a JSON

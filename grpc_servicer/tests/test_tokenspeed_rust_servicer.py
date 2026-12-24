@@ -2134,7 +2134,7 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     current = json.loads(
         rust.server_facts(_GrammarServerArgs(grammar_backend="xgrammar"))["server_args_json"]
     )
-    assert current["structural_tag_vocabulary"] == "current"
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.1.33"
     unresolved = json.loads(rust.server_facts(unset)["server_args_json"])
     assert "structural_tag_vocabulary" not in unresolved
 

@@ -104,7 +104,7 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
 
 #[test]
 fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_one() {
-    let current = ("structural_tag_vocabulary", "current");
+    let compiles = ("structural_tag_vocabulary", "xgrammar-0.1.33");
     let always = ("constrained_decoding", "always");
     let taken = |workers: &WorkerSelection| WorkerDecoding::of(Some(workers)).strict_tools;
     let engine = |role: WorkerType, labels: &[(&str, &str)]| {
@@ -114,20 +114,20 @@ fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_
         }
         Arc::new(engine.build())
     };
-    assert!(taken(&worker(&[current])));
+    assert!(taken(&worker(&[compiles])));
     for labels in [
         &[][..],
         &[("structural_tag_vocabulary", "older")],
-        &[always, current],
+        &[always, compiles],
     ] {
         assert!(!taken(&worker(labels)), "{labels:?}");
     }
     for (prefill, decode, both) in [
-        (&[current][..], &[current][..], true),
-        (&[always, current], &[current], true),
-        (&[current], &[always, current], false),
-        (&[], &[current], false),
-        (&[current], &[], false),
+        (&[compiles][..], &[compiles][..], true),
+        (&[always, compiles], &[compiles], true),
+        (&[compiles], &[always, compiles], false),
+        (&[], &[compiles], false),
+        (&[compiles], &[], false),
     ] {
         let pair = WorkerSelection::Disaggregated {
             encode_assignments: None,

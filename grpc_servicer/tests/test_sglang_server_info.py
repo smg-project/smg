@@ -305,7 +305,7 @@ def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeyp
 
     monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.33")
     current = _server_info(servicer_mod, xgrammar).server_args
-    assert current["structural_tag_vocabulary"] == "current"
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.1.33"
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float8_e4m3fn"])

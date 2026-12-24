@@ -968,14 +968,15 @@ nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabul
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
-the distribution's metadata at start-up without importing it; `current` for a
-later one; absent for another backend. The deprecated Python servicer does not
-pin xgrammar under `auto`, so it reports `current` under `xgrammar` alone. A
-router sends a strict tool's grammar under `tool_choice: "auto"` to a `current`
-worker alone. It spells an `older` worker's
-structural tags without `optional`, `plus` and `star`, the same language,
-instead of a compile-time refusal per request; a `token` node stays as derived, so a table
-that writes single-token markers still meets the older compiler's refusal.
+the distribution's metadata at start-up without importing it;
+`xgrammar-0.1.33` from that release on; absent for another backend. The
+deprecated Python servicer does not pin xgrammar under `auto`, so it reports
+`xgrammar-0.1.33` under `xgrammar` alone. A router sends a strict tool's
+grammar under `tool_choice: "auto"` only to a worker that reports
+`xgrammar-0.1.33`. It spells an `older` worker's structural tags without
+`optional`, `plus` and `star`, the same language, instead of a compile-time
+refusal per request; a `token` node stays as derived, so a table that writes
+single-token markers still meets the older compiler's refusal.
 
 #### CUDA-graph capture cap
 
@@ -1289,7 +1290,7 @@ The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
 first release with them), under `xgrammar` or a backend not yet resolved, and
-`current` for a later one under `xgrammar`; a router spells an `older`
+`xgrammar-0.1.33` from that release on under `xgrammar`; a router spells an `older`
 worker's structural tags without `optional`, `plus` and
 `star` (a `token` node stays as derived).
 
@@ -1431,7 +1432,7 @@ The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
 first release with them), under `xgrammar` or an unresolved backend, and
-`current` for a later one under `xgrammar`; a router spells an `older`
+`xgrammar-0.1.33` from that release on under `xgrammar`; a router spells an `older`
 worker's structural tags without `optional`, `plus` and `star` (a
 `token` node stays as derived).
 
@@ -1859,7 +1860,7 @@ engine's guided-decoding backend takes
 label): `older` when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
 them) under `guided_decoding_backend: xgrammar`, read off the distribution's
-metadata at start-up; `current` for a later one; absent otherwise. A router
+metadata at start-up; `xgrammar-0.1.33` from that release on; absent otherwise. A router
 spells an `older` worker's
 structural tags without `optional`, `plus` and `star` (a `token` node stays as
 derived). The engine's own servicer does not report the field.

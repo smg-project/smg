@@ -18,13 +18,14 @@ refusal the vLLM path gives.
 The ``structural_tag_vocabulary`` key beside them: ``older`` when the xgrammar
 installed beside the engine predates the ``optional``, ``plus``, ``star`` and
 ``token`` structural-tag nodes (0.1.33 is the first release with them) and so
-refuses a tag that carries one at compile time, ``current`` for a later one
-under a backend known to run it; the Router spells an ``older`` worker's
-structural tags without ``optional``, ``plus`` and ``star``, the same
-language (a ``token`` node stays as derived, so a table that writes single-token
-markers still meets the older compiler's refusal). Read off the distribution's
-metadata, never by importing xgrammar: once at start-up by the Rust launchers,
-at each ``GetServerInfo`` by the Python servicers.
+refuses a tag that carries one at compile time, ``xgrammar-0.1.33`` from that
+release on under a backend known to run it (the label names the nodes, not the
+installed version); the Router spells an ``older`` worker's structural tags
+without ``optional``, ``plus`` and ``star``, the same language (a ``token``
+node stays as derived, so a table that writes single-token markers still meets
+the older compiler's refusal). Read off the distribution's metadata, never by
+importing xgrammar: once at start-up by the Rust launchers, at each
+``GetServerInfo`` by the Python servicers.
 
 Engine-free at import: the readers take the parsed server arguments. The vLLM
 servicers read the same facts off their engine's structured-outputs config
@@ -71,11 +72,11 @@ SGLANG_DEFAULT_GRAMMAR_BACKEND = "xgrammar"
 # engine's grammar compiler takes, and its values: `older` for an xgrammar
 # that predates the `optional`, `plus`, `star` and `token` nodes and refuses a
 # tag that carries one (the Router's older spelling leaves out `optional`,
-# `plus` and `star`; a `token` node stays as derived), `current` for one that
-# takes them all under a backend known to run it. Absent when nothing is known.
+# `plus` and `star`; a `token` node stays as derived), `xgrammar-0.1.33`
+# from that release on under a backend known to run it. Absent when nothing is known.
 STRUCTURAL_TAG_VOCABULARY_KEY = "structural_tag_vocabulary"
 STRUCTURAL_TAG_VOCABULARY_OLDER = "older"
-STRUCTURAL_TAG_VOCABULARY_CURRENT = "current"
+STRUCTURAL_TAG_VOCABULARY_XGRAMMAR_0_1_33 = "xgrammar-0.1.33"
 # The first xgrammar release whose structural tags take every node the Router
 # writes (its 0.1.33 added the optional, plus, star and token-level formats).
 XGRAMMAR_CURRENT_VOCABULARY_SINCE = (0, 1, 33)
@@ -239,8 +240,8 @@ def structural_tag_vocabulary(grammar_backend: str, xgrammar_version: str | None
     backend resolves to ``grammar_backend``: ``older`` when that backend runs
     xgrammar (:data:`_XGRAMMAR_BACKENDS`) and the installed xgrammar
     (``xgrammar_version``; the distribution's metadata when not given)
-    predates :data:`XGRAMMAR_CURRENT_VOCABULARY_SINCE`; ``current`` when it
-    does not and the backend is resolved; "" for no xgrammar at all, a version
+    predates :data:`XGRAMMAR_CURRENT_VOCABULARY_SINCE`; ``xgrammar-0.1.33``
+    when it does not and the backend is resolved; "" for no xgrammar at all, a version
     that does not parse, and a backend with a vocabulary of its own or none
     (``llguidance``, ``outlines``, ``none``), so nothing is said and the Router
     keeps the current spelling."""
@@ -252,7 +253,7 @@ def structural_tag_vocabulary(grammar_backend: str, xgrammar_version: str | None
     if numbers is None:
         return ""
     if numbers >= XGRAMMAR_CURRENT_VOCABULARY_SINCE:
-        return STRUCTURAL_TAG_VOCABULARY_CURRENT if backend else ""
+        return STRUCTURAL_TAG_VOCABULARY_XGRAMMAR_0_1_33 if backend else ""
     return STRUCTURAL_TAG_VOCABULARY_OLDER
 
 

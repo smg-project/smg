@@ -715,8 +715,9 @@ pub enum TagVocabulary {
 impl TagVocabulary {
     /// The worker label that carries it.
     pub const LABEL: &'static str = "structural_tag_vocabulary";
-    /// The label's value for [`Self::Current`], from an engine known to compile it.
-    pub const CURRENT: &'static str = "current";
+    /// The label's value for [`Self::Current`], from an engine known to compile it. It is named
+    /// after the xgrammar release that brought its nodes; later releases report the same value.
+    pub const XGRAMMAR_0_1_33: &'static str = "xgrammar-0.1.33";
     /// The label's value for [`Self::Older`].
     pub const OLDER: &'static str = "older";
 

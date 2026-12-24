@@ -71,7 +71,7 @@ def test_server_info_carries_the_structural_tag_vocabulary(tokenspeed_servicer_m
     current = _server_info(
         tokenspeed_servicer_mod, monkeypatch, grammar_backend="xgrammar"
     ).server_args
-    assert current["structural_tag_vocabulary"] == "current"
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.1.33"
 
 
 def test_server_info_reports_the_engines_constrained_decoding_policy(

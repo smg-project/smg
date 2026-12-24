@@ -543,12 +543,13 @@ message GetServerInfoResponse {
   // The vocabulary of structural-tag nodes the engine's grammar compiler
   // takes: "older" when the xgrammar installed beside the engine predates the
   // `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release
-  // with them) and refuses a tag that carries one at compile time; "current"
-  // for a later one; "" for another backend, or nothing known. Flattened into the
-  // `structural_tag_vocabulary` worker label, by which the router spells such
-  // a worker's structural tags without `optional`, `plus` and `star`, the same
-  // language; a `token` node stays as derived, so a table that writes
-  // single-token markers still meets the older compiler's refusal.
+  // with them) and refuses a tag that carries one at compile time;
+  // "xgrammar-0.1.33" from that release on; "" for another backend, or nothing
+  // known. Flattened into the `structural_tag_vocabulary` worker label, by
+  // which the router spells such a worker's structural tags without
+  // `optional`, `plus` and `star`, the same language; a `token` node stays
+  // as derived, so a table that writes single-token markers still meets the
+  // older compiler's refusal.
   string structural_tag_vocabulary = 26;
   bool supports_ec_transfer = 27;
   // Mooncake consumer entry point for each DP rank; each entry discovers its TP shards.

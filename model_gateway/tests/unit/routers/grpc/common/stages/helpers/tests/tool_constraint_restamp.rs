@@ -480,7 +480,7 @@ impl TagForStart for StrictToolTag {
 #[test]
 fn a_retry_leaves_a_strict_tools_tag_out_where_the_engine_does_not_say_it_compiles_one() {
     let start = ("constrained_decoding_start", "after_reasoning");
-    let compiles = worker(&[start, ("structural_tag_vocabulary", "current")]);
+    let compiles = worker(&[start, ("structural_tag_vocabulary", "xgrammar-0.1.33")]);
     let silent = worker(&[start]);
     for (backend, request) in requests_with_tag(BARE_TABLE_TAG) {
         let stamp = AttemptStamp {

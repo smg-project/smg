@@ -2695,7 +2695,7 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     # engine's xgrammar takes, read off the installed distribution: `older`
     # below 0.1.33 (the first release with the optional, plus, star and token
     # nodes) under `xgrammar` and under `auto`, which runs xgrammar for a
-    # structural tag; `current` from it on; nothing for another backend.
+    # structural tag; `xgrammar-0.1.33` from it on; nothing for another backend.
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     info = rust.model_info_from_config(_config())
     assert info["structured_outputs_backend"] == "auto"
@@ -2708,7 +2708,7 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     config.structured_outputs_config = SimpleNamespace(backend="guidance", reasoning_parser="")
     assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
-    assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == "current"
+    assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == "xgrammar-0.1.33"
     for refused in ("skip_tokenizer_init", "is_diffusion"):
         config = _config()
         setattr(config.model_config, refused, True)
