@@ -616,33 +616,59 @@ impl Tree {
         true
     }
 
+    /// Check whether the live node named by `path_hash` holds `tenant`, without
+    /// rebuilding the path, snapshotting other tenants or updating recency.
+    pub fn has_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
+        self.read_by_hash(path_hash, |node| {
+            if !node.tenant_last_access_time.contains_key(tenant) {
+                return None;
+            }
+            let status = walk_to_root(
+                &self.root,
+                node,
+                &self.active_merges,
+                &self.merge_epoch,
+                |_| {},
+            );
+            matches!(status, PathLookup::Found(())).then_some(())
+        })
+        .is_some()
+    }
+
     /// Look up the live root-to-node text path and sorted `(tenant, epoch)` pairs for `path_hash`
     /// without walking the tree from the root.
     pub fn entry_by_hash(&self, path_hash: u64) -> Option<(String, Vec<(TenantId, u64)>)> {
+        self.read_by_hash(path_hash, |node| {
+            let tenants = snapshot_tenants(node);
+            if tenants.is_empty() {
+                return None;
+            }
+            Some((self.path_of(node)?, tenants))
+        })
+    }
+
+    /// Check ownership around the read. Read tenants before verifying the
+    /// parent chain so a late attach to a detached leaf cannot count as live.
+    fn read_by_hash<T>(
+        &self,
+        path_hash: u64,
+        read: impl FnOnce(&NodeRef) -> Option<T>,
+    ) -> Option<T> {
         if path_hash == 0 {
             return None;
         }
         let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let node = self
-            .hashed
-            .get(&path_hash)
-            .and_then(|entry| entry.value().upgrade())?;
+        let node = self.hashed.get(&path_hash)?.value().upgrade()?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash {
             return None;
         }
-        // Snapshot tenants before the final reachability check so a tenant
-        // attached to a detached leaf after path validation can never be returned.
-        let tenants = snapshot_tenants(&node);
-        if tenants.is_empty() {
-            return None;
-        }
-        let path = self.path_of(&node)?;
+        let value = read(&node)?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
         {
             return None;
         }
-        Some((path, tenants))
+        Some(value)
     }
 
     /// Number of entries in the map from path hash to node.
@@ -1890,18 +1916,19 @@ impl Tree {
 const MAX_PATH_REBUILD_RETRIES: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
-enum PathLookup {
-    Found(String),
+enum PathLookup<T> {
+    Found(T),
     Detached,
     RetryExhausted,
 }
 
-fn path_from_root_status(
+fn walk_to_root(
     root: &NodeRef,
     node: &NodeRef,
     active_merges: &AtomicUsize,
     merge_epoch: &AtomicU64,
-) -> PathLookup {
+    mut visit: impl FnMut(&str),
+) -> PathLookup<()> {
     #[cfg(test)]
     let max_merge_retries = PATH_LOOKUP_RETRY_OVERRIDE
         .with(std::cell::Cell::take)
@@ -1913,7 +1940,6 @@ fn path_from_root_status(
         return PathLookup::RetryExhausted;
     }
 
-    let mut edges: Vec<String> = Vec::new();
     let mut current = Arc::clone(node);
     let mut merge_retries = 0usize;
     while !Arc::ptr_eq(&current, root) {
@@ -1930,16 +1956,16 @@ fn path_from_root_status(
             (first_char, parent)
         };
         // Lock order matches `insert_from`: `parent.children` read guard, then `current.text.read()`.
-        let edge = parent
+        let visited = parent
             .children
             .get(&first_char)
             .filter(|child| Arc::ptr_eq(child.value(), &current))
             .and_then(|_| {
                 let text = current.text.read();
                 // A merge split re-parents `current` before it replaces this edge.
-                node_parent_is(&current, &parent).then(|| text.as_str().to_string())
+                node_parent_is(&current, &parent).then(|| visit(text.as_str()))
             });
-        let Some(edge) = edge else {
+        if visited.is_none() {
             // With no `merge_tree` active, an unchanged `(parent, first_char)` link proves
             // `current` was detached or replaced rather than split.
             let same_link = {
@@ -1960,9 +1986,25 @@ fn path_from_root_status(
             }
             std::thread::yield_now();
             continue;
-        };
-        edges.push(edge);
+        }
         current = parent;
+    }
+    PathLookup::Found(())
+}
+
+fn path_from_root_status(
+    root: &NodeRef,
+    node: &NodeRef,
+    active_merges: &AtomicUsize,
+    merge_epoch: &AtomicU64,
+) -> PathLookup<String> {
+    let mut edges = Vec::new();
+    match walk_to_root(root, node, active_merges, merge_epoch, |edge| {
+        edges.push(edge.to_owned());
+    }) {
+        PathLookup::Found(()) => {}
+        PathLookup::Detached => return PathLookup::Detached,
+        PathLookup::RetryExhausted => return PathLookup::RetryExhausted,
     }
     let mut path = String::with_capacity(edges.iter().map(String::len).sum());
     for edge in edges.iter().rev() {

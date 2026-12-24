@@ -269,6 +269,7 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let handle = PolicyRegistryTreeHandle::new(policy_registry);
 
+    assert!(!handle.accepts_repair("no-such-model"));
     assert!(
         !handle.apply_known_remote_insert("no-such-model", TreeKind::String, 42, "http://w"),
         "apply_known_remote_insert must return false when no cache-aware policy is reachable",
@@ -334,6 +335,35 @@ async fn bridge_dispatches_through_default_policy() {
         "bridge must reach default_policy for models without a per-model entry",
     );
 
+    assert!(handle.accepts_repair(UNKNOWN_MODEL_ID));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(
+        crate::policies::CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        },
+    ));
+    handle.registry.set_prefill_policy(prefill.clone());
+    assert_eq!(handle.apply_repair_page(&seed), 2);
+    assert!(handle.replay_remote_insert(
+        UNKNOWN_MODEL_ID,
+        TreeKind::String,
+        path_hash,
+        "http://w2:8000"
+    ));
+    let Some(RepairEntry::String { path, tenants }) =
+        handle.repair_entry_by_hash(UNKNOWN_MODEL_ID, TreeKind::String, path_hash)
+    else {
+        panic!("the bridge must serve the named path through the default policy");
+    };
+    assert_eq!(path, text);
+    assert!(tenants.iter().any(|(t, _)| t.as_ref() == "http://w2:8000"));
+    let Some(RepairEntry::String { tenants, .. }) =
+        prefill.repair_entry_by_hash(UNKNOWN_MODEL_ID, TreeKind::String, path_hash)
+    else {
+        panic!("the prefill role must also receive the repair");
+    };
+    assert!(tenants.iter().any(|(t, _)| t.as_ref() == "http://w2:8000"));
+
     let page = TreeRepairPage {
         session_id: uuid::Uuid::nil(),
         model_id: UNKNOWN_MODEL_ID.into(),
@@ -344,4 +374,51 @@ async fn bridge_dispatches_through_default_policy() {
         is_last: true,
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
+}
+
+#[tokio::test]
+async fn repair_followup_exact_lookup_reaches_a_role_outside_the_snapshot() {
+    use kv_index::hash_node_path;
+
+    use crate::mesh::adapters::tree_sync::TreeRepairPage;
+
+    let registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let default = registry.get_default_policy();
+    let prefill = Arc::new(CacheAwarePolicy::with_config(
+        crate::policies::CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        },
+    ));
+    let seed = |path: &str| TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: UNKNOWN_MODEL_ID.into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: vec![RepairEntry::String {
+            path: path.into(),
+            tenants: vec![(Arc::from("worker"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(
+        as_cache_aware(default.as_ref())
+            .unwrap()
+            .apply_repair_page(&seed("default")),
+        1
+    );
+    assert_eq!(prefill.apply_repair_page(&seed("prefill")), 1);
+    registry.set_prefill_policy(prefill);
+    let handle = PolicyRegistryTreeHandle::new(registry);
+    let mut walk = handle
+        .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::String)
+        .unwrap();
+    assert!(!walk.any(|e| matches!(e, RepairEntry::String { path, .. } if path == "prefill")));
+    let exact = handle.repair_entry_by_hash(
+        UNKNOWN_MODEL_ID,
+        TreeKind::String,
+        hash_node_path("prefill"),
+    );
+    assert!(matches!(exact, Some(RepairEntry::String { path, .. }) if path == "prefill"));
 }

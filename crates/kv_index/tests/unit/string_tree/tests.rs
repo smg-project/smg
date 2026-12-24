@@ -3134,6 +3134,37 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
 }
 
 #[test]
+fn has_tenant_by_hash_checks_live_owner_without_touching_recency() {
+    let tree = Tree::new();
+    let text = "🦀/first";
+    let hash = crate::hash_node_path(text);
+    assert!(!tree.has_tenant_by_hash(hash, "w1"));
+    tree.insert_text_with_hash(text, "w1", hash);
+    tree.insert_text(text, "w2");
+    tree.insert_text("🦀/second", "w3");
+
+    let before = tree.entry_by_hash(hash).unwrap();
+    assert!(tree.has_tenant_by_hash(hash, "w1"));
+    assert!(tree.has_tenant_by_hash(hash, "w2"));
+    assert!(!tree.has_tenant_by_hash(hash, "w3")); // Only shares the prefix.
+    assert!(!tree.has_tenant_by_hash(0, "w1"));
+    assert_eq!(tree.entry_by_hash(hash), Some(before));
+
+    tree.remove_tenant_all(&intern_tenant("w1"));
+    assert!(!tree.has_tenant_by_hash(hash, "w1"));
+    // An unresolved merge hop is not evidence that the tenant is live.
+    PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(0)));
+    assert!(!tree.has_tenant_by_hash(hash, "w2"));
+    assert!(tree.has_tenant_by_hash(hash, "w2"));
+
+    // Keep the entire detached branch alive, including the hash and tenant.
+    let _detached = tree.root.children.remove(&'🦀').unwrap();
+    assert!(!tree.has_tenant_by_hash(hash, "w2"));
+    tree.clear();
+    assert!(!tree.has_tenant_by_hash(hash, "w2"));
+}
+
+#[test]
 fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
     let tree = Tree::new();
     let text = "hello prefix path";
