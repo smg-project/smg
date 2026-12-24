@@ -32,8 +32,9 @@ Two modes:
   by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
   the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
   `stop`); realistic and scripted answers read the request's token limit from
-  `max_completion_tokens`, `max_tokens`, `max_new_tokens`, or
-  `sampling_params.max_new_tokens` (canned answers keep `--output-tokens`)
+  the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
+  `sampling_params.max_new_tokens` that holds a non-negative integer that fits
+  in 32 bits (canned answers keep `--output-tokens`)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)

@@ -1837,14 +1837,18 @@ fn extract_n(v: &Value) -> usize {
 
 fn extract_max_tokens(v: &Value) -> Option<u32> {
     for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
-        if let Some(n) = v.get(key).and_then(Value::as_u64) {
-            return Some(n as u32);
+        if let Some(n) = v
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            return Some(n);
         }
     }
     v.get("sampling_params")
         .and_then(|params| params.get("max_new_tokens"))
         .and_then(Value::as_u64)
-        .map(|n| n as u32)
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 fn next_request_id() -> String {
@@ -1997,15 +2001,33 @@ mod tests {
 
     #[test]
     fn the_request_limit_is_read_under_each_of_its_names() {
+        let over = u64::from(u32::MAX) + 1;
         for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
             assert_eq!(extract_max_tokens(&json!({ key: 7 })), Some(7), "{key}");
+            assert_eq!(
+                extract_max_tokens(&json!({ key: u32::MAX })),
+                Some(u32::MAX),
+                "{key} u32::MAX"
+            );
+            assert_eq!(
+                extract_max_tokens(&json!({ key: over })),
+                None,
+                "{key} > u32"
+            );
             assert_eq!(
                 extract_max_tokens(&json!({ key: 1, "sampling_params": { "max_new_tokens": 9 } })),
                 Some(1),
                 "top-level {key} wins over nested sampling_params.max_new_tokens"
             );
+            assert_eq!(
+                extract_max_tokens(
+                    &json!({ key: over, "sampling_params": { "max_new_tokens": 9 } })
+                ),
+                Some(9),
+                "oversized top-level {key} falls through to nested"
+            );
         }
-        for n in [7, 0] {
+        for n in [7, 0, u32::MAX] {
             let body = json!({ "sampling_params": { "max_new_tokens": n } });
             assert_eq!(extract_max_tokens(&body), Some(n), "nested {n}");
         }
@@ -2016,7 +2038,19 @@ mod tests {
             Some(3),
             "the current name wins over the deprecated one"
         );
-        for bad in [json!(-1), json!(2.5), json!(2.0), json!("2"), json!(null)] {
+        assert_eq!(
+            extract_max_tokens(&json!({ "max_completion_tokens": over, "max_tokens": 9 })),
+            Some(9),
+            "oversized max_completion_tokens falls through to max_tokens"
+        );
+        for bad in [
+            json!(-1),
+            json!(2.5),
+            json!(2.0),
+            json!("2"),
+            json!(null),
+            json!(over),
+        ] {
             let body = json!({ "sampling_params": { "max_new_tokens": bad } });
             assert_eq!(extract_max_tokens(&body), None, "nested {bad}");
         }

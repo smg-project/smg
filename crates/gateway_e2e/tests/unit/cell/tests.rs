@@ -974,12 +974,20 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
             (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
             (true, "/v1/responses") => top_level(&["max_output_tokens"]),
             (true, _) => top_level(&["max_tokens"]),
-            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"])
+            (false, _) => ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+                .iter()
+                .find_map(|key| {
+                    body.get(*key)
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                })
                 .or_else(|| {
                     body.get("sampling_params")
                         .and_then(|params| params.get("max_new_tokens"))
                         .and_then(Value::as_u64)
-                }),
+                        .and_then(|n| u32::try_from(n).ok())
+                })
+                .map(u64::from),
         };
         let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
         if effective_tokens <= 1 {
@@ -1187,6 +1195,27 @@ expect:
     assert!(
         ended_after_token_violations("http-generate-top-level", &http_generate_top_level_wins)
             .is_empty()
+    );
+
+    let http_generate_overflow = parse(
+        "shows: HTTP generate ignores an oversized nested limit and falls back to worker output-tokens.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4294967297 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("http-generate-overflow", &http_generate_overflow),
+        vec!["http-generate-overflow: `behind` checks `ended_after` with only 1 output token(s)"]
     );
 
     let trtllm_generate = parse(
