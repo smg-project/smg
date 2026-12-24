@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, LARGE, OWN};
+use common::counting_alloc::{counted, Count, Counting, LARGE};
 use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
@@ -23,9 +23,9 @@ use llm_multimodal::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
-            nemotron_omni::NemotronGeometry, DeepseekV41Processor, Gemma4Processor,
-            Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
-            MuseSparkVisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
+            nemotron_omni::NemotronGeometry, Gemma4Processor, Inkling2ImageProcessor,
+            InklingImageProcessor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor,
+            NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         TransformError, VideoClipOptions, VisionPreProcessor,
@@ -45,25 +45,6 @@ fn window() -> MutexGuard<'static, ()> {
     WINDOW
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Count {
-    calls: usize,
-    bytes: usize,
-    large: usize,
-}
-
-fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
-    let [calls, bytes, large] = OWN.get();
-    let value = work();
-    let [calls_after, bytes_after, large_after] = OWN.get();
-    let count = Count {
-        calls: calls_after - calls,
-        bytes: bytes_after - bytes,
-        large: large_after - large,
-    };
-    (value, count)
 }
 
 #[test]
@@ -392,9 +373,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 17,
-            avx2: 18,
-            avx512: 18,
+            portable: 16,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -432,9 +413,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 17,
-            avx2: 18,
-            avx512: 18,
+            portable: 16,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -1684,7 +1665,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         "video_maintain_aspect_ratio": true
     })));
     let step3 = Step3VLProcessor::new();
-    let deepseek = DeepseekV41Processor::new();
     let gemma4 = Gemma4Processor::new();
     let inkling = InklingImageProcessor::new();
     let inkling2 = Inkling2ImageProcessor::new();
@@ -1706,7 +1686,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 12] = [
+    let roads: [Road<'_>; 11] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -1746,10 +1726,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         (
             "two views and their crops in one batch",
             Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
-        ),
-        (
-            "deepseek_v41 image",
-            Box::new(|| deepseek.preprocess(&[&image]).expect("preprocess")),
         ),
         (
             "gemma4 image",
@@ -2259,7 +2235,7 @@ fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
 
 #[test]
 fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
-    use llm_multimodal::vision::processors::PixtralProcessor;
+    use llm_multimodal::vision::processors::{DeepseekV41Processor, PixtralProcessor};
 
     let _window = window();
     assert_eq!(
@@ -2267,16 +2243,25 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    let processor = PixtralProcessor::new();
+    let pixtral = PixtralProcessor::new();
+    let deepseek = DeepseekV41Processor::new();
     let mut failures = Vec::new();
     println!(
-        "size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
+        "model size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
     );
-    for (width, height, images, short) in [
-        (640_u32, 480_u32, 2_usize, false),
-        (640, 480, 3, false),
-        (128, 128, 2, true),
+    for (processor, width, height, images, short) in [
+        (
+            &pixtral as &dyn VisionPreProcessor,
+            640_u32,
+            480_u32,
+            2_usize,
+            false,
+        ),
+        (&pixtral, 640, 480, 3, false),
+        (&pixtral, 128, 128, 2, true),
+        (&deepseek, 640, 480, 2, false),
     ] {
+        let case = format!("{} {width}x{height}, {images}", processor.model_name());
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
         }));
@@ -2301,24 +2286,22 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         let (third, without) = counted(run);
         drop((second, third));
         println!(
-            "{width}x{height}, {images} | {tensor} | {}, {} | {}, {}",
+            "{case} | {tensor} | {}, {} | {}, {}",
             with.calls, with.bytes, without.calls, without.bytes
         );
         if (tensor < buffer_pool::SMALLEST) != short {
             failures.push(format!(
-                "{width}x{height}, {images}: a tensor of {tensor} bytes is on the other side of \
+                "{case}: a tensor of {tensor} bytes is on the other side of \
                  the pool's smallest class"
             ));
         }
         if !same {
-            failures.push(format!(
-                "{width}x{height}, {images}: the bytes differ on the storage it took"
-            ));
+            failures.push(format!("{case}: the bytes differ on the storage it took"));
         }
         let kept = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
         if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
             failures.push(format!(
-                "{width}x{height}, {images}: {} calls and {} bytes with the returned storage, \
+                "{case}: {} calls and {} bytes with the returned storage, \
                  {} and {} without: the difference is not the tensor's one buffer of {kept} bytes",
                 with.calls, with.bytes, without.calls, without.bytes
             ));
@@ -3230,10 +3213,9 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
 }
 
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
-/// the same large buffers in each float dtype, counted with nothing idle in the pool
-/// ahead of each call, each call on a thread of its own so that no scratch an earlier
-/// call left on the thread serves it. A buffer added to the write, such as a sample's
-/// planes split out before they are converted, raises the count and fails here.
+/// each float dtype's road-pinned large buffers (4 direct, 11 x86-64 table, 10 elsewhere),
+/// counted with nothing idle in the pool ahead of each call on a fresh thread. A buffer
+/// added to the write raises the count and fails here.
 #[test]
 fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     use llm_multimodal::vision::processors::LlavaNextProcessor;
@@ -3271,16 +3253,191 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
         assert_eq!(shape, [1, 5, 3, 336, 336], "{dtype}");
         assert_eq!(
             count.large,
-            LLAVA_NEXT_WIRE_LARGE.here(),
+            llava_next_wire_large(dtype),
             "{dtype}: {count:?}"
         );
     }
 }
 
-const LLAVA_NEXT_WIRE_LARGE: Large = Large {
-    x86_64: 11,
-    other: 10,
-};
+fn llava_next_wire_large(dtype: EncoderDtype) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let direct = match dtype {
+            EncoderDtype::BFloat16 | EncoderDtype::Float32 => {
+                matches!(row_path(), "avx2" | "avx512")
+            }
+            EncoderDtype::Float16 => runtime_f16c_dispatch_active(),
+            EncoderDtype::Uint8 => false,
+        };
+        if direct {
+            4
+        } else {
+            11
+        }
+    }
+    // Off x86_64 all three float formulas return None and take the 10-buffer table road.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = dtype;
+        10
+    }
+}
+
+#[test]
+fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
+    use llm_multimodal::vision::{LlavaNextProcessor, TransformError};
+
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, image::Rgb([9, 18, 27])));
+    // Test 13,440 (40 * 336) first so a samples() reorder fails cleanly on pre_count.large.
+    let cases: &[(&str, &[(u32, u32)])] = &[
+        ("aligned_13440", &[(13_440, 13_440)]),
+        ("huge_2p30", &[(336, 336), (1 << 30, 1 << 30)]),
+    ];
+    for &(label, pinpoints) in cases {
+        let processor = LlavaNextProcessor {
+            image_grid_pinpoints: pinpoints.to_vec(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                processor.calculate_num_tokens(512, 512),
+                Err(TransformError::ShapeError(_))
+            ),
+            "{label}: calculate_num_tokens expected ShapeError"
+        );
+        let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
+        assert!(
+            matches!(pre_res, Err(TransformError::ShapeError(_))),
+            "{label}: preprocess expected ShapeError"
+        );
+        assert_eq!(
+            pre_count.large, 0,
+            "{label}: preprocess refusal allocated: {pre_count:?}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let (wire_res, wire_count) = counted(|| processor.preprocess_wire(&[&image], dtype));
+            assert!(
+                matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+                "{label} {dtype}: expected ShapeError"
+            );
+            assert_eq!(
+                wire_count.large, 0,
+                "{label} {dtype}: wire refusal allocated: {wire_count:?}"
+            );
+        }
+        let (u8_res, u8_count) =
+            counted(|| processor.preprocess_wire(&[&image], EncoderDtype::Uint8));
+        assert!(
+            u8_res.is_none(),
+            "{label}: uint8 wire declines to preprocess()"
+        );
+        assert_eq!(
+            u8_count.large, 0,
+            "{label}: uint8 decline allocated: {u8_count:?}"
+        );
+    }
+    let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([9, 18, 27, 128])));
+    let rgba_rect = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 63, Rgba([9, 18, 27, 128])));
+    let bilinear_cases: [(&str, serde_json::Value, PreProcessorConfig, &DynamicImage); 3] = [
+        (
+            "bilinear_rgba8_11760_canvas",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[11_760, 11_760]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                ..Default::default()
+            },
+            &rgba,
+        ),
+        (
+            "bilinear_rgba8_11760_overview",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[11_760, 11_760]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                size: Some(std::collections::HashMap::from([(
+                    "shortest_edge".to_string(),
+                    11_760,
+                )])),
+                crop_size: Some(std::collections::HashMap::from([
+                    ("height".to_string(), 11_760),
+                    ("width".to_string(), 11_760),
+                ])),
+                ..Default::default()
+            },
+            &rgba,
+        ),
+        (
+            "bilinear_rgba8_12096_padded_resize",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[12_096, 12_096]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                ..Default::default()
+            },
+            &rgba_rect,
+        ),
+    ];
+    for (case_label, model, cfg, img) in &bilinear_cases {
+        let metadata = ModelMetadata {
+            model_id: "llava-next",
+            tokenizer: &NoTokenizer,
+            config: model,
+        };
+        let bilinear = ModelRegistry::new()
+            .lookup(&metadata)
+            .expect("llava_next spec")
+            .vision_processor(model, cfg, Modality::Image)
+            .expect("bilinear llava_next processor");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (pre_res, pre_count) = counted(|| bilinear.preprocess(&[*img]));
+        assert!(
+            matches!(pre_res, Err(TransformError::ShapeError(_))),
+            "{case_label}: preprocess expected ShapeError"
+        );
+        assert_eq!(
+            pre_count.large, 0,
+            "{case_label}: preprocess refusal allocated: {pre_count:?}"
+        );
+        assert_eq!(
+            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+            0,
+            "{case_label}: preprocess refusal left pooled bytes"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let (wire_res, wire_count) = counted(|| bilinear.preprocess_wire(&[*img], dtype));
+            assert!(
+                matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+                "{case_label} {dtype}: preprocess_wire expected ShapeError"
+            );
+            assert_eq!(
+                wire_count.large, 0,
+                "{case_label} {dtype}: preprocess_wire refusal allocated: {wire_count:?}"
+            );
+            assert_eq!(
+                buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+                0,
+                "{case_label} {dtype}: preprocess_wire refusal left pooled bytes"
+            );
+        }
+    }
+}
 
 #[test]
 fn a_llava_next_wire_is_reserved_after_its_first_patch_on_each_road() {
@@ -3791,7 +3948,10 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
 
     for (dtype, expected_large) in [
         (EncoderDtype::BFloat16, if gathered { 1 } else { 2 }),
-        (EncoderDtype::Float16, 2),
+        (
+            EncoderDtype::Float16,
+            if runtime_f16c_dispatch_active() { 1 } else { 2 },
+        ),
         (EncoderDtype::Float32, if gathered { 1 } else { 2 }),
     ] {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -3816,7 +3976,7 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
     }
 }
 
-fn pixtral_f16_one_pass_expected() -> bool {
+fn runtime_f16c_dispatch_active() -> bool {
     #[cfg(all(
         target_arch = "x86_64",
         not(all(target_feature = "avx2", target_feature = "f16c"))
@@ -3847,7 +4007,7 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     let image = DynamicImage::ImageRgb8(RgbImage::new(1024, 768));
 
     let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         dtypes.push(EncoderDtype::Float16);
     } else {
         assert!(
@@ -3900,7 +4060,7 @@ fn small_pixtral_wires_allocate_no_heap_table() {
     };
     let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
 
-    let f16_served = pixtral_f16_one_pass_expected();
+    let f16_served = runtime_f16c_dispatch_active();
     let dtypes: &[EncoderDtype] = if f16_served {
         &[
             EncoderDtype::BFloat16,
@@ -4070,7 +4230,7 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     ] {
         let expected = proc.preprocess(&batch).expect_err("preprocess refuses");
         let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-        if pixtral_f16_one_pass_expected() {
+        if runtime_f16c_dispatch_active() {
             dtypes.push(EncoderDtype::Float16);
         } else {
             assert!(
@@ -4117,7 +4277,7 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
 
     // Overflowing layout refusal (2x 1x1 with patch_size = 1<<30 -> 12 EiB f16/bf16 wire)
     // must return ReserveRefused before resizing or reserving any buffer.
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         let huge_cfg = PreProcessorConfig {
             patch_size: Some(PatchSize {
                 height: Some(1 << 30),
@@ -4168,7 +4328,7 @@ fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
     let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 1536));
     let rgb_bytes = 2048 * 1536 * 3;
     let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         dtypes.push(EncoderDtype::Float16);
     }
     for dtype in dtypes {
@@ -4215,7 +4375,7 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
         (160, 128, EncoderDtype::Float32),
         (256, 160, EncoderDtype::BFloat16),
     ];
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         cases.push((128, 64, EncoderDtype::Float16));
         cases.push((160, 128, EncoderDtype::Float16));
         cases.push((256, 160, EncoderDtype::Float16));
@@ -4286,7 +4446,7 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),
     ] {
         let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-        if pixtral_f16_one_pass_expected() {
+        if runtime_f16c_dispatch_active() {
             dtypes.push(EncoderDtype::Float16);
         }
         for dtype in dtypes {
@@ -5078,7 +5238,19 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         "4-image batch allocated {batch_allocs} frame-sized buffers, expected at most 1"
     );
 
-    let _refuse = common::counting_alloc::refuse(frame_bytes);
+    let spacer = DynamicImage::ImageRgb8(RgbImage::from_raw(28, 28, vec![7; 28 * 28 * 3]).unwrap());
+    let aba_refs = [&images[0], &spacer, &images[1]];
+    let aba_allocs = count_frame_allocs(&|| {
+        processor
+            .preprocess(&aba_refs)
+            .expect("default [A, B, A] batch succeeds");
+    });
+    assert_eq!(
+        aba_allocs, 2,
+        "[A, B, A] must allocate exactly 2 frame-sized buffers (leading A, trailing A)"
+    );
+
+    let refuse_first = common::counting_alloc::refuse(frame_bytes);
     let clip_err = processor
         .preprocess_video_rgb(&rgb_frames, &clip)
         .expect_err("refused resized frame buffer must fail clip");
@@ -5092,6 +5264,23 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
     assert!(
         matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "batch frame OOM must name resized frame, got {batch_err:?}"
+    );
+    let one_frame_err = processor
+        .preprocess_video_rgb(&rgb_frames[..1], &clip)
+        .expect_err("refused resized frame buffer must fail a one-frame clip");
+    assert!(
+        matches!(one_frame_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "one-frame clip OOM must name resized frame, got {one_frame_err:?}"
+    );
+    drop(refuse_first);
+
+    let _refuse_trailing = common::counting_alloc::refuse_nth(frame_bytes, 2);
+    let aba_err = processor
+        .preprocess(&aba_refs)
+        .expect_err("refused trailing resized frame buffer must fail non-adjacent [A, B, A]");
+    assert!(
+        matches!(aba_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "[A, B, A] trailing frame OOM must name resized frame, got {aba_err:?}"
     );
 }
 

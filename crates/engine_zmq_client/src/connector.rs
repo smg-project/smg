@@ -42,9 +42,9 @@ use crate::{
     error::{Error, Result},
     load_signal::LoadSignal,
     protocol::{
-        kv_transfer::KvTransferStats, sglang::SglangProtocol, tokenspeed::TokenSpeedProtocol,
-        trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch, EngineLoad, EngineOutput,
-        EngineProtocol, UtilityReply, WaveEvent,
+        cache_hits::CacheHits, kv_transfer::KvTransferStats, sglang::SglangProtocol,
+        tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch,
+        EngineLoad, EngineOutput, EngineProtocol, UtilityReply, WaveEvent,
     },
     transport::{
         run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
@@ -805,9 +805,22 @@ struct RoutingState {
     /// asked for them ([`Client::keep_kv_transfer`]): the engine reports
     /// them with its steps, the servicer logs them per interval.
     kv_transfer: HashMap<u32, KvTransferStats>,
+    /// Cached prompt tokens by source per rank since the last [`Client::take_cache_hits`].
+    cache_hits: HashMap<u32, CacheHits>,
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
     ranks: HashMap<u32, RankAccounting>,
+    closed: bool,
+}
+
+impl RoutingState {
+    fn observed(&self, index: u32, received: ReceivedLoad) -> (EngineLoad, std::time::Instant) {
+        let mut load = received.load;
+        if matches!(self.ranks.get(&index), Some(r) if r.idle == Idle::Confirmed) {
+            load.active_kv_usage = Some(0.0);
+        }
+        (load, received.received_at)
+    }
 }
 
 #[cfg(test)]
@@ -873,6 +886,25 @@ struct InputFrame {
     done: Option<oneshot::Sender<Result<()>>>,
     counted: Option<usize>,
     ack: Option<InputAck>,
+}
+
+enum AbortWork {
+    Abort(EngineId, String, u64),
+    #[cfg(any(test, feature = "test-util"))]
+    Flush(oneshot::Sender<()>),
+}
+
+#[cfg_attr(
+    any(test, feature = "test-util"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "test-only flush barrier is rare and avoids boxing hot-path frames"
+    )
+)]
+enum InputWork {
+    Frame(InputFrame),
+    #[cfg(any(test, feature = "test-util"))]
+    Flush(oneshot::Sender<()>),
 }
 
 struct RetainedInput {
@@ -954,7 +986,7 @@ impl InputCredit {
 }
 
 struct ClientInner<P: EngineProtocol> {
-    input_tx: mpsc::UnboundedSender<InputFrame>,
+    input_tx: mpsc::UnboundedSender<InputWork>,
     send_timeout: Mutex<Duration>,
     input_death_timeout: Mutex<Duration>,
     input_queue_limit: Mutex<InputQueueLimit>,
@@ -971,9 +1003,10 @@ struct ClientInner<P: EngineProtocol> {
     registry: Mutex<RequestRegistry<P::Output>>,
     routing: Mutex<RoutingState>,
     load_changed: watch::Sender<()>,
+    closed_tx: watch::Sender<bool>,
     scan_start: AtomicUsize,
     wave: Option<Mutex<u64>>,
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
+    abort_tx: mpsc::UnboundedSender<AbortWork>,
     /// Positive only: vLLM reserves negative ids for notices it sends unprompted.
     next_call_id: AtomicI64,
     output_clock: Instant,
@@ -986,6 +1019,8 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
+    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits.
+    cache_hits_wanted: AtomicBool,
     /// Told at every write that may move the figures a load reader reads
     /// ([`Client::signal_loads`]); unset until a reader hands one over.
     load_signal: OnceLock<LoadSignal>,
@@ -1079,9 +1114,22 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
+    /// Sends `closed()` before releasing `routing`, so a load read that finds the routing closed
+    /// finds `closed()` true too. The caller holds `registry` with `closed` set, so `is_alive()`
+    /// never reads false before `closed()` turns true.
+    fn close_routing(&self) {
+        let mut routing = self.routing.lock();
+        routing.closed = true;
+        routing.ranks.clear();
+        routing.load.clear();
+        self.closed_tx.send_replace(true);
+    }
+
     fn fail_in_flight(&self, error: Arc<Error>) {
-        self.registry.lock().fail_all(error);
-        self.routing.lock().ranks.clear();
+        let mut registry = self.registry.lock();
+        registry.fail_all(error);
+        self.close_routing();
+        drop(registry);
         self.loads_moved();
         self.load_changed.send_replace(());
     }
@@ -1564,7 +1612,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             waiting_since.push_back(Instant::now());
         }
         self.input_tx
-            .send(InputFrame {
+            .send(InputWork::Frame(InputFrame {
                 retained,
                 engine_id: engine_id.clone(),
                 request_type,
@@ -1573,7 +1621,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                 done,
                 counted,
                 ack,
-            })
+            }))
             .map_err(|_writer_gone| {
                 if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
                     self.waiting_adds.fetch_sub(1, Ordering::AcqRel);
@@ -1854,6 +1902,7 @@ impl<P: EngineProtocol> Client<P> {
             registry: Mutex::new(RequestRegistry::default()),
             routing: Mutex::new(RoutingState::default()),
             load_changed: watch::channel(()).0,
+            closed_tx: watch::channel(false).0,
             scan_start: AtomicUsize::new(0),
             wave: lockstep.then(|| Mutex::new(0)),
             abort_tx,
@@ -1864,6 +1913,7 @@ impl<P: EngineProtocol> Client<P> {
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
             kv_transfer_wanted: AtomicBool::new(false),
+            cache_hits_wanted: AtomicBool::new(false),
             load_signal: OnceLock::new(),
         });
 
@@ -1979,6 +2029,11 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.registry.lock().closed.is_none()
     }
 
+    /// A receiver that turns `true` once the connection closes terminally.
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        self.inner.closed_tx.subscribe()
+    }
+
     /// Bound how long a submit, abort or utility call waits for zeromq to accept its frame in the
     /// local peer queue (`ENGINE_SEND_TIMEOUT` by default).
     pub fn set_send_timeout(&self, timeout: Duration) {
@@ -2034,31 +2089,40 @@ impl<P: EngineProtocol> Client<P> {
         engine_index: u32,
     ) -> Option<(EngineLoad, std::time::Instant)> {
         let routing = self.inner.routing.lock();
-        let ReceivedLoad {
-            mut load,
-            received_at,
-        } = *routing.load.get(&engine_index)?;
-        if routing
-            .ranks
-            .get(&engine_index)
-            .is_some_and(|rank| rank.idle == Idle::Confirmed)
-        {
-            load.active_kv_usage = Some(0.0);
+        if routing.closed {
+            return None;
         }
-        Some((load, received_at))
+        Some(routing.observed(engine_index, *routing.load.get(&engine_index)?))
+    }
+
+    /// Latest load and receipt time for every reported engine, sorted by engine index.
+    pub fn engine_load_observations(&self) -> Vec<(u32, EngineLoad, std::time::Instant)> {
+        let routing = self.inner.routing.lock();
+        if routing.closed {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(routing.load.len());
+        for (&index, &received) in &routing.load {
+            let (load, received_at) = routing.observed(index, received);
+            out.push((index, load, received_at));
+        }
+        drop(routing);
+        out.sort_unstable_by_key(|(index, _, _)| *index);
+        out
     }
 
     /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
     pub fn engine_load_sample(&self, index: u32, aging: IdleAging) -> Option<EngineLoadSample> {
         let routing = self.inner.routing.lock();
+        if routing.closed {
+            return None;
+        }
         let mut received = *routing.load.get(&index)?;
         let measured_at = Instant::now();
         let now = measured_at.into_std();
         let rank = routing.ranks.get(&index);
         let idle = rank.is_some_and(|r| r.idle == Idle::Confirmed);
-        if idle {
-            received.load.active_kv_usage = Some(0.0);
-        }
+        received.load = routing.observed(index, received).0;
         let zero_while_idle = aging == IdleAging::ZeroWhileIdle;
         let age = if zero_while_idle && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
             Duration::ZERO
@@ -2084,6 +2148,14 @@ impl<P: EngineProtocol> Client<P> {
             .into_iter()
             .filter(|(_, stats)| !stats.is_empty())
             .collect();
+        reports.sort_unstable_by_key(|(engine_index, _)| *engine_index);
+        reports
+    }
+
+    /// The cached prompt tokens by source each rank reported since the last call, by engine index.
+    pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
+        let taken = std::mem::take(&mut self.inner.routing.lock().cache_hits);
+        let mut reports: Vec<(u32, CacheHits)> = taken.into_iter().collect();
         reports.sort_unstable_by_key(|(engine_index, _)| *engine_index);
         reports
     }
@@ -2142,6 +2214,11 @@ impl<P: EngineProtocol> Client<P> {
     /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`].
     pub fn keep_kv_transfer(&self) {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Sum the cached prompt tokens by source from now on: a client nobody drains sums none.
+    pub fn keep_cache_hits(&self) {
+        self.inner.cache_hits_wanted.store(true, Ordering::Relaxed);
     }
 
     /// Tell `signal` at every write that may move the figures a load reader
@@ -2383,6 +2460,20 @@ impl<P: EngineProtocol> Client<P> {
             self.inner.await_writes([done]).await?;
         }
         Ok(())
+    }
+
+    /// Wait until queued stream-drop aborts are handed to the input socket or the client stops.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn flush_aborts(&self) {
+        let mut closed = self.closed();
+        let (tx, rx) = oneshot::channel();
+        if self.inner.abort_tx.send(AbortWork::Flush(tx)).is_err() {
+            return;
+        }
+        tokio::select! {
+            _ = rx => {}
+            _ = closed.wait_for(|&stopped| stopped) => {}
+        }
     }
 
     /// Send one engine a message under the protocol's add frame that the engine consumes itself:
@@ -2631,16 +2722,23 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let kv_transfer = batch
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
+        let cache_hits = batch
+            .cache_hits
+            .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
         let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
-        // Only connected engines own entries in `routing.load`, `kv_transfer`,
-        // and `ranks`, keeping every per-rank map bounded by connected ranks.
+        // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
+        // `ranks`, keeping every per-rank map bounded by connected ranks.
         let held = inner
             .engines
             .iter()
             .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
-        if batch.load.is_some() || kv_transfer.is_some() {
+        if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
             if held {
                 let mut routing = inner.routing.lock();
+                if routing.closed {
+                    drop(routing);
+                    return inner.registry.lock().next_tick(Instant::now());
+                }
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
                         rank.idle_until = None;
@@ -2663,6 +2761,13 @@ impl<P: EngineProtocol> Dispatcher<P> {
                         .entry(batch.engine_index)
                         .or_default()
                         .merge(*transfers);
+                }
+                if let Some(hits) = cache_hits {
+                    routing
+                        .cache_hits
+                        .entry(batch.engine_index)
+                        .or_default()
+                        .merge(&hits);
                 }
             } else {
                 trace!(
@@ -2773,7 +2878,6 @@ impl<P: EngineProtocol> Dispatcher<P> {
         if unexplained < window {
             return Verdict::Keep(registry.next_tick(now));
         }
-        self.inner.routing.lock().ranks.clear();
         warn!(
             prefill_pending_tokens = registry.prefill_pending_tokens(),
             "no engine output through {unexplained:?} of in-flight requests past \
@@ -2781,6 +2885,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
              {window:?}); treating engine as dead"
         );
         registry.fail_all(Arc::new(Error::EngineCoreDead));
+        self.inner.close_routing();
         drop(registry);
         self.inner.loads_moved();
         self.inner.load_changed.send_replace(());
@@ -2800,7 +2905,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
 
 async fn run_dispatcher<P: EngineProtocol>(
     mut out_rx: mpsc::Receiver<(Instant, Result<EngineBatch<P::Output>>)>,
-    mut abort_rx: mpsc::UnboundedReceiver<(EngineId, String, u64)>,
+    mut abort_rx: mpsc::UnboundedReceiver<AbortWork>,
     inner: Arc<ClientInner<P>>,
 ) {
     // Positive-liveness watchdog: only output from the engine, or a sign of
@@ -2842,8 +2947,16 @@ async fn run_dispatcher<P: EngineProtocol>(
                 }
             }
             abort = abort_rx.recv() => {
-                if let Some((engine_id, request_id, attempt)) = abort {
-                    dispatcher.forward_abort(engine_id, request_id, attempt);
+                if let Some(work) = abort {
+                    match work {
+                        AbortWork::Abort(engine_id, request_id, attempt) => {
+                            dispatcher.forward_abort(engine_id, request_id, attempt);
+                        }
+                        #[cfg(any(test, feature = "test-util"))]
+                        AbortWork::Flush(tx) => {
+                            let _ = dispatcher.inner.input_tx.send(InputWork::Flush(tx));
+                        }
+                    }
                 }
             }
             () = &mut watchdog => {
@@ -2859,10 +2972,20 @@ async fn run_dispatcher<P: EngineProtocol>(
 
 async fn run_input_writer<P: EngineProtocol>(
     mut input_send: RouterSendHalf,
-    mut frames: mpsc::UnboundedReceiver<InputFrame>,
+    mut frames: mpsc::UnboundedReceiver<InputWork>,
     inner: Arc<ClientInner<P>>,
 ) {
-    while let Some(frame) = frames.recv().await {
+    while let Some(work) = frames.recv().await {
+        #[cfg(any(test, feature = "test-util"))]
+        let frame = match work {
+            InputWork::Frame(frame) => frame,
+            InputWork::Flush(tx) => {
+                let _ = tx.send(());
+                continue;
+            }
+        };
+        #[cfg(not(any(test, feature = "test-util")))]
+        let InputWork::Frame(frame) = work;
         if let Some(bytes) = frame.counted {
             inner.waiting_adds.fetch_sub(1, Ordering::AcqRel);
             inner.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
@@ -3002,7 +3125,7 @@ pub struct RequestStream<P: EngineProtocol> {
     engine_id: EngineId,
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
+    abort_tx: mpsc::UnboundedSender<AbortWork>,
     finished: bool,
 }
 
@@ -3063,7 +3186,7 @@ impl<P: EngineProtocol> Drop for RequestStream<P> {
     fn drop(&mut self) {
         if !self.finished {
             self.receiver.close();
-            let _ = self.abort_tx.send((
+            let _ = self.abort_tx.send(AbortWork::Abort(
                 self.engine_id.clone(),
                 self.request_id.clone(),
                 self.attempt,

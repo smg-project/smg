@@ -10,6 +10,7 @@ use super::{request::PlaceRequest, unplaced::Unplaced};
 use crate::{
     engine::{
         decision::{PairSide, ShedReason, BUDGET, MAX_TARGETS},
+        framework::ShedOver,
         prompt_hashes::PromptHashes,
         records::HeldPlaces,
         view::WorkerId,
@@ -40,12 +41,13 @@ pub(super) struct Call<'l> {
     pub(super) whole: OnceCell<Option<PromptHashes>>,
     pub(super) spent: Cell<usize>,
     pub(super) alone: Cell<bool>,
+    pub(super) shed_over: Cell<Option<ShedOver>>,
     pub(super) admitted: Option<HeldPlaces<'l>>,
     pub(super) held_by_rotation: bool,
     pub(super) unkeyed: bool,
     pub(super) named: Named,
     pub(super) past_encoder: bool,
-    pub(super) named_decode: Option<u32>,
+    pub(super) named_decode: NamedDecode,
     pub(super) began: Option<Instant>,
 }
 
@@ -101,9 +103,44 @@ impl Call<'_> {
         self.spent.set(spent);
         if (spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
             self.spent.set(spent | ASKED_AGAIN);
+            self.shed_over.set(None);
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)
         }
+    }
+}
+
+/// The decode the call's request names, and in the same word the call's uncharged mark
+/// (`Made::mark_uncharged`). A reset clears both, and a lost mark lets a paid re-ask's turn refund
+/// tokens it never reserved.
+#[derive(Default)]
+pub(super) struct NamedDecode(Cell<(u32, u32)>);
+
+impl NamedDecode {
+    const SET: u32 = 1 << 0;
+    const UNCHARGED: u32 = 1 << 1;
+
+    #[inline(always)]
+    pub(super) fn get(&self) -> Option<u32> {
+        let (flags, value) = self.0.get();
+        (flags & Self::SET != 0).then_some(value)
+    }
+
+    #[inline(always)]
+    pub(super) fn set(&self, value: u32) {
+        let (flags, _) = self.0.get();
+        self.0.set((flags | Self::SET, value));
+    }
+
+    #[inline(always)]
+    pub(super) fn uncharged(&self) -> bool {
+        self.0.get().0 & Self::UNCHARGED != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_uncharged(&self) {
+        let (flags, value) = self.0.get();
+        self.0.set((flags | Self::UNCHARGED, value));
     }
 }

@@ -1,5 +1,6 @@
 mod gauges;
 mod joined;
+mod placeholder;
 mod prom_scrape;
 mod worker_load_manager;
 
@@ -1219,7 +1220,7 @@ async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_a
     assert_eq!(
         report,
         sampled(40),
-        "the report's instant is its last record's"
+        "the report's instant is its newest reported rank's"
     );
     let kept = (Some(40), Some(40));
     assert_eq!(
@@ -3553,7 +3554,7 @@ fn polled(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>, answer: WorkerLoadR
         run,
         worker.model_id(),
         members,
-        vec![PollAnswer::new(Instant::now(), None, engine)]
+        vec![PollAnswer::new(Instant::now(), 0, None, engine)]
     ));
 }
 
@@ -4094,7 +4095,7 @@ async fn a_partial_poll_that_excludes_a_pushed_rank_clears_its_engine_gauges() {
                     run,
                     worker.model_id(),
                     members,
-                    vec![PollAnswer::new(now, None, engine)]
+                    vec![PollAnswer::new(now, 0, None, engine)]
                 ));
                 if flush_after {
                     monitor.apply_pushed_load(
@@ -4149,7 +4150,7 @@ async fn a_partial_poll_never_exports_an_excluded_pushed_rank_after_not_ready_tr
                 run,
                 worker.model_id(),
                 members,
-                vec![PollAnswer::new(now, None, engine)]
+                vec![PollAnswer::new(now, 0, None, engine)]
             ));
             if flush_after {
                 monitor.apply_pushed_load(&worker, 0, &pushed(3), now + Duration::from_millis(10));
@@ -5944,4 +5945,120 @@ async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original
     assert!(!monitor.group_handles.lock().contains_key(&key("m-stale")));
     assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
     monitor.stop().await;
+}
+
+#[test]
+fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedged_predecessor() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{test_support::no_health_check, worker::RuntimeType};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-old"))
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    assert!(old_worker.is_available());
+    let id = registry.register(Arc::clone(&old_worker)).unwrap();
+    let old_rt = old_worker.runtime_state().unwrap();
+    old_rt.note_load_record();
+    liveness::on_load_report(
+        &old_worker,
+        Some(&old_rt),
+        0,
+        Some(liveness::budgets().wedge),
+        true,
+        None,
+    );
+    assert_eq!(old_worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(old_rt.engine_stalled());
+    assert_eq!(old_rt.tracked_load(), 0);
+    assert!(!old_worker.is_available());
+
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-new"))
+            .build(),
+    );
+
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_replace = Arc::clone(&registry);
+    let id_replace = id.clone();
+    let new_replace = Arc::clone(&new_worker);
+    let replace_thread =
+        std::thread::spawn(move || assert!(reg_replace.replace(&id_replace, new_replace)));
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before model deindex");
+
+    assert!(!old_rt.engine_stalled());
+    assert_eq!(
+        registry
+            .get_workers_filtered(Some("m-old"), None, None, None, false)
+            .len(),
+        1,
+        "predecessor is still indexed under m-old during pre-deindex pause"
+    );
+
+    let base_refs = registry.mutation_lock_strong_count(&id);
+    let swept = Arc::new(AtomicBool::new(false));
+    let reg_sweep = Arc::clone(&registry);
+    let swept_flag = Arc::clone(&swept);
+    let sweep_thread = std::thread::spawn(move || {
+        sweep_liveness_once(&reg_sweep);
+        swept_flag.store(true, Ordering::Release);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !swept.load(Ordering::Acquire) && registry.mutation_lock_strong_count(&id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "liveness sweep did not queue behind paused replacement lock"
+        );
+        std::thread::yield_now();
+    }
+
+    let pre_deindex_swept = swept.load(Ordering::Acquire);
+    let pre_deindex_stall = old_worker.stall_reason();
+    let pre_deindex_available = old_worker.is_available();
+
+    resume_tx.send(()).expect("resume replacement");
+    replace_thread.join().expect("replacement completes");
+    sweep_thread.join().expect("sweep completes");
+
+    assert_eq!(
+        pre_deindex_stall,
+        Some(StallReason::Wedged),
+        "sweep during pre-deindex pause must not clear Wedged on still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_available,
+        "sweep during pre-deindex pause must not readmit still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_swept,
+        "liveness sweep must serialize behind replacement during pre-deindex pause"
+    );
+    assert_eq!(
+        new_worker.stall_reason(),
+        Some(StallReason::Wedged),
+        "retired predecessor skipped by with_current_worker must not clear shared Wedged"
+    );
+
+    sweep_liveness_once(&registry);
+    assert_eq!(
+        new_worker.stall_reason(),
+        None,
+        "subsequent sweep on live drained MLX replacement clears inherited Wedged"
+    );
 }

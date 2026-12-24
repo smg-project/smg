@@ -19,7 +19,7 @@ pub(crate) mod spec_store;
 pub(crate) mod test_support;
 mod turn;
 
-#[cfg(feature = "controller")]
+#[cfg(all(test, feature = "controller"))]
 pub(crate) use answers::Stored;
 pub use answers::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, NeedsRow, NotHeld,
@@ -28,7 +28,7 @@ pub use answers::{
 #[cfg(feature = "follower")]
 pub(crate) use document_manager::pushed_against;
 #[cfg(feature = "controller")]
-pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line};
+pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line, Preparing};
 pub use document_manager::{dry_run_against, DocumentManager};
 #[cfg(feature = "controller")]
 pub(crate) use reader::over_bound;

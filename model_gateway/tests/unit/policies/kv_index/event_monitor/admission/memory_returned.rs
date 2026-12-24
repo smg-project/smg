@@ -1,0 +1,678 @@
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use kv_index::ChainIndexStats;
+use smg_worker::kv_events::{
+    batch_rank,
+    port::{BatchOutcome as SinkOutcome, KvCursor, KvEventSink},
+    MemberEnroll,
+};
+
+use super::*;
+use crate::policies::kv_index::event_monitor::index_sink::{IndexSink, OpenRow, RowId};
+
+const CHAIN_LEN: usize = 8;
+const CYCLES: u64 = 6;
+const RUNS_PER_POPULATE: usize = 5;
+const BLOCKS_PER_POPULATE: usize = CHAIN_LEN * RUNS_PER_POPULATE;
+// Per-index `RandomState` root-shard placement can promote rank-0's inline root to a 4-slot table.
+const ROOT_TABLE_4_SLOTS: usize = 80;
+const ROOT_TABLE_GROWTH_SLACK: usize = 2 * ROOT_TABLE_4_SLOTS;
+const ROOT_TABLE_STEP_SLACK: usize = ROOT_TABLE_4_SLOTS;
+
+fn open_standalone() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32) {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let row = sink
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
+        .expect("intern standalone worker");
+    let worker_id = index.worker_id("grpc://w1:9000").expect("worker id");
+    let (feed, id) = row.into_feed();
+    (index, feed, id, worker_id)
+}
+
+fn open_shared_two_ranks() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32, u32) {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://w1:9000";
+    let rank0_url = "grpc://w1:9000@0";
+    let rank1_url = "grpc://w1:9000@1";
+    let pending = sink.prepare_engine(engine);
+    let row = sink
+        .open(Arc::clone(&index), "m", rank0_url, Some(0), Some(pending))
+        .expect("intern rank 0");
+    assert_eq!(
+        sink.enroll_member_checked(engine, rank1_url, Some(1)),
+        MemberEnroll::Attached
+    );
+    let rank0_id = index.worker_id(rank0_url).expect("rank 0 id");
+    let rank1_id = index.worker_id(rank1_url).expect("rank 1 id");
+    let (feed, id) = row.into_feed();
+    (index, feed, id, rank0_id, rank1_id)
+}
+
+fn admit(feed: &OpenRow, id: RowId, b: &KvEventBatch) -> SinkOutcome {
+    let rank = batch_rank(b).expect("batch rank");
+    feed.admit(id, rank, batch_facts(b), b)
+}
+
+fn block_ids(base: i64, len: usize) -> Vec<i64> {
+    (0..len as i64).map(|offset| base + offset).collect()
+}
+
+fn content_hashes(ids: &[i64]) -> Vec<ContentHash> {
+    let seed = namespace_seed(None, None);
+    ids.iter()
+        .map(|&id| convert_kv_block(&kv_block(id), seed).content_hash)
+        .collect()
+}
+
+fn populate_chains(
+    feed: &OpenRow,
+    id: RowId,
+    rank: Option<i32>,
+    first_seq: u64,
+    base_id: i64,
+) -> Vec<i64> {
+    let root = block_ids(base_id, CHAIN_LEN);
+    let branch_a = block_ids(base_id + 100, CHAIN_LEN);
+    let branch_b = block_ids(base_id + 200, CHAIN_LEN);
+    let grand_a = block_ids(base_id + 300, CHAIN_LEN);
+    let grand_b = block_ids(base_id + 400, CHAIN_LEN);
+
+    let batches = [
+        batch(first_seq, rank, vec![stored(None, &root)]),
+        batch(first_seq + 1, rank, vec![stored(Some(root[3]), &branch_a)]),
+        batch(first_seq + 2, rank, vec![stored(Some(root[5]), &branch_b)]),
+        batch(
+            first_seq + 3,
+            rank,
+            vec![stored(Some(branch_a[3]), &grand_a)],
+        ),
+        batch(
+            first_seq + 4,
+            rank,
+            vec![stored(Some(branch_a[5]), &grand_b)],
+        ),
+    ];
+    for b in &batches {
+        assert_eq!(admit(feed, id, b), SinkOutcome::Applied);
+    }
+    root
+}
+
+fn stats(index: &KvIndex) -> ChainIndexStats {
+    index.chain_stats().expect("chain index stats")
+}
+
+fn live_bytes(s: &ChainIndexStats) -> usize {
+    s.arena_bytes - s.arena_free_bytes
+}
+
+fn single_chain_baseline() -> (usize, usize) {
+    let (index, feed, id, _) = open_standalone();
+    let empty_live = live_bytes(&stats(&index));
+    let ids = block_ids(1, CHAIN_LEN);
+    assert_eq!(
+        admit(&feed, id, &batch(1, None, vec![stored(None, &ids)])),
+        SinkOutcome::Applied
+    );
+    let single_live = live_bytes(&stats(&index));
+    assert!(single_live > empty_live);
+    (single_live, single_live - empty_live)
+}
+
+fn assert_empty_reclaimed(index: &KvIndex, empty: &ChainIndexStats, label: &str) {
+    let s = stats(index);
+    let empty_live_bytes = live_bytes(empty);
+    let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
+    assert_eq!(s.blocks_live, 0, "{label}: blocks_live");
+    assert_eq!(s.runs_live, 0, "{label}: runs_live");
+    assert_eq!(index.current_size(), 0, "{label}: current_size");
+    assert_eq!(index.entry_count(), 0, "{label}: entry_count");
+    assert!(index.is_empty(), "{label}: is_empty");
+    assert!(index.debug_blocks().is_empty(), "{label}: debug_blocks");
+    assert_eq!(
+        live_bytes(&s),
+        empty_live_bytes,
+        "{label}: arena bytes not returned to free lists: {s:?}"
+    );
+    assert_eq!(
+        s.runs_allocated - s.runs_free,
+        empty_runs_in_use,
+        "{label}: freed run slots not returned to free list: {s:?}"
+    );
+    assert!(s.runs_free > 0, "{label}: freed runs not recycled: {s:?}");
+}
+
+#[test]
+fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
+    let (single_chain_live_bytes, _) = single_chain_baseline();
+    let (index, feed, id, worker_id) = open_standalone();
+    let empty = stats(&index);
+    let empty_live_bytes = live_bytes(&empty);
+    let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
+    let mut first_fill: Option<(usize, usize)> = None;
+    let mut seq = 1u64;
+
+    for cycle in 0..CYCLES {
+        let base_id = (cycle as i64 + 1) * 1_000;
+        let root = populate_chains(&feed, id, None, seq, base_id);
+        let last = seq + 4;
+        let filled = stats(&index);
+        assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
+        assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
+        assert!(live_bytes(&filled) > empty_live_bytes, "cycle {cycle}");
+
+        match first_fill {
+            None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
+            Some((runs, arena)) => {
+                assert_eq!(
+                    filled.runs_allocated, runs,
+                    "cycle {cycle}: runs slab grew across large-gap clears"
+                );
+                assert_eq!(
+                    filled.arena_bytes, arena,
+                    "cycle {cycle}: arena grew across large-gap clears"
+                );
+            }
+        }
+
+        let gap_seq = last + GAP_CLEAR_THRESHOLD + 2;
+        let post_ids = block_ids(base_id + 500, CHAIN_LEN);
+        let gap_batch = batch(gap_seq, None, vec![stored(None, &post_ids)]);
+        assert_eq!(
+            admit(&feed, id, &gap_batch),
+            SinkOutcome::Gap {
+                expected: last + 1,
+                received: gap_seq
+            }
+        );
+
+        feed.reconnected(id);
+        assert_eq!(
+            feed.cursor(id, 0),
+            Some(KvCursor {
+                applied: last,
+                replay_pending: true,
+                degraded: false,
+                publisher_incarnation: 0,
+            }),
+            "cycle {cycle}: reconnect before unrecovered gap must keep replay pending"
+        );
+        let after_reconnect = stats(&index);
+        assert_eq!(
+            after_reconnect.runs_live, RUNS_PER_POPULATE,
+            "cycle {cycle}: initial gap must not clear pre-gap runs"
+        );
+        assert_eq!(
+            after_reconnect.blocks_live, BLOCKS_PER_POPULATE,
+            "cycle {cycle}: initial gap must not clear pre-gap blocks"
+        );
+        assert_eq!(
+            live_bytes(&after_reconnect),
+            live_bytes(&filled),
+            "cycle {cycle}: initial gap must not free pre-gap arena memory"
+        );
+
+        assert_eq!(admit(&feed, id, &gap_batch), SinkOutcome::Applied);
+
+        let after_gap = stats(&index);
+        assert_eq!(
+            live_bytes(&after_gap),
+            single_chain_live_bytes,
+            "cycle {cycle}: pre-gap arena memory partially retained after gap clear: {after_gap:?}"
+        );
+        assert_eq!(after_gap.runs_live, 1, "cycle {cycle}");
+        assert_eq!(
+            after_gap.runs_allocated - after_gap.runs_free,
+            empty_runs_in_use + 1,
+            "cycle {cycle}: pre-gap run slots not returned to free list: {after_gap:?}"
+        );
+        assert_eq!(after_gap.blocks_live, CHAIN_LEN, "cycle {cycle}");
+        assert_eq!(index.current_size(), CHAIN_LEN, "cycle {cycle}");
+        assert_eq!(
+            index.worker_block_count(worker_id),
+            CHAIN_LEN,
+            "cycle {cycle}"
+        );
+        assert!(
+            after_gap.arena_free_bytes > filled.arena_free_bytes,
+            "cycle {cycle}: pre-gap arena memory not freed"
+        );
+        assert_eq!(
+            after_gap.arena_bytes, filled.arena_bytes,
+            "cycle {cycle}: post-gap chain did not reuse freed arena memory"
+        );
+        assert!(
+            index
+                .find_matches(&content_hashes(&root), false)
+                .scores
+                .is_empty(),
+            "cycle {cycle}: pre-gap chain remained searchable"
+        );
+        assert_eq!(
+            index
+                .find_matches(&content_hashes(&post_ids), false)
+                .scores
+                .get(&worker_id)
+                .copied(),
+            Some(CHAIN_LEN as u32)
+        );
+        assert_eq!(
+            feed.cursor(id, 0),
+            Some(KvCursor {
+                applied: gap_seq,
+                replay_pending: false,
+                degraded: false,
+                publisher_incarnation: 0,
+            })
+        );
+
+        assert_eq!(
+            admit(
+                &feed,
+                id,
+                &batch(gap_seq + 1, None, vec![kv_cache_cleared()])
+            ),
+            SinkOutcome::Applied
+        );
+        assert_empty_reclaimed(&index, &empty, &format!("large_gap {cycle}"));
+        seq = gap_seq + 2;
+    }
+}
+
+#[test]
+fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
+    let (single_chain_live_bytes, _) = single_chain_baseline();
+    let (index, feed, id, worker_id) = open_standalone();
+    let empty = stats(&index);
+    let empty_live_bytes = live_bytes(&empty);
+    let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
+    let mut first_fill: Option<(usize, usize)> = None;
+
+    for cycle in 0..CYCLES {
+        let base_id = (cycle as i64 + 1) * 1_000;
+        let first_seq = if cycle == 0 { 1 } else { 3 };
+        let root = populate_chains(&feed, id, None, first_seq, base_id);
+        let filled = stats(&index);
+        assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
+        assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
+        assert_eq!(index.current_size(), BLOCKS_PER_POPULATE, "cycle {cycle}");
+        assert!(live_bytes(&filled) > empty_live_bytes, "cycle {cycle}");
+
+        match first_fill {
+            None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
+            Some((runs, arena)) => {
+                assert_eq!(
+                    filled.runs_allocated, runs,
+                    "cycle {cycle}: runs slab grew across publisher restarts"
+                );
+                assert_eq!(
+                    filled.arena_bytes, arena,
+                    "cycle {cycle}: arena grew across publisher restarts"
+                );
+            }
+        }
+
+        let post_ids = block_ids(base_id + 500, CHAIN_LEN);
+        assert_eq!(
+            admit(&feed, id, &batch(1, None, vec![stored(None, &post_ids)])),
+            SinkOutcome::Applied
+        );
+
+        let after_restart = stats(&index);
+        assert_eq!(
+            live_bytes(&after_restart),
+            single_chain_live_bytes,
+            "cycle {cycle}: pre-restart arena memory partially retained after restart: {after_restart:?}"
+        );
+        assert_eq!(after_restart.runs_live, 1, "cycle {cycle}");
+        assert_eq!(
+            after_restart.runs_allocated - after_restart.runs_free,
+            empty_runs_in_use + 1,
+            "cycle {cycle}: pre-restart run slots not returned to free list: {after_restart:?}"
+        );
+        assert_eq!(after_restart.blocks_live, CHAIN_LEN, "cycle {cycle}");
+        assert_eq!(index.current_size(), CHAIN_LEN, "cycle {cycle}");
+        assert_eq!(
+            index.worker_block_count(worker_id),
+            CHAIN_LEN,
+            "cycle {cycle}"
+        );
+        assert!(
+            after_restart.arena_free_bytes > filled.arena_free_bytes,
+            "cycle {cycle}: pre-restart arena memory not freed"
+        );
+        assert_eq!(
+            after_restart.arena_bytes, filled.arena_bytes,
+            "cycle {cycle}: post-restart chain did not reuse freed arena memory"
+        );
+        assert!(
+            index
+                .find_matches(&content_hashes(&root), false)
+                .scores
+                .is_empty(),
+            "cycle {cycle}: pre-restart blocks remained searchable"
+        );
+        assert_eq!(
+            index
+                .find_matches(&content_hashes(&post_ids), false)
+                .scores
+                .get(&worker_id)
+                .copied(),
+            Some(CHAIN_LEN as u32)
+        );
+        assert_eq!(
+            feed.cursor(id, 0),
+            Some(KvCursor {
+                applied: 1,
+                replay_pending: false,
+                degraded: false,
+                publisher_incarnation: 0,
+            })
+        );
+
+        assert_eq!(
+            admit(&feed, id, &batch(2, None, vec![kv_cache_cleared()])),
+            SinkOutcome::Applied
+        );
+        assert_empty_reclaimed(&index, &empty, &format!("restart {cycle}"));
+    }
+}
+
+#[test]
+fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
+    let (index, feed, id, worker_id) = open_standalone();
+    let empty = stats(&index);
+    let empty_live_bytes = live_bytes(&empty);
+    let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
+    let mut first_fill: Option<(usize, usize)> = None;
+
+    for cycle in 0..CYCLES {
+        let base_id = (cycle as i64 + 1) * 1_000;
+        let root = populate_chains(&feed, id, None, 1, base_id);
+        let filled = stats(&index);
+        assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
+        assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
+        assert_eq!(index.current_size(), BLOCKS_PER_POPULATE, "cycle {cycle}");
+        assert!(live_bytes(&filled) > empty_live_bytes, "cycle {cycle}");
+
+        match first_fill {
+            None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
+            Some((runs, arena)) => {
+                assert_eq!(
+                    filled.runs_allocated, runs,
+                    "cycle {cycle}: runs slab grew across data-loss resyncs"
+                );
+                assert_eq!(
+                    filled.arena_bytes, arena,
+                    "cycle {cycle}: arena grew across data-loss resyncs"
+                );
+            }
+        }
+
+        feed.resync(id, Some(0), ResyncReason::DataLoss);
+        assert_empty_reclaimed(&index, &empty, &format!("data_loss {cycle}"));
+        assert_eq!(index.worker_block_count(worker_id), 0, "cycle {cycle}");
+        assert!(
+            index
+                .find_matches(&content_hashes(&root), false)
+                .scores
+                .is_empty(),
+            "cycle {cycle}: pre-resync blocks still searchable"
+        );
+        assert_eq!(feed.cursor(id, 0), Some(KvCursor::default()));
+    }
+
+    let (first_runs, first_arena) = first_fill.expect("baseline fill");
+    let snap_root = block_ids(90_000, CHAIN_LEN);
+    let snap_branch = block_ids(90_100, CHAIN_LEN);
+    let chunks = snapshot_chunks(
+        11,
+        None,
+        &[
+            vec![stored(None, &snap_root)],
+            vec![stored(Some(snap_root[3]), &snap_branch)],
+        ],
+        (CHAIN_LEN * 2) as u64,
+    );
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].sequence_number, 10);
+    assert_eq!(chunks[1].sequence_number, 11);
+    for chunk in &chunks {
+        assert_eq!(admit(&feed, id, chunk), SinkOutcome::Applied);
+    }
+    assert_eq!(
+        feed.cursor(id, 0),
+        Some(KvCursor {
+            applied: 11,
+            replay_pending: false,
+            degraded: false,
+            publisher_incarnation: 0,
+        })
+    );
+
+    let rebuilt = stats(&index);
+    assert_eq!(rebuilt.runs_live, 2);
+    assert_eq!(
+        rebuilt.runs_allocated - rebuilt.runs_free,
+        empty_runs_in_use + 2,
+        "post-snapshot run slots mismatch: {rebuilt:?}"
+    );
+    assert_eq!(rebuilt.blocks_live, CHAIN_LEN * 2);
+    assert_eq!(rebuilt.runs_allocated, first_runs);
+    assert_eq!(rebuilt.arena_bytes, first_arena);
+
+    let mut branch_path = snap_root[..4].to_vec();
+    branch_path.extend_from_slice(&snap_branch);
+    assert_eq!(
+        index
+            .find_matches(&content_hashes(&branch_path), false)
+            .scores
+            .get(&worker_id)
+            .copied(),
+        Some((4 + CHAIN_LEN) as u32)
+    );
+
+    feed.resync(id, Some(0), ResyncReason::DataLoss);
+    assert_empty_reclaimed(&index, &empty, "data_loss post-snapshot");
+}
+
+#[test]
+fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
+    let (_, single_chain_delta) = single_chain_baseline();
+    let (index, feed, id, rank0_id, rank1_id) = open_shared_two_ranks();
+
+    let rank0_root = block_ids(1, CHAIN_LEN);
+    let rank0_branch = block_ids(101, CHAIN_LEN);
+    assert_eq!(
+        admit(
+            &feed,
+            id,
+            &batch(1, Some(0), vec![stored(None, &rank0_root)])
+        ),
+        SinkOutcome::Applied
+    );
+    assert_eq!(
+        admit(
+            &feed,
+            id,
+            &batch(2, Some(0), vec![stored(Some(rank0_root[3]), &rank0_branch)])
+        ),
+        SinkOutcome::Applied
+    );
+
+    let rank0_root_query = content_hashes(&rank0_root);
+    let mut rank0_full_ids = rank0_root[..=3].to_vec();
+    rank0_full_ids.extend_from_slice(&rank0_branch);
+    let rank0_full_query = content_hashes(&rank0_full_ids);
+    let rank0_blocks = CHAIN_LEN * 2;
+    let rank0_full_depth = (4 + CHAIN_LEN) as u32;
+
+    let baseline = stats(&index);
+    let baseline_live_bytes = live_bytes(&baseline);
+    let baseline_runs_in_use = baseline.runs_allocated - baseline.runs_free;
+    assert_eq!(baseline.runs_live, 2);
+    assert_eq!(baseline.blocks_live, rank0_blocks);
+    assert_eq!(index.worker_block_count(rank0_id), rank0_blocks);
+    assert_eq!(index.worker_block_count(rank1_id), 0);
+
+    let mut first_fill: Option<(usize, usize)> = None;
+
+    for cycle in 0..CYCLES {
+        let base_id = (cycle as i64 + 1) * 1_000;
+        let first_seq = if cycle == 0 { 1 } else { 3 };
+        let rank1_root = populate_chains(&feed, id, Some(1), first_seq, base_id);
+        let filled = stats(&index);
+        assert_eq!(
+            filled.runs_live,
+            baseline.runs_live + RUNS_PER_POPULATE,
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            filled.blocks_live,
+            rank0_blocks + BLOCKS_PER_POPULATE,
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            index.worker_block_count(rank1_id),
+            BLOCKS_PER_POPULATE,
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            index.worker_block_count(rank0_id),
+            rank0_blocks,
+            "cycle {cycle}"
+        );
+        assert!(live_bytes(&filled) > baseline_live_bytes, "cycle {cycle}");
+
+        match first_fill {
+            None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
+            Some((runs, arena)) => {
+                assert_eq!(
+                    filled.runs_allocated, runs,
+                    "cycle {cycle}: runs slab grew across rank-1 restarts"
+                );
+                assert!(
+                    filled.arena_bytes <= arena + ROOT_TABLE_GROWTH_SLACK,
+                    "cycle {cycle}: arena grew past +{ROOT_TABLE_GROWTH_SLACK} B across rank-1 restarts: {filled:?} vs {arena}"
+                );
+            }
+        }
+
+        let post_ids = block_ids(base_id + 500, CHAIN_LEN);
+        assert_eq!(
+            admit(&feed, id, &batch(1, Some(1), vec![stored(None, &post_ids)])),
+            SinkOutcome::Applied
+        );
+
+        let after_restart = stats(&index);
+        assert!(
+            live_bytes(&after_restart)
+                <= baseline_live_bytes + single_chain_delta + ROOT_TABLE_STEP_SLACK,
+            "cycle {cycle}: pre-restart rank-1 arena memory partially retained after restart: {after_restart:?}"
+        );
+        assert_eq!(
+            after_restart.runs_live,
+            baseline.runs_live + 1,
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            after_restart.runs_allocated - after_restart.runs_free,
+            baseline_runs_in_use + 1,
+            "cycle {cycle}: pre-restart rank-1 run slots not returned to free list: {after_restart:?}"
+        );
+        assert_eq!(
+            after_restart.blocks_live,
+            rank0_blocks + CHAIN_LEN,
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            index.worker_block_count(rank1_id),
+            CHAIN_LEN,
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            index.worker_block_count(rank0_id),
+            rank0_blocks,
+            "cycle {cycle}"
+        );
+        assert!(
+            after_restart.arena_free_bytes > filled.arena_free_bytes,
+            "cycle {cycle}: rank-1 arena memory not freed on restart"
+        );
+        assert!(
+            index
+                .find_matches(&content_hashes(&rank1_root), false)
+                .scores
+                .is_empty(),
+            "cycle {cycle}: pre-restart rank-1 blocks remained searchable"
+        );
+        assert_eq!(
+            index
+                .find_matches(&content_hashes(&post_ids), false)
+                .scores
+                .get(&rank1_id)
+                .copied(),
+            Some(CHAIN_LEN as u32)
+        );
+        assert_eq!(
+            index
+                .find_matches(&rank0_root_query, false)
+                .scores
+                .get(&rank0_id)
+                .copied(),
+            Some(CHAIN_LEN as u32)
+        );
+        assert_eq!(
+            index
+                .find_matches(&rank0_full_query, false)
+                .scores
+                .get(&rank0_id)
+                .copied(),
+            Some(rank0_full_depth)
+        );
+
+        assert_eq!(
+            admit(&feed, id, &batch(2, Some(1), vec![kv_cache_cleared()])),
+            SinkOutcome::Applied
+        );
+
+        let after_clear = stats(&index);
+        assert_eq!(after_clear.runs_live, baseline.runs_live, "cycle {cycle}");
+        assert_eq!(
+            after_clear.runs_allocated - after_clear.runs_free,
+            baseline_runs_in_use,
+            "cycle {cycle}: rank-1 run slots not returned to free list: {after_clear:?}"
+        );
+        assert_eq!(after_clear.blocks_live, rank0_blocks, "cycle {cycle}");
+        assert_eq!(index.worker_block_count(rank1_id), 0, "cycle {cycle}");
+        assert_eq!(
+            index.worker_block_count(rank0_id),
+            rank0_blocks,
+            "cycle {cycle}"
+        );
+        assert_eq!(index.current_size(), rank0_blocks, "cycle {cycle}");
+        assert!(
+            after_clear.arena_free_bytes > after_restart.arena_free_bytes,
+            "cycle {cycle}: post-restart rank-1 run not freed on clear"
+        );
+        assert!(
+            live_bytes(&after_clear) <= baseline_live_bytes + ROOT_TABLE_STEP_SLACK,
+            "cycle {cycle}: rank-1 arena bytes not returned to free lists: {after_clear:?}"
+        );
+        assert!(
+            index.debug_blocks().iter().all(|(w, ..)| *w == rank0_id),
+            "cycle {cycle}: rank-1 blocks remained in index"
+        );
+        assert_eq!(
+            index
+                .find_matches(&rank0_full_query, false)
+                .scores
+                .get(&rank0_id)
+                .copied(),
+            Some(rank0_full_depth)
+        );
+    }
+}

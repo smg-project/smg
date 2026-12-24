@@ -20,6 +20,7 @@ use engine_zmq_client::{
         Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
     },
     protocol::{
+        cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
         sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
@@ -96,6 +97,37 @@ pub struct RankLoadSample {
     pub received_at: std::time::Instant,
     pub age: Duration,
     pub measured_at: Instant,
+}
+
+/// Reported load snapshot for one rank paired with its optional queued-token count.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ObservedRankLoad {
+    pub snapshot: SchedulerLoadSnapshot,
+    pub waiting_uncached_tokens: Option<u64>,
+}
+
+/// Bulk per-rank load read from one routing lock acquisition.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RankLoadsSnapshot {
+    pub loads: Vec<ObservedRankLoad>,
+    pub sampled_at: Option<std::time::Instant>,
+    pub dp_rank_count: i32,
+    pub dp_rank_count_unverified: bool,
+}
+
+impl RankLoadsSnapshot {
+    /// Convert into [`WorkerLoadResponse`], dropping optional queued-token presence.
+    pub fn into_worker_load_response(self) -> WorkerLoadResponse {
+        WorkerLoadResponse {
+            sampled_at: self.sampled_at,
+            dp_rank_count: self.dp_rank_count,
+            dp_rank_count_unverified: self.dp_rank_count_unverified,
+            loads: self.loads.into_iter().map(|row| row.snapshot).collect(),
+            ..Default::default()
+        }
+    }
 }
 
 /// An unconfigured vLLM wire keeps the engine's `auto` (xgrammar, every kind); the other wires
@@ -1757,6 +1789,27 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Receiver that turns `true` once the underlying engine connection closes terminally.
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.closed(),
+            ZmqBackend::TokenSpeed(client) => client.closed(),
+            ZmqBackend::Sglang(client) => client.closed(),
+            ZmqBackend::Trtllm(client) => client.closed(),
+        }
+    }
+
+    /// Wait until queued stream-drop aborts are handed to the input socket or the client stops.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn flush_aborts(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.flush_aborts().await,
+            ZmqBackend::TokenSpeed(client) => client.flush_aborts().await,
+            ZmqBackend::Sglang(client) => client.flush_aborts().await,
+            ZmqBackend::Trtllm(client) => client.flush_aborts().await,
+        }
+    }
+
     /// Health as an RPC-shaped response, derived from local liveness.
     pub fn health_check(&self) -> vllm::HealthCheckResponse {
         let alive = self.is_alive();
@@ -2048,26 +2101,42 @@ impl ZmqEngineClient {
     /// Per-rank load from the scheduler stats piggybacked on output batches, numbered by engine
     /// index, in the shape of the gRPC `GetLoads` response.
     pub fn get_loads(&self) -> WorkerLoadResponse {
+        self.rank_loads_by_index().into_worker_load_response()
+    }
+
+    fn rank_loads_by_index(&self) -> RankLoadsSnapshot {
         let engines = self.engines();
         let expected = self.engine_count();
-        let loads: Vec<SchedulerLoadSnapshot> = engines
+        let obs = match &self.backend {
+            ZmqBackend::Vllm(c) => c.engine_load_observations(),
+            ZmqBackend::TokenSpeed(c) => c.engine_load_observations(),
+            ZmqBackend::Sglang(c) => c.engine_load_observations(),
+            ZmqBackend::Trtllm(c) => c.engine_load_observations(),
+        };
+        let loads: Vec<_> = engines
             .iter()
-            .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
+            .filter_map(|e| self.observed_from(&obs, e.engine_id.engine_index()?))
             .collect();
         let all_covered = expected > 0 && loads.len() == expected;
-        Self::load_report(expected, all_covered, loads)
+        Self::rank_loads_report(expected, all_covered, loads)
     }
 
     /// A TokenSpeed rank is its engine's index only when the ranks dialled in at indices 0..n in
     /// rank order; the other dialects place a pin by index.
     pub fn get_loads_by_rank(&self) -> WorkerLoadResponse {
-        let ZmqBackend::TokenSpeed(_) = &self.backend else {
-            return self.get_loads();
+        self.rank_loads_by_rank().into_worker_load_response()
+    }
+
+    /// Per-rank load snapshots and optional queued-token counts read under one routing lock.
+    pub fn rank_loads_by_rank(&self) -> RankLoadsSnapshot {
+        let ZmqBackend::TokenSpeed(c) = &self.backend else {
+            return self.rank_loads_by_index();
         };
         let expected = self.engine_count();
         let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
+        let observations = c.engine_load_observations();
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
-            self.reported_load(index)
+            self.observed_from(&observations, index)
         });
         let all_covered = expected > 0
             && self.meta.tokenspeed.ranks.len() == expected
@@ -2075,29 +2144,28 @@ impl ZmqEngineClient {
             && loads
                 .iter()
                 .enumerate()
-                .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
-        Self::load_report(expected_ranks, all_covered, loads)
+                .all(|(rank, row)| i32::try_from(rank) == Ok(row.snapshot.dp_rank));
+        Self::rank_loads_report(expected_ranks, all_covered, loads)
     }
 
-    fn load_report(
+    fn rank_loads_report(
         expected_ranks: usize,
         all_covered: bool,
-        loads: Vec<SchedulerLoadSnapshot>,
-    ) -> WorkerLoadResponse {
-        WorkerLoadResponse {
+        loads: Vec<ObservedRankLoad>,
+    ) -> RankLoadsSnapshot {
+        RankLoadsSnapshot {
             // A shared poll can only acknowledge dispatches through its oldest row.
-            sampled_at: loads.iter().filter_map(|row| row.sampled_at).min(),
+            sampled_at: loads.iter().filter_map(|row| row.snapshot.sampled_at).min(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             dp_rank_count_unverified: !all_covered,
             loads,
-            ..Default::default()
         }
     }
 
     /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
-    /// when no such engine has reported.
+    /// when the connection is closed or no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        self.has_engine(dp_rank)
+        (self.is_alive() && self.has_engine(dp_rank))
             .then(|| self.relay_load(dp_rank))
             .flatten()
     }
@@ -2118,8 +2186,11 @@ impl ZmqEngineClient {
 
     /// Reported load of the engine at `dp_rank` (resolved through TokenSpeed's handshake rank table
     /// on TokenSpeed) paired with its receipt time, sample age, and measurement instant, its
-    /// prefill work left as sampled for the reader to decay; `None` if unknown or cold.
+    /// prefill work left as sampled for the reader to decay; `None` if closed, unknown, or cold.
     pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
+        if !self.is_alive() {
+            return None;
+        }
         let aging = if self.has_load_heartbeat() {
             IdleAging::FromLastBatch
         } else {
@@ -2153,6 +2224,9 @@ impl ZmqEngineClient {
     /// [`Self::rank_load`] for the rank a pin reaches, resolved on TokenSpeed through the handshake
     /// rank table.
     pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
+        if !self.is_alive() {
+            return None;
+        }
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.rank_load(dp_rank);
         };
@@ -2177,13 +2251,18 @@ impl ZmqEngineClient {
         self.meta.tokenspeed.ranks.rank_of_index(engine_index)
     }
 
-    /// For a caller that holds the index of a connected engine; `None` until it has reported.
-    fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.observed_load(engine_index)
-            .map(|(mut load, received_at)| {
-                load.sampled_at = self.has_load_heartbeat().then_some(received_at);
-                load
-            })
+    fn observed_from(
+        &self,
+        obs: &[(u32, EngineLoad, std::time::Instant)],
+        index: u32,
+    ) -> Option<ObservedRankLoad> {
+        let (_, load, received_at) = obs[obs.binary_search_by_key(&index, |&(i, _, _)| i).ok()?];
+        let mut snapshot = Self::snapshot_of(index, load);
+        snapshot.sampled_at = self.has_load_heartbeat().then_some(received_at);
+        Some(ObservedRankLoad {
+            snapshot,
+            waiting_uncached_tokens: load.num_waiting_uncached_tokens,
+        })
     }
 
     fn snapshot_of(engine_index: u32, load: EngineLoad) -> SchedulerLoadSnapshot {
@@ -2234,6 +2313,26 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.take_kv_transfer(),
             ZmqBackend::Sglang(client) => client.take_kv_transfer(),
             ZmqBackend::Trtllm(client) => client.take_kv_transfer(),
+        }
+    }
+
+    /// [`Client::keep_cache_hits`].
+    pub fn keep_cache_hits(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.keep_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.keep_cache_hits(),
+            ZmqBackend::Sglang(client) => client.keep_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.keep_cache_hits(),
+        }
+    }
+
+    /// [`Client::take_cache_hits`]; empty on a wire that carries none.
+    pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.take_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.take_cache_hits(),
+            ZmqBackend::Sglang(client) => client.take_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.take_cache_hits(),
         }
     }
 
@@ -5147,6 +5246,12 @@ mod tests {
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
         client.meta.engines_compared.store(0, Ordering::Relaxed);
+        let bulk = client.rank_loads_by_rank();
+        assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 0);
+        assert!(!bulk.dp_rank_count_unverified);
+        assert_eq!(bulk.loads.len(), 1);
+        assert_eq!(bulk.loads[0].waiting_uncached_tokens, None);
+        assert_eq!(bulk.loads[0].snapshot.active_token_usage, Some(0.0));
         let sample = client
             .rank_load_sample_by_rank(0)
             .expect("rank 0 load sample");
@@ -5155,6 +5260,7 @@ mod tests {
         assert_eq!(sample.waiting_uncached_tokens, None);
         for snapshot in [
             &loads.loads[0],
+            &bulk.loads[0].snapshot,
             &sample.snapshot,
             &client.rank_load(0).expect("rank 0 load"),
         ] {
@@ -5168,6 +5274,264 @@ mod tests {
                 Some(0.0),
                 "drained rank should forward zero active KV usage"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rank_loads_clear_after_terminal_engine_disconnect() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+            ENGINE_CORE_DEAD_SENTINEL,
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let stats = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 4,
+                num_waiting_reqs: 2,
+                kv_cache_usage: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&stats).unwrap())])
+            .await
+            .expect("send stats");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.rank_load(0).is_none() {
+            assert!(Instant::now() < deadline, "stats recorded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(client.rank_load_by_rank(0).is_some());
+        assert!(client.rank_load_sample_by_rank(0).is_some());
+        assert_eq!(client.get_loads().loads.len(), 1);
+
+        engine
+            .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+            .await
+            .expect("send dead sentinel");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.is_alive() {
+            assert!(Instant::now() < deadline, "client closes");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(client.rank_load(0).is_none());
+        assert!(client.rank_load_by_rank(0).is_none());
+        assert!(client.rank_load_sample_by_rank(0).is_none());
+        assert!(client.get_loads().loads.is_empty());
+        assert!(client.rank_loads_by_rank().loads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rank_loads_by_rank_preserves_waiting_uncached_tokens_and_rank_order() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            mock_engine::{connect_to_frontend, default_ready_response},
+            protocol::{
+                handshake::EngineCoreReadyResponse,
+                tokenspeed::output::{
+                    BatchTokenIDOutSlim, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+                    FINISHED_MESSAGES, FINISHED_STATUS_CODES, NUM_RESIDENT_TOKENS,
+                    NUM_WAITING_UNCACHED_TOKENS,
+                },
+            },
+            EngineId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = format!("ipc://{}/handshake.sock", dir.path().display());
+        let input = format!("ipc://{}/input.sock", dir.path().display());
+        let output = format!("ipc://{}/output.sock", dir.path().display());
+        let mut base_ready = default_ready_response();
+        base_ready.positional_layouts.insert(
+            BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+            BASE_COLUMN_NAMES
+                .into_iter()
+                .chain([
+                    FINISHED_STATUS_CODES,
+                    FINISHED_MESSAGES,
+                    NUM_RESIDENT_TOKENS,
+                    NUM_WAITING_UNCACHED_TOKENS,
+                ])
+                .map(str::to_string)
+                .collect(),
+        );
+        let declared = [(0u32, 2u32), (1, 0), (2, 1)];
+        let ranks = declared.iter().map(|&(index, rank)| {
+            let handshake = handshake.clone();
+            let ready = EngineCoreReadyResponse {
+                data_parallel_size: 3,
+                data_parallel_rank: rank,
+                ..base_ready.clone()
+            };
+            async move {
+                connect_to_frontend(&handshake, EngineId::from_engine_index(index), ready).await
+            }
+        });
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                3,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(ranks),
+        );
+        let client = client.expect("adapter connect");
+        let mut engines: Vec<_> = engines.into_iter().map(|e| e.expect("engine")).collect();
+
+        let send_load = |index: u32, waiting: u64, uncached: Option<u64>| BatchTokenIDOutSlim {
+            engine_index: index,
+            num_running: u64::from(index) + 1,
+            num_waiting: waiting,
+            kv_total_pages: 10,
+            num_waiting_uncached_tokens: uncached,
+            ..Default::default()
+        };
+        engines[1]
+            .send_output(vec![bytes::Bytes::from(
+                encode_msgpack(&send_load(1, 1, Some(0))).unwrap(),
+            )])
+            .await
+            .unwrap();
+        engines[2]
+            .send_output(vec![bytes::Bytes::from(
+                encode_msgpack(&send_load(2, 1, None)).unwrap(),
+            )])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.engine_load(1).is_none() || client.engine_load(2).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("partial reports arrive");
+
+        client.meta.engines_compared.store(0, Ordering::Relaxed);
+        let partial = client.rank_loads_by_rank();
+        assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 0);
+        assert!(partial.dp_rank_count_unverified);
+        assert_eq!(partial.dp_rank_count, 3);
+        assert_eq!(
+            partial
+                .loads
+                .iter()
+                .map(|r| (
+                    r.snapshot.dp_rank,
+                    r.snapshot.num_running_reqs,
+                    r.waiting_uncached_tokens,
+                ))
+                .collect::<Vec<_>>(),
+            vec![(0, 2, Some(0)), (1, 3, None)]
+        );
+
+        engines[0]
+            .send_output(vec![bytes::Bytes::from(
+                encode_msgpack(&send_load(0, 2, Some(512))).unwrap(),
+            )])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.engine_load(0).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("final report arrives");
+
+        let full = client.rank_loads_by_rank();
+        assert!(!full.dp_rank_count_unverified);
+        assert_eq!(full.dp_rank_count, 3);
+        assert_eq!(
+            full.sampled_at,
+            full.loads
+                .iter()
+                .filter_map(|r| r.snapshot.sampled_at)
+                .min()
+        );
+        assert_eq!(
+            full.loads
+                .iter()
+                .map(|r| (
+                    r.snapshot.dp_rank,
+                    r.snapshot.num_running_reqs,
+                    r.snapshot.num_waiting_reqs,
+                    r.snapshot.num_waiting_uncached_tokens,
+                    r.waiting_uncached_tokens,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 2, 1, 0, Some(0)),
+                (1, 3, 1, 0, None),
+                (2, 1, 2, 512, Some(512)),
+            ]
+        );
+        let expected_sampled_at = full.sampled_at;
+        let expected_rows: Vec<_> = full
+            .loads
+            .iter()
+            .map(|r| {
+                (
+                    r.snapshot.dp_rank,
+                    r.snapshot.num_running_reqs,
+                    r.snapshot.num_waiting_reqs,
+                    r.snapshot.num_waiting_uncached_tokens,
+                    r.snapshot.sampled_at,
+                )
+            })
+            .collect();
+        let projected = full.into_worker_load_response();
+        assert_eq!(projected.dp_rank_count, 3);
+        assert!(!projected.dp_rank_count_unverified);
+        assert_eq!(projected.sampled_at, expected_sampled_at);
+        assert_eq!(
+            projected
+                .loads
+                .iter()
+                .map(|r| (
+                    r.dp_rank,
+                    r.num_running_reqs,
+                    r.num_waiting_reqs,
+                    r.num_waiting_uncached_tokens,
+                    r.sampled_at,
+                ))
+                .collect::<Vec<_>>(),
+            expected_rows
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_aborts_delivers_dropped_vllm_stream_abort_before_client_drop() {
+        for iteration in 0..10 {
+            let id = format!("flush-vllm-{iteration}");
+            let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+            let streams = client
+                .generate_vllm_streams(vllm_request(&id, None, false))
+                .await
+                .expect("submit vllm request");
+            let add = next_add(&mut engine).await;
+            assert_eq!(add.request_id, id);
+
+            drop(streams);
+            client.flush_aborts().await;
+            drop(client);
+
+            match tokio::time::timeout(Duration::from_secs(2), engine.recv()).await {
+                Ok(Ok(EngineInbound::Abort(ids))) => assert_eq!(ids, vec![id]),
+                other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
+            }
         }
     }
 }

@@ -1,57 +1,92 @@
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[cfg(test)]
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
+use super::slots::DeliveryGate;
 use crate::identity::basic::Worker;
 
 const DENSE_RANK_CAP: usize = 256;
 
+#[cfg(test)]
+type DeliverPause = (i32, oneshot::Sender<()>, mpsc::Receiver<()>);
+
 #[derive(Default)]
 pub(super) struct EngineRoster {
-    by_rank: Vec<Option<Arc<dyn Worker>>>,
-    overflow: FxHashMap<usize, Vec<Arc<dyn Worker>>>,
-    unpinned: Vec<Arc<dyn Worker>>,
+    by_rank: Vec<Option<usize>>,
+    overflow: FxHashMap<usize, Vec<usize>>,
+    unpinned: Vec<usize>,
     all: Vec<Arc<dyn Worker>>,
     /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
     gauges: Vec<Option<metrics::Gauge>>,
+    gates: Vec<DeliveryGate>,
+    /// Paired 1:1 with `all`: set when this task connects or delivers a load record to `all[i]`.
+    connected: Vec<Arc<AtomicBool>>,
+    /// Filed `Events` members no longer held by the registry, retained until purged.
+    retained: Vec<Arc<dyn Worker>>,
+    #[cfg(test)]
+    before_deliver: parking_lot::Mutex<Option<DeliverPause>>,
 }
 
 impl EngineRoster {
     pub(super) fn from_entries<'a>(
-        entries: impl IntoIterator<Item = (&'a Arc<dyn Worker>, Option<metrics::Gauge>)>,
+        entries: impl IntoIterator<
+            Item = (
+                &'a Arc<dyn Worker>,
+                Option<metrics::Gauge>,
+                DeliveryGate,
+                Arc<AtomicBool>,
+            ),
+        >,
     ) -> Self {
         let mut roster = Self::default();
-        for (worker, gauge) in entries {
+        for (worker, gauge, gate, connected) in entries {
+            let idx = roster.all.len();
             roster.all.push(Arc::clone(worker));
             roster.gauges.push(gauge);
+            roster.gates.push(gate);
+            roster.connected.push(connected);
             match worker.dp_rank() {
                 Some(rank) if rank < DENSE_RANK_CAP => {
                     if roster.by_rank.len() <= rank {
                         roster.by_rank.resize(rank + 1, None);
                     }
                     if roster.by_rank[rank].is_none() {
-                        roster.by_rank[rank] = Some(Arc::clone(worker));
+                        roster.by_rank[rank] = Some(idx);
                     } else {
-                        roster
-                            .overflow
-                            .entry(rank)
-                            .or_default()
-                            .push(Arc::clone(worker));
+                        roster.overflow.entry(rank).or_default().push(idx);
                     }
                 }
                 Some(rank) => {
-                    roster
-                        .overflow
-                        .entry(rank)
-                        .or_default()
-                        .push(Arc::clone(worker));
+                    roster.overflow.entry(rank).or_default().push(idx);
                 }
-                None => roster.unpinned.push(Arc::clone(worker)),
+                None => roster.unpinned.push(idx),
             }
         }
         roster
+    }
+
+    pub(super) fn with_retained(mut self, retained: Vec<Arc<dyn Worker>>) -> Self {
+        self.retained = retained;
+        self
+    }
+
+    /// Empty delivery tables retaining current members plus `extra` through sink purge.
+    pub(super) fn purge_retained(&self, extra: Option<Arc<dyn Worker>>) -> Self {
+        let mut retained =
+            Vec::with_capacity(self.all.len() + self.retained.len() + usize::from(extra.is_some()));
+        retained.extend(self.all.iter().cloned());
+        retained.extend(self.retained.iter().cloned());
+        retained.extend(extra);
+        Self::default().with_retained(retained)
     }
 
     #[cfg(test)]
@@ -71,28 +106,86 @@ impl EngineRoster {
         self.all.iter().zip(self.gauges.iter().map(Option::as_ref))
     }
 
+    pub(super) fn visit_if_live(
+        &self,
+        worker: &Arc<dyn Worker>,
+        mut visit: impl FnMut(&Arc<dyn Worker>),
+    ) -> bool {
+        let Some(idx) = self
+            .all
+            .iter()
+            .position(|m| std::ptr::addr_eq(Arc::as_ptr(m), Arc::as_ptr(worker)))
+        else {
+            return false;
+        };
+        let live = self.gates[idx].read();
+        if *live {
+            visit(&self.all[idx]);
+            return true;
+        }
+        false
+    }
+
+    /// The reader's connect turn, under `avail_lock`. Marks a membership behind a closed gate
+    /// too: a same-URL replacement reads the replaced flag once it has published its roster.
+    pub(super) fn mark_connected(&self) {
+        for connected in &self.connected {
+            connected.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
     /// Unpinned members receive every non-negative rank.
     pub(super) fn for_rank(&self, dp_rank: i32, mut visit: impl FnMut(&Arc<dyn Worker>)) -> bool {
+        self.visit_rank(dp_rank, false, &mut visit)
+    }
+
+    /// Like [`Self::for_rank`], marking each live visited membership connected before `visit`.
+    pub(super) fn for_rank_connected(
+        &self,
+        dp_rank: i32,
+        mut visit: impl FnMut(&Arc<dyn Worker>),
+    ) -> bool {
+        self.visit_rank(dp_rank, true, &mut visit)
+    }
+
+    fn visit_rank(
+        &self,
+        dp_rank: i32,
+        mark_connected: bool,
+        visit: &mut impl FnMut(&Arc<dyn Worker>),
+    ) -> bool {
+        #[cfg(test)]
+        if let Some((_, entered, release)) = self.take_deliver_pause(dp_rank) {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let Ok(rank) = usize::try_from(dp_rank) else {
             return false;
         };
         let mut hit = false;
-        if let Some(worker) = self.by_rank.get(rank).and_then(Option::as_ref) {
-            visit(worker);
-            hit = true;
+        let mut deliver = |idx: usize| {
+            let live = self.gates[idx].read();
+            if *live {
+                if mark_connected {
+                    self.connected[idx].store(true, Ordering::SeqCst);
+                }
+                visit(&self.all[idx]);
+                hit = true;
+            }
+        };
+        if let Some(&Some(idx)) = self.by_rank.get(rank) {
+            deliver(idx);
         }
         if !self.overflow.is_empty() {
-            if let Some(workers) = self.overflow.get(&rank) {
-                for worker in workers {
-                    visit(worker);
-                    hit = true;
+            if let Some(indices) = self.overflow.get(&rank) {
+                for &idx in indices {
+                    deliver(idx);
                 }
             }
         }
-        for worker in &self.unpinned {
-            visit(worker);
-            hit = true;
+        for &idx in &self.unpinned {
+            deliver(idx);
         }
         hit
     }
@@ -113,11 +206,31 @@ mod tests {
         pub(in crate::kv_events) fn from_workers<'a>(
             workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
         ) -> Self {
-            Self::from_entries(
-                workers
-                    .into_iter()
-                    .map(|w| (w, Some(Metrics::kv_events_unavailable_gauge(w.url())))),
-            )
+            Self::from_entries(workers.into_iter().map(|w| {
+                (
+                    w,
+                    Some(Metrics::kv_events_unavailable_gauge(w.url())),
+                    Arc::new(parking_lot::RwLock::new(true)),
+                    Arc::new(super::AtomicBool::new(false)),
+                )
+            }))
+        }
+
+        pub(in crate::kv_events) fn pause_before_deliver(
+            &self,
+            dp_rank: i32,
+            entered: super::oneshot::Sender<()>,
+            release: super::mpsc::Receiver<()>,
+        ) {
+            *self.before_deliver.lock() = Some((dp_rank, entered, release));
+        }
+
+        pub(super) fn take_deliver_pause(&self, dp_rank: i32) -> Option<super::DeliverPause> {
+            let mut slot = self.before_deliver.lock();
+            slot.as_ref()
+                .is_some_and(|(rank, _, _)| *rank == dp_rank)
+                .then(|| slot.take())
+                .flatten()
         }
     }
 

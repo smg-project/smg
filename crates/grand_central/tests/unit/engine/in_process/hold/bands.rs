@@ -169,16 +169,13 @@ fn asked_behind_the_store(
 
 #[test]
 fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
-    let told = |mode: AdmissionMode, queues: Option<Value>| {
+    let told = |queues: Option<Value>| {
         let load_limits =
             json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
         let mut document = holding(stock("round_robin"), 1, load_limits, 3);
         if let Some(queues) = queues {
             document = queued(document, queues);
         }
-        let batch = document.admissions.get_mut("batch").expect("the admission");
-        let scheduler = batch.scheduler.as_mut().expect("a scheduler");
-        scheduler.mode = mode;
         let mut rows = Vec::new();
         hosted(&document).admission_counts(|row| {
             if row.result == AdmissionResult::BandFull {
@@ -187,16 +184,13 @@ fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
         });
         rows
     };
-    let enforce = AdmissionMode::Enforce;
-    assert!(told(enforce, None).is_empty(), "one queue, no row");
+    assert!(told(None).is_empty(), "one queue, no row");
     let queues = json!([
         { "priority": -101, "size": 3, "timeout_ms": 1000 },
         { "priority": -100, "size": 1, "timeout_ms": 250 },
         { "priority": -1, "size": 3, "timeout_ms": 1000 },
     ]);
-    let counting = told(AdmissionMode::CountOnly, Some(queues.clone()));
-    assert!(counting.is_empty(), "no row under count-only: {counting:?}");
-    let listed = told(enforce, Some(queues));
+    let listed = told(Some(queues));
     assert!(listed.contains(&(Some(-100), 0)), "{listed:?}");
     assert!(listed.iter().all(|(_, count)| *count == 0), "{listed:?}");
 }
@@ -360,6 +354,7 @@ fn a_queue_covering_every_priority_sizes_a_ticket_only_until_it_starves() {
         let turn = Part {
             tokens: 40,
             uncached: 0,
+            output: 0,
         };
         assert!(Room::book(&room, turn, FIRST, Some(i32::MAX)));
         let facts = RequestFacts {
@@ -415,6 +410,7 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
         let part = Part {
             tokens: 500,
             uncached: 100,
+            output: 0,
         };
         let lower = if reserves { 1 } else { 2 };
         for (band, free) in [(-100, lower), (-5, 2)] {
@@ -443,7 +439,7 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
 }
 
 #[test]
-fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
+fn a_reserve_holds_the_lower_band_while_the_upper_band_passes() {
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&reserving(logging(
@@ -455,21 +451,21 @@ fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
     let members = PublishedList::new(pool(2));
     let place = |priority: i32| {
         let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
-    let mut sent = [place(-100), place(-100)];
+    let mut sent = [place(-100).expect("1"), place(-100).expect("2")];
     for placed in &mut sent {
         placed.sent(Side::Single);
     }
     assert_eq!(held(engine).0, [2.0]);
-    let over = place(-100);
-    let high = place(-5);
+    assert!(matches!(place(-100), Err(Unplaced::Held(_))));
+    let high = place(-5).expect("upper band passes");
     let low = |result| counted_in(engine, Some(-100), result);
     assert_eq!(low(AdmissionResult::Passed), 2);
-    assert_eq!(low(AdmissionResult::WouldHold), 1, "at its band's ceiling");
+    assert_eq!(low(AdmissionResult::Held), 1, "at its band's ceiling");
     assert_eq!(counted_in(engine, None, AdmissionResult::Passed), 1);
-    assert_eq!(counted_in(engine, None, AdmissionResult::WouldHold), 0);
-    drop((sent, over, high));
+    assert_eq!(counted_in(engine, None, AdmissionResult::Held), 0);
+    drop((sent, high));
 }
 
 #[tokio::test]

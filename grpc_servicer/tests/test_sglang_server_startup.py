@@ -354,8 +354,10 @@ def test_the_planned_warm_up_stays_off_on_a_disaggregation_role(monkeypatch, ser
     asked = Mock(return_value=None)
     monkeypatch.setattr(server_mod, "warmup_inputs", asked)
     single = SimpleNamespace(disaggregation_mode="null")
-    assert server_mod._planned_warmup(single, SimpleNamespace(), channel=None) is None
+    info = SimpleNamespace(default_sampling_params_json='{"repetition_penalty":1.05}')
+    assert server_mod._planned_warmup(single, info, channel=None) is None
     asked.assert_called_once()
+    assert asked.call_args.args[1]["default_sampling_params_json"] == '{"repetition_penalty":1.05}'
 
 
 def test_a_failed_planned_warm_up_never_ends_the_server(monkeypatch, server_mod, caplog):
@@ -735,6 +737,12 @@ def test_request_tracing_initializes_after_the_runtime_context_is_published(
     starts each request's trace from the Router's context."""
     events = []
     monkeypatch.setattr(server_mod, "publish", lambda _args, role: events.append(f"publish:{role}"))
+    monkeypatch.setattr(
+        server_mod, "resolve_server_args", lambda _args: events.append("resolve_server_args")
+    )
+    monkeypatch.setattr(
+        server_mod, "resolve_auto_parsers", lambda _args: events.append("resolve_auto_parsers")
+    )
 
     def init_tracing():
         events.append("tracing")
@@ -749,7 +757,15 @@ def test_request_tracing_initializes_after_the_runtime_context_is_published(
     monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "python")
     with pytest.raises(RuntimeError, match="stop here"):
         asyncio.run(server_mod.serve_grpc(SimpleNamespace(disaggregation_mode="null")))
-    assert events == ["publish:tokenizer", "tracing", "launch"]
+    # Detection reads resolved fields (the model config SGLang's architecture
+    # defaults use), so resolution comes first.
+    assert events == [
+        "resolve_server_args",
+        "resolve_auto_parsers",
+        "publish:tokenizer",
+        "tracing",
+        "launch",
+    ]
 
 
 def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(

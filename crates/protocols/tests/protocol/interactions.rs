@@ -504,4 +504,193 @@ fn interactions_stream_event_delta_and_error_direct_serialize_parity() {
             r#"st:InteractionsError:1|f:code|Some(|s:"e"|)|skip:message|es"#
         );
     }
+
+    let extra_events = [
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: None,
+                event_id: Some("e0".into()),
+                delta: Some(Delta::Text {
+                    text: None,
+                    annotations: None,
+                }),
+            },
+            r#"st:InteractionStreamEvent:3|f:event_type|s:"content.delta"|skip:index|f:event_id|Some(|s:"e0"|)|f:delta|Some(|st:Delta:1|f:type|s:"text"|skip:text|skip:annotations|es|)|es"#,
+        ),
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: Some(1),
+                event_id: None,
+                delta: None,
+            },
+            r#"st:InteractionStreamEvent:2|f:event_type|s:"content.delta"|f:index|Some(|u32:1|)|skip:event_id|skip:delta|es"#,
+        ),
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: Some(0),
+                event_id: None,
+                delta: Some(Delta::Text {
+                    text: Some("hi".into()),
+                    annotations: Some(vec![]),
+                }),
+            },
+            r#"st:InteractionStreamEvent:3|f:event_type|s:"content.delta"|f:index|Some(|u32:0|)|skip:event_id|f:delta|Some(|st:Delta:3|f:type|s:"text"|f:text|Some(|s:"hi"|)|f:annotations|Some(|seq:Some(0)|]|)|es|)|es"#,
+        ),
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: Some(2),
+                event_id: Some("ef".into()),
+                delta: Some(Delta::FunctionCall {
+                    name: Some("f".into()),
+                    arguments: None,
+                    id: Some("c1".into()),
+                }),
+            },
+            r#"st:InteractionStreamEvent:4|f:event_type|s:"content.delta"|f:index|Some(|u32:2|)|f:event_id|Some(|s:"ef"|)|f:delta|Some(|st:Delta:3|f:type|s:"function_call"|f:name|Some(|s:"f"|)|skip:arguments|f:id|Some(|s:"c1"|)|es|)|es"#,
+        ),
+    ];
+    for (ev, expected) in extra_events {
+        for hr in [true, false] {
+            assert_eq!(EventRec::capture(&ev, hr), expected);
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn interactions_validated_json_direct_fast_path_matches_serde_parity() {
+    use std::{
+        collections::VecDeque,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use axum::{
+        body::{to_bytes, Body, Bytes},
+        extract::FromRequest,
+        http::Request,
+    };
+    use http_body::{Body as HttpBody, Frame};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio::runtime::Builder;
+
+    struct PendingFrames(VecDeque<Option<Bytes>>);
+    impl HttpBody for PendingFrames {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                Some(None) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    let rt = Builder::new_current_thread().build().unwrap();
+    let extract = |body: Body| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        rt.block_on(ValidatedJson::<InteractionsRequest>::from_request(req, &()))
+    };
+    let post_two_frame = |raw: &[u8]| {
+        let mid = raw.len() / 2;
+        Body::new(PendingFrames(VecDeque::from([
+            Some(Bytes::copy_from_slice(&raw[..mid])),
+            None,
+            Some(Bytes::copy_from_slice(&raw[mid..])),
+        ])))
+    };
+    let nested_arr = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+    let flat_130_items = format!(
+        "[{}]",
+        (0..130)
+            .map(|i| format!(r#"{{"k":"v{i}","n":{i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let flat_130_tools = format!(
+        "[{}]",
+        (0..130)
+            .map(|i| format!(
+                r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"x":{{"type":"string"}}}}}}}}"#
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("plain", br#"{"model":"m","input":"Tell me a short joke."}"#.to_vec()),
+        ("opts_snake", br#"{"model":"m","input":"Hi","system_instruction":"Be brief.","previous_interaction_id":"i1","response_mime_type":"text/plain","stream":true,"store":false,"background":false}"#.to_vec()),
+        ("opts_camel", br#"{"model":"m","input":"Hi","systemInstruction":"Be brief.","previousInteractionId":"i1","responseMimeType":"text/plain"}"#.to_vec()),
+        ("agent_bg", br#"{"agent":"research","input":"Deep dive","background":true,"store":false,"stream":null}"#.to_vec()),
+        ("text_extra_key", br#"{"model":"m","input":"hi","extra_key":42}"#.to_vec()),
+        ("turns_tools", br#"{"model":"m","input":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object"}}],"generationConfig":{"temperature":0.5,"maxOutputTokens":64},"responseModalities":["text"],"extra_key":42}"#.to_vec()),
+        ("escaped_str", br#"{"model":"m\n1","input":"line1\n\"quoted\"\t\\\u00e9\uD83D\uDE00","system_instruction":"a\/b\b\f\r"}"#.to_vec()),
+        ("non_ascii", "{\"model\":\"モデル\",\"input\":\"こんにちは世界 🚀 café résumé\"}".as_bytes().to_vec()),
+        ("esc_key_first", br#"{"\u006dod\u0065l":"m","input":"Tell me a short joke."}"#.to_vec()),
+        ("esc_key_late", br#"{"model":"m","input":"Hi","system\u0049nstruction":"Be brief.","\u0073tream":true}"#.to_vec()),
+        ("pretty", b"{\n  \"model\" : \"m\",\n  \"input\" : \"Hi\",\n  \"stream\" : false\n}\n".to_vec()),
+        ("surr_hi_u0041", br#"{"model":"m","input":"\uD800\u0041"}"#.to_vec()),
+        ("surr_hi_u0000", br#"{"model":"m","input":"\uD800\u0000"}"#.to_vec()),
+        ("surr_hi_u0041_key", br#"{"\uD800\u0041":"m","input":"hi"}"#.to_vec()),
+        ("u_plus_041", br#"{"model":"m","input":"\u+041"}"#.to_vec()),
+        ("esc_eacute", "{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes().to_vec()),
+        ("esc_rocket", "{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes().to_vec()),
+        ("raw_val_other", br#"{"model":"m","input":"hi","x":{"$serde_json::private::RawValue":"[]"}}"#.to_vec()),
+        ("dup_depth128_other", format!(r#"{{"model":"m","input":"hi","x":{{"a":{},"a":0}}}}"#, nested_arr(126)).into_bytes()),
+        ("flat_130_tools", format!(r#"{{"model":"m","input":"hi","tools":{flat_130_tools}}}"#).into_bytes()),
+        ("flat_130_other", format!(r#"{{"model":"m","input":"hi","extra":{flat_130_items}}}"#).into_bytes()),
+        ("invalid_utf8", b"{\"model\":\"m\",\"input\":\"bad\xffbyte\"}".to_vec()),
+        ("depth_126", format!(r#"{{"model":"m","input":"hi","x":{}}}"#, nested_arr(126)).into_bytes()),
+        ("depth_127", format!(r#"{{"model":"m","input":"hi","x":{}}}"#, nested_arr(127)).into_bytes()),
+        ("empty_obj", b"{}".to_vec()),
+    ];
+
+    for (name, raw) in &cases {
+        let stock_ok = serde_json::from_slice::<InteractionsRequest>(raw)
+            .ok()
+            .filter(|r| r.validate().is_ok());
+        for (mode, body) in [
+            ("single", Body::from(raw.clone())),
+            ("pending_2frame", post_two_frame(raw)),
+        ] {
+            match (extract(body), &stock_ok) {
+                (Ok(ValidatedJson(got)), Some(expected)) => {
+                    assert_eq!(
+                        serde_json::to_value(&got).unwrap(),
+                        serde_json::to_value(expected).unwrap(),
+                        "InteractionsRequest wire mismatch on {name} ({mode})"
+                    );
+                }
+                (Err(resp), None) => {
+                    assert!(
+                        matches!(resp.status().as_u16(), 400 | 422),
+                        "unexpected status {} on {name} ({mode})",
+                        resp.status()
+                    );
+                    let body_bytes = rt.block_on(to_bytes(resp.into_body(), usize::MAX)).unwrap();
+                    assert!(!body_bytes.is_empty(), "empty rejection body on {name}");
+                }
+                (Ok(_), None) => panic!("expected rejection on {name} ({mode}), got Ok"),
+                (Err(resp), Some(_)) => {
+                    let status = resp.status();
+                    let text = String::from_utf8_lossy(
+                        &rt.block_on(to_bytes(resp.into_body(), usize::MAX)).unwrap(),
+                    )
+                    .into_owned();
+                    panic!("expected Ok on {name} ({mode}), got {status}: {text}");
+                }
+            }
+        }
+    }
 }

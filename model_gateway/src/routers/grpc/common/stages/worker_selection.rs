@@ -73,6 +73,7 @@ use crate::{
             },
             multimodal::{self, pipeline_admits},
         },
+        http::router::take_paid_admission,
         inference_pool::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
             InferencePoolScope,
@@ -301,44 +302,45 @@ impl WorkerSelectionStage {
         pin: Option<WireConstraint>,
         rooms_on: impl Fn(RuntimeType) -> usize,
     ) -> Option<(usize, usize)> {
+        if pd_admission::is_disabled() {
+            return None;
+        }
         let snapshot = self.canonical_snapshot(model_id);
+        let routing = snapshot.routing();
         let mode = self.policy_registry.pd_pairing_mode();
-        if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty()
-            || !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
-            || !snapshot.pool(RoutingPool::HttpRegular).is_empty()
+        if routing.has_http_pd_pairs(mode)
+            || !routing.pool(RoutingPool::GrpcPipelineRegular).is_empty()
+            || !routing.pool(RoutingPool::HttpRegular).is_empty()
         {
             return None;
         }
-        let pairs = snapshot.pd_pairs(PdWire::Grpc, mode);
-        let mut read: Vec<&Arc<[Arc<dyn Worker>]>> = Vec::new();
-        let mut widest: Option<(usize, usize)> = None;
-        for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-            // Prefills with equal descriptors share one list.
-            if !WireConstraint::admits(pin, prefill.as_ref())
-                || read.iter().any(|list| Arc::ptr_eq(list, partners))
-            {
-                continue;
+        match pin {
+            Some(wire) => {
+                let window = usize::from(
+                    routing
+                        .grpc_decode_window_on(mode, wire.runtime, wire.connection)?
+                        .bounded()?,
+                );
+                let rooms = rooms_on(wire.runtime);
+                (rooms > window).then_some((rooms, window))
             }
-            read.push(partners);
-            let runtime = prefill.metadata().spec.runtime_type;
-            let rooms = rooms_on(runtime);
-            for decode in partners.iter().filter(|decode| {
-                WireConstraint::admits(pin, decode.as_ref())
-                    && decode.metadata().spec.runtime_type == runtime
-            }) {
-                let window = usize::from(pd_admission::admission_window(decode.as_ref())?);
-                if rooms <= window {
-                    return None;
+            None => {
+                let mut widest: Option<(usize, usize)> = None;
+                for (runtime, bound) in
+                    routing.grpc_decode_windows(mode, |rt| PdProtocol::for_runtime(rt).is_some())?
+                {
+                    let window = usize::from(bound.bounded()?);
+                    let rooms = rooms_on(runtime);
+                    if rooms <= window {
+                        return None;
+                    }
+                    if widest.is_none_or(|(n, w)| window > w || (window == w && rooms < n)) {
+                        widest = Some((rooms, window));
+                    }
                 }
-                let wider = widest.is_none_or(|(needed, widest)| {
-                    window > widest || (window == widest && rooms < needed)
-                });
-                if wider {
-                    widest = Some((rooms, window));
-                }
+                widest
             }
         }
-        widest
     }
 
     pub(crate) fn with_queue_timeout(mut self, timeout: Duration) -> Self {
@@ -476,6 +478,10 @@ fn disaggregated((prefill, decode, runtime_type): AdmittedPdPair) -> WorkerSelec
 }
 
 impl WorkerSelectionStage {
+    pub(crate) fn dispatch_shed(&self) -> bool {
+        self.policy_registry.dispatch_shed(&self.worker_registry)
+    }
+
     /// Not a `PipelineStage` impl: that trait boxes the future of every call, one allocation per
     /// request.
     pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
@@ -509,6 +515,7 @@ struct SelectionInputs<'a> {
     partition: CachePartitionDemand,
     wire: Option<WireConstraint>,
     model_id: &'a str,
+    paid_admission: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -608,6 +615,10 @@ impl<'a> SelectionInputs<'a> {
             hints: false,
             detail: false,
         });
+        let paid_admission = input
+            .tenant_request_meta
+            .as_ref()
+            .and_then(take_paid_admission);
         Self {
             intermediate,
             media_refs,
@@ -626,6 +637,7 @@ impl<'a> SelectionInputs<'a> {
             partition,
             wire,
             model_id,
+            paid_admission,
         }
     }
 
@@ -679,6 +691,8 @@ impl<'a> SelectionInputs<'a> {
             hold: None,
             asked_again: false,
             missed: None,
+            paid_admission: self.paid_admission.as_ref(),
+            paid_admission_kept: None,
         }
     }
 }
@@ -790,6 +804,7 @@ impl WorkerSelectionStage {
                         own,
                         None,
                         None,
+                        None,
                     )
                 } else {
                     let decider = own.decider(&self.policy_registry).requiring(|| {
@@ -838,6 +853,7 @@ impl WorkerSelectionStage {
                             own,
                             answer.take(),
                             Some(&hold),
+                            inputs.paid_admission.as_ref(),
                         );
                         let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
@@ -1179,6 +1195,7 @@ impl WorkerSelectionStage {
                             hold: None,
                             asked_again: false,
                             missed: None,
+                            ..Default::default()
                         };
                         let snapshot = self.canonical_snapshot(model_id);
                         let ask = asking.ask_of(
@@ -1211,6 +1228,7 @@ impl WorkerSelectionStage {
                     restated,
                     own,
                     answer,
+                    None,
                     None,
                 ) {
                     Ok(w) => {
@@ -1270,7 +1288,9 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 };
+                let pd_stated = ctx.pd_stated;
                 let before = &ctx.workers;
                 let policies = &self.policy_registry;
                 let caller = ctx.caller.as_ref();
@@ -1278,7 +1298,7 @@ impl WorkerSelectionStage {
                     let kept = before
                         .as_ref()
                         .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                        .map_or(pd_stated, Placed::stated);
                     policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
@@ -1340,6 +1360,10 @@ impl WorkerSelectionStage {
 
     pub(crate) fn decode_decider(&self) -> placement::Decider {
         placement::OwnPlacer(self.policy_registry.engine()).decider(&self.policy_registry)
+    }
+
+    pub(crate) fn worker_registry(&self) -> &WorkerRegistry {
+        &self.worker_registry
     }
 
     fn keeps_the_id_for_a_decode_call(&self) -> bool {
@@ -1474,6 +1498,7 @@ impl WorkerSelectionStage {
             hold: None,
             asked_again: false,
             missed: None,
+            ..Default::default()
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1664,6 +1689,7 @@ impl WorkerSelectionStage {
                 }
             }
         }
+        let asked_evidence = answer.as_ref().map(placement::AskedPair::evidence);
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1717,7 +1743,20 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::CachePartitionUnsupported(partition) => {
                         return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
-                    EpdSelectionFailure::Unavailable => {}
+                    EpdSelectionFailure::Unavailable => {
+                        let snap = self.canonical_snapshot(model_id);
+                        let empty = snap.pool(RoutingPool::GrpcPrefill).is_empty()
+                            && snap.pool(RoutingPool::GrpcDecode).is_empty();
+                        if empty
+                            && placement::lost_pool_after_wait(
+                                inputs().hold,
+                                asked_evidence,
+                                placement::controller_session(&self.policy_registry),
+                            )
+                        {
+                            return Self::workers_unavailable(model_id);
+                        }
+                    }
                 }
                 // Encode is a demanded role only when the request carries encode items; an
                 // idle-but-vetoed encode pool must not shed a text-only request.
@@ -2333,9 +2372,22 @@ impl WorkerSelectionStage {
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let media = media.with_wire(wire);
+        if media == MediaDemands::NONE && scope.is_none() && !partition.any() {
+            let snapshot = self.canonical_snapshot(model_id);
+            let pool = RoutingPool::GrpcPipelineRegular;
+            let drawn = placement::Candidates::of(&snapshot, pool, wire);
+            if !drawn.as_slice().is_empty() && context.held_by_floor(&snapshot, pool, model_id) {
+                let shed = self.worker_registry.overload_shed_enabled();
+                return Self::regular_miss_response(drawn.failure(miss, model_id, shed), model_id);
+            }
+        }
         // Membership, not health: a large worker that is down must not turn a 503 into a 400.
         let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
+            if let Some(name) = miss.shed_after_controller_wait() {
+                let reason = placement::shed_under(name, None);
+                return Self::workers_unavailable_because(model_id, reason);
+            }
             return self.selection_failure_scoped(
                 model_id,
                 &[WorkerType::Regular],
@@ -2356,12 +2408,18 @@ impl WorkerSelectionStage {
             .filter(|worker| context.admits(worker.as_ref(), model_id))
             .cloned()
             .collect();
-        match placement::miss_failure(
+        let verdict = placement::miss_failure(
             miss,
             &fitting,
+            None,
             model_id,
             self.worker_registry.overload_shed_enabled(),
-        ) {
+        );
+        Self::regular_miss_response(verdict, model_id)
+    }
+
+    fn regular_miss_response(verdict: PlacementFailure, model_id: &str) -> Response {
+        match verdict {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
             | PlacementFailure::DecisionFailed(refusal)
@@ -2421,11 +2479,8 @@ impl WorkerSelectionStage {
                             self.worker_registry.overload_shed_enabled(),
                         )
                     } else {
-                        placement::failure_from(
-                            drawn.as_slice(),
-                            model_id,
-                            self.worker_registry.overload_shed_enabled(),
-                        )
+                        let shed = self.worker_registry.overload_shed_enabled();
+                        drawn.failure(placement::SingleMiss::UNSAID, model_id, shed)
                     }
                 }
                 WorkerType::Prefill | WorkerType::Decode | WorkerType::Encode => {
@@ -2454,6 +2509,47 @@ impl WorkerSelectionStage {
             return Self::workers_unavailable(model_id);
         }
         error::model_not_found(model_id)
+    }
+
+    /// A rejected Chat request never reaches selection. Check only the required roles,
+    /// not worker health, admission or policy, against a single canonical snapshot.
+    pub(crate) fn check_chat_roles(
+        &self,
+        model_id: &str,
+        request_id: Option<&str>,
+        needs_encode: impl FnOnce() -> bool,
+    ) -> Result<(), Response> {
+        let roles: &[(&str, RoutingPool)] = match self.mode {
+            WorkerSelectionMode::Regular => &REGULAR_ROLES,
+            WorkerSelectionMode::PrefillDecode => &PREFILL_DECODE_ROLES,
+            WorkerSelectionMode::EncodePrefillDecode if needs_encode() => {
+                &ENCODE_PREFILL_DECODE_ROLES
+            }
+            WorkerSelectionMode::EncodePrefillDecode => &PREFILL_DECODE_ROLES,
+        };
+        let snapshot = self.canonical_snapshot(model_id);
+        let missing: Vec<_> = roles
+            .iter()
+            .filter_map(|&(role, pool)| snapshot.pool(pool).is_empty().then_some(role))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let refusal = if missing.len() == roles.len() {
+            error::model_not_found(model_id)
+        } else {
+            Self::role_missing(model_id, &missing)
+        };
+        Err(placement::report_role_refusal(
+            &self.worker_registry,
+            RefusalSite {
+                pools: roles,
+                ..self.refusal_site("WorkerSelectionStage::check_chat_roles")
+            },
+            request_id,
+            model_id,
+            refusal,
+        ))
     }
 
     fn role_missing(model_id: &str, missing: &[&'static str]) -> Response {
@@ -2765,6 +2861,15 @@ impl WorkerSelectionStage {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> PlacementFailure {
+        if wire.is_none() {
+            let snap = self.canonical_snapshot(model_id);
+            let shed = self.worker_registry.overload_shed_enabled();
+            return placement::Candidates::of(&snap, pool, None).failure(
+                placement::SingleMiss::UNSAID,
+                model_id,
+                shed,
+            );
+        }
         let candidates: Vec<Arc<dyn Worker>> = self
             .canonical_snapshot(model_id)
             .pool(pool)
@@ -2803,6 +2908,7 @@ impl WorkerSelectionStage {
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.canonical_snapshot(model_id);
         // The demand as the request states it, not what the pool's windows leave, keeps the budget
@@ -2839,6 +2945,7 @@ impl WorkerSelectionStage {
             own,
             answer,
             hold,
+            paid_admission,
         )
     }
 
@@ -2874,6 +2981,7 @@ impl WorkerSelectionStage {
             placement::OwnPlacer(self.policy_registry.engine()),
             None,
             None,
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -2901,6 +3009,7 @@ impl WorkerSelectionStage {
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let media = MediaDemands::NONE.with_wire(wire);
         let pinned = |worker: &dyn Worker| {
@@ -2934,6 +3043,8 @@ impl WorkerSelectionStage {
                 hold,
                 asked_again: false,
                 missed: None,
+                paid_admission,
+                paid_admission_kept: None,
             },
             stated,
             answer,
@@ -3360,7 +3471,7 @@ impl WorkerSelectionStage {
                 demand,
                 prefill_capacity,
                 || stated,
-                Some(if refused || matches!(miss, EngineMiss::Saturated) {
+                Some(if refused || matches!(miss, EngineMiss::Saturated(_)) {
                     Err(miss)
                 } else {
                     Ok(&ask)
@@ -3445,7 +3556,8 @@ impl WorkerSelectionStage {
                 );
             }
         }
-        let check_availability = needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated)));
+        let check_availability =
+            needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated(_))));
         let mut available_encode = if check_availability {
             Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
         } else {
@@ -3511,7 +3623,7 @@ impl WorkerSelectionStage {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
         if no_encoder {
-            if let Some(Err(miss @ EngineMiss::Saturated)) = again {
+            if let Some(Err(miss @ EngineMiss::Saturated(_))) = again {
                 return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
             }
             return Err(if registered_encode.iter().any(capable) {
@@ -4178,6 +4290,7 @@ impl SelectionBench {
                 &[],
                 placement::Stated::nothing,
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
                 None,
                 None,
             )
@@ -5309,6 +5422,7 @@ mod tests {
                 placement::OwnPlacer(stage.policy_registry.engine()),
                 None,
                 None,
+                None,
             )
             .expect("a worker")
     }
@@ -5332,8 +5446,9 @@ mod tests {
             app_context::{
                 worker_follower_tests::{
                     after_answer_wait, binding_the_tenant_alone, controller_config,
-                    gateway_following, link, placed_without_controller, proven_from_its_first_lead,
-                    tell_over, until, until_one_waits, Apart, ANSWER_WAIT_MS, MODEL, PUSHED,
+                    controller_shutdown, gateway_following, link, placed_without_controller,
+                    proven_from_its_first_lead, tell_over, until, until_one_waits, Apart,
+                    ANSWER_WAIT_MS, MODEL, PUSHED,
                 },
                 AppContext,
             },
@@ -5530,9 +5645,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5619,9 +5732,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5699,9 +5810,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5791,9 +5900,7 @@ mod tests {
                 .expect("the gateway scope is mounted");
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6119,9 +6226,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6206,9 +6311,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6309,9 +6412,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6363,9 +6464,7 @@ mod tests {
                 .expect("the gateway scope is mounted");
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6427,7 +6526,7 @@ mod tests {
             let mut page = String::new();
             let engine = app.policy_registry.engine().expect("the engine runs");
             engine.render_series(&mut page);
-            let rows = r#"smg_policy_admission_requests_total{admission="batch","#;
+            let rows = r#"smg_policy_admission_rate_limit_requests_total{admission="batch","#;
             let counts = page.lines().filter(|line| line.starts_with(rows));
             counts
                 .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
@@ -6458,20 +6557,11 @@ mod tests {
             let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             let mut spec = spec.expect("the pair presets");
             let judging = serde_json::json!({
-                "load_limits": {
-                    "prefill": [{
-                        "limit": 8,
-                        "metrics": [{ "name": "sent.requests" }],
-                    }],
-                },
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{
-                        "priority": 0,
-                        "size": 8,
-                        "timeout_ms": 60000,
-                    }],
-                },
+                "rate_limits": [{
+                    "by": "admission",
+                    "requests_per_minute": 600,
+                    "mode": "count-only",
+                }],
             });
             let judging = serde_json::from_value(judging).expect("an admission");
             spec.admissions.insert("batch".to_owned(), judging);
@@ -6564,9 +6654,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6707,9 +6795,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6770,9 +6856,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7019,9 +7103,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7114,9 +7196,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7193,9 +7273,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7277,9 +7355,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7466,7 +7542,11 @@ mod tests {
         drop((stream, guards));
         assert_eq!(
             said()[3..],
-            ["issued", "dispatched Single", "completed ServerError 500"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 500 in 0 out 1"
+            ]
         );
 
         let selection = placed();
@@ -7477,7 +7557,11 @@ mod tests {
         drop((stream, guards));
         assert_eq!(
             said()[6..],
-            ["issued", "dispatched Single", "completed Cancelled"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed Cancelled in 0 out 1"
+            ]
         );
 
         let selection = placed();
@@ -7520,6 +7604,7 @@ mod tests {
                     &[],
                     placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
+                    None,
                     None,
                     None,
                 )
@@ -7867,6 +7952,7 @@ mod tests {
             constraint_decided_on: None,
             tokenizer: None,
             workers: None,
+            pd_stated: placement::Stated::nothing(),
             sticky_key: None,
             clients: None,
             encode_outputs: None,
@@ -13859,6 +13945,7 @@ mod tests {
                         placement::OwnPlacer(stage.policy_registry.engine()),
                         None,
                         None,
+                        None,
                     )
                     .expect("a worker is selectable")
                     .into_worker()
@@ -16340,6 +16427,7 @@ mod tests {
             field_layouts: EncoderFieldLayouts::default(),
             keep_on_cpu_keys: vec![],
             encoder_input_key: None,
+            video_timestamps: None,
         }])
         .unwrap()
     }
@@ -19555,6 +19643,181 @@ mod tests {
             assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
         }
     }
+
+    #[test]
+    fn cold_context_selection_failure_does_not_scan_outside_pinned_wire() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::routers::{
+            common::{
+                overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+                snapshot::test_support::counted,
+            },
+            error::extract_error_code_from_response,
+        };
+
+        const MODEL: &str = "cold-wire-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.set_overload_shed(true);
+
+        let sgl: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:19901")
+                .model(ModelCard::new(MODEL).with_context_length(4096))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        sgl.set_status(WorkerStatus::Ready);
+        assert!(sgl.set_overloaded(true));
+        registry.register(Arc::clone(&sgl)).expect("register sgl");
+
+        let vllm_reads = Arc::new(AtomicUsize::new(0));
+        let vllm_inner = BasicWorkerBuilder::new("grpc://127.0.0.1:19902")
+            .model(ModelCard::new(MODEL).with_context_length(4096))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build();
+        vllm_inner.set_status(WorkerStatus::Ready);
+        let vllm = counted(vllm_inner, Arc::clone(&vllm_reads));
+        registry.register(vllm).expect("register vllm");
+
+        // Fresh generation: no prior selection has initialized `window_floors`.
+        vllm_reads.store(0, Ordering::Relaxed);
+        let stage = regular_stage(Arc::clone(&registry));
+        let sgl_wire = Some(WireConstraint {
+            runtime: RuntimeType::Sglang,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+            pipeline: PipelinePin::Any,
+            hints: false,
+            detail: false,
+        });
+        let resp = stage.context_selection_failure(
+            MODEL,
+            sgl_wire,
+            MediaDemands::NONE,
+            CachePartitionDemand::default(),
+            ContextRequirements::of_counts(100, 10),
+            placement::SingleMiss::UNSAID,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&resp),
+            WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+        assert_eq!(
+            vllm_reads.load(Ordering::Relaxed),
+            0,
+            "cold refusal must not scan workers outside the pinned wire"
+        );
+        assert!(
+            stage
+                .canonical_snapshot(MODEL)
+                .cached_floor(RoutingPool::GrpcPipelineRegular, MODEL)
+                .is_none(),
+            "cold refusal must not lazily populate window_floors"
+        );
+    }
+
+    #[test]
+    fn grpc_context_selection_failure_and_disaggregated_role_verdict_avoid_scans() {
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::routers::{
+            common::overload::{
+                take_selection_overloaded_scan_steps, WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+            },
+            error::extract_error_code_from_response,
+        };
+
+        const MODEL: &str = "grpc-zero-scan-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.set_overload_shed(true);
+        let make = |url: &str, runtime: RuntimeType, wtype: WorkerType| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(MODEL).with_context_length(4096))
+                    .worker_type(wtype)
+                    .runtime_type(runtime)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        for i in 0..8 {
+            let r = make(
+                &format!("grpc://127.0.0.1:{}", 19910 + i),
+                RuntimeType::Sglang,
+                WorkerType::Regular,
+            );
+            assert!(r.set_overloaded(true));
+            registry.register(r).expect("register regular");
+
+            let p = make(
+                &format!("grpc://127.0.0.1:{}", 19930 + i),
+                RuntimeType::Sglang,
+                WorkerType::Prefill,
+            );
+            assert!(p.set_overloaded(true));
+            registry.register(p).expect("register prefill");
+        }
+
+        let stage = regular_stage(Arc::clone(&registry));
+        let sgl_wire = Some(WireConstraint {
+            runtime: RuntimeType::Sglang,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+            pipeline: PipelinePin::Any,
+            hints: false,
+            detail: false,
+        });
+        let demand = ContextRequirements::of_counts(100, 10);
+        // Warm window_floor once (as normal selection does on this generation).
+        let snap = stage.canonical_snapshot(MODEL);
+        assert!(demand
+            .left_by(&snap, &[RoutingPool::GrpcPipelineRegular], MODEL)
+            .binds_nobody());
+
+        let _ = take_selection_overloaded_scan_steps();
+        let resp = stage.context_selection_failure(
+            MODEL,
+            sgl_wire,
+            MediaDemands::NONE,
+            CachePartitionDemand::default(),
+            demand,
+            placement::SingleMiss::UNSAID,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&resp),
+            WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+        assert_eq!(
+            take_selection_overloaded_scan_steps(),
+            0,
+            "warm context_selection_failure must answer without scanning"
+        );
+
+        assert!(matches!(
+            stage.disaggregated_role_verdict(MODEL, RoutingPool::GrpcPrefill, None),
+            PlacementFailure::AllOverloaded(_)
+        ));
+        assert_eq!(
+            take_selection_overloaded_scan_steps(),
+            0,
+            "unpinned disaggregated_role_verdict must answer without scanning"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -19568,3 +19831,7 @@ mod classic_hard_demand_rows;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/under_controller.rs"]
 mod under_controller;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/decode_window.rs"]
+mod decode_window;

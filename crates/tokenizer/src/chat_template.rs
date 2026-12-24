@@ -10,7 +10,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
 };
 
@@ -30,7 +30,7 @@ use minijinja::{
     },
     syntax::SyntaxConfig,
     value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
-    Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
+    AutoEscape, Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -1090,6 +1090,28 @@ pub struct ChatTemplateParams<'a> {
     pub prepared_tools: Option<&'a PreparedTools>,
 }
 
+/// Maximum byte length retained in one native tool-schema slot on [`PreparedTools`].
+/// Checked before charging [`TojsonBudget`] so oversized single schemas stay uncached.
+pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
+
+/// Output format of a native tool-schema text slot on [`PreparedTools`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeToolsFormat {
+    /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
+    DeepseekSchemas,
+}
+
+impl NativeToolsFormat {
+    fn build(self, tools: &[JsonValue]) -> Result<String> {
+        let builder: fn(&[JsonValue]) -> Result<String> = match self {
+            Self::DeepseekSchemas => {
+                |slice| Ok(crate::encoders::render_request_tools_schemas(slice))
+            }
+        };
+        builder(tools)
+    }
+}
+
 /// The tools of a request converted for the render once, so a caller can keep
 /// the conversion per distinct tool set and hand it to every request that
 /// carries the same tools instead of having the render convert the values
@@ -1103,18 +1125,23 @@ pub struct PreparedTools {
     /// as these were, for a checkpoint whose own tokenizer class reads them
     /// so ([`Self::key_sorted`]); made on the first such render.
     key_sorted: OnceLock<Box<PreparedTools>>,
+    /// Lazily cached DeepSeek tool-schema text, capped at
+    /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
+    deepseek_schemas: OnceLock<Option<String>>,
 }
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-    /// JSON length) capping list/nested texts and all owned option keys (reserving
-    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap.
+    /// JSON length) capping list/nested/native texts and all owned option keys
+    /// (reserving `8 B` per tool slot for tool keys); top-level tool texts sit
+    /// outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
-    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
-    /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
-    /// per tool slot so top-level tool texts (outside the cap) keep standard keys.
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list,
+    /// shallow (depth <= 2) map, and native tool-schema texts plus all owned
+    /// option keys, reserving `8 B` per tool slot so top-level tool texts
+    /// (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
@@ -1122,6 +1149,11 @@ impl PreparedTools {
             used: AtomicUsize::new(0),
             sizing: Mutex::new(()),
         });
+        #[cfg(test)]
+        Self::native_build_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(Arc::as_ptr(&budget) as usize));
         let items = budget
             .tools
             .iter()
@@ -1141,6 +1173,7 @@ impl PreparedTools {
             budget,
             value,
             key_sorted: OnceLock::new(),
+            deepseek_schemas: OnceLock::new(),
         }
     }
 
@@ -1170,6 +1203,124 @@ impl PreparedTools {
         std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
     }
 
+    fn native_slot(&self, format: NativeToolsFormat) -> &OnceLock<Option<String>> {
+        match format {
+            NativeToolsFormat::DeepseekSchemas => &self.deepseek_schemas,
+        }
+    }
+
+    /// Renders and lazily caches `format`'s native tool-schema text for `self`'s
+    /// non-empty `TojsonBudget` slice. Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`]
+    /// stay uncached; smaller ones charge `TojsonBudget` first. A kept text is
+    /// returned borrowed from its first fill on; other non-empty slices and
+    /// uncached renders return `Cow::Owned`; errors leave the slot unset.
+    pub(crate) fn native_tools_text(
+        &self,
+        tools: &[JsonValue],
+        format: NativeToolsFormat,
+    ) -> Result<Cow<'_, str>> {
+        if tools.is_empty() {
+            return Ok(Cow::Borrowed(""));
+        }
+        if !self.is_of(tools) {
+            return format.build(tools).map(Cow::Owned);
+        }
+        let slot = self.native_slot(format);
+        if let Some(cached) = slot.get() {
+            return match cached {
+                Some(text) => Ok(Cow::Borrowed(text.as_str())),
+                None => format.build(tools).map(Cow::Owned),
+            };
+        }
+        let resolved = {
+            let guard = self
+                .budget
+                .sizing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = slot.get() {
+                cached.as_deref().map(Cow::Borrowed)
+            } else {
+                #[cfg(test)]
+                {
+                    let mut counts = Self::native_build_counts()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *counts
+                        .entry(Arc::as_ptr(&self.budget) as usize)
+                        .or_insert(0) += 1;
+                }
+                let text = format.build(self.tools())?;
+                if text.len() <= MAX_NATIVE_TOOLS_TEXT_BYTES
+                    && self.budget.try_charge_with(
+                        CacheKind::Native,
+                        text.len(),
+                        0,
+                        None,
+                        Some(&guard),
+                    )
+                {
+                    let stored = slot.get_or_init(|| Some(text));
+                    stored.as_deref().map(Cow::Borrowed)
+                } else {
+                    let _ = slot.set(None);
+                    Some(Cow::Owned(text))
+                }
+            }
+        };
+        match resolved {
+            Some(text) => Ok(text),
+            None => format.build(tools).map(Cow::Owned),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_native_tools_text(&self, format: NativeToolsFormat) -> bool {
+        self.native_slot(format).get().is_some_and(Option::is_some)
+    }
+
+    #[cfg(test)]
+    fn native_build_counts() -> &'static Mutex<HashMap<usize, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_builds(&self) -> usize {
+        Self::native_build_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(Arc::as_ptr(&self.budget) as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_used(&self) -> usize {
+        self.budget.used.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_cap_for_native(&self) -> usize {
+        let limit = self.budget.ensure_exact_limit(None);
+        let reserve = self
+            .budget
+            .tools
+            .len()
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES);
+        limit.saturating_sub(reserve)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn precharge_budget_for_test(&self, bytes: usize) -> bool {
+        self.budget.try_charge(CacheKind::Native, bytes, 0, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compact_json_len_for_test(&self) -> usize {
+        compact_json_len(&self.budget.tools)
+    }
+
     /// These tools with the keys of every map in them sorted, at every depth
     /// (a tool's `function` before its `type`, a schema's `properties` before
     /// its `type`), prepared as these were: what a checkpoint whose own
@@ -1197,7 +1348,7 @@ impl PreparedTools {
 }
 
 /// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
-/// option keys so added list/nested texts cannot starve standard tool indents.
+/// option keys so added list/nested/native texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
 /// High bit of [`TojsonBudget::limit`] marking exact `compact_json_len` sizing.
@@ -1211,10 +1362,10 @@ struct TojsonBudget {
     /// Monotone lazy cap: `0` unsized, else `KEPT_TOJSON_TEXTS_PER_TOOL * min_json_len`
     /// upgraded once to `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len | EXACT_LIMIT_BIT`.
     limit: AtomicUsize,
-    /// Capped bytes reserved by list/nested texts and every entry's owned option
-    /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
+    /// Capped bytes reserved by list/nested/native texts and every entry's owned
+    /// option keys (never exceeds `limit`); top-level tool texts sit outside it.
     used: AtomicUsize,
-    /// Serializes one-time lower-bound and exact sizing in separate critical sections.
+    /// Serializes one-time lower-bound sizing, exact sizing, and native slot fills.
     sizing: Mutex<()>,
 }
 
@@ -1228,13 +1379,12 @@ enum CacheKind {
     Tool,
     /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
     Nested,
+    /// Native encoder tool-schema text slot: reserves text bytes within unreserved budget.
+    Native,
 }
 
 impl TojsonBudget {
-    #[cold]
-    #[inline(never)]
-    fn ensure_min_limit(&self) -> (usize, bool) {
-        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+    fn ensure_min_limit_locked(&self, _guard: &MutexGuard<'_, ()>) -> (usize, bool) {
         let cur = self.limit.load(Ordering::Acquire);
         if cur != 0 {
             return (cur & LIMIT_VALUE_MASK, (cur & EXACT_LIMIT_BIT) != 0);
@@ -1250,8 +1400,16 @@ impl TojsonBudget {
 
     #[cold]
     #[inline(never)]
-    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
-        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+    fn ensure_min_limit(&self) -> (usize, bool) {
+        let guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_min_limit_locked(&guard)
+    }
+
+    fn ensure_exact_limit_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        compact_list_len: Option<usize>,
+    ) -> usize {
         let cur = self.limit.load(Ordering::Acquire);
         if (cur & EXACT_LIMIT_BIT) != 0 {
             return cur & LIMIT_VALUE_MASK;
@@ -1271,6 +1429,13 @@ impl TojsonBudget {
         exact
     }
 
+    #[cold]
+    #[inline(never)]
+    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
+        let guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_exact_limit_locked(&guard, compact_list_len)
+    }
+
     fn try_charge(
         &self,
         kind: CacheKind,
@@ -1278,9 +1443,22 @@ impl TojsonBudget {
         key_bytes: usize,
         compact_list_len: Option<usize>,
     ) -> bool {
+        self.try_charge_with(kind, text_bytes, key_bytes, compact_list_len, None)
+    }
+
+    fn try_charge_with(
+        &self,
+        kind: CacheKind,
+        text_bytes: usize,
+        key_bytes: usize,
+        compact_list_len: Option<usize>,
+        held: Option<&MutexGuard<'_, ()>>,
+    ) -> bool {
         let Some(charge) = (match kind {
             CacheKind::Tool => Some(key_bytes),
-            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
+            CacheKind::List | CacheKind::Nested | CacheKind::Native => {
+                text_bytes.checked_add(key_bytes)
+            }
         }) else {
             return false;
         };
@@ -1289,7 +1467,7 @@ impl TojsonBudget {
         }
         let reserve = match kind {
             CacheKind::Tool => 0,
-            CacheKind::List | CacheKind::Nested => self
+            CacheKind::List | CacheKind::Nested | CacheKind::Native => self
                 .tools
                 .len()
                 .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
@@ -1298,11 +1476,17 @@ impl TojsonBudget {
         let mut exact_checked = (raw & EXACT_LIMIT_BIT) != 0;
         let mut limit = if compact_list_len.is_some() && !exact_checked {
             exact_checked = true;
-            self.ensure_exact_limit(compact_list_len)
+            match held {
+                Some(g) => self.ensure_exact_limit_locked(g, compact_list_len),
+                None => self.ensure_exact_limit(compact_list_len),
+            }
         } else if raw != 0 {
             raw & LIMIT_VALUE_MASK
         } else {
-            let (lim, exact) = self.ensure_min_limit();
+            let (lim, exact) = match held {
+                Some(g) => self.ensure_min_limit_locked(g),
+                None => self.ensure_min_limit(),
+            };
             exact_checked = exact;
             lim
         };
@@ -1326,7 +1510,10 @@ impl TojsonBudget {
             if exact_checked {
                 return false;
             }
-            limit = self.ensure_exact_limit(compact_list_len);
+            limit = match held {
+                Some(g) => self.ensure_exact_limit_locked(g, compact_list_len),
+                None => self.ensure_exact_limit(compact_list_len),
+            };
             cap = limit.saturating_sub(reserve);
             exact_checked = true;
         }
@@ -1754,16 +1941,7 @@ impl Object for PreparedMap {
             return Err(MinijinjaError::from(ErrorKind::UnknownMethod));
         };
         match name {
-            "get" if (args.len() == 1 || args.len() == 2) && !args.iter().any(Value::is_kwargs) => {
-                Ok(match args[0].as_str().and_then(|key| self.get_str(key)) {
-                    Some(value) => value,
-                    None => args
-                        .get(1)
-                        .filter(|value| !value.is_undefined())
-                        .cloned()
-                        .unwrap_or_else(|| Value::from(())),
-                })
-            }
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
             "items" if args.is_empty() => {
                 Ok(self
                     .iter_linear(|(key, val)| Value::from(vec![Value::from(&**key), val.clone()])))
@@ -3765,7 +3943,7 @@ fn build_environment_with_lowered(
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
     if was_lowered {
-        use minijinja::{AutoEscape, UndefinedBehavior};
+        use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
             .get_template("chat")
@@ -3865,20 +4043,7 @@ fn is_plain_string(value: &Value) -> bool {
 }
 
 fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
-    if chars.is_empty() {
-        return text;
-    }
-    let mut stack = ['\0'; 16];
-    let mut count = 0usize;
-    for ch in chars.chars() {
-        if count == stack.len() {
-            let owned: Vec<char> = chars.chars().collect();
-            return text.trim_matches(&owned[..]);
-        }
-        stack[count] = ch;
-        count += 1;
-    }
-    text.trim_matches(&stack[..count])
+    trim_method_chars(text, chars, "strip")
 }
 
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
@@ -3970,12 +4135,182 @@ fn python_join_filter(
     Ok(Value::from(text))
 }
 
+#[inline]
+fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    let apply = |pat: &[char]| match method {
+        "lstrip" => text.trim_start_matches(pat),
+        "rstrip" => text.trim_end_matches(pat),
+        _ => text.trim_matches(pat),
+    };
+    let mut stack = ['\0'; 16];
+    let mut count = 0usize;
+    for ch in chars.chars() {
+        if count == stack.len() {
+            let owned: Vec<char> = chars.chars().collect();
+            return apply(&owned);
+        }
+        stack[count] = ch;
+        count += 1;
+    }
+    apply(&stack[..count])
+}
+
+/// Splits from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
+fn split_from_first(
+    s: &str,
+    safe: bool,
+    after_first: Option<usize>,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let sep_len = finder.needle().len();
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
+    );
+    let wrap = |item: &str| {
+        if safe {
+            Value::from_safe_string(item.to_owned())
+        } else {
+            Value::from(item)
+        }
+    };
+    let mut rem = after_first;
+    let mut parts = Vec::with_capacity(rem.map_or(4, |r| r.saturating_add(2).min(16)));
+    parts.push(wrap(&s[..first]));
+    let mut pos = first + sep_len;
+    while rem != Some(0) {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        parts.push(wrap(&s[pos..pos + rel]));
+        pos += rel + sep_len;
+        if let Some(left) = &mut rem {
+            *left -= 1;
+        }
+    }
+    parts.push(wrap(&s[pos..]));
+    Value::from(parts)
+}
+
+/// Replaces from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
+fn replace_from_first(
+    s: &str,
+    new: &str,
+    after_first: usize,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let old_len = finder.needle().len();
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
+    );
+    let cap = if after_first == 0 {
+        s.len().saturating_sub(old_len).saturating_add(new.len())
+    } else {
+        s.len()
+    };
+    let mut out = String::with_capacity(cap);
+    out.push_str(&s[..first]);
+    out.push_str(new);
+    let mut pos = first + old_len;
+    let mut rem = after_first;
+    while rem > 0 {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        out.push_str(&s[pos..pos + rel]);
+        out.push_str(new);
+        pos += rel + old_len;
+        rem -= 1;
+    }
+    out.push_str(&s[pos..]);
+    Value::from(out)
+}
+
+#[inline]
+fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option<Value> {
+    let s = value.as_str()?;
+    if value.kind() != ValueKind::String {
+        return None;
+    }
+    match method {
+        "split" if matches!(args.len(), 1 | 2) => {
+            let sep = args[0].as_str().filter(|sep| !sep.is_empty())?;
+            let maxsplit = match args.get(1).filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => None,
+                Some(v) => Some(i64::try_from(v.clone()).ok()?),
+            };
+            let after_first = match maxsplit {
+                Some(0) => return Some(Value::from(vec![value.clone()])),
+                Some(n) if n > 0 => usize::try_from(n).ok().map(|n| n - 1),
+                _ => None,
+            };
+            let finder = memchr::memmem::Finder::new(sep.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(Value::from(vec![value.clone()])),
+                Some(first) => Some(split_from_first(
+                    s,
+                    value.is_safe(),
+                    after_first,
+                    first,
+                    &finder,
+                )),
+            }
+        }
+        "strip" | "lstrip" | "rstrip" if is_plain_string(value) && args.len() <= 1 => {
+            let trimmed = match args.first().filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => match method {
+                    "lstrip" => s.trim_start(),
+                    "rstrip" => s.trim_end(),
+                    _ => s.trim(),
+                },
+                Some(v) => trim_method_chars(s, v.as_str()?, method),
+            };
+            Some(if trimmed.len() == s.len() {
+                value.clone()
+            } else {
+                Value::from(trimmed)
+            })
+        }
+        "replace" if is_plain_string(value) && matches!(args.len(), 2 | 3) => {
+            let (old, new) = (args[0].as_str()?, args[1].as_str()?);
+            debug_assert!(!(PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(s)));
+            let count = match args.get(2).filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => -1i32,
+                Some(v) => i32::try_from(v.clone()).ok()?,
+            };
+            if count == 0 || old == new {
+                return Some(value.clone());
+            }
+            if old.is_empty() {
+                return None;
+            }
+            let after_first = usize::try_from(count).map_or(usize::MAX, |n| n - 1);
+            let finder = memchr::memmem::Finder::new(old.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(value.clone()),
+                Some(first) => Some(replace_from_first(s, new, after_first, first, &finder)),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn python_method_callback(
     state: &State,
     value: &Value,
     method: &str,
     args: &[Value],
 ) -> std::result::Result<Value, MinijinjaError> {
+    // Must precede try_fast_string_method so marked replace hits
+    // replace_preserving_marks.
     if method == "replace"
         && value.kind() == ValueKind::String
         && PRESERVE_MARKS.with(std::cell::Cell::get)
@@ -3994,6 +4329,9 @@ fn python_method_callback(
                 count,
             );
         }
+    }
+    if let Some(result) = try_fast_string_method(value, method, args) {
+        return Ok(result);
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
 }
@@ -4392,6 +4730,11 @@ fn python_formatter(
     state: &State,
     value: &Value,
 ) -> std::result::Result<(), MinijinjaError> {
+    if matches!(state.auto_escape(), AutoEscape::None) {
+        if let Some(s) = value.as_str() {
+            return out.write_str(s).map_err(MinijinjaError::from);
+        }
+    }
     if spelled_by_python(value) {
         write_python_repr(out, value).map_err(|_| repr_control_escape_error())
     } else {
@@ -4679,6 +5022,25 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// Linear-scan cap for pre-render message and content-part lookups; wider maps hash.
+const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
+
+#[inline]
+fn small_map_get<'a>(
+    map: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    crate::small_map::get(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
+#[inline]
+fn small_map_get_mut<'a>(
+    map: &'a mut serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a mut JsonValue> {
+    crate::small_map::get_mut(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
 /// The role of a chat message, found by walking its entries rather than by
 /// the map's lookup, which hashes the key: a message holds a handful of
 /// entries, the role first in the messages a router hands over, and the
@@ -4775,14 +5137,17 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
             others.push(message);
             continue;
         }
-        let text = match message.get("content") {
+        let text = match message
+            .as_object()
+            .and_then(|fields| small_map_get(fields, "content"))
+        {
             Some(serde_json::Value::String(text)) => text.clone(),
             Some(serde_json::Value::Array(parts)) => parts
                 .iter()
                 .filter_map(|part| match part {
                     serde_json::Value::String(text) => Some(text.as_str()),
                     serde_json::Value::Object(fields) => {
-                        fields.get("text").and_then(serde_json::Value::as_str)
+                        small_map_get(fields, "text").and_then(serde_json::Value::as_str)
                     }
                     _ => None,
                 })
@@ -5244,6 +5609,27 @@ impl std::fmt::Debug for OwnedMap {
     }
 }
 
+#[inline]
+fn dispatch_map_get(
+    args: &[Value],
+    lookup: impl FnOnce(&Value) -> Option<Value>,
+) -> std::result::Result<Value, MinijinjaError> {
+    match args {
+        [key] => Ok(lookup(key).unwrap_or_else(|| Value::from(()))),
+        [key, default] => Ok(lookup(key).unwrap_or_else(|| {
+            if default.is_undefined() {
+                Value::from(())
+            } else {
+                default.clone()
+            }
+        })),
+        _ => {
+            let (key, default): (&Value, Option<Value>) = minijinja::value::from_args(args)?;
+            Ok(lookup(key).unwrap_or_else(|| default.unwrap_or_else(|| Value::from(()))))
+        }
+    }
+}
+
 impl Object for OwnedMap {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
@@ -5257,6 +5643,26 @@ impl Object for OwnedMap {
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         self.get_value_by_str(key.as_str()?)
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        match name {
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
+            "items" => {
+                if !args.is_empty() {
+                    let () = minijinja::value::from_args(args)?;
+                }
+                Ok(Value::make_object_iterable(Arc::clone(self), |m| {
+                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
+                }))
+            }
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
@@ -5308,10 +5714,19 @@ struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     values: S,
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWNED_MESSAGE_INLINE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_BOXED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_HASHED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OwnedMessage {
     fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                #[cfg(test)]
+                OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
                 Value::from_object(OwnedMessage::new(
                     fields,
                     [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
@@ -5321,9 +5736,13 @@ impl OwnedMessage {
                 if matches!(wide, WideOwnedMessage::Hashed)
                     && fields.len() > OWNED_MAP_LINEAR_MAX =>
             {
+                #[cfg(test)]
+                OWNED_MESSAGE_HASHED_CALLS.with(|c| c.set(c.get() + 1));
                 Value::from_serialize(&fields)
             }
             JsonValue::Object(fields) => {
+                #[cfg(test)]
+                OWNED_MESSAGE_BOXED_CALLS.with(|c| c.set(c.get() + 1));
                 let values: Box<[OnceLock<Value>]> = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
@@ -5380,6 +5799,20 @@ impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessag
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         self.field(key.as_str()?)
+    }
+
+    // Keep `items`/`keys`/`values` on `pycompat` -> `Object::enumerate` so
+    // walks reuse `self.values` `OnceLock` cells without per-`S` iterators.
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        match name {
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     /// The enumerator kind of the converted map, so that every walk the
@@ -5680,8 +6113,11 @@ pub(crate) fn string_content_as_text_parts(
 /// engine joins a result's text parts back into one string, so a string it
 /// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
-    match message.get("content") {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let tool = small_map_get(fields, "role").and_then(serde_json::Value::as_str) == Some("tool");
+    match small_map_get(fields, "content") {
         Some(serde_json::Value::String(_)) => !tool,
         Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
         _ => false,
@@ -5690,8 +6126,11 @@ fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
 
 /// Whether a content part is a text part with its text.
 fn is_text_part(part: &serde_json::Value) -> bool {
-    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
-        && part.get("text").is_some_and(serde_json::Value::is_string)
+    let Some(fields) = part.as_object() else {
+        return false;
+    };
+    small_map_get(fields, "type").and_then(serde_json::Value::as_str) == Some("text")
+        && small_map_get(fields, "text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
@@ -5703,14 +6142,19 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         if !needs_text_part_wrap(message) {
             continue;
         }
-        let Some(content) = message.get_mut("content") else {
+        let Some(content) = message
+            .as_object_mut()
+            .and_then(|fields| small_map_get_mut(fields, "content"))
+        else {
             continue;
         };
         *content = match content.take() {
             serde_json::Value::Array(parts) => serde_json::Value::String(
                 parts
                     .iter()
-                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .filter_map(|part| {
+                        small_map_get(part.as_object()?, "text").and_then(serde_json::Value::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),

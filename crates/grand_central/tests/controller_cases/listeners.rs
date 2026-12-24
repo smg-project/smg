@@ -73,9 +73,7 @@ async fn the_listeners_serve_health_and_the_admin_endpoints_on_ephemeral_ports()
     assert!(addresses.listeners.iter().all(|l| !l.tls));
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         for listener in &addresses.listeners {
@@ -152,9 +150,7 @@ async fn a_listener_named_as_told_takes_the_stated_name_and_the_others_take_none
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let dial = |scope| {
@@ -393,9 +389,7 @@ async fn mutual_tls_admits_the_authoritys_clients_and_refuses_the_rest() {
     let identity_of = |issued: &Issued| Identity::from_pem(issued.cert.clone(), issued.key.clone());
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
 
@@ -511,9 +505,7 @@ async fn mutual_tls_establishes_mtls_principals_and_refuses_untrusted_or_mismatc
     };
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
 

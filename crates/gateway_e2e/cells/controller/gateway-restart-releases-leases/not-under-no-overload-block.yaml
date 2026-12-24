@@ -1,0 +1,19 @@
+# As spec.yaml, without the `overload` block: where the veto refuses the full
+# worker it falls back to serving it, so no request is shed.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [{ least-cost: { terms: { sent.requests: 1 } } }]
+    pick: best
+    sent_report_delay_ms: 192000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: sent.requests }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

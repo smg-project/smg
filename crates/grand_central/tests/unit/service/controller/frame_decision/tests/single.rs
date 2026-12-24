@@ -1057,10 +1057,10 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
 
 #[test]
 fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catalog() {
-    let shaped = |held: bool, rest: &str| {
+    let shaped = |held: bool, rest: &str, fallback: &str| {
         let admissions = r#""admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
-            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+            "scheduler": { "retry_after_s": { "min": 1, "max": 2 },
               "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }] } } },"#;
         let admissions = if held { admissions } else { "" };
         let text = format!(
@@ -1070,7 +1070,7 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
               {admissions}
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {rest} }},
-                {{ "profile": "warm" }}
+                {{ {fallback} }}
               ]
             }}"#
         );
@@ -1078,42 +1078,35 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
     };
     let says = || StageRegistry::builtin().estimating_uncached_tokens();
     let alone = r#""profile": "cold""#;
-    assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
+    let warm = r#""profile": "warm""#;
+    let pair = r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#;
+    let epd =
+        r#""plan": "epd", "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#;
+    assert!(shaped(false, alone, warm).validate_in(&says(), &[]).is_ok());
     let taken = [
-        (false, alone),
-        (true, r#""profile": "cold", "admission": "batch""#),
-    ];
-    let field = "bindings[0].match.uncached_tokens";
-    let refused = [
+        (false, alone, warm),
+        (true, r#""profile": "cold", "admission": "batch""#, warm),
+        (false, pair, pair),
+        (false, epd, epd),
+        (false, r#""profile": "cold", "override": "allowed""#, warm),
         (
-            r#""profile": "cold", "override": "allowed""#,
-            "bindings[0].override",
-            "a profile that a request names where its estimated uncached tokens choose its binding",
+            false,
+            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }, "override": "allowed""#,
+            pair,
         ),
         (
-            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#,
-            field,
-            "the uncached-tokens matcher",
-        ),
-        (
+            false,
             r#""plan": "epd",
-               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
-            field,
-            "the uncached-tokens matcher",
+               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" },
+               "override": "allowed""#,
+            epd,
         ),
     ];
     for handed in [StageRegistry::builtin(), says()] {
         let served = Controller::served_catalog(handed);
-        for (held, rest) in taken {
-            let checked = shaped(held, rest).validate_in(&served, &[]);
+        for (held, rest, fallback) in taken {
+            let checked = shaped(held, rest, fallback).validate_in(&served, &[]);
             assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
-        }
-        for (rest, at, lacks) in refused {
-            let told = match shaped(false, rest).validate_in(&served, &[]) {
-                Err(SpecError::NotInBuild { path, what }) => (path, what),
-                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
-            };
-            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
         }
     }
 }
@@ -1131,7 +1124,7 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
                 "headers": ["x-session"],
                 "routing_key": {{ "sources": [{{ "header": "x-session" }}] }}
               }},
-              "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "profiles": {{ "cold": {cold}, "warm": {warm}, "plain": {{ "filter": ["healthy"], "pick": "best" }} }},
               "sessions": {{
                 "long": {{ "issue_session_id": true }},
                 "short": {{}},
@@ -1184,6 +1177,57 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     assert_eq!(checked([near, ""], cold, warm), unlike());
     assert_eq!(checked(["", wide], cold, warm), unlike());
     assert_eq!(checked([near, ""], cold, cold), Ok(()));
+
+    let pair = |p: &str, d: &str| {
+        format!(r#""plan": "pd-pair", "profile": {{ "prefill": "{p}", "decode": "{d}" }}"#)
+    };
+    assert_eq!(
+        checked([near, near], &pair("cold", "cold"), &pair("warm", "warm")),
+        Ok(())
+    );
+    assert_eq!(
+        checked([near, ""], &pair("cold", "warm"), &pair("warm", "warm")),
+        unlike()
+    );
+    assert_eq!(
+        checked(["", wide], &pair("cold", "cold"), &pair("cold", "warm")),
+        unlike()
+    );
+    assert_eq!(
+        checked([near, wide], &pair("cold", "cold"), &pair("warm", "warm")),
+        unlike()
+    );
+
+    let epd = |e: &str, p: &str, d: &str| {
+        format!(
+            r#""plan": "epd", "profile": {{ "encode": "{e}", "prefill": "{p}", "decode": "{d}" }}"#
+        )
+    };
+    let keyed_ring = r#""score": ["consistent-hash"],"#;
+    assert_eq!(
+        checked(
+            [keyed_ring, keyed_ring],
+            &epd("cold", "cold", "cold"),
+            &epd("warm", "warm", "warm")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        checked(
+            ["", keyed_ring],
+            &epd("cold", "cold", "cold"),
+            &epd("warm", "cold", "cold")
+        ),
+        unlike()
+    );
+    assert_eq!(
+        checked(
+            [keyed_ring, near],
+            &epd("cold", "plain", "plain"),
+            &epd("warm", "plain", "plain")
+        ),
+        unlike()
+    );
 }
 
 #[test]
@@ -1266,11 +1310,31 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
 
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
-    let name =
-        "a profile that a request names where its estimated uncached tokens choose its binding";
-    assert_eq!(
-        checked("", least, "", "", named),
-        told("bindings[1].override", name)
+    assert_eq!(checked("", least, "", "", named), Ok(()));
+
+    let epd_alone: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {
+            "enc": { "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" },
+            "plain": { "filter": ["healthy"], "pick": "best" }
+          },
+          "bindings": [{
+            "match": { "model": "m", "uncached_tokens": { "max": 2048 } },
+            "plan": "epd",
+            "profile": { "encode": "enc", "prefill": "plain", "decode": "plain" }
+          }]
+        }"#,
+    )
+    .expect("a policy document");
+    let refused = epd_alone.validate_in(&served, &[]).err();
+    assert!(
+        matches!(
+            refused,
+            Some(SpecError::NotInBuild { ref path, what })
+                if path == "bindings[0].profile" && what == ring
+        ),
+        "epd encode ring alone under max must be refused: {refused:?}"
     );
 }
 
@@ -1297,7 +1361,7 @@ fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
 }
 
 #[test]
-fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
+fn a_controller_accepts_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
     let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
         let mut document = PolicySpec::preset(live).expect("a built-in preset");
         let other = PolicySpec::preset(canary).expect("a built-in preset");
@@ -1333,14 +1397,19 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         (("prefix_hash", "prefix_hash", Some(16)), "prefix_hash"),
     ];
     let stock = StageRegistry::builtin();
+    let lender = StageRegistry::builtin().lending_rings();
     for ((live, canary, depth), _) in shapes {
         assert_eq!(
             refused_in(&stock, live, canary, depth),
             None,
             "{canary} behind {live}"
         );
+        assert_eq!(
+            refused_in(&lender, live, canary, depth),
+            apart,
+            "lender refuses {canary} behind {live}"
+        );
     }
-    let lender = StageRegistry::builtin().lending_rings();
     let by_calls = StageRegistry::builtin()
         .lending_rings()
         .asking_by_placing_calls();
@@ -1348,7 +1417,7 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         let served = Controller::served_catalog(handed);
         for ((live, canary, depth), beside) in shapes {
             let shape = format!("{canary} behind {live}, {depth:?}");
-            assert_eq!(refused_in(&served, live, canary, depth), apart, "{shape}");
+            assert_eq!(refused_in(&served, live, canary, depth), None, "{shape}");
             assert_eq!(
                 refused_in(&served, live, beside, None),
                 None,

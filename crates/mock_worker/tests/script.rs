@@ -276,6 +276,45 @@ async fn grpc_encodes_a_scripted_text_with_the_workers_tokenizer() {
 }
 
 #[tokio::test]
+async fn grpc_encodes_scripted_text_while_advertising_remote_tokenizer_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1,"answer":2,"is":3,"42":4},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write the tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        advertised_tokenizer_path: Some("/nonexistent/tokenizer".to_string()),
+        tokenizer_bundle: Some(dir.path().to_path_buf()),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("the worker starts");
+    let info = client.get_model_info().await.expect("model info");
+    assert_eq!(info.tokenizer_path, "/nonexistent/tokenizer");
+    let bundle = client.get_tokenizer().await.expect("tokenizer bundle");
+    let extracted =
+        smg_grpc_client::tokenizer_bundle::extract_bundle_to_tempdir(&bundle).expect("extract");
+    assert!(extracted.path().join("tokenizer.json").is_file());
+
+    script::enqueue(
+        &worker,
+        vec![script::Answer::parse(
+            &json!({"output_text": "the answer is 42", "finish_reason": "stop"}),
+        )
+        .expect("a text answer")],
+    )
+    .expect("a started worker");
+    let frames = generate(&client, grpc_request("t", &[7, 7], true, false))
+        .await
+        .expect("the worker encodes output_text using its local tokenizer");
+    assert!(matches!(
+        frames.last().and_then(|f| f.response.as_ref()),
+        Some(GenResp::Complete(c)) if c.output_ids == vec![1, 2, 3, 4] && c.completion_tokens == 4
+    ));
+}
+
+#[tokio::test]
 async fn grpc_streams_engine_output_the_workers_tokenizer_decodes() {
     let dir = tempfile::tempdir().expect("temp dir");
     let vocab: Vec<String> = (0..300).map(|id| format!(r#""w{id}":{id}"#)).collect();
@@ -803,8 +842,12 @@ async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
         .as_ref()
         .expect("prefill stats on the first batch");
     assert_eq!(
-        (prefill.num_prompt_tokens, prefill.num_cached_tokens),
-        (3, 1)
+        (
+            prefill.num_prompt_tokens,
+            prefill.num_computed_tokens,
+            prefill.num_cached_tokens,
+        ),
+        (3, 2, 1)
     );
     let logprobs = first
         .new_logprobs
@@ -836,6 +879,7 @@ async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
         .collect();
     assert_eq!(tokens, vec![100, 101, 102]);
     assert!(canned.iter().all(|o| o.new_logprobs.is_none()));
+    assert!(canned.iter().all(|o| o.prefill_stats.is_none()));
     let state = script::status(&format!("zmq:{rank}")).expect("a started rank");
     assert_eq!(
         (state["hits"].as_u64(), state["misses"].as_u64()),
@@ -909,6 +953,48 @@ async fn grpc_cuts_a_scripted_answer_at_the_requests_max_new_tokens() {
 }
 
 #[tokio::test]
+async fn grpc_cut_to_zero_reports_zero_tokens_when_text_is_one_string() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"one":1,"two":2,"three":3},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write the tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("the worker starts");
+    script::enqueue(
+        &worker,
+        vec![
+            script::Answer::parse(&json!({"output_ids": [30, 31, 32], "output_text": "one two three", "matched_stop": 32})).expect("ids+text"),
+            script::Answer::parse(&json!({"output_text": "one two three"})).expect("text-only"),
+        ],
+    )
+    .expect("a started worker");
+    for id in ["ids-and-string", "encoded-text-only"] {
+        let mut request = grpc_request(id, &[7, 8, 9], true, false);
+        request.sampling_params = Some(ts::SamplingParams {
+            max_new_tokens: Some(0),
+            ..Default::default()
+        });
+        let frames = generate(&client, request)
+            .await
+            .expect("the worker answers");
+        assert_eq!(frames.len(), 1, "{id}: no chunk at limit 0: {frames:?}");
+        assert!(
+            matches!(
+                frames[0].response.as_ref(),
+                Some(GenResp::Complete(c))
+                    if c.output_ids.is_empty() && c.completion_tokens == 0 && c.finish_reason == "length" && c.matched_stop.is_none()
+            ),
+            "{id}: {frames:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn grpc_answers_an_empty_scripted_text_with_the_completion_alone() {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
@@ -952,6 +1038,47 @@ async fn grpc_answers_an_empty_scripted_text_with_the_completion_alone() {
         }],
         "no chunk, a completion of zero tokens"
     );
+}
+
+#[tokio::test]
+async fn grpc_answers_a_zero_id_encoded_text_as_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("worker");
+    let spec = [
+        json!({"output_text": "   ", "finish_reason": "stop"}),
+        json!({"output_text": [" ", " "], "finish_reason": "stop"}),
+        json!({"output_text": [" ", " "], "finish_reason": "stop"}),
+    ];
+    script::enqueue(&worker, answers(&spec).expect("answers")).expect("started worker");
+    for (id, limit) in [
+        ("one-piece", None),
+        ("two-pieces", None),
+        ("limit-1", Some(1)),
+    ] {
+        let mut req = grpc_request(id, &[7, 7], true, false);
+        req.sampling_params = limit.map(|n| ts::SamplingParams {
+            max_new_tokens: Some(n),
+            ..Default::default()
+        });
+        let frames = generate(&client, req).await.expect("answer");
+        assert!(
+            frames.len() == 1
+                && matches!(
+                    frames[0].response.as_ref(),
+                    Some(GenResp::Complete(c)) if c.output_ids.is_empty() && c.completion_tokens == 0 && c.finish_reason == "stop"
+                ),
+            "{id}: {frames:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1010,6 +1137,224 @@ async fn http_cuts_a_scripted_text_at_the_requests_max_tokens() {
     );
     assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
     assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+}
+
+#[tokio::test]
+async fn http_refuses_cutting_unmatched_text_above_zero_and_cuts_at_zero() {
+    let (base, worker) = start_http(config(None)).await.expect("the worker starts");
+    let http = common::http_client();
+    let answer = |with_lp: bool| {
+        let mut spec = json!({"output_ids": [30, 31, 32], "output_text": "one two three"});
+        if with_lp {
+            spec["logprobs"] = json!([-0.1, -0.2, -0.3]);
+        }
+        script::Answer::parse(&spec).expect("an answer")
+    };
+    let chat = |limit: Option<u32>, stream: bool, logprobs: bool| {
+        let mut body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "count"}],
+            "stream": stream,
+            "logprobs": logprobs,
+            "stream_options": {"include_usage": true},
+        });
+        if let Some(max_tokens) = limit {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        body
+    };
+    let chat_url = format!("{base}/v1/chat/completions");
+
+    script::enqueue(&worker, vec![answer(false), answer(false)]).expect("started worker");
+    let plain: Value = http
+        .post(&chat_url)
+        .json(&chat(Some(0), false, false))
+        .send()
+        .await
+        .expect("resp")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(plain["choices"][0]["message"]["content"], "", "{plain}");
+    assert_eq!(plain["choices"][0]["finish_reason"], "length", "{plain}");
+    assert_eq!(plain["usage"]["completion_tokens"], 0, "{plain}");
+
+    let body = http
+        .post(&chat_url)
+        .json(&chat(Some(0), true, false))
+        .send()
+        .await
+        .expect("stream")
+        .text()
+        .await
+        .expect("body");
+    let frames = sse_data(&body).expect("SSE data");
+    assert_eq!(frames.len(), 3, "finish, usage, [DONE]: {frames:?}");
+    let finish: Value = serde_json::from_str(&frames[0]).expect("finish");
+    assert_eq!(
+        (
+            &finish["choices"][0]["delta"],
+            &finish["choices"][0]["finish_reason"]
+        ),
+        (&json!({}), &json!("length"))
+    );
+    let usage: Value = serde_json::from_str(&frames[1]).expect("usage");
+    assert_eq!(usage["usage"]["completion_tokens"], 0, "{usage}");
+    assert_eq!(frames[2], "[DONE]");
+
+    for (limit, stream, with_lp) in [
+        (1, false, true),
+        (1, true, true),
+        (2, false, false),
+        (2, true, false),
+    ] {
+        script::enqueue(&worker, vec![answer(with_lp)]).expect("started worker");
+        let resp = http
+            .post(&chat_url)
+            .json(&chat(Some(limit), stream, with_lp))
+            .send()
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), 412, "limit={limit} stream={stream}");
+        let why = resp.text().await.expect("body");
+        assert!(why.contains("1 piece for 3 output_ids"), "{why}");
+        assert!(why.contains(&format!("limit {limit}")), "{why}");
+        assert!(why.contains("give one piece per id"), "{why}");
+    }
+
+    for limit in [Some(3), None] {
+        script::enqueue(&worker, vec![answer(false)]).expect("started worker");
+        let whole: Value = http
+            .post(&chat_url)
+            .json(&chat(limit, false, false))
+            .send()
+            .await
+            .expect("resp")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            whole["choices"][0]["message"]["content"], "one two three",
+            "{whole}"
+        );
+        assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
+        assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+    }
+
+    let messages_url = format!("{base}/v1/messages");
+    for stream in [false, true] {
+        script::enqueue(&worker, vec![answer(false)]).expect("started worker");
+        let resp = http
+            .post(&messages_url)
+            .json(&json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "count"}],
+                "max_tokens": 2,
+                "stream": stream,
+            }))
+            .send()
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), 412, "messages stream={stream}");
+        let why = resp.text().await.expect("body");
+        assert!(why.contains("1 piece for 3 output_ids"), "{why}");
+    }
+    script::enqueue(&worker, vec![answer(false)]).expect("started worker");
+    let zero_msg: Value = http
+        .post(&messages_url)
+        .json(&json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "count"}],
+            "max_tokens": 0,
+        }))
+        .send()
+        .await
+        .expect("resp")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(zero_msg["content"][0]["text"], "", "{zero_msg}");
+    assert_eq!(zero_msg["stop_reason"], "max_tokens", "{zero_msg}");
+    assert_eq!(zero_msg["usage"]["output_tokens"], 0, "{zero_msg}");
+}
+
+#[tokio::test]
+async fn http_cut_refusal_spends_answers_and_allows_cuttable_shapes() {
+    let (base, worker) = start_http(config(None)).await.expect("the worker starts");
+    let http = common::http_client();
+    let url = format!("{base}/v1/chat/completions");
+    let ask = |n: u32| {
+        json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "count"}],
+            "max_tokens": 2,
+            "n": n,
+        })
+    };
+
+    for (spec, expected_text) in [
+        (
+            json!({"output_ids": [30, 31, 32], "output_text": ["one", " two", " three"]}),
+            "one two",
+        ),
+        (json!({"output_text": ["one", " two", " three"]}), "one two"),
+        (json!({"output_ids": [30, 31, 32], "output_text": ""}), ""),
+    ] {
+        script::enqueue(&worker, vec![script::Answer::parse(&spec).expect("answer")])
+            .expect("started worker");
+        let resp = http.post(&url).json(&ask(1)).send().await.expect("resp");
+        assert_eq!(resp.status(), 200, "{spec}");
+        let body: Value = resp.json().await.expect("json");
+        assert_eq!(
+            body["choices"][0]["message"]["content"], expected_text,
+            "{body}"
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
+        assert_eq!(body["usage"]["completion_tokens"], 2, "{body}");
+    }
+
+    let ok_choice =
+        script::Answer::parse(&json!({"output_ids": [1, 2, 3], "output_text": ["a", "b", "c"]}))
+            .expect("choice 0");
+    let bad_choice =
+        script::Answer::parse(&json!({"output_ids": [30, 31, 32], "output_text": "one two three"}))
+            .expect("choice 1");
+    let next_answer =
+        script::Answer::parse(&json!({"output_text": "next"})).expect("following answer");
+    script::enqueue(&worker, vec![ok_choice, bad_choice, next_answer]).expect("started worker");
+
+    let refused = http.post(&url).json(&ask(2)).send().await.expect("resp");
+    assert_eq!(refused.status(), 412);
+    assert!(refused
+        .text()
+        .await
+        .expect("body")
+        .contains("1 piece for 3 output_ids"));
+
+    let after: Value = http
+        .post(&url)
+        .json(&ask(1))
+        .send()
+        .await
+        .expect("resp")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(after["choices"][0]["message"]["content"], "next", "{after}");
+
+    let canned: Value = http
+        .post(&url)
+        .json(&ask(1))
+        .send()
+        .await
+        .expect("resp")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        canned["choices"][0]["message"]["content"], "mock",
+        "{canned}"
+    );
 }
 
 #[tokio::test]
@@ -1077,6 +1422,58 @@ async fn zmq_cuts_a_scripted_answer_at_the_requests_max_tokens() {
     let last = outputs.last().expect("a finishing batch");
     assert_eq!(last.finish_reason, Some(EngineCoreFinishReason::Length));
     assert_eq!(last.stop_reason, None, "no matched stop on a cut answer");
+}
+
+#[tokio::test]
+async fn zmq_answers_a_zero_id_encoded_text_as_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write tokenizer");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        ..config(None)
+    };
+    let rank = 11;
+    #[expect(clippy::disallowed_methods, reason = "serve loops until handles drop")]
+    let _engine = tokio::spawn(zmq::serve(Arc::new(cfg), hs.clone(), rank));
+    let transport = connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
+        .await
+        .expect("handshake");
+    let client = EngineCoreClient::new(transport);
+    let spec = [
+        json!({"output_text": "   ", "finish_reason": "stop"}),
+        json!({"output_text": [" ", " "], "finish_reason": "stop"}),
+    ];
+    script::enqueue(&format!("zmq:{rank}"), answers(&spec).expect("answers")).expect("rank");
+    for (id, limit) in [("uncut", None), ("limit-1", Some(1))] {
+        let mut stream = client
+            .submit(EngineCoreRequest {
+                request_id: id.into(),
+                prompt_token_ids: Some(vec![17, 18, 19]),
+                sampling_params: limit.map(|max_tokens| EngineCoreSamplingParams {
+                    max_tokens,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        let out = stream.next().await.expect("batch").expect("output ok");
+        assert!(
+            out.finished() && out.new_token_ids.is_empty(),
+            "{id}: {out:?}"
+        );
+        assert_eq!(
+            out.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -1932,6 +2329,151 @@ async fn http_plays_one_scripted_answer_per_choice() {
         .expect("the usage chunk");
     assert_eq!(usage["usage"]["completion_tokens"], 3, "{body}");
     assert_eq!(usage["choices"], json!([]), "{body}");
+}
+
+async fn post_http(url: String, body: &Value) -> anyhow::Result<reqwest::Response> {
+    common::http_client()
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .context("post")
+}
+
+async fn post_json(url: String, body: &Value) -> anyhow::Result<Value> {
+    post_http(url, body).await?.json().await.context("json")
+}
+
+fn enqueue_specs(worker: &str, specs: &[Value]) -> anyhow::Result<()> {
+    script::enqueue(worker, answers(specs)?).context("known worker")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    let specs = [
+        json!({"output_text": "one"}),
+        json!({"output_text": ["two", " more"]}),
+    ];
+    let ask = |stream: bool| {
+        json!({
+            "text": "pick two",
+            "sampling_params": {"n": 2},
+            "stream": stream,
+            "stream_options": {"include_usage": true},
+        })
+    };
+
+    enqueue_specs(&worker, &specs)?;
+    let whole = post_json(format!("{base}/generate"), &ask(false)).await?;
+    assert_eq!(whole["choices"].as_array().map(Vec::len), Some(2));
+    assert_eq!(whole["choices"][0]["index"], 0, "{whole}");
+    assert_eq!(whole["choices"][0]["message"]["content"], "one", "{whole}");
+    assert_eq!(whole["choices"][1]["index"], 1, "{whole}");
+    assert_eq!(whole["choices"][1]["message"]["content"], "two more");
+    assert_eq!(whole["usage"]["prompt_tokens"], 2, "{whole}");
+    assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+    assert_eq!(whole["usage"]["total_tokens"], 5, "{whole}");
+    assert_eq!(script::status(&worker).context("known")?["hits"], 2);
+
+    enqueue_specs(&worker, &specs)?;
+    let body = post_http(format!("{base}/generate"), &ask(true))
+        .await?
+        .text()
+        .await?;
+    let data = sse_data(&body)?;
+    let (last, rest) = data.split_last().context("events")?;
+    assert_eq!(last, "[DONE]", "{body}");
+    let frames: Vec<Value> = rest
+        .iter()
+        .map(|d| serde_json::from_str(d).context("json frame"))
+        .collect::<anyhow::Result<_>>()?;
+    let got: Vec<(u64, &str, Option<&str>)> = frames
+        .iter()
+        .filter_map(|f| f["choices"].get(0))
+        .map(|c| {
+            Ok((
+                c["index"].as_u64().context("index")?,
+                c["delta"]["content"].as_str().unwrap_or(""),
+                c["finish_reason"].as_str(),
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    assert_eq!(
+        got,
+        vec![
+            (0, "one", None),
+            (0, "", Some("stop")),
+            (1, "two", None),
+            (1, " more", None),
+            (1, "", Some("stop")),
+        ],
+        "{body}"
+    );
+    let usage = frames.last().context("usage")?;
+    assert_eq!(usage["usage"]["prompt_tokens"], 2, "{body}");
+    assert_eq!(usage["usage"]["completion_tokens"], 3, "{body}");
+    assert_eq!(usage["usage"]["total_tokens"], 5, "{body}");
+    assert_eq!(usage["choices"], json!([]), "{body}");
+    assert_eq!(script::status(&worker).context("known")?["hits"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_generate_refuses_a_nested_n_the_script_does_not_cover() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    enqueue_specs(&worker, &[json!({"output_text": "one"})])?;
+    let response = post_http(
+        format!("{base}/generate"),
+        &json!({"text": "pick two of one", "sampling_params": {"n": 2}}),
+    )
+    .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::PRECONDITION_FAILED);
+    let body = response.text().await?;
+    assert!(
+        body.contains("n = 2 choices need 2 scripted answers for this prompt, 1 queued"),
+        "{body}"
+    );
+    assert_eq!(script::status(&worker).context("known")?["queued"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    let specs = [json!({"output_text": "one"}), json!({"output_text": "two"})];
+    for (top, nested, want, left) in [(1, 2, 2, 0), (2, 1, 1, 1)] {
+        enqueue_specs(&worker, &specs)?;
+        let body = post_json(
+            format!("{base}/generate"),
+            &json!({"text": "nested wins", "n": top, "sampling_params": {"n": nested}}),
+        )
+        .await?;
+        assert_eq!(body["choices"].as_array().map(Vec::len), Some(want));
+        assert_eq!(script::status(&worker).context("known")?["queued"], left);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_completions_ignores_sampling_params_n() -> anyhow::Result<()> {
+    let (base, worker) = start_http(config(None)).await?;
+    enqueue_specs(
+        &worker,
+        &[json!({"output_text": "one"}), json!({"output_text": "two"})],
+    )?;
+    let body = post_json(
+        format!("{base}/v1/completions"),
+        &json!({"model": MODEL, "prompt": "pick two", "sampling_params": {"n": 2}}),
+    )
+    .await?;
+    assert_eq!(body["choices"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["choices"][0]["text"], "one", "{body}");
+    let status = script::status(&worker).context("known")?;
+    assert_eq!(status["hits"], 1, "{status}");
+    assert_eq!(status["queued"], 1, "{status}");
+    Ok(())
 }
 
 #[tokio::test]

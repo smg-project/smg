@@ -5,8 +5,13 @@ use std::{cell::Cell, sync::Arc};
 use http::{HeaderName, HeaderValue, StatusCode};
 
 use super::{loaded::Loaded, request::PlaceRequest};
+#[cfg(feature = "controller")]
+use crate::engine::decision::{Decision, ShedReason};
 use crate::{
-    document::spec::{Admission, AdmissionMode, AdmissionRateLimit, PolicySpec, RefusalSpec},
+    document::spec::{
+        Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, PolicySpec, ProfileSpec,
+        RefusalSpec,
+    },
     engine::{decision::LimitAmount, framework::limits::AMOUNTS, view::RequestFacts},
 };
 
@@ -34,6 +39,14 @@ impl RefusalBlock {
             status,
             headers: headers.collect(),
         }))
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn from_parts(
+        status: StatusCode,
+        headers: Box<[(HeaderName, HeaderValue)]>,
+    ) -> Self {
+        Self(Arc::new(Stated { status, headers }))
     }
 
     #[must_use]
@@ -76,10 +89,18 @@ struct OfAdmission {
 pub(crate) struct Refusals {
     by_binding: Box<[Option<Arc<OfAdmission>>]>,
     by_name: Box<[(Box<str>, Arc<OfAdmission>)]>,
+    by_profile: Box<[RefusalBlock]>,
     limit: RefusalBlock,
     scheduler: RefusalBlock,
     /// Without custom blocks, skip binding resolution by facts and scheduler name searches.
     written: bool,
+}
+
+fn default_overload() -> RefusalBlock {
+    static DEFAULT: std::sync::OnceLock<RefusalBlock> = std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| RefusalBlock::of(&RefusalSpec::default(), RefusalSpec::OVERLOAD_STATUS))
+        .clone()
 }
 
 impl Default for Refusals {
@@ -88,6 +109,7 @@ impl Default for Refusals {
         Self {
             by_binding: Box::default(),
             by_name: Box::default(),
+            by_profile: Box::default(),
             limit: RefusalBlock::of(&unwritten, RefusalSpec::RATE_LIMIT_STATUS),
             scheduler: RefusalBlock::of(&unwritten, RefusalSpec::SCHEDULER_STATUS),
             written: false,
@@ -138,13 +160,38 @@ impl Refusals {
         });
         let by_binding = by_binding.collect();
         let by_name = made.into_iter().map(|(name, blocks)| (name.into(), blocks));
+        fn overload_of(p: &ProfileSpec) -> Option<&RefusalSpec> {
+            p.filter.iter().find_map(|e| match e {
+                FilterSpec::Params(s) => s
+                    .overload_refusal()
+                    .filter(|r| r.status.is_some() || !r.headers.is_empty()),
+                _ => None,
+            })
+        }
+        let values = spec.profiles.values();
+        let by_profile = if values.clone().any(|p| overload_of(p).is_some()) {
+            let def = default_overload();
+            let block = |p| match overload_of(p) {
+                Some(s) => RefusalBlock::of(s, RefusalSpec::OVERLOAD_STATUS),
+                None => def.clone(),
+            };
+            values.map(block).collect()
+        } else {
+            Box::default()
+        };
         Self {
             by_binding,
             by_name: by_name.collect(),
+            by_profile,
             limit,
             scheduler,
             written: written.get(),
         }
+    }
+
+    fn of_profile(&self, profile: u16) -> RefusalBlock {
+        let block = self.by_profile.get(usize::from(profile));
+        block.cloned().unwrap_or_else(default_overload)
     }
 
     fn at(&self, binding: Option<u32>) -> Option<&OfAdmission> {
@@ -176,6 +223,20 @@ impl Refusals {
             }
         };
         found.map_or_else(|| self.limit.clone(), |(_, block)| block.clone())
+    }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(crate) fn note_asked_overload(&self, decision: &Decision) {
+        let Decision::Shed(s) = decision else { return };
+        let ok = s.reason == ShedReason::Saturated
+            && super::place::picked(decision).is_err_and(|u| u.refusal().is_none());
+        let block = ok.then(|| self.by_profile.get(usize::from(s.trace.profile)));
+        if let Some(Some(b)) =
+            block.filter(|b| !b.is_some_and(|b| Arc::ptr_eq(&b.0, &default_overload().0)))
+        {
+            ASKED_REFUSAL.set(Some(b.clone()));
+        }
     }
 }
 
@@ -244,4 +305,57 @@ fn written_in(
     if let Some(kept) = request.refusal_block_kept {
         kept.set(Some(own.document.spec.refusals().of_limit(binding, amount)));
     }
+}
+
+thread_local! {
+    /// Read only after a local `Saturated` shed from `placed_under`, before any other call on this thread.
+    static SHED_BLOCK: Cell<Option<RefusalBlock>> = const { Cell::new(None) };
+}
+
+#[cold]
+pub(super) fn note_overload_block(own: Loaded<'_, '_>, profile: u16) {
+    SHED_BLOCK.set(Some(own.document.spec.refusals().of_profile(profile)));
+}
+
+#[cold]
+pub(super) fn restore_overload_block(block: Option<RefusalBlock>) {
+    if block.is_some() {
+        SHED_BLOCK.set(block);
+    }
+}
+
+#[cold]
+pub(super) fn take_overload_block() -> Option<RefusalBlock> {
+    SHED_BLOCK.take()
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn told_overload(kept: Option<&Cell<Option<RefusalBlock>>>) {
+    if let (Some(kept), Some(block)) = (kept, SHED_BLOCK.take()) {
+        kept.set(Some(block));
+    }
+}
+
+thread_local! {
+    static ASKED_REFUSAL: Cell<Option<RefusalBlock>> = const { Cell::new(None) };
+}
+
+#[cold]
+pub(super) fn note_asked_limit(own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {
+    let r = own.document.spec.refusals();
+    let block = r.written.then(|| r.of_limit(Some(at), amount));
+    ASKED_REFUSAL.set(block.filter(|b| !Arc::ptr_eq(&b.0, &r.limit.0)));
+}
+
+#[cold]
+pub(super) fn note_asked_scheduler(own: Loaded<'_, '_>, admission: &str) {
+    let r = own.document.spec.refusals();
+    let block = r.written.then(|| r.of_named(admission));
+    ASKED_REFUSAL.set(block.filter(|b| !Arc::ptr_eq(&b.0, &r.scheduler.0)));
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn take_asked_refusal() -> Option<RefusalBlock> {
+    ASKED_REFUSAL.take()
 }

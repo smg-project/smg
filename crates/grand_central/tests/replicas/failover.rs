@@ -1631,7 +1631,6 @@ admissions:
           metrics: [{ name: sent.requests }]
           reopen_at_percent: 100
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 2 }
       size: 4
       queues:

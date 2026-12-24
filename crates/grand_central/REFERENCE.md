@@ -129,14 +129,10 @@ An admission states load limits, rate limits or both.
 An SMG gateway, the standalone service and a host that links the library run one that is on.
 Its queues and counts read the same [priority after the tenant's cap](docs/policy-spec.md#tenants) as the binding.
 
-Under `mode: count-only` the engine judges and counts, and holds no request.
-Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
-At a `share` under 1, and under `auto` in a host that states its count of hosts, a request that passes keeps its part booked until its send.
-The standalone service judges at the whole `share`, whatever the spec states.
-
-Under `enforce` the engine holds a request, where the host says it holds requests.
-An SMG gateway says so where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
-Beside its priority scheduler it refuses `enforce` by the mode's path, at its start and in a pushed spec.
+A written `scheduler` always enforces and holds requests, where the host says it holds requests.
+An admission with `load_limits` and no `scheduler` steers placement without holding requests.
+An SMG gateway says it holds requests where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
+Beside its priority scheduler it refuses a written `scheduler` by its path, at its start and in a pushed spec.
 Under a controller its route asks the controller again with the ticket, at the turn the controller tells.
 With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
 A request that has a ticket keeps it: the ticket keeps an ask that is still out, and the gateway asks again where none is.
@@ -197,17 +193,19 @@ Each refusal that prints "is not in this build" has an item here.
   They are a provider's request, and a call that the gateway sends to every worker or to the first healthy one.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
-- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, on a `pd-pair` or an `epd` binding under the standalone service, and beside the things below.
+- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, and beside the things below.
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
-  The standalone service takes the field on a `single` binding alone: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
-  It refuses the field on a `pd-pair` and on an `epd` binding: no frame of theirs is estimated.
+  The standalone service takes the field on a binding of any plan too: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
   Every other host refuses the field.
-  In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
-  The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
+  The field stands beside `override: allowed` both in a host's own process and in the standalone service.
+  A request that names its profile is estimated once, where the binding that takes it is looked up.
   Two bindings the estimate tells apart must read the same key sources.
   If their sessions rules give them different sources, the service refuses the later binding at `bindings[N].sessions`.
   Their profiles must also read the ring by the same rule or both leave it unread.
+  Where one binding's canary states a ring place of its own, every binding the estimate tells apart must have a canary reading that ring alike.
+  The service refuses a difference at the later binding's `bindings[N].canary.profile`, or `bindings[N].profile` where it names none.
   A binding with a `max` needs a later binding that takes every request it leaves if it reads a key or a ring.
+  That holds where its canary alone states a ring place of its own, refused at `bindings[N].canary.profile`.
   For a key, the refusal names `view.routing_key` where the view writes the block, and `bindings[N].sessions` otherwise.
   Where a frame is made no estimate is taken: a prompt longer than `max` finds no binding there, so its frame states neither a key nor a ring's place.
   A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.
@@ -235,7 +233,7 @@ Each refusal that prints "is not in this build" has an item here.
   Under a host that lends its ring and makes its own requests, a second one of another rule for one model's requests is refused at its own path, the later name.
   A host whose own maker states a request's places by the model's answer (`Engine::states_key_place`, `Engine::states_head_places`) says that it lends its ring (`StageRegistry::lending_rings`).
   One that does not say the word has its requests of a second rule decided by the first rule's places.
-  The two sides of one `pd-pair` or `epd` binding read the ring by one rule in any host, and a canary's profile by its binding's rule: one request has one list of places.
+  The two sides of one `pd-pair` or `epd` binding read the ring by one rule in any host: one pair request has one list of places.
   A host whose requests state the deciding profile's places refuses the later side of another rule at its own path (`bindings[N].profile.SIDE`), in words that name the binding's plan.
   The sides are read in their names' order, `decode`, `encode`, `prefill`, so a pair's later side is its `prefill`.
   A second one that no binding names and no request can name is refused at its own path too, whatever its rule.
@@ -273,6 +271,7 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
   The number is read under the binding that the request's whole prompt finds, where that binding's profile reads it.
+  A `single` binding's canary whose profile reads the number reads it too: for the requests it takes by `header` or `tenants`, and for every request under `percent`.
   A request that names its worker takes no estimate, and one that names none is decided by its one estimate.
   The validator refuses the source where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
   Every host that states the estimate refuses it at `view.routing_key.sources[M].target`.
@@ -307,7 +306,7 @@ Each refusal that prints "is not in this build" has an item here.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
   A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service.
   The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
-  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` and `epd` bindings alone name its admission.
+  A load limit of the `prefill` or `decode` side reads it too, in a host's own process and in the standalone service, where `pd-pair` and `epd` bindings alone name its admission.
   Every other load limit refuses the name.
   What an admission runs stands under [Admissions](#admissions).
 
@@ -355,12 +354,13 @@ Each refusal that prints "is not in this build" has an item here.
 - A canary that needs its own holder column on a `pd-pair` or `epd` side, beside a request match or beside a `shadow`.
   On a pair side, a different `accounting_ttl_ms` under `source: merged` also fails at `canary.profile.<side>`.
 
-- A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
+- A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
-  So is one under the standalone service: a frame states one list of places too, until a frame can state the canary profile's.
   The validator refuses each by the canary's path.
-  A `single` binding's canary takes such a profile under a host that lends no ring, and under one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
-  A request the canary takes then stands on the lent ring by the canary profile's place, and every other request by the binding's own.
+  A `single` binding's canary takes such a profile where no ring is lent, under `StageRegistry::asking_by_placing_calls`, and under the standalone service.
+  That holds in a document that matches on a fact of the request too.
+  A request the canary takes then stands on the lent ring by the canary profile's place, carried in `DecideRequest.canary_ring_positions` to a controller.
+  Every other request stands by the binding's own profile.
 
 - The record of sent prefixes on a standby.
   A standby starts with an empty record.
@@ -397,10 +397,6 @@ Each refusal that prints "is not in this build" has an item here.
 - An exact rate limit across a change of leader.
   A standby keeps the sampled spending and can miss charges made since the last sample.
 
-- A spec store with more than one controller.
-  A standby gets its documents from a file only.
-  A controller's start refuses a spec store beside a lease that another replica can take, and prints "a standby follows a file's generations alone in this build".
-
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.
   It says its circuit breaker's veto where another worker stands, and lifts it once a told status puts that breaker on trial.
@@ -409,10 +405,6 @@ Each refusal that prints "is not in this build" has an item here.
 - A plugin that a stock program loads.
   The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service.
   Neither the gateway nor the stock controller takes a list of plugins yet.
-
-- A load report told to a stage that keeps reports (`Lifecycle::keeps_loads`), under a controller.
-  A controller tells none yet, so a spec that holds such a stage reads no load report under it.
-  No stock stage keeps reports: [What a stateful stage hears](docs/extending.md#what-a-stateful-stage-hears) has the rule.
 
 - A plugin's state dump in the snapshot call, `GetSnapshot`.
   The plugins slice tells each plugin a controller was handed: its name, the digest of its bytes, its instances, its traps, its budget hits, its declines and whether its breaker is open.
@@ -437,19 +429,18 @@ Each refusal that prints "is not in this build" has an item here.
   The routing settings refuse that pair, and the refusal names three ways out: `manual` on both sides, `consistent_hashing` in the manual side's place, or the override off.
   A document meets the same lack at the validator, which prints "a picker that places by the sessions rule on a side the rule's `sides` leaves out" at the path of that side's profile, the binding's own or its canary's.
 
-- A gateway that asks a standalone controller for an encode request with an item that names its worker.
+- A pair or an encode request held to one runtime and transport where no one number names its held workers at the controller.
+  The gateway itself decides such a request.
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
   Its gRPC routes ask for a single request's first attempt and retry.
-  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of any other encode request.
-  A pair or an encode request held to one runtime and transport is asked under the one number the controller reads its held workers by.
-  The gateway itself decides such a request where no one number names them.
+  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of an encode request.
   Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
 - These things of a followed worker's dial, on an SMG gateway under a controller.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.
   It gives a followed worker no key: `--api-key` is no such worker's key.
-  And a followed worker that discovery did not find by an `http://` address is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
+  And a followed worker registered by a control call is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
   The gateway's request timeout, the idle timeout of its pooled connections and its private CAs do reach a followed HTTP worker.
 
 - A session id that the engine issues (`issue_session_id`), sent back under `x-request-id`, at an SMG gateway: the gateway writes its own id of each request under that header.
@@ -464,7 +455,7 @@ Each refusal that prints "is not in this build" has an item here.
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
-  A scheduler's `mode: enforce` needs `StageRegistry::holding_requests` and prints "an admission in `enforce`, under a host that holds no request".
+  A written `scheduler` needs `StageRegistry::holding_requests` and prints "a scheduler, under a host that holds no request".
   A per-tenant rate limit needs `StageRegistry::stating_tenants`.
   Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.

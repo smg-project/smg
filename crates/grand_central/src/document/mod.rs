@@ -21,6 +21,8 @@ pub use routing_settings::{
     ConnectionModeSetting, LeftOut, LoadMetricSetting, ModeSettings, PolicySettings,
     RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError,
 };
+#[cfg(feature = "in-process")]
+pub(crate) use spec::routing_key::{FoundKeys, SessionKey, SessionSource};
 pub use spec::{
     routing_key::{strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources, ISSUED_SESSION},
     AcrossRanks, Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
@@ -45,7 +47,8 @@ type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);
 enum BuildFor<'a, T> {
     Validation,
     Application(&'a mut NamedBuilds<T>),
-    Override,
+    /// A variant of a document whose own build already held every profile to its sent timing.
+    Override(usize),
 }
 
 /// An override that affects validation must be installed from that same

@@ -136,6 +136,7 @@ fn the_order_goes_on_past_a_starved_ticket_that_does_not_fit() {
         part: Part {
             tokens: 64,
             uncached: 0,
+            output: 0,
         },
         ..asked(-100, 1)
     };
@@ -625,7 +626,8 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
         "closed waiting ticket must inspect as Continue after close"
     );
 
-    let (passed, taken) = tickets.admit_with_aged(&again(-100, low), spec.pool(), &spec, closed_at);
+    let (passed, taken) =
+        tickets.admit_with_aged(&again(-100, low), spec.pool(), &spec, closed_at, false);
     assert_eq!(
         passed,
         Admitted::Passed {
@@ -639,7 +641,7 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
     );
 
     let (passed, taken) =
-        tickets.admit_with_aged(&again(-10, normal), spec.pool(), &spec, closed_at);
+        tickets.admit_with_aged(&again(-10, normal), spec.pool(), &spec, closed_at, false);
     assert_eq!(
         passed,
         Admitted::Passed {
@@ -652,8 +654,13 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
         "ordinary turn must not report aged after close"
     );
 
-    let (admitted, taken) =
-        tickets.admit_with_aged(&again(-100, ungranted), spec.pool(), &spec, closed_at);
+    let (admitted, taken) = tickets.admit_with_aged(
+        &again(-100, ungranted),
+        spec.pool(),
+        &spec,
+        closed_at,
+        false,
+    );
     assert!(matches!(admitted, Admitted::Closed { .. }));
     assert!(taken.is_none());
     assert!(tickets.give_up(ungranted, &spec, closed_at));
@@ -691,7 +698,8 @@ fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
         ),
         TicketState::Continue
     ));
-    let (passed, taken) = tickets.admit_with_aged(&again(-100, low), after.pool(), &after, at_age);
+    let (passed, taken) =
+        tickets.admit_with_aged(&again(-100, low), after.pool(), &after, at_age, false);
     assert_eq!(passed, Admitted::Passed { booked: None });
     let (aged, paid_id, _) = taken.expect("granted turn preserves paid record");
     assert_eq!(aged, None);
@@ -733,5 +741,34 @@ fn a_starved_turn_given_up_after_close_unbooks_without_recounting() {
         ended(spec.pool()),
         closed_ends,
         "give_up after close must not recount the ticket end"
+    );
+}
+
+#[test]
+fn a_ticket_of_an_entry_with_no_threshold_goes_ahead_of_no_higher_band() {
+    let low = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 3,
+        queue_order: QueueOrder::FirstFit,
+        limit_percent: 100,
+    };
+    let spec = ageing(&[low]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let lower = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let higher = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + Duration::from_millis(999));
+    assert_eq!(
+        stands(&tickets, higher),
+        Some(Wait::Now),
+        "higher band goes"
+    );
+    assert_eq!(
+        stands(&tickets, lower),
+        None,
+        "lower ordered queue without threshold never goes ahead of higher band"
     );
 }

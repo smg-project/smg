@@ -12,9 +12,7 @@ use smg_worker::{
 };
 
 use crate::{
-    document::spec::{
-        Admission, AdmissionMode, AppliedSpec, DecodePick, FilterSpec, Override, PolicySpec,
-    },
+    document::spec::{Admission, AppliedSpec, DecodePick, FilterSpec, Override, PolicySpec},
     engine::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecisionRefused, HeldDecision, HeldDecode},
@@ -48,10 +46,12 @@ use crate::{
 };
 
 mod bands;
+mod decision_guard_owed_wakes;
 mod decode_call;
 mod dispatched;
 mod each_worker;
 mod earlier_leases;
+mod epd_staffing;
 mod in_flight;
 mod in_flight_pair;
 mod limits;
@@ -75,7 +75,6 @@ fn holding(
     let written = json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": queue_size, "timeout_ms": 1000 }],
         },
@@ -126,15 +125,7 @@ fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64
 }
 
 fn log_hosted(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin();
-    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
-    let applied = applied.expect("the document validates");
-    Box::leak(Box::new(InProcess::new(applied)))
-}
-
-/// A controller ignores the spec's `share` and uses the whole limit.
-fn served(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin().reading_no_share();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))
@@ -243,7 +234,7 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
 }
 
 #[test]
-fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
+fn an_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 0.5));
@@ -251,91 +242,34 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
-    let mut passed = [place(), place(), place(), place()];
-    let mut over = place();
-    let also_over = place();
+    let [mut first, second, third, last] = [
+        place().expect("1"),
+        place().expect("2"),
+        place().expect("3"),
+        place().expect("4"),
+    ];
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine, AdmissionResult::Passed),
         4,
         "one a worker: its half of each"
     );
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
     assert_eq!(
         held(engine),
         (vec![4.0], 4),
         "each pass is on its worker ahead of its send, and no other request"
     );
     assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
-    let at = passed
-        .iter()
-        .position(|p| Arc::ptr_eq(&p.worker, &over.worker))
-        .expect("one booking on every worker");
-    passed.swap(0, at);
-    let [shared, mut first, second, last] = passed;
     first.sent(Side::Single);
     assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
-    over.sent(Side::Single);
-    assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
-    // The extra send keeps its worker full even if a booking there ends.
-    drop(shared);
-    assert_eq!(held(engine), (vec![4.0], 2));
-    assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
-    let third_over = place();
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
-    let reopened = Arc::clone(&second.worker);
     drop(second);
-    assert_eq!(held(engine), (vec![3.0], 1), "given up ahead of its send");
-    let fits = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
-    assert!(Arc::ptr_eq(&fits.worker, &reopened));
-    drop(last);
-    assert_eq!(held(engine), (vec![3.0], 1));
-    drop((first, over, also_over, third_over, fits));
-    assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
-}
-
-#[test]
-fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
-    let load_limits =
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
-    let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 1.0));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    let place = || {
-        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
-    };
-    let mut burst: Vec<_> = (0..6).map(|_| place()).collect();
-    assert_eq!(
-        counted(engine, AdmissionResult::Passed),
-        6,
-        "each finds both workers with room"
-    );
-    assert_eq!(
-        (held(engine), stood(engine).1),
-        ((vec![0.0], 0), 0),
-        "no part stands on a worker, and no turn is out"
-    );
-    let document = engine.in_force();
-    let admitted = document
-        .spec
-        .engine()
-        .admitted()
-        .expect("an admission is on");
-    assert!(!admitted.holds(), "no word of a lease ends a booking");
-    for placed in burst.iter_mut().take(4) {
-        placed.sent(Side::Single);
-    }
-    assert_eq!(held(engine), (vec![4.0], 0));
-    let late = place();
-    assert_eq!(
-        counted(engine, AdmissionResult::WouldHold),
-        1,
-        "each worker stands at its limit"
-    );
-    drop((burst, late));
+    assert_eq!(held(engine), (vec![3.0], 2), "given up ahead of its send");
+    drop((first, third, last));
+    assert_eq!(held(engine), (vec![1.0], 0), "the one send");
 }
 
 /// A missing key's `entry` would reserve space even when unbooking from a never-used map.
@@ -850,7 +784,7 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
 }
 
 #[test]
-fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
+fn a_pair_at_a_share_under_one_books_to_its_send() {
     let load_limits = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
@@ -858,8 +792,8 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = log_hosted(&logging(presets, 1, load_limits, 0.5));
     let sides = Sides::two();
-    let place = || engine.place(&sides.request(false)).expect("a placement");
-    let mut first = place();
+    let place = || engine.place(&sides.request(false));
+    let mut first = place().expect("a placement");
     assert_eq!(counted(engine, AdmissionResult::Passed), 1, "judged once");
     assert_eq!(
         held(engine),
@@ -869,72 +803,14 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     first.sent(Side::Prefill);
     assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
 
-    let fitted: Vec<_> = (0..3).map(|_| place()).collect();
+    let fitted: Vec<_> = (0..3).map(|_| place().expect("a placement")).collect();
     assert_eq!(held(engine), (vec![4.0, 4.0], 3));
     assert_eq!(stood(engine).0, [[2.0, 2.0], [2.0, 2.0]]);
-    let over = place();
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine, AdmissionResult::Passed), 4);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "it books none");
-    drop((first, fitted, over));
-}
-
-fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
-    let asker = Asker {
-        ticket: None,
-        wait_left: None,
-        minted_under: 3 << LeaseId::MINTED_UNDER,
-        holds: true,
-        gateway: GatewayId(7),
-        body_tokens: 0,
-    };
-    let mut request = stated();
-    request.facts.priority = -100;
-    request.facts.seed = seed;
-    if matches!(lists, WorkerLists::Pair(_)) {
-        request.facts.phase = Phase::Prefill;
-    }
-    let asks = Asks {
-        members: lists,
-        ..Asks::of(request, None)
-    };
-    let document = engine.in_force();
-    let front = engine.under(&document);
-    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
-    decided.expect("a decision").0
-}
-
-#[test]
-fn a_controllers_single_under_count_only_is_counted_once_and_keeps_no_booking() {
-    let load_limits =
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
-    let engine = served(&logging(stock("round_robin"), 1, load_limits, 0.5));
-    let members = PublishedList::new(pool(4));
-    for seed in 1..=6 {
-        let decided = asked(engine, WorkerLists::Single(members.lent()), seed);
-        assert!(decided.pick().is_some(), "no pick: {decided:?}");
-    }
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6, "each once");
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
-    assert_eq!(held(engine), (vec![0.0], 0), "nothing stays booked");
-}
-
-#[test]
-fn a_controllers_pair_under_count_only_is_counted_once_and_keeps_no_booking() {
-    let load_limits = json!({
-        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
-        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
-    });
-    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = served(&logging(presets, 1, load_limits, 0.5));
-    let sides = Sides::two();
-    for seed in 1..=6 {
-        let decided = asked(engine, WorkerLists::Pair(sides.lists()), seed);
-        assert!(decided.pick().is_some(), "no pick: {decided:?}");
-    }
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6, "each once");
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
-    assert_eq!(held(engine), (vec![0.0, 0.0], 0), "nothing stays booked");
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(held(engine), (vec![4.0, 4.0], 3), "held pair books none");
+    drop((first, fitted));
 }
 
 #[test]
@@ -1535,7 +1411,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
         None,
         None,
         now,
-        true,
+        false,
     ));
 }
 
@@ -1793,6 +1669,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
 
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let now = || tokio::time::Instant::now().into_std();
 
     // Join path: a new list rebinds a panicking worker while a fresher report clears an overload mark -> reopened=true.
     {
@@ -1816,7 +1693,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
                 one_rank_load_reqs_only(queued, 0.0, 0.0),
             )])
         };
-        engine.admitted_loads(&snap(6), Instant::now());
+        engine.admitted_loads(&snap(6), now());
 
         let list1 = PublishedList::new(Arc::from([Arc::clone(&spare), Arc::clone(&outgoing)]));
         let req1 = request(-100, 0, None, WorkerLists::Single(list1.lent()));
@@ -1832,6 +1709,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         armed.store(true, SeqCst);
 
         // Pass a fresher snapshot (queued=0) with the joining request so `restated` clears spare's overload mark.
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
         let replacement = ready_worker("http://wake-join-drop:8000", MODEL);
         let list2 = PublishedList::new(Arc::from([Arc::clone(&spare), replacement]));
         let mut req2 = stated();
@@ -1839,10 +1717,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         let mut ask2 = Asks::of(req2, Some(&list2));
         ask2.loads = Some(snap(0));
         assert!(
-            matches!(
-                engine.decide_at(&ask2, Instant::now),
-                Err(DecisionRefused::Faulted)
-            ),
+            matches!(engine.decide_at(&ask2, now), Err(DecisionRefused::Faulted)),
             "deferred drop panic still reaches the engine's catch"
         );
         armed.store(false, SeqCst);
@@ -1881,7 +1756,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         drop(outgoing);
         armed.store(true, SeqCst);
 
-        engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+        engine.upkeep(now() + std::time::Duration::from_secs(1));
         armed.store(false, SeqCst);
         assert!(fired.load(SeqCst));
         assert_eq!(engine.upkeep_faults(), 1);
@@ -1893,4 +1768,394 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         }
         drop(list_standing);
     }
+}
+
+#[tokio::test]
+async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_runs_tickets_sweep()
+{
+    use std::{
+        pin::pin,
+        sync::atomic::{AtomicU8, Ordering::SeqCst},
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        model_card::ModelCard,
+        test_support::{
+            panicking_reads, PANIC_METADATA, PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_URL,
+        },
+    };
+
+    fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.poll(&mut cx)
+    }
+    let snapshot = |entries: &[(usize, i32)], at: Instant| {
+        let reports = entries.iter().map(|&(place, running)| {
+            let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            report.loads[0].num_running_reqs = running;
+            report.loads[0].max_running_requests = 0;
+            (url(place), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.collect())
+    };
+    let load_limits = json!({ "single": [{
+        "limit": "load.max_running",
+        "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        "reopen_at_percent": 50,
+    }] });
+
+    for panic_bit in [PANIC_URL, PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_METADATA] {
+        for panicker in [0_usize, 1] {
+            let other = 1 - panicker;
+            let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
+            let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+            let workers: Arc<[Arc<dyn Worker>]> = (0..2)
+                .map(|at| {
+                    let w = <BasicWorkerBuilder>::new(url(at))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Http)
+                        .model(ModelCard::new(MODEL))
+                        .health_config(no_health_check())
+                        .label("max_running_requests", "4")
+                        .build();
+                    w.set_status(WorkerStatus::Ready);
+                    panicking_reads(Arc::new(w), Arc::clone(&masks[at]))
+                })
+                .collect();
+            let members = PublishedList::new(Arc::clone(&workers));
+            let place = |ticket: Option<Ticket>| {
+                let req = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+                engine.place(&req)
+            };
+
+            let t0 = Instant::now();
+            engine.reported(&snapshot(&[(0, 4), (1, 4)], t0), t0);
+            let Err(Unplaced::Held(ticket1)) = place(None).map(|_| ()) else {
+                panic!("bit={panic_bit} panicker={panicker}: both workers must hold at 4/4");
+            };
+            if panic_bit == PANIC_STATUS {
+                workers[panicker].set_status(WorkerStatus::NotReady);
+            }
+
+            // Publication pass: panicker faults, other worker opens, latch publishes, ticket1 wakes.
+            let t1 = t0 + Duration::from_millis(50);
+            let open_other = snapshot(&[(panicker, 4), (other, 0)], t1);
+            let before_pub = engine.upkeep_faults();
+            masks[panicker].store(panic_bit, SeqCst);
+            engine.reported(&open_other, t1);
+            assert_eq!(
+                engine.upkeep_faults(),
+                before_pub + 1,
+                "bit={panic_bit} panicker={panicker}: publication panic must count one upkeep fault"
+            );
+            assert_eq!(engine.faults(), 0, "no decision fault");
+            let wait1 = pin!(engine.turn(ticket1));
+            assert_eq!(
+                poll_once(wait1),
+                Poll::Ready(Turn::Now),
+                "bit={panic_bit} panicker={panicker}: publication must publish latch and wake ticket"
+            );
+
+            // End ticket1's turn, close `other` via NotReady, enqueue ticket2, then sweep `other` Ready.
+            masks[panicker].store(0, SeqCst);
+            drop(place(Some(ticket1)).expect("turned request places on open other worker"));
+            if panic_bit == PANIC_URL {
+                // `url()` on sweep is only read by `warn_of_no_window` (tested below).
+                continue;
+            }
+            let t2 = t1 + Duration::from_millis(50);
+            workers[other].set_status(WorkerStatus::NotReady);
+            engine.upkeep(t2);
+            let Err(Unplaced::Held(ticket2)) = place(None).map(|_| ()) else {
+                panic!("bit={panic_bit} panicker={panicker}: both workers must hold again");
+            };
+
+            workers[other].set_status(WorkerStatus::Ready);
+            let before_sweep = engine.upkeep_faults();
+            masks[panicker].store(panic_bit, SeqCst);
+            engine.upkeep(t2 + Duration::from_secs(1));
+            assert_eq!(
+                engine.upkeep_faults(),
+                before_sweep + 1,
+                "bit={panic_bit} panicker={panicker}: sweep panic must count one upkeep fault"
+            );
+            assert_eq!(engine.faults(), 0, "no decision fault on sweep");
+            let wait2 = pin!(engine.turn(ticket2));
+            assert_eq!(
+                poll_once(wait2),
+                Poll::Ready(Turn::Now),
+                "bit={panic_bit} panicker={panicker}: sweep must restate other, publish latch, and run tickets.sweep"
+            );
+            masks[panicker].store(0, SeqCst);
+            drop(place(Some(ticket2)).expect("second turned request places on other worker"));
+        }
+    }
+
+    // Sweep pass with `url()` panicking in `warn_of_no_window` still runs `tickets.sweep`.
+    let no_window_limits = json!({ "single": [{
+        "limit": "load.max_running",
+        "metrics": [{ "name": "sent.requests" }],
+        "reopen_at_percent": 50,
+    }] });
+    for panicker in [0_usize, 1] {
+        let other = 1 - panicker;
+        let engine = hosted(&holding(
+            stock("round_robin"),
+            1,
+            no_window_limits.clone(),
+            8,
+        ));
+        let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+        let workers: Arc<[Arc<dyn Worker>]> = (0..2)
+            .map(|at| {
+                let mut builder = <BasicWorkerBuilder>::new(url(at))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(no_health_check());
+                if at != panicker {
+                    builder = builder.label("max_running_requests", "4");
+                }
+                let w = builder.build();
+                w.set_status(WorkerStatus::NotReady);
+                panicking_reads(Arc::new(w), Arc::clone(&masks[at]))
+            })
+            .collect();
+        let members = PublishedList::new(Arc::clone(&workers));
+        let place = |ticket: Option<Ticket>| {
+            let req = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+            engine.place(&req)
+        };
+        let Err(Unplaced::Held(ticket)) = place(None).map(|_| ()) else {
+            panic!("panicker={panicker}: both workers NotReady must hold");
+        };
+        workers[panicker].set_status(WorkerStatus::Ready);
+        workers[other].set_status(WorkerStatus::Ready);
+        let before = engine.upkeep_faults();
+        masks[panicker].store(PANIC_URL, SeqCst);
+        engine.upkeep(Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            engine.upkeep_faults(),
+            before + 1,
+            "panicker={panicker}: warn_of_no_window url() panic must count one upkeep fault"
+        );
+        assert_eq!(engine.faults(), 0, "no decision fault");
+        let wait = pin!(engine.turn(ticket));
+        assert_eq!(
+            poll_once(wait),
+            Poll::Ready(Turn::Now),
+            "panicker={panicker}: warn_of_no_window url() panic must still publish latch and run tickets.sweep"
+        );
+        masks[panicker].store(0, SeqCst);
+        drop(place(Some(ticket)).expect("turned request places after sweep"));
+    }
+}
+
+#[test]
+fn a_scheduler_without_mode_holds_when_load_limit_is_full() {
+    let mut document = stock("round_robin");
+    let written = json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "size": 4, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = || request(0, 0, None, WorkerLists::Single(members.lent()));
+    let first = engine.place(&req()).expect("first request passes");
+    let second = engine.place(&req());
+    assert!(
+        matches!(second, Err(Unplaced::Held(_))),
+        "second request must be held without scheduler.mode: {:?}",
+        second.map(|_| ())
+    );
+    drop(first);
+}
+
+#[tokio::test]
+async fn missing_reports_do_not_block_scheduler_while_local_limit_still_enforces() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        ],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut first = place(None).expect("first request must be picked without waiting for a report");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(waiting)) = place(None).map(|_| ()) else {
+        panic!("local sent.requests limit must still hold before any report arrives");
+    };
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    assert_eq!(engine.turn(waiting).await, Turn::Now);
+    let mut second = place(Some(waiting)).expect("turned request places once local room frees");
+    second.sent(Side::Single);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+
+    let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    load.loads[0].num_running_reqs = 4;
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(list[0].url().to_owned(), load)]);
+    engine.reported(&snapshot, Instant::now());
+    assert!(
+        matches!(place(None).map(|_| ()), Err(Unplaced::Held(_))),
+        "reported load at ceiling must hold"
+    );
+
+    list[0].set_status(WorkerStatus::NotReady);
+    let unready_engine = hosted(&document);
+    let unready_members = PublishedList::new(Arc::clone(&list));
+    let unready = unready_engine.place(&request(
+        -100,
+        0,
+        None,
+        WorkerLists::Single(unready_members.lent()),
+    ));
+    assert!(
+        matches!(unready.map(|_| ()), Err(Unplaced::Held(_))),
+        "not-ready worker with no report must still hold"
+    );
+}
+
+#[tokio::test]
+async fn a_lone_mixed_limit_enforces_local_sends_and_in_flight_before_reports() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    let mixed_sends = json!({
+        "single": [
+            { "limit": 1, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let mut doc = stock("round_robin");
+    let profile = doc.profiles.values_mut().next().expect("preset profile");
+    profile.filter = vec![
+        FilterSpec::Name("healthy".into()),
+        FilterSpec::Name("has-capacity".into()),
+    ];
+    profile.pick = serde_json::from_value(json!("passthrough")).expect("passthrough pick");
+    let document = holding(doc, 1, mixed_sends, 4);
+
+    // 1-worker pool: lone mixed limit allows first request and holds second until first ends.
+    let engine = hosted(&document);
+    let one = pool(1);
+    let one_members = PublishedList::new(Arc::clone(&one));
+    let place_one = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(one_members.lent()),
+        ))
+    };
+    let mut first = place_one(None).expect("first request passes without a report");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(waiting)) = place_one(None).map(|_| ()) else {
+        panic!("second request must be held by lone mixed limit before any report arrives");
+    };
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    assert_eq!(engine.turn(waiting).await, Turn::Now);
+    let mut second = place_one(Some(waiting)).expect("turned request places once first send ends");
+    second.sent(Side::Single);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+
+    // 2-worker pool with has-capacity + passthrough: second request must veto w0 and pick w1,
+    // then third request must hold.
+    let two_engine = hosted(&document);
+    let two = pool(2);
+    let two_members = PublishedList::new(Arc::clone(&two));
+    let place_two = |ticket: Option<Ticket>| {
+        two_engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(two_members.lent()),
+        ))
+    };
+    let mut p0 = place_two(None).expect("first picks w0");
+    let w0_picked = p0.worker.url().to_owned();
+    p0.sent(Side::Single);
+    let mut p1 = place_two(None).expect("second picks the remaining idle worker");
+    let w1_picked = p1.worker.url().to_owned();
+    assert_ne!(
+        w0_picked, w1_picked,
+        "has-capacity must veto the locally saturated unreported worker"
+    );
+    p1.sent(Side::Single);
+    assert!(
+        matches!(place_two(None).map(|_| ()), Err(Unplaced::Held(_))),
+        "third request must hold once both unreported workers hit local limit"
+    );
+    p0.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop((p0, p1));
+
+    // Once a real report arrives at ceiling, it holds too.
+    let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    load.loads[0].num_running_reqs = 1;
+    let snap = LoadSnapshot::from_loads_for_test(vec![(one[0].url().to_owned(), load)]);
+    engine.reported(&snap, Instant::now());
+    assert!(
+        matches!(place_one(None).map(|_| ()), Err(Unplaced::Held(_))),
+        "reported load at ceiling must hold"
+    );
+
+    // Lone mixed load.running + candidate.in_flight limit enforces live guards before reports.
+    let mixed_in_flight = json!({
+        "single": [
+            {
+                "limit": 1,
+                "metrics": [{ "name": "load.running" }, { "name": "candidate.in_flight" }],
+            },
+        ],
+    });
+    let in_flight_doc = holding(stock("round_robin"), 2, mixed_in_flight, 4);
+    let in_flight_engine = in_flight::counting_hosted(&in_flight_doc);
+    let if_pool = pool(1);
+    let if_members = PublishedList::new(Arc::clone(&if_pool));
+    let place_if = |ticket: Option<Ticket>| {
+        in_flight_engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(if_members.lent()),
+        ))
+    };
+    let placed = place_if(None).expect("first in-flight request passes without a report");
+    let guard = in_flight::placed_guard(placed);
+    let Err(Unplaced::Held(if_wait)) = place_if(None).map(|_| ()) else {
+        panic!("lone mixed candidate.in_flight limit must hold while guard is live");
+    };
+    drop(guard);
+    assert_eq!(in_flight_engine.turn(if_wait).await, Turn::Now);
+    let after = place_if(Some(if_wait)).expect("turned request places once guard drops");
+    drop(after);
 }

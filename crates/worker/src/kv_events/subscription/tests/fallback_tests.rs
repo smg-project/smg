@@ -301,10 +301,15 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     worker.runtime_state().unwrap().init_kv_event_stats(true);
     let sink = Arc::new(Said::default());
     let (_leave, mut leaving) = oneshot::channel();
-    let mut backoff = Backoff::new();
-    // 100 ms -> 200 ms -> 400 ms, well past the 100 ms contact-wake floor.
+    let mut backoff = Backoff::with_seed(1);
+    // Step reaches 400 ms (wait in [200, 400] ms), past the 100 ms contact-wake floor.
     backoff.grow();
     backoff.grow();
+    let scheduled = backoff.delay();
+    assert!(
+        scheduled >= Duration::from_millis(200) && scheduled <= Duration::from_millis(400),
+        "step-2 wait {scheduled:?} out of [200ms, 400ms]"
+    );
 
     let avail = parking_lot::Mutex::new(());
     let reopen = {
@@ -324,15 +329,16 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
 
         drive_to_unavailable(&worker, &sink, &mut loop_fut).await;
 
-        // Advance past RECONNECT_FLOOR (100 ms) while pulsing contact wakes, staying below 400 ms.
+        // Advance past RECONNECT_FLOOR (100 ms) with contact wakes, stopping before the drawn wait.
+        let before_end = scheduled - Duration::from_millis(10);
         let early = tokio::select! {
             reopen = &mut loop_fut => Some(reopen),
             () = async {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 liveness::on_contact(&worker);
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 liveness::on_contact(&worker);
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(before_end.saturating_sub(Duration::from_millis(160))).await;
             } => None,
         };
         assert_eq!(
@@ -340,12 +346,17 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
             "contact wakes must not cut the no-load-sink relay backoff short"
         );
 
-        tokio::time::timeout(Duration::from_millis(200), loop_fut)
+        tokio::time::timeout(Duration::from_millis(50), loop_fut)
             .await
-            .expect("full 400 ms backoff elapses")
+            .expect("full scheduled backoff elapses")
     };
     assert!(reopen, "no-load-sink relay failure asks to reopen events");
-    assert_eq!(backoff.delay_ms(), 800, "backoff grows after full wait");
+    assert_eq!(backoff.step_ms(), 800, "backoff step grows after full wait");
+    assert!(
+        (400..=800).contains(&backoff.delay_ms()),
+        "grown wait {} ms out of [400, 800] ms",
+        backoff.delay_ms()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -396,14 +407,12 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         worker: &worker,
         worker_url: worker.url(),
         roster: EngineRoster::single_cell(&worker),
-        role: Role::Index {
-            sink: Arc::as_ref(&sink),
-            id: 8,
-        },
+        role: Role::Index { sink: &sink, id: 8 },
         model_id: "m",
         load_sink: None,
         wake: wake.as_ref(),
         avail: &parking_lot::Mutex::new(()),
+        incarnation: AtomicU64::new(0),
     };
     let started = tokio::time::Instant::now();
     let round = Rounds::subscription_round(&sub, &mut backoff, &mut leaving).await;
@@ -685,6 +694,75 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
     });
 }
 
+#[tokio::test]
+async fn disabling_a_load_stream_as_unimplemented_retires_engine_wedge() {
+    use crate::identity::basic::StallReason;
+
+    for (with_events, tracked_in_flight) in [(false, false), (true, false), (false, true)] {
+        let script = if with_events {
+            Script::Split {
+                events: Box::new(Script::Refuse(Status::unimplemented("no events"))),
+                loads: Box::new(Script::Refuse(Status::unimplemented("no loads"))),
+            }
+        } else {
+            Script::Refuse(Status::unimplemented("no loads"))
+        };
+        let engine = Arc::new(ScriptedEngine::new(script));
+        let worker = engine.worker("grpc://unimpl-retire.invalid:9000");
+        let rt = worker.runtime_state().expect("runtime");
+        if tracked_in_flight {
+            worker.increment_load();
+            rt.note_tracked_started();
+        }
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let load_sink = Arc::new(HeardLoads(tx));
+        let weak_loads: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&load_sink) as Weak<dyn PushedLoadSink>;
+        let (_leave, mut leaving) = oneshot::channel();
+        let mut backoff = Backoff::new();
+        let feed = with_events.then(|| (Arc::new(Said::default()), 9));
+        let reopen = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                EngineRoster::single_cell(&worker),
+                feed,
+                "model".to_string(),
+                &mut leaving,
+                Some(weak_loads),
+                &mut backoff,
+                |_| {},
+                &parking_lot::Mutex::new(()),
+            ),
+        )
+        .await
+        .expect("UNIMPLEMENTED stops the loop");
+        assert!(!reopen);
+        assert!(
+            !rt.engine_stalled(),
+            "with_events={with_events}, tracked={tracked_in_flight}: engine_stalled must clear"
+        );
+        let expected = tracked_in_flight.then_some(StallReason::Wedged);
+        assert_eq!(
+            worker.stall_reason(),
+            expected,
+            "with_events={with_events}, tracked={tracked_in_flight}"
+        );
+    }
+}
+
 #[test]
 fn single_cell_roster_writes_unavailable_gauge() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -726,4 +804,188 @@ fn single_cell_roster_writes_unavailable_gauge() {
         Some(1.0),
         "single_cell roster must pair its worker with an availability gauge"
     );
+}
+
+#[test]
+fn relay_failure_purge_retains_departing_sibling_through_removed_count() {
+    use std::sync::mpsc as sync_mpsc;
+
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    type Gate = (oneshot::Sender<()>, sync_mpsc::Receiver<()>);
+
+    struct PurgeSink {
+        gate: parking_lot::Mutex<Option<Gate>>,
+        recorder: Arc<WorkerSeriesRecorder<PrometheusRecorder>>,
+        targets: Vec<String>,
+    }
+    impl KvEventSink for PurgeSink {
+        type Batch = KvEventBatch;
+        type Id = ();
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+        fn reconnected(&self, (): ()) {}
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, (): ()) {}
+        fn removed_count(&self, (): ()) -> usize {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            metrics::with_local_recorder(&*self.recorder, || {
+                for url in &self.targets {
+                    metrics::gauge!("smg_kv_index_blocks", "worker" => url.clone()).set(0.0);
+                    metrics::gauge!("smg_kv_event_degraded_ranks", "worker" => url.clone())
+                        .set(0.0);
+                }
+            });
+            self.targets.len() + 1
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    const URL_BASE: &str = "grpc://relay-purge-retain:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = Arc::new(WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&*recorder, || {
+        runtime.block_on(async {
+            let engine =
+                ScriptedEngine::new(Script::Refuse(Status::failed_precondition("relay down")));
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank2 = engine.rank_worker(URL_BASE, 2, 4);
+            let rank1_url = rank1.url().to_string();
+            let rank2_url = rank2.url().to_string();
+            let listed = |url: &str| {
+                let mut rendered = String::new();
+                series.render_into(&mut rendered);
+                rendered
+                    .lines()
+                    .any(|line| line.contains(&format!("worker=\"{url}\"")))
+            };
+
+            for url in [&rank1_url, &rank2_url] {
+                Metrics::init_kv_event_series(url);
+                assert!(listed(url), "{url} publishes its series");
+            }
+            let roster = Arc::new(ArcSwap::from_pointee(
+                EngineRoster::from_workers(&[Arc::clone(&rank0), Arc::clone(&rank1)])
+                    .with_retained(vec![Arc::clone(&rank2)]),
+            ));
+            let witness1 = Arc::downgrade(&rank1);
+            let witness2 = Arc::downgrade(&rank2);
+            series.retire(&rank1_url, Weak::clone(&witness1));
+            series.retire(&rank2_url, Weak::clone(&witness2));
+            drop(rank1);
+            drop(rank2);
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = sync_mpsc::channel();
+            let (freed_tx, freed_rx) = oneshot::channel();
+            let (leave_tx, mut leaving) = oneshot::channel();
+            let sink = Arc::new(PurgeSink {
+                gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+                recorder: Arc::clone(&recorder),
+                targets: vec![rank1_url.clone(), rank2_url.clone()],
+            });
+            let task_worker = Arc::clone(&rank0);
+            let task_roster = Arc::clone(&roster);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test awaits the spawned subscription task to completion"
+            )]
+            let task = tokio::spawn(async move {
+                let mut backoff = Backoff::new();
+                let avail = parking_lot::Mutex::new(());
+                let url = task_worker.url().to_string();
+                let mut freed_tx = Some(freed_tx);
+                Rounds::subscription_loop(
+                    task_worker,
+                    url,
+                    task_roster,
+                    Some((sink, ())),
+                    "model".to_string(),
+                    &mut leaving,
+                    None,
+                    &mut backoff,
+                    |n| {
+                        if let Some(tx) = freed_tx.take() {
+                            let _ = tx.send(n);
+                        }
+                    },
+                    &avail,
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("relay failure reached removed_count gate")
+                .expect("gate sender alive");
+
+            roster.store(Arc::new(EngineRoster::from_workers(std::iter::once(
+                &rank0,
+            ))));
+            series.run_upkeep();
+            assert!(
+                witness1.strong_count() > 0 && series.is_retired(&rank1_url),
+                "relay-failure purge must retain departing sibling until removed_count returns"
+            );
+            assert!(
+                witness2.strong_count() > 0 && series.is_retired(&rank2_url),
+                "relay-failure purge must retain unregistered sibling until removed_count returns"
+            );
+
+            let _ = leave_tx.send(());
+            release_tx.send(()).expect("release removed_count gate");
+            let released = tokio::time::timeout(Duration::from_secs(5), freed_rx)
+                .await
+                .expect("removed_count finished")
+                .expect("freed sender alive");
+            assert_eq!(released, 3);
+            assert_eq!(
+                witness1.strong_count(),
+                0,
+                "departing sibling guard drops once removed_count returns"
+            );
+            assert_eq!(
+                witness2.strong_count(),
+                0,
+                "retained sibling guard drops once removed_count returns"
+            );
+            assert!(
+                !listed(&rank1_url),
+                "relay-failure purge must not recreate retired departing sibling series"
+            );
+            assert!(
+                !listed(&rank2_url),
+                "relay-failure purge must not recreate retired unregistered sibling series"
+            );
+
+            let reopen = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("subscription loop stops on shutdown")
+                .expect("subscription task joins");
+            assert!(!reopen);
+            series.run_upkeep();
+            assert!(!series.is_retired(&rank1_url));
+            assert!(!series.is_retired(&rank2_url));
+        });
+    });
 }

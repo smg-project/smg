@@ -23,23 +23,21 @@ use super::{
 };
 use crate::{
     engine::{
-        affinity_feed::Feed,
         decision::{
-            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
+            Decision, LimitAmount, Overlap, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
             ADMISSION_CLOSED,
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::{BookingKey, Key},
-                put_out::Carried,
-                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
+                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
+                ENCODERS, FIRST,
             },
             limits::Charged,
         },
         lease_events,
         records::DecisionClock,
-        view::{AffinityFacts, Constraints, Phase, RequestFacts},
+        view::{Constraints, Phase, RequestFacts},
     },
     store::GatewayId,
     tracking::lease::{Lease, LeaseId, Side},
@@ -586,7 +584,7 @@ fn step_as<'m>(
     if facts.attempt != 0 || !first_ask(late) {
         return Step::Go;
     }
-    // An admission that keeps no booking is under `count-only`.
+    // Only an admission that keeps bookings enforces.
     let enforce = keeps && load_limits.hold().enforce;
     let ticket = stated(late, asker, enforce);
     let part = Part {
@@ -599,7 +597,7 @@ fn step_as<'m>(
         return passed(load_limits, facts, true, booked, None);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
-        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
+        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts, late);
         if fits {
             let booked = booked.then_some((part, booked_on));
             return passed(load_limits, facts, true, booked, None);
@@ -632,10 +630,11 @@ fn by_band(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> (bool, bool) {
     let entries = &load_limits.hold().entries;
     if entries.puts_out() {
-        return under_right(load_limits, part, pools, keeps, facts);
+        return under_right(load_limits, part, pools, keeps, facts, late);
     }
     let level = entries.lowered_level(facts.priority);
     by_level(load_limits, keeps, level)
@@ -655,22 +654,26 @@ fn under_right(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, unheld(facts));
+        put_out::offer(load_limits, part, pools, band, unheld(facts, late));
     }
     judged
 }
 
-const fn unheld(facts: &RequestFacts<'_>) -> Carried {
+fn unheld(facts: &RequestFacts<'_>, late: Option<&Made<'_, '_>>) -> Carried {
+    let under = late
+        .is_some_and(Made::is_uncharged)
+        .then_some(tickets::UNCHARGED);
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
         held_tokens: facts.held_tokens,
-        under: None,
+        under,
     }
 }
 
@@ -753,6 +756,7 @@ fn filed<'m>(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Step<'m> {
+    let remote = asker.is_some();
     // A host's own word of the step, where no controller states one.
     let asker = asker
         .copied()
@@ -794,7 +798,10 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, extra) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let uncharged = late.is_some_and(Made::is_uncharged);
+    let (admitted, extra) = own
+        .tickets
+        .admit_with_aged(&asked, room, own.document, now, uncharged);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -826,7 +833,7 @@ fn filed<'m>(
             if booked.is_some() && room.hold().entries.puts_out() {
                 let carried = taken_paid
                     .as_ref()
-                    .map_or_else(|| unheld(facts), |(_, p)| p.carried(facts.seed, now));
+                    .map_or_else(|| unheld(facts, late), |(_, p)| p.carried(facts.seed, now));
                 offered(room, listable, (part, booked_on), facts.priority, carried);
             }
             let step = passed(
@@ -869,6 +876,8 @@ fn filed<'m>(
             }
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if remote {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             Step::Answer(Decision::Queue(Queue {
                 ticket: id,
@@ -889,6 +898,8 @@ fn filed<'m>(
             };
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if remote {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             refused(judged, reason, ADMISSION, retry_after_secs, returned)
         }
@@ -1348,7 +1359,7 @@ pub(super) fn single_estimated<'a>(
     now: Instant,
     said: &mut Option<Beside>,
 ) -> Decision {
-    let load_limits = own.holding_limits(&request.facts, &[members], loads, now);
+    let load_limits = own.holding_limits(&request.facts, (&[members], None), loads, now);
     let owing = Owing {
         owed,
         word: Cell::new(Charged::NONE),
@@ -1378,7 +1389,7 @@ pub(super) fn pair<'m>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Step<'m> {
-    match own.holding_limits(facts, &sides, loads, now) {
+    match own.holding_limits(facts, (&sides, None), loads, now) {
         Some(load_limits) if load_limits.hold().keeps() => step(
             own,
             load_limits,
@@ -1394,10 +1405,10 @@ pub(super) fn pair<'m>(
 }
 
 #[inline]
-pub(super) fn pair_inside<'m, const N: usize>(
+pub(super) fn pair_inside<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: admitted::Pools<'m, '_>,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1410,10 +1421,10 @@ pub(super) fn pair_inside<'m, const N: usize>(
 
 #[cold]
 #[inline(never)]
-fn pair_reads_holders<'m, const N: usize>(
+fn pair_reads_holders<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: admitted::Pools<'m, '_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -1423,21 +1434,21 @@ fn pair_reads_holders<'m, const N: usize>(
     if !reads {
         return None;
     }
-    own.holding_limits(facts, &sides, loads, now)
+    own.holding_limits(facts, sides, loads, now)
         .filter(|load_limits| load_limits.sized())
 }
 
+/// `prefills` must be filled under the places of the prefill side's constraints.
 pub(super) fn pair_estimate(
     own: Loaded<'_, '_>,
     load_limits: &LoadLimits,
     facts: &RequestFacts<'_>,
-    prefills: &[AffinityFacts],
-    cx: &Constraints<'_>,
+    prefills: &overlap::Column,
 ) -> u32 {
     let stated = facts.prompt_size();
     let blocks = facts.blocks(own.document.spec.block_size());
-    let deepest = overlap::deepest(Feed::Column(prefills), cx.places, blocks);
-    load_limits.left(stated, deepest.share().held_of(stated))
+    let share = Overlap::of(prefills.deepest(), true, blocks, false).share();
+    load_limits.left(stated, share.held_of(stated))
 }
 
 pub(super) const PAIR: u8 = FIRST | DECODES;
@@ -1483,6 +1494,8 @@ pub(super) fn prepare_ticket<'e, 'd>(
         tickets::TicketState::Held(ticket, max_wait_micros) => {
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if asker.is_some() {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             let trace = Trace {
                 seed: facts.seed,
@@ -1532,6 +1545,46 @@ pub(super) fn sized_step<'m>(
     )
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn sized_unleased(
+    (mut own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
+    request: &mut Request<'_>,
+    (holds, asker, word): (bool, Option<&Asker>, Option<Charged>),
+    run: impl FnOnce(
+        Loaded<'_, '_>,
+        &mut Request<'_>,
+        &mut dyn FnMut(&RequestFacts<'_>, &overlap::Column, &Constraints<'_>) -> Option<Decision>,
+    ) -> Decision,
+) -> Decision {
+    let f = &request.facts;
+    let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
+    if enforces && holds {
+        match prepare_ticket(own, limits, f, road, None, asker, now) {
+            Ok(o) => own = o,
+            Err(d) => return d,
+        }
+    }
+    let (keeps, who) = (limits.hold().keeps(), holds.then_some(asker).flatten());
+    let mut taken = (enforces && !holds).then_some(Step::Go);
+    let take =
+        |f: &RequestFacts<'_>, l| step_as(own, limits, f, road, None, who, now, keeps, Some(l));
+    let mut step_fn = |f: &RequestFacts<'_>, p: &overlap::Column, _: &Constraints<'_>| {
+        once(&mut taken, || take(f, pair_estimate(own, limits, f, p)))
+    };
+    let mut d = run(own, request, &mut step_fn);
+    let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
+    let booking = match taken.unwrap_or_else(whole) {
+        Step::Answer(answer) => return answer,
+        Step::Go => None,
+        Step::Booked(booked) => holds.then_some(booked),
+    };
+    if let Some(unfiled) = Unfiled::of(booking, word) {
+        unfiled.keep(own, &mut d);
+    }
+    d
+}
+
 pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;
@@ -1544,24 +1597,6 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
         return;
     };
     own.booked_under(lease.generation, |on| on.asked_by_call(key, true));
-}
-
-/// Behind a decode call that took no decode: none of the decodes its
-/// decision named could be sent to, or the walk over them panicked. The
-/// call gave the side it issued up by name, and the pair stands as it
-/// stood before the call, its decode chosen again. So its part stands on
-/// the decodes' load limits again, under the booking's `key`: a decode that
-/// stands chosen books on to its send, and the load limit reads the pair
-/// until then ([`Bookings::books_again`]). The pair's own document is
-/// asked: behind a later document the part stands again there, while
-/// that document lives or its table still holds the booking.
-///
-/// [`Bookings::books_again`]: crate::engine::framework::admission::booked::Bookings::books_again
-pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {
-    own.booked_under(generation, |on| on.books_again(key));
-    if generation == own.document.spec.generation() {
-        own.wake_owed(own.document);
-    }
 }
 
 #[cold]

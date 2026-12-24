@@ -35,7 +35,12 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::HashMap,
+    sync::{Mutex, OnceLock, PoisonError},
+};
 
 use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -48,9 +53,12 @@ use crate::{
         developer_messages_as_system, serialize_with_python_json, ChatTemplateContentFormat,
         ChatTemplateParams, JsonSeparators, SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
-    json_dumps,
+    json_dumps, small_map,
     traits::RendererCapabilities,
 };
+
+/// Linear-scan cap for Kimi K3 message and sub-object `serde_json::Map` lookups.
+const SMALL_OBJECT_MAX: usize = 6;
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
@@ -164,6 +172,138 @@ pub(crate) struct RenderedXtml {
     pub(crate) segments: Vec<PromptSegment>,
     /// The `<|open|>think|response<|sep|>` opener; the reference bills it as pending.
     pub(crate) pending: std::ops::Range<usize>,
+}
+
+const INLINE_STUB_CAP: usize = 3;
+
+const _: () = assert!(size_of::<PendingIds>() == size_of::<Vec<u32>>());
+
+#[cfg(test)]
+thread_local! {
+    static PENDING_STUB_ENCODES: Cell<usize> = const { Cell::new(0) };
+    static PENDING_STUB_CACHE_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn pending_stub_encode_calls() -> usize {
+    PENDING_STUB_ENCODES.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_stub_cache_reads() -> usize {
+    PENDING_STUB_CACHE_READS.with(Cell::get)
+}
+
+/// Encoded IDs for a pending Kimi K3 segment slice: inline by value for the
+/// constant 3-token stubs (`Vec<u32>`-sized, so the job's boxed closure does
+/// not grow, and with no shared refcount writes), or an owned `Vec` otherwise.
+pub(crate) enum PendingIds {
+    Inline {
+        ids: [u32; INLINE_STUB_CAP],
+        len: u8,
+    },
+    Owned(Vec<u32>),
+}
+
+impl PendingIds {
+    #[inline]
+    fn from_cached(ids: &[u32]) -> Self {
+        if let Ok(len) = u8::try_from(ids.len()) {
+            if usize::from(len) <= INLINE_STUB_CAP {
+                let mut buf = [0u32; INLINE_STUB_CAP];
+                buf[..ids.len()].copy_from_slice(ids);
+                return Self::Inline { ids: buf, len };
+            }
+        }
+        Self::Owned(ids.to_vec())
+    }
+}
+
+impl std::ops::Deref for PendingIds {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Inline { ids, len } => &ids[..usize::from(*len)],
+            Self::Owned(ids) => ids,
+        }
+    }
+}
+
+/// Per-tokenizer cache of encoded IDs for Kimi K3's two constant 3-segment
+/// generation-prompt stubs. One cache per tokenizer isolates distinct
+/// vocabularies and immutable `native`/`checkpoint_pieces` (`may_cut` never
+/// splits 5–8 B stubs).
+#[derive(Default)]
+pub(crate) struct PendingStubCache {
+    think: OnceLock<Box<[u32]>>,
+    response: OnceLock<Box<[u32]>>,
+    fill_lock: Mutex<()>,
+}
+
+impl PendingStubCache {
+    fn slot(&self, pending: &[PromptSegment]) -> Option<&OnceLock<Box<[u32]>>> {
+        let [open, chan, sep] = pending else {
+            return None;
+        };
+        if !open.allow_special
+            || open.text != OPEN_TOKEN
+            || chan.allow_special
+            || !sep.allow_special
+            || sep.text != SEP_TOKEN
+        {
+            return None;
+        }
+        match chan.text.as_str() {
+            "think" => Some(&self.think),
+            "response" => Some(&self.response),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_or_encode(
+        &self,
+        pending: &[PromptSegment],
+        encode: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>>,
+    ) -> Result<PendingIds> {
+        let Some(slot) = self.slot(pending) else {
+            #[cfg(test)]
+            PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
+            return Ok(PendingIds::Owned(encode(pending)?));
+        };
+        #[cfg(test)]
+        PENDING_STUB_CACHE_READS.with(|c| c.set(c.get() + 1));
+        if let Some(ids) = slot.get() {
+            return Ok(PendingIds::from_cached(ids));
+        }
+        self.fill_slot(slot, pending, encode)
+    }
+
+    /// Cold-path fallible initializer (`OnceLock::get_or_try_init` is unstable on
+    /// `1.100.0`): one `Mutex<()>` intentionally serializes both slots and writes on
+    /// `Ok` only; `PoisonError::into_inner` is safe since the lock guards only order.
+    #[cold]
+    #[inline(never)]
+    fn fill_slot(
+        &self,
+        slot: &OnceLock<Box<[u32]>>,
+        pending: &[PromptSegment],
+        encode: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>>,
+    ) -> Result<PendingIds> {
+        let _guard = self
+            .fill_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(ids) = slot.get() {
+            return Ok(PendingIds::from_cached(ids));
+        }
+        #[cfg(test)]
+        PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
+        let encoded: Box<[u32]> = encode(pending)?.into_boxed_slice();
+        let ids: &[u32] = slot.get_or_init(|| encoded);
+        Ok(PendingIds::from_cached(ids))
+    }
 }
 
 /// The effort the reference applies when a request names none.
@@ -317,18 +457,21 @@ fn render_xtml(
             Some(o) => o,
             None => continue,
         };
-        let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
-        match role {
-            "user" => push_user_message(&mut out, obj),
-            "system" => push_system_message(&mut out, obj)?,
-            "tool" => push_tool_message(&mut out, obj, &mut cursor)?,
-            "assistant" => {
-                cursor.start_turn(obj);
-                push_assistant_message(&mut out, obj, thinking)?;
+        match MessageFields::read(obj, thinking) {
+            MessageFields::Role(role, name, content) => {
+                push_role_message(&mut out, role, name, content);
+            }
+            MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
+            MessageFields::Tool(name, content) => {
+                push_tool_message(&mut out, name, content, &mut cursor)?;
+            }
+            MessageFields::Assistant(name, content, tool_calls, think) => {
+                cursor.start_turn(tool_calls);
+                push_assistant_message(&mut out, name, content, tool_calls, think)?;
             }
             // Unknown roles produce no output, matching the Python loop's lack
             // of a matching branch.
-            _ => {}
+            MessageFields::Other => {}
         }
     }
 
@@ -405,9 +548,100 @@ fn push_effort_directive(
     Ok(())
 }
 
+/// Per-role borrowed view of a Kimi K3 message; narrow and wide paths fill the
+/// same fields for every variant. `think` is `Some(reasoning)` when `<think>`
+/// is emitted and `None` when thinking is off.
+enum MessageFields<'a> {
+    Role(StaticAttr, Option<&'a str>, Option<&'a Value>),
+    SystemTools(&'a [Value]),
+    Tool(Option<&'a str>, Option<&'a Value>),
+    Assistant(
+        Option<&'a str>,
+        Option<&'a Value>,
+        Option<&'a Vec<Value>>,
+        Option<Option<&'a Value>>,
+    ),
+    Other,
+}
+
+impl<'a> MessageFields<'a> {
+    fn read(obj: &'a Map<String, Value>, thinking: bool) -> Self {
+        if obj.len() > SMALL_OBJECT_MAX {
+            return Self::read_wide(obj, thinking);
+        }
+        #[cfg(test)]
+        small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
+        let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
+        let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
+        for (k, v) in obj {
+            match k.as_str() {
+                "role" => role = v.as_str().unwrap_or(""),
+                "name" => name = v.as_str(),
+                "content" => content = Some(v),
+                "tools" => tools = v.as_array(),
+                "tool" => tool = v.as_str(),
+                "tool_calls" => tool_calls = v.as_array(),
+                "reasoning_content" => rc = Some(v),
+                "reasoning" => reasoning = Some(v),
+                _ => {}
+            }
+        }
+        match role {
+            "user" => Self::Role(static_attr!("user"), name, content),
+            "system" => match tools.filter(|t| !t.is_empty()) {
+                Some(tools) => Self::SystemTools(tools),
+                None => Self::Role(static_attr!("system"), name, content),
+            },
+            "tool" => Self::Tool(tool.or(name), content),
+            "assistant" => Self::Assistant(
+                name,
+                content,
+                tool_calls,
+                // Mirrors Python's `reasoning_content or reasoning`: fall back only when falsy.
+                thinking.then(|| rc.filter(|v| is_truthy(v)).or(reasoning)),
+            ),
+            _ => Self::Other,
+        }
+    }
+
+    fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
+        let str_field = |k| obj.get(k).and_then(Value::as_str);
+        match str_field("role").unwrap_or("") {
+            "user" => Self::Role(static_attr!("user"), str_field("name"), obj.get("content")),
+            "system" => match obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .filter(|t| !t.is_empty())
+            {
+                Some(tools) => Self::SystemTools(tools),
+                None => Self::Role(
+                    static_attr!("system"),
+                    str_field("name"),
+                    obj.get("content"),
+                ),
+            },
+            "tool" => Self::Tool(
+                str_field("tool").or_else(|| str_field("name")),
+                obj.get("content"),
+            ),
+            "assistant" => Self::Assistant(
+                str_field("name"),
+                obj.get("content"),
+                obj.get("tool_calls").and_then(Value::as_array),
+                thinking.then(|| {
+                    obj.get("reasoning_content")
+                        .filter(|v| is_truthy(v))
+                        .or_else(|| obj.get("reasoning"))
+                }),
+            ),
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Opens a `message` tag with its role and optional non-empty `name` attribute.
-fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
-    if let Some(name) = nonempty_name(obj) {
+fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, name: Option<&str>) {
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
         push_open_tag(
             out,
             "message",
@@ -422,9 +656,14 @@ fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<S
 }
 
 /// A whole `message` element with its role, optional non-empty `name`, and content.
-fn push_role_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
-    push_open_message(out, role, obj);
-    push_content(out, obj.get("content"));
+fn push_role_message(
+    out: &mut Vec<PromptSegment>,
+    role: StaticAttr,
+    name: Option<&str>,
+    content: Option<&Value>,
+) {
+    push_open_message(out, role, name);
+    push_content(out, content);
     push_close_tag(out, "message");
     push_end_of_msg(out);
 }
@@ -442,26 +681,6 @@ fn push_message(
     push_end_of_msg(out);
 }
 
-/// A user message: a `message` element with its role and name.
-fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
-    push_role_message(out, static_attr!("user"), obj);
-}
-
-/// A system message: a dynamic tool declaration when it carries tools, a
-/// `message` element with its role and name otherwise.
-fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -> Result<()> {
-    if let Some(tools) = obj
-        .get("tools")
-        .and_then(Value::as_array)
-        .filter(|tools| !tools.is_empty())
-    {
-        push_tool_declare(out, tools, true)?;
-    } else {
-        push_role_message(out, static_attr!("system"), obj);
-    }
-    Ok(())
-}
-
 /// The most recent assistant turn's `tool_calls` and how many tool results
 /// have followed it, so a tool message without a name resolves one by
 /// position (the Python module-local state).
@@ -474,8 +693,8 @@ struct ToolCallCursor<'a> {
 impl<'a> ToolCallCursor<'a> {
     /// An assistant turn: its tool calls are the current ones, the result
     /// count starts over.
-    fn start_turn(&mut self, assistant: &'a Map<String, Value>) {
-        self.current_tool_calls = assistant.get("tool_calls").and_then(Value::as_array);
+    fn start_turn(&mut self, tool_calls: Option<&'a Vec<Value>>) {
+        self.current_tool_calls = tool_calls;
         self.tool_index = 0;
     }
 
@@ -540,14 +759,12 @@ fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
 /// turn's results.
 fn push_tool_message(
     out: &mut Vec<PromptSegment>,
-    obj: &Map<String, Value>,
+    name: Option<&str>,
+    content: Option<&Value>,
     cursor: &mut ToolCallCursor<'_>,
 ) -> Result<()> {
     let tool_index = cursor.next_index();
-    let tool_name = obj
-        .get("tool")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("name").and_then(Value::as_str))
+    let tool_name = name
         .or_else(|| cursor.name_by_position(tool_index))
         .ok_or_else(|| {
             anyhow!(
@@ -564,7 +781,7 @@ fn push_tool_message(
             ("tool", AttrVal::Dynamic(tool_name)),
             ("index", idx),
         ],
-        obj.get("content"),
+        content,
     );
     Ok(())
 }
@@ -573,11 +790,13 @@ fn push_tool_message(
 /// body is the turn's channels ([`render_assistant_segments`]).
 fn push_assistant_message(
     out: &mut Vec<PromptSegment>,
-    obj: &Map<String, Value>,
-    thinking: bool,
+    name: Option<&str>,
+    content: Option<&Value>,
+    tool_calls: Option<&Vec<Value>>,
+    think: Option<Option<&Value>>,
 ) -> Result<()> {
-    push_open_message(out, static_attr!("assistant"), obj);
-    render_assistant_segments(out, obj, thinking)?;
+    push_open_message(out, static_attr!("assistant"), name);
+    render_assistant_segments(out, content, tool_calls, think)?;
     push_close_tag(out, "message");
     push_end_of_msg(out);
     Ok(())
@@ -776,6 +995,10 @@ fn push_internal_system_owned(
     push_end_of_msg(out);
 }
 
+fn is_image_part_type(ty: Option<&Value>) -> bool {
+    matches!(ty.and_then(Value::as_str), Some("image" | "image_url"))
+}
+
 /// Render `content` (string, or an OpenAI content-part array) into `out`.
 ///
 /// Parts render positionally with no separator, as the reference does; each
@@ -785,10 +1008,15 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
         Some(Value::String(s)) => push_message_text(out, s),
         Some(Value::Array(parts)) => {
             for part in parts {
-                let ty = part.get("type").and_then(Value::as_str);
-                if matches!(ty, Some("image") | Some("image_url")) {
+                let Some(obj) = part.as_object() else {
+                    continue;
+                };
+                let (ty, text) = small_map::get_pair(obj, "type", "text", SMALL_OBJECT_MAX, |ty| {
+                    !is_image_part_type(ty)
+                });
+                if is_image_part_type(ty) {
                     push_static_control(out, MEDIA_ANCHOR);
-                } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                } else if let Some(text) = text.and_then(Value::as_str) {
                     push_message_text(out, text);
                 }
             }
@@ -896,20 +1124,15 @@ fn push_response_format(
 
 fn render_assistant_segments(
     out: &mut Vec<PromptSegment>,
-    msg: &Map<String, Value>,
-    thinking: bool,
+    content: Option<&Value>,
+    tool_calls: Option<&Vec<Value>>,
+    think: Option<Option<&Value>>,
 ) -> Result<()> {
     // The `<think>` channel is structural: in thinking mode every assistant
     // message carries the open/close tags even when there is no reasoning content
     // to fill in. In non-thinking mode the channel is dropped entirely. Mirrors
     // the Python `_render_assistant_segments(..., thinking)`.
-    if thinking {
-        // `reasoning_content or reasoning` — Python truthiness picks the first
-        // non-falsy value, falling back to `reasoning` otherwise.
-        let reasoning = msg
-            .get("reasoning_content")
-            .filter(|v| is_truthy(v))
-            .or_else(|| msg.get("reasoning"));
+    if let Some(reasoning) = think {
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
             push_text_cow(out, plain_string(rc));
@@ -918,19 +1141,20 @@ fn render_assistant_segments(
     }
 
     push_open_tag(out, "response", &[]);
-    push_content(out, msg.get("content"));
+    push_content(out, content);
     push_close_tag(out, "response");
 
-    if let Some(tool_calls) = msg
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
+    if let Some(tool_calls) = tool_calls.filter(|a| !a.is_empty()) {
         push_open_tag(out, "tools", &[]);
         for (idx, tool_call) in tool_calls.iter().enumerate() {
             let fnobj = function_or_self(tool_call);
-            let name = fnobj
-                .get("name")
+            let (name, arguments) = match fnobj.as_object() {
+                Some(obj) => small_map::get_pair(obj, "name", "arguments", SMALL_OBJECT_MAX, |n| {
+                    n.and_then(Value::as_str).is_some()
+                }),
+                None => (None, None),
+            };
+            let name = name
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
             let mut buf = [0u8; 20];
@@ -940,7 +1164,7 @@ fn render_assistant_segments(
                 "call",
                 &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
             );
-            let resolved = resolve_tool_arguments(fnobj.get("arguments"));
+            let resolved = resolve_tool_arguments(arguments);
             if let NormalizedArgs::JsonBlock(block) = resolved {
                 push_open_tag(
                     out,
@@ -975,16 +1199,13 @@ fn render_assistant_segments(
 /// present, otherwise treat the tool-call object itself as the function shape
 /// (arguments are attached at the top level in that case).
 fn function_or_self(tool_call: &Value) -> &Value {
-    match tool_call.get("function") {
+    match tool_call
+        .as_object()
+        .and_then(|o| small_map::get(o, "function", SMALL_OBJECT_MAX))
+    {
         Some(f) if f.is_object() => f,
         _ => tool_call,
     }
-}
-
-fn nonempty_name(obj: &Map<String, Value>) -> Option<&str> {
-    obj.get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,9 +1410,15 @@ impl<'a> ToolCallIndex<'a> {
     }
 
     fn match_message(&self, msg: &Value) -> Option<(usize, Option<&'a str>)> {
-        let key = msg
-            .get("tool_call_id")
-            .or_else(|| msg.get("id"))
+        let (tool_call_id, id) = small_map::get_pair(
+            msg.as_object()?,
+            "tool_call_id",
+            "id",
+            SMALL_OBJECT_MAX,
+            |v| v.is_none(),
+        );
+        let key = tool_call_id
+            .or(id)
             .filter(|v| !v.is_null())
             .map(scalar_str)?;
         match self {
@@ -1205,17 +1432,20 @@ impl<'a> ToolCallIndex<'a> {
 }
 
 fn raw_call_id(tool_call: &Value) -> Option<&Value> {
-    tool_call.as_object()?.get("id").filter(|v| !v.is_null())
+    small_map::get(tool_call.as_object()?, "id", SMALL_OBJECT_MAX).filter(|v| !v.is_null())
 }
 
 fn tool_call_name(tool_call: &Value) -> Option<&str> {
-    function_or_self(tool_call)
-        .get("name")
-        .and_then(Value::as_str)
+    small_map::get(
+        function_or_self(tool_call).as_object()?,
+        "name",
+        SMALL_OBJECT_MAX,
+    )
+    .and_then(Value::as_str)
 }
 
 fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
-    msg.get("tool_calls")
+    small_map::get(msg.as_object()?, "tool_calls", SMALL_OBJECT_MAX)
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .map(Vec::as_slice)
@@ -1260,9 +1490,15 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
         if run.iter().enumerate().try_fold(false, |dirty, (off, msg)| {
             let (pos, name) = index.match_message(msg)?;
             let cur = msg
-                .get("tool")
-                .and_then(Value::as_str)
-                .or_else(|| msg.get("name").and_then(Value::as_str))
+                .as_object()
+                .and_then(|o| {
+                    let (tool, own_name) =
+                        small_map::get_pair(o, "tool", "name", SMALL_OBJECT_MAX, |t| {
+                            t.and_then(Value::as_str).is_none()
+                        });
+                    tool.and_then(Value::as_str)
+                        .or_else(|| own_name.and_then(Value::as_str))
+                })
                 .or_else(|| name_by_position(calls, base + off + 1));
             let changed = dirty || pos < prev || name.is_some_and(|nm| cur != Some(nm));
             prev = pos;
@@ -1355,13 +1591,21 @@ fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> 
 fn role_of(message: &Value) -> Option<&str> {
     message
         .as_object()
-        .and_then(|o| o.get("role"))
+        .and_then(|o| small_map::get(o, "role", SMALL_OBJECT_MAX))
         .and_then(Value::as_str)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Condvar,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
     use serde_json::json;
 
@@ -1746,26 +1990,30 @@ mod tests {
         );
     }
 
+    fn k3_stub_segments(channel: &str) -> Vec<PromptSegment> {
+        vec![
+            PromptSegment::control(OPEN_TOKEN),
+            PromptSegment::text(channel),
+            PromptSegment::control(SEP_TOKEN),
+        ]
+    }
+
     #[test]
     fn generation_stub_is_the_pending_span() {
         let messages = vec![json!({"role": "user", "content": "Hi"})];
-        let stub = |channel: &str| {
-            vec![
-                PromptSegment::control(OPEN_TOKEN),
-                PromptSegment::text(channel),
-                PromptSegment::control(SEP_TOKEN),
-            ]
-        };
 
         let think = render_xtml(KimiXtml::K3, &messages, &params(Some(true), None), None).unwrap();
         assert_eq!(think.pending.end, think.segments.len());
-        assert_eq!(think.segments[think.pending].to_vec(), stub("think"));
+        assert_eq!(
+            think.segments[think.pending].to_vec(),
+            k3_stub_segments("think")
+        );
 
         let response =
             render_xtml(KimiXtml::K3, &messages, &params(Some(false), None), None).unwrap();
         assert_eq!(
             response.segments[response.pending].to_vec(),
-            stub("response")
+            k3_stub_segments("response")
         );
 
         let kwargs = HashMap::new();
@@ -1786,12 +2034,667 @@ mod tests {
         assert_eq!(prefilled.pending, base.pending);
         assert_eq!(
             prefilled.segments[prefilled.pending.clone()].to_vec(),
-            stub("think")
+            k3_stub_segments("think")
         );
         assert_eq!(
             prefilled.segments[prefilled.pending.end..].to_vec(),
             vec![PromptSegment::control("Sure")]
         );
+    }
+
+    const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[derive(Default)]
+    struct GateState {
+        ready: usize,
+        released: bool,
+        failure: Option<(Option<usize>, String)>,
+    }
+
+    struct RaceGate {
+        state: Mutex<GateState>,
+        cv: Condvar,
+        deadline: Instant,
+        n_threads: usize,
+        label: String,
+    }
+
+    struct PanicFail<'a>(&'a RaceGate, Option<usize>, String);
+    impl Drop for PanicFail<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.fail_origin(self.1, format!("{} panicked", self.2));
+            }
+        }
+    }
+
+    impl RaceGate {
+        fn new(n_threads: usize, timeout: Duration, label: impl Into<String>) -> Self {
+            Self {
+                state: Mutex::new(GateState::default()),
+                cv: Condvar::new(),
+                deadline: Instant::now() + timeout,
+                n_threads,
+                label: label.into(),
+            }
+        }
+
+        fn update(&self, f: impl FnOnce(&mut GateState)) {
+            let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            f(&mut g);
+            drop(g);
+            self.cv.notify_all();
+        }
+
+        fn fail_origin(&self, worker: Option<usize>, cause: impl Into<String>) {
+            self.update(|g| {
+                g.failure
+                    .get_or_insert_with(|| (worker, format!("{}: {}", self.label, cause.into())));
+            });
+        }
+
+        fn fail(&self, cause: impl Into<String>) {
+            self.fail_origin(None, cause);
+        }
+
+        fn wait_until(
+            &self,
+            what: &str,
+            mut pred: impl FnMut(&mut GateState) -> bool,
+        ) -> Result<()> {
+            let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some((_, err)) = &g.failure {
+                    return Err(anyhow!("{err}"));
+                }
+                if pred(&mut g) {
+                    return Ok(());
+                }
+                let rem = self.deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let msg = format!("{}: timed out waiting for {what}", self.label);
+                    g.failure = Some((None, msg.clone()));
+                    drop(g);
+                    self.cv.notify_all();
+                    return Err(anyhow!("{msg}"));
+                }
+                g = self
+                    .cv
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+
+        fn wait_start(&self) -> Result<()> {
+            self.update(|g| g.ready += 1);
+            self.wait_until("start gate release", |g| g.released)
+        }
+
+        fn run<T: Send>(&self, work: impl Fn(usize, &Self) -> T + Sync) -> Vec<T> {
+            thread::scope(|scope| {
+                let _main = PanicFail(self, None, "main".to_owned());
+                let mut handles = Vec::with_capacity(self.n_threads);
+                for idx in 0..self.n_threads {
+                    let work = &work;
+                    match thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = PanicFail(self, Some(idx), format!("worker {idx}"));
+                        work(idx, self)
+                    }) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            self.fail(format!("failed to spawn worker {idx}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                let _ = self.wait_until(&format!("{} threads ready", self.n_threads), |g| {
+                    if g.ready >= self.n_threads {
+                        g.released = true;
+                        self.cv.notify_all();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let mut out = Vec::with_capacity(handles.len());
+                let mut panics = Vec::new();
+                for (idx, h) in handles.into_iter().enumerate() {
+                    match h.join() {
+                        Ok(v) => out.push(v),
+                        Err(p) => {
+                            let detail = p
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unknown");
+                            panics.push((
+                                idx,
+                                format!("{}: worker {idx} panicked: {detail}", self.label),
+                            ));
+                        }
+                    }
+                }
+                let latched = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .failure
+                    .clone();
+                if let Some((origin, msg)) = latched {
+                    if let Some((_, pmsg)) =
+                        origin.and_then(|w| panics.iter().find(|(i, _)| *i == w))
+                    {
+                        panic!("{pmsg}");
+                    }
+                    panic!("{msg}");
+                }
+                out
+            })
+        }
+    }
+
+    #[test]
+    fn race_gate_preserves_first_failure_and_honors_release() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let latched_msg = |gate: &RaceGate| {
+            gate.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .failure
+                .as_ref()
+                .map(|(_, msg)| msg.clone())
+        };
+
+        for failing in [0usize, 1] {
+            let label = format!("g1-{failing}");
+            let want_latched = format!("{label}: worker {failing} panicked");
+            let want_panic = format!("{want_latched}: boom-before-start");
+            let peer_err = Mutex::new(None);
+            let g1 = RaceGate::new(2, GATE_TIMEOUT, &label);
+            let p1 = catch_unwind(AssertUnwindSafe(|| {
+                g1.run(|idx, gate| {
+                    assert!(idx != failing, "boom-before-start");
+                    let e1 = gate.wait_start().unwrap_err().to_string();
+                    gate.fail("second-failure");
+                    assert_eq!(gate.wait_start().unwrap_err().to_string(), e1);
+                    *peer_err.lock().unwrap_or_else(PoisonError::into_inner) = Some(e1);
+                    panic!("second-panic");
+                })
+            }))
+            .unwrap_err();
+            assert_eq!(
+                p1.downcast_ref::<String>().map(String::as_str),
+                Some(want_panic.as_str())
+            );
+            assert_eq!(
+                peer_err
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_deref(),
+                Some(want_latched.as_str())
+            );
+            assert_eq!(latched_msg(&g1).as_deref(), Some(want_latched.as_str()));
+        }
+
+        let g_nonpanic = RaceGate::new(1, GATE_TIMEOUT, "g-nonpanic");
+        let p_nonpanic = catch_unwind(AssertUnwindSafe(|| {
+            g_nonpanic.run(|_, gate| {
+                gate.fail("non-panic-first");
+                panic!("later-panic");
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            p_nonpanic.downcast_ref::<String>().map(String::as_str),
+            Some("g-nonpanic: non-panic-first"),
+            "non-panic fail must not be overwritten by a later panic"
+        );
+
+        let g2 = RaceGate::new(2, Duration::ZERO, "g2");
+        let p2 = catch_unwind(AssertUnwindSafe(|| {
+            g2.run(|idx, gate| if idx == 0 { gate.wait_start() } else { Ok(()) })
+        }))
+        .unwrap_err();
+        assert!(p2
+            .downcast_ref::<String>()
+            .is_some_and(|s| s.starts_with("g2: timed out waiting for ")));
+
+        let g3 = RaceGate::new(1, Duration::ZERO, "g3");
+        g3.update(|g| g.released = true);
+        assert!(g3.wait_start().is_ok());
+        assert!(latched_msg(&g3).is_none());
+
+        let g4 = RaceGate::new(2, GATE_TIMEOUT, "g4");
+        let released = g4.run(|idx, gate| {
+            gate.wait_start().unwrap();
+            idx
+        });
+        assert_eq!(released, vec![0, 1]);
+    }
+
+    #[test]
+    fn pending_stub_cache_guards_content_flags_shape_errors_and_concurrency() {
+        use std::{
+            panic::{catch_unwind, AssertUnwindSafe},
+            sync::TryLockError,
+        };
+
+        let cache = PendingStubCache::default();
+        assert_eq!(
+            size_of::<PendingStubCache>(),
+            2 * size_of::<OnceLock<Box<[u32]>>>() + size_of::<Mutex<()>>()
+        );
+
+        let messages = vec![json!({"role": "user", "content": "Hi"})];
+        for model in [KimiXtml::K3, KimiXtml::K31] {
+            for thinking in [true, false] {
+                let out = render_kimi_k3_xtml_prompt(
+                    model,
+                    &messages,
+                    &params(Some(thinking), None),
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    cache.slot(&out.segments[out.pending]).is_some(),
+                    "renderer stub must match cache guard for {model:?} thinking={thinking}"
+                );
+            }
+        }
+
+        let think = k3_stub_segments("think");
+        let response = k3_stub_segments("response");
+        let e0 = pending_stub_encode_calls();
+        let r0 = pending_stub_cache_reads();
+
+        let t1 = cache
+            .get_or_encode(&think, |segs| {
+                assert_eq!(segs, think.as_slice());
+                assert!(
+                    matches!(cache.fill_lock.try_lock(), Err(TryLockError::WouldBlock)),
+                    "fill_slot must hold fill_lock during single-threaded encode"
+                );
+                Ok(vec![300, 10, 302])
+            })
+            .unwrap();
+        assert!(
+            cache.fill_lock.try_lock().is_ok(),
+            "fill_lock must be free after Ok fill"
+        );
+        assert!(matches!(t1, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*t1, &[300, 10, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 1);
+
+        let t2 = cache
+            .get_or_encode(&think, |_| panic!("think hit must not encode"))
+            .unwrap();
+        assert!(matches!(t2, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*t2, &[300, 10, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 2);
+
+        // Single-threaded locked recheck while `response` is still empty.
+        assert_eq!(
+            &*cache
+                .fill_slot(&cache.think, &think, |_| {
+                    panic!("filled slot recheck must not encode")
+                })
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+
+        let res1 = cache
+            .get_or_encode(&response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                Ok(vec![300, 20, 302])
+            })
+            .unwrap();
+        assert!(matches!(res1, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*res1, &[300, 20, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 3);
+
+        let res2 = cache
+            .get_or_encode(&response, |_| panic!("response hit must not encode"))
+            .unwrap();
+        assert!(matches!(res2, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*res2, &[300, 20, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 4);
+
+        let t3 = cache
+            .get_or_encode(&think, |_| panic!("think must stay cached after response"))
+            .unwrap();
+        assert!(matches!(t3, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*t3, &[300, 10, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 5);
+
+        let wide_cache = PendingStubCache::default();
+        let wide_ids: Vec<u32> = (0..=INLINE_STUB_CAP as u32).collect();
+        let w1 = wide_cache
+            .get_or_encode(&response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                Ok(wide_ids.clone())
+            })
+            .unwrap();
+        assert!(matches!(w1, PendingIds::Owned(_)));
+        assert_eq!(&*w1, wide_ids.as_slice());
+        let w2 = wide_cache
+            .get_or_encode(&response, |_| panic!("wide response hit must not encode"))
+            .unwrap();
+        assert!(matches!(w2, PendingIds::Owned(_)));
+        assert_eq!(&*w2, wide_ids.as_slice());
+
+        let (c, t) = (PromptSegment::control, PromptSegment::text);
+        let mut bypassed = vec![
+            vec![],
+            vec![c(OPEN_TOKEN), t("think")],
+            vec![c(OPEN_TOKEN), t("think"), c(SEP_TOKEN), t("extra")],
+            vec![c(OPEN_TOKEN), t("other"), c(SEP_TOKEN)],
+        ];
+        for chan in ["think", "response"] {
+            bypassed.extend([
+                vec![t(OPEN_TOKEN), t(chan), c(SEP_TOKEN)],
+                vec![c(OPEN_TOKEN), c(chan), c(SEP_TOKEN)],
+                vec![c(OPEN_TOKEN), t(chan), t(SEP_TOKEN)],
+                vec![c(CLOSE_TOKEN), t(chan), c(SEP_TOKEN)],
+                vec![c(OPEN_TOKEN), t(chan), c(END_OF_MSG_TOKEN)],
+            ]);
+        }
+        for (idx, segs) in bypassed.iter().enumerate() {
+            let eb = pending_stub_encode_calls();
+            let rb = pending_stub_cache_reads();
+            let mut raw_ptr = std::ptr::null();
+            let out = cache
+                .get_or_encode(segs, |got| {
+                    assert_eq!(got, segs.as_slice(), "bypassed case {idx}");
+                    let v = vec![700 + idx as u32];
+                    raw_ptr = v.as_ptr();
+                    Ok(v)
+                })
+                .unwrap();
+            assert!(matches!(out, PendingIds::Owned(_)), "bypassed case {idx}");
+            assert_eq!(out.as_ptr(), raw_ptr, "bypassed case {idx} must move Vec");
+            assert_eq!(&*out, &[700 + idx as u32], "bypassed case {idx}");
+            assert_eq!(pending_stub_encode_calls() - eb, 1, "bypassed case {idx}");
+            assert_eq!(pending_stub_cache_reads() - rb, 0, "bypassed case {idx}");
+        }
+
+        let err_cache = PendingStubCache::default();
+        let ee = pending_stub_encode_calls();
+        let err1 = err_cache
+            .get_or_encode(&think, |segs| {
+                assert_eq!(segs, think.as_slice());
+                assert!(
+                    matches!(
+                        err_cache.fill_lock.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ),
+                    "failed fill must hold fill_lock during encode"
+                );
+                Err(anyhow!("missing control"))
+            })
+            .err()
+            .expect("first error must propagate");
+        assert!(err1.to_string().contains("missing control"));
+        assert!(err_cache.think.get().is_none());
+        assert!(
+            err_cache.fill_lock.try_lock().is_ok(),
+            "fill_lock must be free after Err fill"
+        );
+        assert_eq!(
+            &*err_cache
+                .get_or_encode(&think, |segs| {
+                    assert_eq!(segs, think.as_slice());
+                    Ok(vec![300, 10, 302])
+                })
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - ee, 2);
+        assert_eq!(
+            &*err_cache
+                .get_or_encode(&think, |_| panic!("post-recovery hit must not encode"))
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - ee, 2);
+
+        let retry_cache = PendingStubCache::default();
+        let retry_attempts = AtomicUsize::new(0);
+        let failures = AtomicUsize::new(0);
+        let successes = AtomicUsize::new(0);
+        let retry_gate = RaceGate::new(2, GATE_TIMEOUT, "contended retry");
+        let retry_results = retry_gate.run(|_, gate| {
+            gate.wait_start()?;
+            retry_cache.fill_slot(&retry_cache.response, &response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    failures.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow!("transient failure"))
+                } else {
+                    successes.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![300, 20, 302])
+                }
+            })
+        });
+        let mut saw_err = false;
+        let mut saw_ok = false;
+        for res in retry_results {
+            match res {
+                Err(e) => {
+                    assert!(
+                        e.to_string().contains("transient failure"),
+                        "unexpected retry error: {e}"
+                    );
+                    saw_err = true;
+                }
+                Ok(ids) => {
+                    assert!(matches!(ids, PendingIds::Inline { len: 3, .. }));
+                    assert_eq!(&*ids, &[300, 20, 302]);
+                    saw_ok = true;
+                }
+            }
+        }
+        assert!(saw_err && saw_ok);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(successes.load(Ordering::SeqCst), 1);
+        let er = pending_stub_encode_calls();
+        assert_eq!(
+            &*retry_cache
+                .get_or_encode(&response, |_| panic!("post-contended-retry must hit warm"))
+                .unwrap(),
+            &[300, 20, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - er, 0);
+
+        let panic_cache = PendingStubCache::default();
+        let panic_calls = AtomicUsize::new(0);
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            panic_cache.get_or_encode(&think, |_| {
+                panic_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated encode panic");
+            })
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            matches!(
+                panic_cache.fill_lock.try_lock(),
+                Err(TryLockError::Poisoned(_))
+            ),
+            "fill_lock must be released (poisoned, acquirable) after encoder panic"
+        );
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            &*panic_cache
+                .get_or_encode(&think, |segs| {
+                    assert_eq!(segs, think.as_slice());
+                    panic_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![300, 10, 302])
+                })
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            &*panic_cache
+                .get_or_encode(&think, |_| panic!("post-panic warm hit must not encode"))
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
+
+        // Warm `"response"` must return while cold `"think"` holds `fill_lock`, proving warm hits skip it.
+        let warm_lock_cache = PendingStubCache::default();
+        assert_eq!(
+            &*warm_lock_cache
+                .get_or_encode(&response, |_| Ok(vec![300, 20, 302]))
+                .unwrap(),
+            &[300, 20, 302]
+        );
+        let (in_fill_tx, in_fill_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (reader_ready_tx, reader_ready_rx) = mpsc::channel();
+        let (warm_tx, warm_rx) = mpsc::channel();
+        let warm_deadline = Instant::now() + GATE_TIMEOUT;
+        let rem = || warm_deadline.saturating_duration_since(Instant::now());
+        thread::scope(|scope| {
+            let (release_tx, cache_ref, think_ref, response_ref) =
+                (release_tx, &warm_lock_cache, &think, &response);
+            let filler = scope.spawn(move || {
+                cache_ref
+                    .get_or_encode(think_ref, |segs| {
+                        assert_eq!(segs, think_ref.as_slice());
+                        in_fill_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                        Ok(vec![300, 10, 302])
+                    })
+                    .unwrap()
+            });
+            in_fill_rx
+                .recv_timeout(rem())
+                .expect("cold think fill must reach encode");
+            assert!(
+                matches!(
+                    warm_lock_cache.fill_lock.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ),
+                "cold fill must hold fill_lock across encode"
+            );
+            let (queued_ready_tx, queued_ready_rx) = mpsc::channel();
+            let queued = scope.spawn(move || {
+                queued_ready_tx.send(()).unwrap();
+                cache_ref
+                    .get_or_encode(think_ref, |_| {
+                        panic!("queued cold think must reuse the filler's IDs")
+                    })
+                    .unwrap()
+            });
+            queued_ready_rx
+                .recv_timeout(rem())
+                .expect("queued cold think peer never started");
+            let reader = scope.spawn(move || {
+                reader_ready_tx.send(()).unwrap();
+                let got = cache_ref
+                    .get_or_encode(response_ref, |_| panic!("warm response must not encode"))
+                    .unwrap();
+                warm_tx.send(got.to_vec()).unwrap();
+            });
+            reader_ready_rx
+                .recv_timeout(rem())
+                .expect("warm response reader never started");
+            let warm_res = warm_rx.recv_timeout(rem());
+            // Lets peer reach fill_lock; too short only misses a bug, never fails right code.
+            thread::sleep(Duration::from_millis(5));
+            let release_res = release_tx.send(());
+            let filled = filler.join().expect("cold think filler panicked");
+            let queued_ids = queued.join().expect("queued cold think peer panicked");
+            reader.join().expect("warm response reader panicked");
+            release_res.expect("cold think fill exited before warm-hit release");
+            assert_eq!(
+                warm_res.expect("warm response hit blocked while cold think held fill_lock"),
+                vec![300, 20, 302]
+            );
+            assert_eq!(&*queued_ids, &[300, 10, 302]);
+            assert_eq!(&*filled, &[300, 10, 302]);
+        });
+
+        for (n_threads, segs, want) in [
+            (8usize, &think, [300u32, 10, 302]),
+            (64usize, &response, [300u32, 20, 302]),
+        ] {
+            let run_cold_race = |use_fill_slot: bool| {
+                let label = if use_fill_slot {
+                    "fill_slot race"
+                } else {
+                    "cold race"
+                };
+                let shared = PendingStubCache::default();
+                let encodes = AtomicUsize::new(0);
+                let gate = RaceGate::new(
+                    n_threads,
+                    GATE_TIMEOUT,
+                    format!("{n_threads}-thread {label}"),
+                );
+                let results = gate.run(|_, gate| -> Result<()> {
+                    gate.wait_start()?;
+                    let encode = |got_segs: &[PromptSegment]| {
+                        assert_eq!(
+                            got_segs, segs,
+                            "{n_threads}-thread {label} passed wrong slice"
+                        );
+                        encodes.fetch_add(1, Ordering::SeqCst);
+                        Ok(want.to_vec())
+                    };
+                    let got = if use_fill_slot {
+                        shared.fill_slot(shared.slot(segs).unwrap(), segs, encode)?
+                    } else {
+                        shared.get_or_encode(segs, encode)?
+                    };
+                    assert!(
+                        matches!(got, PendingIds::Inline { len: 3, .. }),
+                        "{n_threads}-thread {label} expected Inline"
+                    );
+                    assert_eq!(
+                        &*got, &want,
+                        "{n_threads}-thread {label} returned wrong IDs"
+                    );
+                    Ok(())
+                });
+                for (idx, res) in results.into_iter().enumerate() {
+                    res.unwrap_or_else(|e| panic!("worker {idx}: {e}"));
+                }
+                assert_eq!(
+                    encodes.load(Ordering::SeqCst),
+                    1,
+                    "{n_threads}-thread {label} must run encode exactly once"
+                );
+                shared
+            };
+
+            let _ = run_cold_race(true);
+            let shared = run_cold_race(false);
+            let ec = pending_stub_encode_calls();
+            assert_eq!(
+                &*shared
+                    .get_or_encode(segs, |_| {
+                        panic!("{n_threads}-thread warm concurrent cache must hit")
+                    })
+                    .unwrap(),
+                &want,
+                "{n_threads}-thread post-race warm hit returned wrong IDs"
+            );
+            assert_eq!(
+                pending_stub_encode_calls() - ec,
+                0,
+                "{n_threads}-thread post-race warm hit must not encode"
+            );
+        }
     }
 
     /// The reference `build_chat_segments` lists recorded in
@@ -2506,6 +3409,667 @@ mod tests {
             apply_kimi_k3_xtml(&system, &params(None, None)).unwrap()
         );
         assert!(rendered.contains("Answer in one word."), "{rendered}");
+    }
+
+    // --- Single-pass MessageFields reader ------------------------------------
+
+    fn pad_object(mut base: Value, total_keys: usize, prefix_first: bool) -> Value {
+        let obj = base.as_object_mut().expect("message object");
+        let extra = total_keys.saturating_sub(obj.len());
+        if !prefix_first {
+            for i in 0..extra {
+                obj.insert(format!("unread_key_{i}"), json!(i));
+            }
+            return base;
+        }
+        let mut out = Map::with_capacity(total_keys);
+        for i in 0..extra {
+            out.insert(format!("unread_key_{i}"), json!(i));
+        }
+        for (k, v) in std::mem::take(obj) {
+            out.insert(k, v);
+        }
+        Value::Object(out)
+    }
+
+    fn pad_message_deep(mut msg: Value, total_keys: usize, prefix_first: bool) -> Value {
+        if let Some(obj) = msg.as_object_mut() {
+            if let Some(Value::Array(parts)) = obj.get_mut("content") {
+                for part in parts.iter_mut() {
+                    if part.is_object() {
+                        let taken = std::mem::take(part);
+                        *part = pad_object(taken, total_keys, prefix_first);
+                    }
+                }
+            }
+            if let Some(Value::Array(calls)) = obj.get_mut("tool_calls") {
+                for call in calls.iter_mut() {
+                    if let Some(tc_obj) = call.as_object_mut() {
+                        if let Some(fn_val) = tc_obj.get_mut("function") {
+                            if fn_val.is_object() {
+                                let taken = std::mem::take(fn_val);
+                                *fn_val = pad_object(taken, total_keys, prefix_first);
+                            }
+                        }
+                        let taken = std::mem::take(call);
+                        *call = pad_object(taken, total_keys, prefix_first);
+                    }
+                }
+            }
+        }
+        pad_object(msg, total_keys, prefix_first)
+    }
+
+    #[test]
+    fn single_pass_reads_every_field_and_threshold_boundary() {
+        assert_eq!(SMALL_OBJECT_MAX, 6);
+        let p_think = params(Some(true), None);
+        let p_plain = params(Some(false), None);
+
+        let user_base = json!({"role": "user", "name": "alice", "content": "hello"});
+        let expected_user = apply_kimi_k3_xtml(std::slice::from_ref(&user_base), &p_plain).unwrap();
+        // Exact per-thread counts pin both `role_of` (dirty check) and `MessageFields::read`:
+        // at 7 keys `role_of` hashes once while `MessageFields::read_wide` uses `Map::get` directly.
+        for (len, expect_counts) in [(6usize, (2usize, 0usize)), (7, (0, 1))] {
+            let msg = pad_object(user_base.clone(), len, false);
+            let (got, lin, hash) =
+                small_map::count_lookups(|| apply_kimi_k3_xtml(&[msg], &p_plain).unwrap());
+            assert_eq!(got, expected_user, "len={len}");
+            assert_eq!((lin, hash), expect_counts, "len={len}");
+        }
+
+        let dyn_tools = json!([{"type": "function", "function": {"name": "calc"}}]);
+        let convo = vec![
+            json!({"role": "system", "tools": dyn_tools}),
+            json!({"role": "system", "tools": [], "name": "empty_sys", "content": "kept"}),
+            json!({"role": "system", "name": "sys", "content": "rules"}),
+            json!({
+                "role": "user",
+                "name": "bob",
+                "content": [
+                    {"type": "text", "text": "look:"},
+                    {"type": "image_url", "image_url": {"url": "x"}},
+                    {"type": "image"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "name": "bot",
+                "reasoning_content": "",
+                "reasoning": "fallback thought",
+                "content": "calling",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "calc", "arguments": {"a": 1}}},
+                    {"id": "c2", "name": "top_fn", "arguments": "{\"b\":2}"}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "tool": "calc", "name": "ignored", "content": "1"}),
+            json!({"role": "tool", "tool_call_id": null, "id": "c2", "name": "top_fn", "content": "2"}),
+        ];
+        let small_out = apply_kimi_k3_xtml(&convo, &p_think).unwrap();
+        assert_eq!(
+            small_out,
+            concat!(
+                "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|>",
+                "## New Tools Available\n",
+                "The system dynamically extends the toolset via lazy-loading.\n",
+                "You have access to all existing and extended tools.\n",
+                "Here are the specs for the extended tools.\n\n",
+                "```json\n[{\"function\":{\"name\":\"calc\"},\"type\":\"function\"}]\n```",
+                "<|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"system\" name=\"empty_sys\"<|sep|>kept<|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"system\" name=\"sys\"<|sep|>rules<|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"user\" name=\"bob\"<|sep|>look:<|media_pad|><|media_pad|><|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"assistant\" name=\"bot\"<|sep|>",
+                "<|open|>think<|sep|>fallback thought<|close|>think<|sep|>",
+                "<|open|>response<|sep|>calling<|close|>response<|sep|>",
+                "<|open|>tools<|sep|>",
+                "<|open|>call tool=\"calc\" index=\"1\"<|sep|>",
+                "<|open|>argument key=\"a\" type=\"number\"<|sep|>1<|close|>argument<|sep|>",
+                "<|close|>call<|sep|>",
+                "<|open|>call tool=\"top_fn\" index=\"2\"<|sep|>",
+                "<|open|>argument key=\"b\" type=\"number\"<|sep|>2<|close|>argument<|sep|>",
+                "<|close|>call<|sep|>",
+                "<|close|>tools<|sep|>",
+                "<|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"tool\" tool=\"calc\" index=\"1\"<|sep|>1<|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"tool\" tool=\"top_fn\" index=\"2\"<|sep|>2<|close|>message<|sep|><|end_of_msg|>",
+                "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>",
+            )
+        );
+        // Deep-pad outer messages, content parts, tool_calls, and nested function objects
+        // at SMALL_OBJECT_MAX and SMALL_OBJECT_MAX + 1.
+        for (len, expect_wide) in [(SMALL_OBJECT_MAX, false), (SMALL_OBJECT_MAX + 1, true)] {
+            let shaped: Vec<Value> = convo
+                .iter()
+                .map(|m| pad_message_deep(m.clone(), len, false))
+                .collect();
+            let (got, lin, hash) =
+                small_map::count_lookups(|| apply_kimi_k3_xtml(&shaped, &p_think).unwrap());
+            assert_eq!(got, small_out, "len={len}");
+            if expect_wide {
+                assert_eq!((lin, hash), (0, 33), "len={len}");
+            } else {
+                assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_wide_dirty_tool_runs_and_id_fallback() {
+        let empty = HashMap::new();
+        let p = params_kw(Some(false), &empty, false);
+
+        // Out-of-order run matched via `"id"` (absent `"tool_call_id"`) and `"tool_call_id"`
+        // winning when inserted after `"id"`, plus stale-name rewrite in both small and wide maps.
+        let mut id_before_tcid = Map::new();
+        id_before_tcid.insert("role".into(), json!("tool"));
+        id_before_tcid.insert("id".into(), json!("c2"));
+        id_before_tcid.insert("tool_call_id".into(), json!("c1"));
+        id_before_tcid.insert("tool".into(), json!("stale_alpha"));
+        id_before_tcid.insert("content".into(), json!("r1"));
+
+        let dirty_id_fallback = [
+            json!({
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "alpha", "arguments": {"x": 1}}},
+                    {"id": "c2", "function": {"name": "beta", "arguments": {"y": 2}}}
+                ]
+            }),
+            json!({"role": "tool", "id": "c2", "name": "stale_beta", "content": "r2"}),
+            Value::Object(id_before_tcid),
+        ];
+        let expected_reordered = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"alpha\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"x\" type=\"number\"<|sep|>1<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+            "<|open|>call tool=\"beta\" index=\"2\"<|sep|>",
+            "<|open|>argument key=\"y\" type=\"number\"<|sep|>2<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"alpha\" index=\"1\"<|sep|>r1",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"beta\" index=\"2\"<|sep|>r2",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        for (len, expect_wide) in [(SMALL_OBJECT_MAX, false), (SMALL_OBJECT_MAX + 1, true)] {
+            let shaped: Vec<Value> = dirty_id_fallback
+                .iter()
+                .map(|m| pad_message_deep(m.clone(), len, false))
+                .collect();
+            let (got, lin, hash) = small_map::count_lookups(|| {
+                assert!(find_dirty_tool_run(&shaped).is_some(), "len={len}");
+                apply_kimi_k3_xtml(&shaped, &p).unwrap()
+            });
+            assert_eq!(got, expected_reordered, "len={len}");
+            if expect_wide {
+                assert_eq!(lin, 0, "len={len}");
+                assert!(hash > 0, "len={len} hash={hash}");
+            } else {
+                assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
+            }
+        }
+
+        // `"tool_call_id": null` blocks `"id"` fallback so the out-of-order run stays unresolved.
+        let blocked_by_null = [
+            json!({
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "alpha", "arguments": {}}},
+                    {"id": "c2", "function": {"name": "beta", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": null, "id": "c2", "tool": "beta", "content": "r2"}),
+            json!({"role": "tool", "id": "c1", "tool": "alpha", "content": "r1"}),
+        ];
+        let expected_unresolved = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"alpha\" index=\"1\"<|sep|><|close|>call<|sep|>",
+            "<|open|>call tool=\"beta\" index=\"2\"<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"beta\" index=\"1\"<|sep|>r2",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"alpha\" index=\"2\"<|sep|>r1",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let shaped: Vec<Value> = blocked_by_null
+                .iter()
+                .map(|m| pad_message_deep(m.clone(), len, false))
+                .collect();
+            assert!(find_dirty_tool_run(&shaped).is_none(), "len={len}");
+            assert_eq!(
+                apply_kimi_k3_xtml(&shaped, &p).unwrap(),
+                expected_unresolved,
+                "len={len}"
+            );
+        }
+
+        // In-order tool results across string, non-string, and missing `tool`/`name` combinations.
+        let call_turn = json!({
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "function": {"name": "alpha", "arguments": {}}}]
+        });
+        let expected_in_order = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"alpha\" index=\"1\"<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"alpha\" index=\"1\"<|sep|>r1",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        let in_order_cases = [
+            (
+                "stale_tool",
+                json!({"role": "tool", "id": "c1", "tool": "wrong", "content": "r1"}),
+                true,
+            ),
+            (
+                "matching_tool",
+                json!({"role": "tool", "id": "c1", "tool": "alpha", "content": "r1"}),
+                false,
+            ),
+            (
+                "null_tool_stale_name",
+                json!({"role": "tool", "id": "c1", "tool": null, "name": "wrong", "content": "r1"}),
+                true,
+            ),
+            (
+                "absent_tool_stale_name",
+                json!({"role": "tool", "id": "c1", "name": "wrong", "content": "r1"}),
+                true,
+            ),
+            (
+                "matching_tool_beats_stale_name",
+                json!({"role": "tool", "id": "c1", "tool": "alpha", "name": "wrong", "content": "r1"}),
+                false,
+            ),
+            (
+                "stale_tool_beats_matching_name",
+                json!({"role": "tool", "id": "c1", "tool": "wrong", "name": "alpha", "content": "r1"}),
+                true,
+            ),
+            (
+                "int_tool_matching_name",
+                json!({"role": "tool", "id": "c1", "tool": 99, "name": "alpha", "content": "r1"}),
+                false,
+            ),
+            (
+                "neither_tool_nor_name",
+                json!({"role": "tool", "id": "c1", "content": "r1"}),
+                false,
+            ),
+        ];
+        for (label, tool_msg, expect_dirty) in in_order_cases {
+            for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+                let shaped = vec![
+                    pad_message_deep(call_turn.clone(), len, false),
+                    pad_message_deep(tool_msg.clone(), len, false),
+                ];
+                assert_eq!(
+                    find_dirty_tool_run(&shaped).is_some(),
+                    expect_dirty,
+                    "{label} len={len}"
+                );
+                assert_eq!(
+                    apply_kimi_k3_xtml(&shaped, &p).unwrap(),
+                    expected_in_order,
+                    "{label} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_preserves_wrong_type_skips_and_first_error_order() {
+        let empty = HashMap::new();
+        let p = params_kw(Some(false), &empty, false);
+
+        let benign = vec![
+            json!(42),
+            json!({"content": "no role"}),
+            json!({"role": null, "content": "null role"}),
+            json!({"role": "unknown", "content": "ignored"}),
+            json!({"role": "system", "tools": {"not": "array"}, "name": ["bad"], "content": "sys"}),
+            json!({"role": "user", "name": "", "content": 123}),
+            json!({"role": "assistant", "tool_calls": {"not": "array"}, "content": null}),
+            json!({"role": "tool", "tool": "", "name": "fallback", "content": "empty tool wins"}),
+            json!({"role": "tool", "tool": 99, "name": "from_name", "content": "ok"}),
+        ];
+        let expected_benign = concat!(
+            "<|open|>message role=\"system\"<|sep|>sys<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"user\"<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"\" index=\"1\"<|sep|>empty tool wins",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"from_name\" index=\"2\"<|sep|>ok",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        for extra in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = benign
+                .iter()
+                .map(|m| {
+                    if m.is_object() && extra > 0 {
+                        pad_object(m.clone(), extra, false)
+                    } else {
+                        m.clone()
+                    }
+                })
+                .collect();
+            assert_eq!(
+                apply_kimi_k3_xtml(&msgs, &p).unwrap(),
+                expected_benign,
+                "extra={extra}"
+            );
+        }
+
+        let err_asst_first = vec![
+            json!({
+                "role": "assistant",
+                "name": [1],
+                "content": 99,
+                "tool_calls": [{"function": {"arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "tool": 1, "name": [2], "content": "x"}),
+        ];
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                err_asst_first.clone()
+            } else {
+                err_asst_first
+                    .iter()
+                    .map(|m| pad_message_deep(m.clone(), len, false))
+                    .collect()
+            };
+            let err = apply_kimi_k3_xtml(&msgs, &p).unwrap_err().to_string();
+            assert_eq!(
+                err, "Kimi K3 tool call is missing a function name",
+                "len={len}"
+            );
+        }
+
+        let err_tool_first = vec![
+            json!({"role": "tool", "tool": 1, "name": [2], "content": "x"}),
+            json!({"role": "assistant", "tool_calls": [{"function": {}}]}),
+        ];
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                err_tool_first.clone()
+            } else {
+                err_tool_first
+                    .iter()
+                    .map(|m| pad_message_deep(m.clone(), len, false))
+                    .collect()
+            };
+            let err = apply_kimi_k3_xtml(&msgs, &p).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "Kimi K3 tool messages need a resolvable tool name: carry `tool`/`name`, \
+                 or match a preceding assistant tool_call by order.",
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_pass_rejects_lookalike_and_marked_keys() {
+        let empty = HashMap::new();
+        let p = params_kw(Some(true), &empty, false);
+
+        let ignored_roles = vec![
+            json!({"role ": "user", "content": "a"}),
+            json!({"Role": "user", "content": "b"}),
+            json!({"ro\u{FDD0}le": "user", "content": "c"}),
+        ];
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                ignored_roles.clone()
+            } else {
+                ignored_roles
+                    .iter()
+                    .map(|m| pad_object(m.clone(), len, false))
+                    .collect()
+            };
+            assert_eq!(apply_kimi_k3_xtml(&msgs, &p).unwrap(), "", "len={len}");
+        }
+
+        let marked_fields = vec![
+            json!({
+                "role": "user",
+                "name ": "alice",
+                "na\u{FDD0}me": "bob",
+                "content ": "x",
+                "co\u{FDD0}ntent": "y"
+            }),
+            json!({
+                "role": "assistant",
+                "reasoning_\u{FDD0}content": "hidden",
+                "re\u{FDD0}asoning": "hidden2",
+                "tool_ca\u{FDD0}lls": [{"function": {"name": "f"}}]
+            }),
+            json!({
+                "role": "system",
+                "to\u{FDD0}ols": [{"type": "function"}],
+                "content": "plain"
+            }),
+        ];
+        let expected = concat!(
+            "<|open|>message role=\"user\"<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>think<|sep|><|close|>think<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"system\"<|sep|>plain<|close|>message<|sep|><|end_of_msg|>",
+        );
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                marked_fields.clone()
+            } else {
+                marked_fields
+                    .iter()
+                    .map(|m| pad_object(m.clone(), len, false))
+                    .collect()
+            };
+            assert_eq!(
+                apply_kimi_k3_xtml(&msgs, &p).unwrap(),
+                expected,
+                "len={len}"
+            );
+        }
+
+        let marked_tool = vec![json!({"role": "tool", "to\u{FDD0}ol": "calc", "content": "1"})];
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                marked_tool.clone()
+            } else {
+                marked_tool
+                    .iter()
+                    .map(|m| pad_object(m.clone(), len, false))
+                    .collect()
+            };
+            assert!(apply_kimi_k3_xtml(&msgs, &p).is_err(), "len={len}");
+        }
+    }
+
+    #[test]
+    fn single_pass_tool_call_cursor_resets_across_turns() {
+        let empty = HashMap::new();
+        let p = params_kw(Some(false), &empty, false);
+        let two_turns = vec![
+            json!({
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "alpha", "arguments": {}}},
+                    {"function": {"name": "beta", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "content": "r1"}),
+            json!({
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "gamma", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "content": "r2"}),
+        ];
+        let expected = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"alpha\" index=\"1\"<|sep|><|close|>call<|sep|>",
+            "<|open|>call tool=\"beta\" index=\"2\"<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"alpha\" index=\"1\"<|sep|>r1",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"gamma\" index=\"1\"<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"gamma\" index=\"1\"<|sep|>r2",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                two_turns.clone()
+            } else {
+                two_turns
+                    .iter()
+                    .map(|m| pad_message_deep(m.clone(), len, false))
+                    .collect()
+            };
+            assert_eq!(
+                apply_kimi_k3_xtml(&msgs, &p).unwrap(),
+                expected,
+                "len={len}"
+            );
+        }
+
+        // An assistant turn without tool_calls clears the prior turn's cursor.
+        let cleared = vec![
+            json!({"role": "assistant", "tool_calls": [{"function": {"name": "alpha"}}]}),
+            json!({"role": "assistant", "content": "plain reply"}),
+            json!({"role": "tool", "content": "orphan"}),
+        ];
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let msgs: Vec<Value> = if len == 0 {
+                cleared.clone()
+            } else {
+                cleared
+                    .iter()
+                    .map(|m| pad_message_deep(m.clone(), len, false))
+                    .collect()
+            };
+            assert!(apply_kimi_k3_xtml(&msgs, &p).is_err(), "len={len}");
+        }
+    }
+
+    #[test]
+    fn single_pass_keeps_reasoning_content_when_content_absent() {
+        let empty = HashMap::new();
+        let p_on = params_kw(Some(true), &empty, false);
+        let p_off = params_kw(Some(false), &empty, false);
+        let msgs = vec![
+            json!({"role": "assistant", "reasoning_content": "step one"}),
+            json!({"role": "assistant", "reasoning_content": "", "reasoning": "step two"}),
+            json!({"role": "assistant", "reasoning_content": "step three", "reasoning": "ignored fallback"}),
+        ];
+        let expected_on = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>think<|sep|>step one<|close|>think<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>think<|sep|>step two<|close|>think<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>think<|sep|>step three<|close|>think<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        let expected_off = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        for len in [0, SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1, 19, 66] {
+            let shaped: Vec<Value> = if len == 0 {
+                msgs.clone()
+            } else {
+                msgs.iter()
+                    .map(|m| pad_object(m.clone(), len, false))
+                    .collect()
+            };
+            assert_eq!(
+                apply_kimi_k3_xtml(&shaped, &p_on).unwrap(),
+                expected_on,
+                "thinking=true len={len}"
+            );
+            assert_eq!(
+                apply_kimi_k3_xtml(&shaped, &p_off).unwrap(),
+                expected_off,
+                "thinking=false len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_pass_wide_message_unread_keys_never_shadow_read_fields() {
+        let empty = HashMap::new();
+        let p = params_kw(Some(true), &empty, false);
+        let compact = vec![
+            json!({"role": "system", "name": "s", "content": "sys"}),
+            json!({"role": "user", "name": "u", "content": "ask"}),
+            json!({
+                "role": "assistant",
+                "name": "a",
+                "reasoning_content": "plan",
+                "content": "ans",
+                "tool_calls": [{"id": "c1", "function": {"name": "fn1", "arguments": {"k": "v"}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "tool": "fn1", "content": "done"}),
+        ];
+        let expected = apply_kimi_k3_xtml(&compact, &p).unwrap();
+        for unread in [17usize, 64] {
+            for prefix_first in [false, true] {
+                let wide: Vec<Value> = compact
+                    .iter()
+                    .map(|m| {
+                        let base_len = m.as_object().unwrap().len();
+                        let mut v = pad_object(m.clone(), base_len + unread, prefix_first);
+                        let o = v.as_object_mut().unwrap();
+                        o.insert("role_shadow".into(), json!("bad"));
+                        o.insert("content_shadow".into(), json!("bad"));
+                        o.insert("name_shadow".into(), json!("bad"));
+                        o.insert("tool_shadow".into(), json!("bad"));
+                        v
+                    })
+                    .collect();
+                let (got, lin, hash) =
+                    small_map::count_lookups(|| apply_kimi_k3_xtml(&wide, &p).unwrap());
+                assert_eq!(got, expected, "unread={unread} prefix_first={prefix_first}");
+                // Instrumented lookups only: the inner 2-key tool_call/function maps scan (6),
+                // while outer wide messages hash 12 times (`role_of`, `assistant_tool_calls`, and tool checks).
+                assert_eq!(
+                    (lin, hash),
+                    (6, 12),
+                    "unread={unread} prefix_first={prefix_first}"
+                );
+            }
+        }
     }
 
     // --- No-clone road, normalization shapes, and borrowed attributes --------

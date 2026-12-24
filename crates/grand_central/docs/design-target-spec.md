@@ -1,7 +1,7 @@
 # Grand Central: the target design of the policy spec
 
 **Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
+**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -22,7 +22,7 @@ The word *today* marks what main does.
 | load limit | A limit for one worker, and the metrics that are measured against it. |
 | load | What a worker carries under one load limit: each metric times its multiplier, added up. |
 | cap | A load limit on the gateway's requests in flight alone: its every metric is `candidate.in_flight`. |
-| overloaded | A worker is overloaded while its load is at or over a load limit that is not an admission's cap. A written `reopen_at_percent` keeps it overloaded longer. |
+| overloaded | A worker is overloaded from reaching a non-cap load limit until its load falls to `reopen_at_percent` of it (90 by default) and below it. |
 | full | A worker is full while it is at an admission's cap on requests in flight and is not overloaded. |
 | capacity | A worker has capacity while it is neither overloaded nor full under the limits read for it. The scheduler reads the admission's limits, and the filter `has-capacity` its own lookup. |
 | wait | A request that waits is held in a queue of the scheduler. Its client gets nothing until the wait ends. |
@@ -341,18 +341,18 @@ A load limit has these keys:
 | `metrics` | What is measured against the limit. | At least one metric. | Required |
 | `metrics[].name` | One value of a worker, or of the request. | One name of the table below. | Required |
 | `metrics[].multiplier` | What one unit of that value counts. | A number above 0, at most 1e15. | `1` |
-| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | A whole number from 1 to 100. | `100` |
+| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | A whole number from 1 to 100. | `90` |
 | `headroom_percent` | The percent of the limit that is kept free. | A whole number from 0 to 99. | `0` |
 
 Small examples for the two percents:
 
-- `reopen_at_percent: 100`, the default, with a limit of 200,000.
+- `reopen_at_percent: 90`, the default, with a limit of 200,000.
+  The worker rests until its load has fallen to 180,000.
+  That gap stops a busy worker from flapping between overloaded and open.
+
+- `reopen_at_percent: 100`, with the same limit.
   There is one mark: a worker is overloaded exactly while its load is at or over the limit.
   A worker that reached the limit has capacity again as soon as its load is under 200,000.
-
-- `reopen_at_percent: 90`, with the same limit.
-  The worker rests until its load has fallen to 180,000.
-  Write it where a worker should drain before it takes more.
 
 - `headroom_percent: 10`, with a limit of 200,000.
   A worker is overloaded from 180,000 on.
@@ -785,7 +785,8 @@ Under limits that name no `request.` metric every waiting request fits alike.
 So `first-fit` and `best-fit` then go as `fifo` goes.
 
 Under any order but `fifo` a later request may pass an earlier one.
-A request that has waited half of its queue's `timeout_ms` is passed no more, and no key sets that.
+Past half of its queue's `timeout_ms`, no request passes under `first-fit`, `best-fit` or `tenant-fair`.
+Under `smallest-first`, up to 3 smaller requests may interleave after each aged or half-timeout head turn.
 
 **Eviction.**
 A queue that writes `can_preempt: true` may evict: its request that would wait takes the place of a request of a lower queue.
@@ -1058,7 +1059,7 @@ Beside `--policy-spec` a gateway refuses the first three **[built]**:
 | `--pd-admission-wait-secs` | It bounds how long a pair waits for a free place on its decode worker. | A load limit of the role `decode` on `candidate.in_flight`, and a queue's `timeout_ms`. |
 | `--disable-pd-admission` | It switches the gateway's own decode admission off. | Nothing: that admission does not apply under a spec. |
 
-Main writes the prefill cap under its own name for that count, `sent.in_flight` **[built]**.
+Main reads the prefill cap on `candidate.in_flight` **[built]**.
 
 The flags go in four steps, in this order:
 
@@ -1106,21 +1107,16 @@ The interfaces that a gateway or a plugin builds on stay.
 | Who asks whether a worker is overloaded | Three filters, `not-overloaded`, `has-capacity` and `has-room`, and a binding's `overload` block. | One filter, `has-capacity`. |
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
-| Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs load limits with a `sent.` metric for each listed non-`encode` role. | Load limits may stand with no scheduler. |
-| Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
-| `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
-| `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
-| Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
-| The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
+| Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, for each listed non-`encode` role. | Load limits may stand with no scheduler. |
+| Eviction | `preemptible` sets how far eviction reaches, and an embedded host requeues eligible requests before first byte. The SMG gateway and controller never requeue and read `always` as `before_first_byte`. | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | A rate limit | A named tenant may override any amount that its limit states. | A named tenant may override any of the six amounts. The rest come from the limit. |
-| A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
-| A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
+| A request of no tenant, at a rate limit | It counts under one shared fallback budget of the limit's default amounts (and tenants past 65,536 share another). | It counts under one budget that such requests share. |
 | Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
-| Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
+| Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`, or `refuse_when_all_overloaded` on the filter `has-capacity`. | `refuse_when_all_overloaded`, on the filter alone. |
 | A request that is sent anyway, where every worker is overloaded | Past the overload veto the profile's scorers and picker choose; fewest requests in flight remains past the liveness veto, for a sessions rule, or under an assignment picker. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. Beside `--policy-spec` the gateway refuses the prefill line's three. The decode line stands, so a request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
-| The metric that load limits must name | Under a scheduler, a `sent.` name for each listed non-`encode` role; without one, any metric. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
+| The metric that load limits must name | Under a scheduler, each listed non-`encode` role needs a `sent.` name, or `candidate.in_flight` on `single` or `prefill`; without one, any metric. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
 | A binding | It has settings: `overload`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
 | A single request, where the first binding that matches is of `pd-pair` or `epd` | It is refused with 501. | It passes over that binding, and the next that matches decides. A spec writes those bindings first, and the spec check says so where it does not. |
 | A tenant that a binding or a canary names | It needs no entry. | It is listed under `tenants`, as a tenant that a rate limit names is. |

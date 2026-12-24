@@ -377,13 +377,13 @@ impl ProviderType {
     pub fn from_url(url: &str) -> Option<Self> {
         let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
 
-        if host.ends_with("openai.com") {
+        if host_matches_domain(&host, "openai.com") {
             Some(Self::OpenAI)
-        } else if host.ends_with("x.ai") {
+        } else if host_matches_domain(&host, "x.ai") {
             Some(Self::XAI)
-        } else if host.ends_with("anthropic.com") {
+        } else if host_matches_domain(&host, "anthropic.com") {
             Some(Self::Anthropic)
-        } else if host.ends_with("googleapis.com") {
+        } else if host_matches_domain(&host, "googleapis.com") {
             Some(Self::Gemini)
         } else {
             None
@@ -417,7 +417,7 @@ impl ProviderType {
             Some(Self::Gemini)
         } else if model_lower.starts_with("claude") {
             Some(Self::Anthropic)
-        } else if model_lower.starts_with("gpt")
+        } else if (model_lower.starts_with("gpt") && !is_gpt_oss_model(&model_lower))
             || model_lower.starts_with("o1")
             || model_lower.starts_with("o3")
         {
@@ -426,6 +426,22 @@ impl ProviderType {
             None
         }
     }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    let p = h.strip_suffix(domain);
+    h == domain || p.is_some_and(|p| p.len() > 1 && p.ends_with('.'))
+}
+
+/// True when any `/` or `:` segment starts with `gpt-oss` at a token boundary.
+pub fn is_gpt_oss_model(model: &str) -> bool {
+    model.split(['/', ':']).any(|s| {
+        let b = s.as_bytes();
+        b.len() >= 7
+            && b[..7].eq_ignore_ascii_case(b"gpt-oss")
+            && matches!(b.get(7), None | Some(b'-' | b'_' | b'.' | b'0'..=b'9'))
+    })
 }
 
 impl std::fmt::Display for ProviderType {
@@ -532,6 +548,11 @@ pub enum WorkerModels {
     Multi(Vec<ModelCard>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKER_MODELS_FIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl WorkerModels {
     /// Returns `true` if this is a wildcard (accepts any model).
     pub fn is_wildcard(&self) -> bool {
@@ -564,6 +585,8 @@ impl WorkerModels {
             Self::Multi(cards) => {
                 let mut alias_match = None;
                 for card in cards {
+                    #[cfg(test)]
+                    WORKER_MODELS_FIND_SCANS.with(|c| c.set(c.get() + 1));
                     if card.id == id {
                         return Some(card);
                     }
@@ -1225,6 +1248,14 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportState {
+    Connected,
+    Failed,
+}
+pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -1232,6 +1263,7 @@ pub struct EngineDial {
     api_key: Option<Arc<str>>,
     key_unsent: bool,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
+    transport_hook: Option<TransportStateHook>,
 }
 
 impl EngineDial {
@@ -1247,6 +1279,16 @@ impl EngineDial {
 
     pub fn policy_guard(&self) -> Option<&Arc<dyn GrpcSendPolicy>> {
         self.policy.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_transport_hook(mut self, hook: Option<TransportStateHook>) -> Self {
+        self.transport_hook = hook;
+        self
+    }
+
+    pub fn transport_hook(&self) -> Option<&TransportStateHook> {
+        self.transport_hook.as_ref()
     }
 
     // HTTP/2 allows an internal tab but no trailing whitespace.
@@ -3416,6 +3458,15 @@ mod debug_tests {
         }
         let bare = EngineDial::default();
         assert_eq!(bare.api_key(), None);
+        assert!(bare.transport_hook().is_none());
+        let observed = bare
+            .clone()
+            .with_transport_hook(Some(std::sync::Arc::new(|_| {})));
+        assert!(observed.transport_hook().is_some());
+        assert_eq!(
+            format!("{observed:?}"),
+            "EngineDial { api_key: None, key_unsent: false }"
+        );
         assert_eq!(
             format!("{bare:?}"),
             "EngineDial { api_key: None, key_unsent: false }"
@@ -3860,5 +3911,99 @@ mod prefill_work_tests {
         assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
         rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
         assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
+    }
+}
+
+#[cfg(test)]
+mod provider_type_tests {
+    use super::*;
+
+    #[test]
+    fn from_model_name_excludes_gpt_oss_while_keeping_openai_gpt_prefixes() {
+        for passthrough in [
+            "gpt-oss",
+            "gpt-oss-20b",
+            "gpt-oss-120b",
+            "GPT-OSS-20B",
+            "gpt-oss:20b",
+            "gpt-oss_20b",
+            "gpt-oss.20b",
+            "gpt-oss20b",
+            "gpt-oss/20b",
+            "openai/gpt-oss-120b",
+            "custom-local-model",
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(passthrough),
+                None,
+                "expected None for {passthrough}"
+            );
+        }
+        assert!(is_gpt_oss_model("GPT-OSS-20B"));
+        assert!(is_gpt_oss_model("openai/gpt-oss_20b"));
+        assert!(!is_gpt_oss_model("gpt-ossified"));
+        assert!(!is_gpt_oss_model("gpt-4o"));
+
+        for (model, expected) in [
+            ("gpt-4o", ProviderType::OpenAI),
+            ("gpt-5", ProviderType::OpenAI),
+            ("gpt-ossified", ProviderType::OpenAI),
+            ("o1-mini", ProviderType::OpenAI),
+            ("o3-mini", ProviderType::OpenAI),
+            ("grok-3", ProviderType::XAI),
+            ("claude-3-5-sonnet", ProviderType::Anthropic),
+            ("gemini-2.5-pro", ProviderType::Gemini),
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(model),
+                Some(expected),
+                "unexpected provider for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_url_requires_exact_or_dot_delimited_provider_domains() {
+        for unrelated in [
+            "https://api.box.ai",
+            "https://api.box.ai/v1",
+            "https://helix.ai",
+            "https://notopenai.com",
+            "https://myanthropic.com",
+            "https://evilgoogleapis.com",
+            "https://x.ai.example.com",
+            "https://.x.ai",
+            "http://internal-proxy:8000",
+        ] {
+            assert_eq!(
+                ProviderType::from_url(unrelated),
+                None,
+                "expected None for {unrelated}"
+            );
+        }
+
+        for (url, expected) in [
+            ("https://x.ai", ProviderType::XAI),
+            ("https://api.x.ai", ProviderType::XAI),
+            ("https://api.x.ai/v1", ProviderType::XAI),
+            ("https://us.api.x.ai", ProviderType::XAI),
+            ("https://API.X.AI", ProviderType::XAI),
+            ("https://api.x.ai.", ProviderType::XAI),
+            ("https://openai.com", ProviderType::OpenAI),
+            ("https://api.openai.com", ProviderType::OpenAI),
+            ("https://anthropic.com", ProviderType::Anthropic),
+            ("https://api.anthropic.com", ProviderType::Anthropic),
+            ("https://googleapis.com", ProviderType::Gemini),
+            (
+                "https://generativelanguage.googleapis.com",
+                ProviderType::Gemini,
+            ),
+        ] {
+            assert_eq!(
+                ProviderType::from_url(url),
+                Some(expected),
+                "unexpected provider for {url}"
+            );
+        }
     }
 }

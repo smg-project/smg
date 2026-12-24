@@ -1,5 +1,5 @@
 //! For requests that reach admission, only the first decision of a call is judged, and only in held
-//! bands. Under `count-only`, a would-hold result permits immediate placement.
+//! bands. A written scheduler always enforces and holds requests past its load limits.
 
 use std::{
     cell::Cell,
@@ -49,6 +49,7 @@ mod ended;
 mod fleet;
 mod labels;
 mod limits;
+mod request_terms;
 mod sent_counts;
 mod shared;
 mod told;
@@ -75,7 +76,7 @@ fn stock(name: &str) -> PolicySpec {
 }
 
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -95,8 +96,8 @@ fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
         if row.admission == "batch" && row.band == band {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
-                AdmissionResult::WouldHold => counts.1 = row.count,
-                AdmissionResult::Held
+                AdmissionResult::Held => counts.1 = row.count,
+                AdmissionResult::WouldHold
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
                 | AdmissionResult::BandFull => {}
@@ -153,19 +154,17 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
         "each had room for its part"
     );
     assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)]);
-    let fifth = sent(-100, 0);
+    let fifth = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(fifth, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (4, 1),
         "the load limit is at its ceiling"
     );
-    assert_eq!(
-        load_limits_of(engine),
-        [(5.0, 4.0, 2)],
-        "placed all the same"
-    );
+    assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)], "held, not placed");
     // Negative bands outside the four named by the contract share the `None` row.
-    let other = sent(-7, 0);
+    let other = engine.place(&request(-7, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(other, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(counted(engine, None), (0, 1));
     let unheld = [sent(0, 0), sent(100, 0), sent(-100, 1)];
     assert_eq!(
@@ -180,10 +179,10 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
     );
     assert_eq!(
         load_limits_of(engine),
-        [(9.0, 4.0, 2)],
-        "every send is in the load limit"
+        [(7.0, 4.0, 2)],
+        "every placed send is in the load limit"
     );
-    drop((first, fifth, other, unheld));
+    drop((first, unheld));
 }
 
 #[test]
@@ -218,9 +217,10 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     let smaller = first.iter().filter(|p| Arc::ptr_eq(&p.worker, &list[0]));
     assert_eq!(smaller.count(), 1);
     assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)]);
-    let fifth = sent();
+    let fifth = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(fifth, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(counted(engine, Some(-100)), (4, 1), "both windows filled");
-    drop((first, fifth));
+    drop(first);
 }
 
 #[derive(Debug)]
@@ -285,14 +285,27 @@ fn a_pair_is_judged_once_over_the_pool_of_each_side() {
     let first = [sent(), sent()];
     assert_eq!(counted(engine, Some(-100)), (2, 0), "one answer a pair");
     assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 4.0, 2)]);
-    let third = sent();
+    let third_lists = PairLists {
+        prefill: published[0].lent(),
+        decode: published[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let third = engine.place(&request(-100, 0, WorkerLists::Pair(third_lists)));
+    assert!(matches!(third, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 1),
         "the prefills' load limit is full"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0, 2), (3.0, 4.0, 2)]);
-    drop((first, third));
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 4.0, 2)]);
+    drop(first);
 }
 
 fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) -> PairLists<'a> {
@@ -322,7 +335,12 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let engine = hosted(&admitted);
     let prefills = side("prefill", WorkerType::Prefill, 8);
     let decodes = side("decode", WorkerType::Decode, 8);
-    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let published = [&prefills, &decodes].map(|list| {
+        PublishedList::with_summary(
+            Arc::clone(list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+        )
+    });
     let all: Vec<u32> = (0..8).collect();
     let classes = PartnerClasses::number(8, (0..8).map(|_| all.as_slice()));
     let written = || {
@@ -408,16 +426,23 @@ fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     assert!(own.pick().is_some(), "no pick: {own:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (1, 0),
-        "the lists' own decision"
+        (0, 0),
+        "unleased decisions do not judge an enforcing scheduler"
     );
     let asked = engine.decide_without_lease(&Hands(stated, lists), now);
     let (asked, _) = asked.expect("a decision");
     assert!(asked.pick().is_some(), "no pick: {asked:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (2, 0),
-        "a deciding thread's first decision"
+        (0, 0),
+        "unleased controller decision does not hold"
+    );
+    let leased = engine.decide_under(GatewayId::LOCAL, &Hands(stated, lists), now);
+    assert!(leased.is_ok(), "a leased decision");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "a leased decision is judged once"
     );
 }
 
@@ -432,7 +457,9 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
         ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
-    let catalog = StageRegistry::builtin().stating_tenants();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -455,7 +482,6 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let mut request = Request::of(b"request", facts);
     let first = lists.decide(&engine, None, now, &mut request, None);
     assert_eq!(request.facts.priority, -100, "in the host's own request");
-    assert_eq!(counted(&engine, Some(-100)), (1, 0), "judged as cut");
     assert!(counts_one(), "the first decision is counted");
     let held = first.pick().and_then(|pick| pick.targets.first());
     let held = *held.expect("a target");
@@ -463,6 +489,13 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let _ = lists.decide(&engine, None, now, &mut again, Some(&held));
     assert_eq!(again.facts.priority, -100, "the decode decided again too");
     assert!(counts_one(), "and it counts nothing");
+    let leased = engine.decide_under(
+        GatewayId::LOCAL,
+        &Hands(Request::of(b"req", facts), lists),
+        now,
+    );
+    assert!(leased.is_ok(), "leased decision");
+    assert_eq!(counted(&engine, Some(-100)), (1, 0), "judged as cut");
 }
 
 #[test]
@@ -498,8 +531,8 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     }
     assert_eq!(
         counted(engine, Some(-100)),
-        (4, 0),
-        "the lists' own decision"
+        (0, 0),
+        "unleased decisions do not judge an enforcing scheduler"
     );
     assert_eq!(
         load_limits_of(engine),
@@ -512,7 +545,7 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     let placed: Vec<_> = (0..2).map(place).collect();
     assert_eq!(
         counted(engine, Some(-100)),
-        (6, 0),
+        (2, 0),
         "a placed pair is counted once"
     );
     assert_eq!(
@@ -522,19 +555,9 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     );
     let own = decide();
     assert!(own.pick().is_some(), "placed at once: {own:?}");
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (6, 1),
-        "judged against the room the kept bookings leave"
-    );
     let asked = engine.decide_without_lease(&Hands(stated, lists), now);
     let (asked, _) = asked.expect("a decision");
     assert!(asked.pick().is_some(), "no pick: {asked:?}");
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (6, 2),
-        "a deciding thread's first decision"
-    );
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 4.0, 2)],
@@ -742,7 +765,7 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     before.sent(Side::Single);
     let mut behind = placed();
     assert!(Arc::ptr_eq(&behind.worker, &first.worker), "the pin");
-    assert_eq!(load_limits_of(engine), [(2.0, 20.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)]);
 
     let later = applied(&admitting(stock("round_robin"), 2, load_limits()));
     engine
@@ -752,19 +775,20 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     let fresh = placed();
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 20.0, 2)],
-        "the kept send stands behind the apply"
+        [(3.0, 20.0, 2)],
+        "the kept send and fresh booking stand behind the apply"
     );
     sleep(Duration::from_secs(2)).await;
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 20.0, 2)],
+        [(3.0, 20.0, 2)],
         "and behind a restate"
     );
     behind.sent(Side::Single);
-    assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)], "at its dispatch");
+    assert_eq!(load_limits_of(engine), [(4.0, 20.0, 2)], "at its dispatch");
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)], "behind a restate");
+    assert_eq!(load_limits_of(engine), [(4.0, 20.0, 2)], "behind a restate");
+    drop(fresh);
     feed.publish(&queued(&[0, 0]));
     settle().await;
     assert_eq!(
@@ -772,7 +796,7 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
         [(0.0, 20.0, 2)],
         "ended by the reports"
     );
-    drop((first, before, behind, fresh));
+    drop((first, before, behind));
     task.abort();
 }
 
@@ -917,7 +941,7 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
         inside: AtomicBool::new(false),
         placed: AtomicUsize::new(0),
     });
-    let mut catalog = StageRegistry::builtin();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let picker = Arc::clone(&within);
     let added = catalog.picker("places-within", move || {
         Box::new(PlacesWithin(Arc::clone(&picker)))
@@ -929,12 +953,16 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
         applied.expect("the document validates"),
     )));
     assert!(within.engine.set(engine).is_ok(), "set once");
-    let list = pool(2);
-    for worker in list.iter() {
-        worker.set_status(WorkerStatus::NotReady);
-    }
+    let list = pool(3);
+    list[0].set_status(WorkerStatus::NotReady);
+    list[1].set_status(WorkerStatus::NotReady);
     let members = PublishedList::new(Arc::clone(&list));
-    let request = request(-100, 0, WorkerLists::Single(members.lent()));
+    let ready_url = list[2].url().to_owned();
+    let skip_ready = |worker: &dyn Worker| worker.url() != ready_url;
+    let request = PlaceRequest {
+        admits: Some(&skip_ready),
+        ..request(-100, 0, WorkerLists::Single(members.lent()))
+    };
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
     let inside = within.placed.load(Ordering::Relaxed);
     assert!(inside >= 2, "the call decided again: {inside} decisions");
@@ -1017,18 +1045,18 @@ fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() 
     let on = applied(&admitting(stock("power_of_two"), 2, load_limits));
     engine.apply(on).expect("a number above the standing one");
     let mut judged = place();
-    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
     early.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
-        [(1.0, 200.0, 2)],
+        [(2.0, 200.0, 2)],
         "the send that no lease states"
     );
     judged.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 200.0, 2)],
-        "a dispatch beside it"
+        "a dispatch converts its booking"
     );
 }
 
@@ -1074,16 +1102,16 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
         .place(&request(-100, 0, lists()))
         .expect("a placement");
     assert!(ids() > before, "the admission's own binding is leased");
-    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
     for placement in &mut early {
         placement.sent(Side::Single);
     }
     assert_eq!(
         load_limits_of(engine),
-        [(0.0, 200.0, 2)],
+        [(1.0, 200.0, 2)],
         "a send placed ahead of the pool's first request moves no load limit"
     );
-    let mut sent = 0.0;
+    let mut sent = 1.0;
     for mut placement in [plain(), plain()] {
         assert!(placement.owes_events(), "a send is owed");
         placement.sent(Side::Single);
@@ -1138,8 +1166,8 @@ fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease()
         .place(&request(-100, 0, lists()))
         .expect("a placement");
     assert!(ids() > before, "the admission's own binding is leased");
-    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
-    let mut sent = 0.0;
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
+    let mut sent = 1.0;
     for placement in &mut early {
         placement.sent(Side::Single);
         sent += 1.0;
@@ -1183,6 +1211,7 @@ fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     placement.sent(Side::Single);
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
+    drop(judged);
     assert_eq!(
         load_limits_of(engine),
         [(1.0, 200.0, 2)],
@@ -1210,6 +1239,7 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     placement.sent(Side::Single);
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
+    drop(judged);
     assert_eq!(
         load_limits_of(engine),
         [(1.0, 200.0, 2)],
@@ -1367,7 +1397,7 @@ fn a_spec_whose_counts_serve_its_load_limits_alone_accepts_sent_settings_on_boun
         profile.sent_ttl_ms = Some(1_000);
         profile.sent_report_delay_ms = Some(50);
     }
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
     let built = AppliedSpec::validate_in(&document, &catalog, &[])
         .expect("bound load limit reads sent.requests");
     assert!(built.engine().sends_serve_load_limits());
@@ -1523,6 +1553,7 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     assert!(ids() > before, "the decision behind the miss is leased");
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
+    drop(judged);
     assert_eq!(load_limits_of(engine), [(0.0, 400.0, 4)]);
     placement.sent(Side::Single);
     assert_eq!(load_limits_of(engine), [(1.0, 400.0, 4)], "the one send");
@@ -1555,7 +1586,7 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     };
     let mut judged = engine.place(&held).expect("a placement");
     assert_eq!(counted(engine, Some(-100)), (1, 0), "sized whole, it fits");
-    assert_eq!(load_limits_of(engine), [(0.0, 8192.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(300.0, 8192.0, 2)]);
     let plain = PlaceRequest {
         prompt,
         ..PlaceRequest::of("plain", lists())
@@ -1565,14 +1596,14 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     owed.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
-        [(300.0, 8192.0, 2)],
+        [(600.0, 8192.0, 2)],
         "by its worker"
     );
     judged.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
         [(600.0, 8192.0, 2)],
-        "a dispatch too"
+        "a dispatch converts its booking"
     );
 }
 

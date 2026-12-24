@@ -120,7 +120,6 @@ fn a_synchronous_ticket_wake_during_an_encode_decision_keeps_the_prefill_turn() 
             "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -192,4 +191,58 @@ fn a_synchronous_ticket_wake_during_an_encode_decision_keeps_the_prefill_turn() 
     let expected = [last.0, (last.0 + 1) % 3, (last.0 + 2) % 3];
     assert_eq!(taken, expected, "encode wake_owed broke prefill turn");
     drop((wait, second, third));
+}
+
+#[test]
+fn a_later_decode_dedups_overload_against_encoder_overload_lift() {
+    use std::cell::Cell;
+
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::{document::DecodePick, engine::LiftedVeto, tracking::lease::Side};
+
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    for encode_overload in [false, true] {
+        let engine = hosted(engine_of(&document));
+        let three = Three::of([1, 1, 1], |_, _| true);
+        three.workers[1][0].set_stall(Some(StallReason::Wedged));
+        three.workers[2][0].set_overloaded(encode_overload);
+        let (facts, classes) = ([PLAIN], [1_u32]);
+        let keys = [Identity::plain("01")];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
+        let lifted = Cell::default();
+        let first = PlaceRequest {
+            decode_again: true,
+            lifted_veto_kept: Some(&lifted),
+            ..asking(three.lists((&facts, &classes)), items)
+        };
+        let mut placement = engine.place(&first).expect("an encode pair");
+        assert_eq!(lifted.take(), LiftedVeto::Liveness);
+        assert_eq!(placement.encoders.overload_lifted(), encode_overload);
+        placement.sent(Side::Prefill);
+
+        three.workers[1][0].set_stall(None);
+        three.workers[1][0].set_overloaded(true);
+        let again = PlaceRequest {
+            decode_again: true,
+            lifted_veto_kept: Some(&lifted),
+            ..PlaceRequest::of(
+                MODEL,
+                WorkerLists::Pair(three.lists((&facts, &classes)).pair),
+            )
+        };
+        placement.decode_again(&again).expect("a decode");
+        let want = if encode_overload {
+            LiftedVeto::None
+        } else {
+            LiftedVeto::Overload
+        };
+        assert_eq!(lifted.get(), want, "encode_overload={encode_overload}");
+    }
 }

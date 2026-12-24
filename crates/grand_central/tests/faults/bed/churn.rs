@@ -644,15 +644,11 @@ async fn wait_for<T>(
 enum Departure {
     Drain,
     Remove,
-    RemoveDrained,
 }
 
 impl Departure {
     fn request(self, row: &proto::WorkerRow) -> Result<proto::DeregisterWorkerRequest, String> {
-        let expected = match self {
-            Self::RemoveDrained => proto::WorkerStatus::Draining,
-            Self::Drain | Self::Remove => proto::WorkerStatus::Ready,
-        };
+        let expected = proto::WorkerStatus::Ready;
         if row.status() != expected {
             return Err(format!(
                 "{self:?} expected worker {} to be {expected:?}, found {:?}",
@@ -676,8 +672,8 @@ impl Departure {
             {
                 Ok(())
             }
-            (Self::Remove | Self::RemoveDrained, Some(WorkerEvent::Removed(row)))
-                if row.worker_id == id && row.draining == (self == Self::RemoveDrained) =>
+            (Self::Remove, Some(WorkerEvent::Removed(row)))
+                if row.worker_id == id && !row.draining =>
             {
                 Ok(())
             }
@@ -907,11 +903,6 @@ impl Controllers {
             return Err(format!("request {active} cancelled during departure"));
         }
         until_settled(None).await?;
-        if drain {
-            // A drain needs a later removal (`docs/service.md`).
-            let request = self.deregistration(id, Departure::RemoveDrained).await?;
-            deregister(Departure::RemoveDrained, request).await?;
-        }
         self.gone(id).await
     }
 

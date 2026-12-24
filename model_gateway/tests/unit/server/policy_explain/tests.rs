@@ -106,7 +106,7 @@ async fn the_404_names_the_gateway_as_its_controller_lists_it() {
     use tokio::sync::oneshot;
     use tonic::{metadata::AsciiMetadataValue, Request};
 
-    use crate::app_context::worker_follower_tests::controller_config;
+    use crate::app_context::worker_follower_tests::{controller_config, controller_shutdown};
 
     let mut controller = Controller::bind(controller_config())
         .await
@@ -125,9 +125,7 @@ async fn the_404_names_the_gateway_as_its_controller_lists_it() {
         .expect("the control scope is mounted");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         let leads = Some(controller::State::Leader);

@@ -15,6 +15,8 @@ fn batch(seq: u64, events: usize) -> KvEventBatch {
         dp_rank: None,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -145,4 +147,34 @@ fn a_non_contiguous_append_is_ignored() {
     history.push(0, EncodedBatch::new(&batch(0, 1)));
     history.push(5, EncodedBatch::new(&batch(5, 1)));
     assert_eq!(history.newest(), Some(0));
+}
+
+#[test]
+fn unbroken_after_rejects_suffixes_with_holes_but_allows_earlier_holes() {
+    let mut history = History::new(10, usize::MAX);
+    assert_eq!(history.unbroken_after(0), None);
+    history.push_lost(0);
+    history.push_lost(1);
+    history.push(2, EncodedBatch::new(&batch(2, 1)));
+    history.push(3, EncodedBatch::new(&batch(3, 1)));
+    assert_eq!(history.unbroken_after(0), None);
+    assert_eq!(seqs(&history.unbroken_after(1).unwrap()), vec![2, 3]);
+    assert_eq!(seqs(&history.unbroken_after(2).unwrap()), vec![3]);
+    assert!(history.unbroken_after(3).unwrap().is_empty());
+    assert_eq!(history.unbroken_after(4), None);
+
+    history.push_lost(4);
+    history.push_lost(5);
+    history.push(6, EncodedBatch::new(&batch(6, 1)));
+    assert_eq!(history.unbroken_after(2), None);
+    assert_eq!(history.unbroken_after(3), None);
+    assert_eq!(history.unbroken_after(4), None);
+    assert_eq!(seqs(&history.unbroken_after(5).unwrap()), vec![6]);
+
+    let mut small = History::new(2, usize::MAX);
+    for seq in 0..=3 {
+        small.push(seq, EncodedBatch::new(&batch(seq, 1)));
+    }
+    assert_eq!(small.unbroken_after(0), None);
+    assert_eq!(seqs(&small.unbroken_after(1).unwrap()), vec![2, 3]);
 }

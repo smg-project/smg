@@ -1,0 +1,27 @@
+# With override: locked, x-smg-policy-profile is ignored and own decides
+# every request without refusing unknown names.
+apiVersion: smg.policy/v1
+profiles:
+  own:
+    filter: [healthy]
+    pick: round-robin
+    sent_report_delay_ms: 600000
+  other:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 2 }
+      queues:
+        - size: 16
+          timeout_ms: 50
+bindings:
+  - match: { model: "*" }
+    profile: own
+    admission: gate
+    override: locked

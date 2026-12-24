@@ -18,7 +18,8 @@ for the JSON family; the engines' `glm_xml` style of a schema for keyed argument
 spelling, its values free of the markers that end a call as the other keyed values are, and the
 table's own tags written one pair per property for Ling's newlines and Hy4's suffixed tags (the
 `keyed` module); `<function=` and `<parameter=` tags, one per property, for Qwen 3.5's and
-Seed-OSS's tagged syntax (the `tagged` module); a tag grammar per parameter for DSML; for
+Seed-OSS's tagged syntax (the `tagged` module); a tag grammar per parameter for DSML,
+one per property for a strict tool; for
 Kimi K3's XTML, one argument tag per property of the schema (the `xtml` module); `<invoke name="…">`
 blocks of `<parameter name="…">` tags for MiniMax M2 (the `attributed` module); Python calls, one
 per line or as a list, each value in the template's spelling, for Olmo 3 and LFM2.5 (the `pythonic`
@@ -43,6 +44,10 @@ thought and its close where the engine applies the
 grammar from the first token, and a newline or nothing where the engine runs a reasoning parser and
 applies the grammar only after the model's own close; a prefix the thought's close ended would be
 owed a second time there, and the model would fill the gap with a fabricated observation and answer.
+Where the prompt opened no thought and the thinking switch alone holds it open, as the Qwen3
+hybrid and GLM 4.5 templates do, that first-token text starts with the thought's opener
+(`Format::grammar_opening_the_thought`, `Format::answer_grammar_opening_the_thought`). The reader
+starts outside the thought, and only the opener puts the text in it.
 Before a call the request owes (`tool_choice` `required`, a named function), the text cannot write
 the thought's close: the close follows the text, once or not at all, and the calls follow at once.
 Where the calls sit in a block with a way in that writes that close first, the way in gives it up
@@ -52,6 +57,9 @@ once, before the first block alone: behind a block it would close nothing.
 So no prose stands between a close the model writes and the call, and an engine that applies the
 grammar after the model's own close reads the text it read before. The Lark spelling keeps the
 close writable in the text, since its lexer ends a text at one following word.
+Where no call is owed, the tag of the `attributed` syntaxes and of a call given as data takes no
+free-text prefix: an engine could end it inside the call's marker and write the rest as free text, a
+call no tag constrains. Its own free text holds the thought.
 A table without a thought has nothing to wrap, and the tag comes back as it is; a thought that
 closes only into the block has no prefix, its close being its own way in, and the table gives `None`
 rather than a tag the model could write inside its thought; a thought that closes into the text

@@ -38,21 +38,51 @@ thread_local! {
 
     static REFUSED: Cell<usize> = const { Cell::new(0) };
 
+    static REFUSE_SKIP: Cell<usize> = const { Cell::new(0) };
+
     static RECORDING: Cell<bool> = const { Cell::new(false) };
 
     static RECORDED: Cell<([usize; 32], usize)> = const { Cell::new(([0; 32], 0)) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Count {
+    pub calls: usize,
+    pub bytes: usize,
+    pub large: usize,
+}
+
+pub fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
+    let [calls, bytes, large] = OWN.get();
+    let value = work();
+    let [calls_after, bytes_after, large_after] = OWN.get();
+    (
+        value,
+        Count {
+            calls: calls_after - calls,
+            bytes: bytes_after - bytes,
+            large: large_after - large,
+        },
+    )
+}
+
 pub struct Refusal(PhantomData<*const ()>);
 
 pub fn refuse(size: usize) -> Refusal {
+    refuse_nth(size, 1)
+}
+
+/// Refuses the `nth` (1-indexed) allocation of `size` bytes on this thread and any subsequent ones.
+pub fn refuse_nth(size: usize, nth: usize) -> Refusal {
     REFUSED.set(size);
+    REFUSE_SKIP.set(nth.saturating_sub(1));
     Refusal(PhantomData)
 }
 
 impl Drop for Refusal {
     fn drop(&mut self) {
         REFUSED.set(0);
+        REFUSE_SKIP.set(0);
     }
 }
 
@@ -86,7 +116,18 @@ fn refused(size: usize) -> bool {
         });
     }
     REFUSED
-        .try_with(|refused| size != 0 && refused.get() == size)
+        .try_with(|refused| {
+            if size == 0 || refused.get() != size {
+                return false;
+            }
+            let skip = REFUSE_SKIP.get();
+            if skip > 0 {
+                REFUSE_SKIP.set(skip - 1);
+                false
+            } else {
+                true
+            }
+        })
         .unwrap_or(false)
 }
 

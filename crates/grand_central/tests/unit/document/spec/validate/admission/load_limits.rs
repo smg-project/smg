@@ -14,14 +14,19 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     let outside = [
         (json!({ "metrics": [] }), "metrics", "[]"),
         (
-            counted(1.0, json!({ "request.prompt_tokens": 1.0 })),
+            counted(1.0, json!({ "request.unknown": 1.0 })),
             "metrics[1].name",
-            "request.prompt_tokens",
+            "request.unknown",
         ),
         (
-            counted(1.0, json!({ "candidate.in_flight": 1.0 })),
+            counted(1.0, json!({ "candidate.unread": 1.0 })),
             "metrics[1].name",
-            "candidate.in_flight",
+            "candidate.unread",
+        ),
+        (
+            counted(1.0, json!({ "sent.in_flight": 1.0 })),
+            "metrics[1].name",
+            "sent.in_flight",
         ),
         (
             counted(1.0, json!({ "load.unread": 1.0 })),
@@ -173,7 +178,10 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     let uncounted = listing(load_limit(
         json!({ "metrics": [{ "name": "load.queued" }] }),
     ));
-    let told = bad("admissions.held.load_limits.single", "no `sent.` metric");
+    let told = bad(
+        "admissions.held.load_limits.single",
+        "no `sent.` or `candidate.in_flight` metric",
+    );
     assert_eq!(refused_field(&uncounted), told);
 }
 
@@ -330,12 +338,7 @@ fn a_scheduler_needs_a_load_limit_and_a_sends_limit_stands_alone() {
         }))
     };
     let path = "admissions.held.scheduler";
-    for scheduler in [
-        least()["scheduler"].clone(),
-        json!({ "mode": "enforce" }),
-        json!({ "mode": "count-only" }),
-        json!({}),
-    ] {
+    for scheduler in [least()["scheduler"].clone(), json!({})] {
         let refused = refusal(&alone(scheduler.clone()));
         assert_eq!(refused.field_path(), path, "{scheduler}");
         let words = refused.to_string();
@@ -357,7 +360,7 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
             json!({ "mode": "count-only" }),
             "mode",
             "count-only",
-            "`scheduler.mode`",
+            "a written `scheduler` always enforces",
         ),
         (
             json!({ "priority": { "max": -1 } }),
@@ -460,12 +463,12 @@ fn sent_load_limits_validate_without_a_scheduler() {
 
     let single_in_flight = holding(json!({
         "load_limits": {
-            "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
         }
     }));
     let refused = single_in_flight
         .validate_in(&StageRegistry::builtin(), &[])
-        .expect_err("host without worker load still refuses sent.in_flight");
+        .expect_err("host without worker load still refuses candidate.in_flight");
     assert_eq!(
         refused,
         SpecError::NotInBuild {
@@ -512,12 +515,13 @@ fn sent_load_limits_validate_without_a_scheduler() {
 
 #[test]
 fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
+    let missing = "no `sent.` or `candidate.in_flight` metric";
     let single_no_send = listing(load_limit(json!({
         "metrics": [{ "name": "load.queued" }]
     })));
     assert_eq!(
         refused_field(&single_no_send),
-        bad("admissions.held.load_limits.single", "no `sent.` metric")
+        bad("admissions.held.load_limits.single", missing)
     );
 
     let pair = json!({
@@ -542,11 +546,10 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     let words = refusal(&decode_missing_send).to_string();
     assert!(
-        words.contains(
-            "is not valid with a scheduler: each listed non-`encode` role needs a `sent.` metric"
-        ),
+        words.contains("is not valid with a scheduler: a `decode` role needs a `sent.` metric"),
         "{words}"
     );
+    assert!(!words.contains("candidate.in_flight"), "{words}");
 
     let prefill_missing_send = document(
         json!({
@@ -561,7 +564,14 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert_eq!(
         refused_field(&prefill_missing_send),
-        bad("admissions.held.load_limits.prefill", "no `sent.` metric")
+        bad("admissions.held.load_limits.prefill", missing)
+    );
+    let words = refusal(&prefill_missing_send).to_string();
+    assert!(
+        words.contains(
+            "is not valid with a scheduler: a `single` or `prefill` role needs a `sent.` metric or `candidate.in_flight`"
+        ),
+        "{words}"
     );
 
     let both_have_send = document(
@@ -576,12 +586,28 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
                 }
             }))
         }),
-        json!([pair]),
+        json!([pair.clone()]),
     );
-    assert!(taken_where_built(
-        &both_have_send,
-        &StageRegistry::builtin()
-    ));
+    assert!(taken_where_built(&both_have_send, &holding_host()));
+
+    #[cfg(feature = "in-process")]
+    {
+        let prefill_in_flight = document(
+            json!({
+                "held": admission(json!({
+                    "load_limits": {
+                        "prefill": [{ "limit": 2.0, "metrics": [{ "name": "candidate.in_flight" }] }],
+                        "decode": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }],
+                    }
+                }))
+            }),
+            json!([pair]),
+        );
+        let counting = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load();
+        assert!(prefill_in_flight.validate_in(&counting, &[]).is_ok());
+    }
 
     let epd = json!({
         "plan": "epd",
@@ -599,10 +625,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
         }),
         json!([epd.clone()]),
     );
-    assert!(taken_where_built(
-        &epd_with_encode_report,
-        &StageRegistry::builtin()
-    ));
+    assert!(taken_where_built(&epd_with_encode_report, &holding_host()));
 
     let encode_only = document(
         json!({
@@ -616,6 +639,142 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert_eq!(
         refused_field(&encode_only),
-        bad("admissions.held.load_limits", "no `sent.` metric")
+        bad("admissions.held.load_limits", missing)
+    );
+    let words = refusal(&encode_only).to_string();
+    assert!(
+        words.contains(
+            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`"
+        ),
+        "{words}"
+    );
+}
+
+#[test]
+fn request_token_metrics_validate_roles_worker_pairing_and_bounds() {
+    let valid_cases = [
+        json!({
+            "single": [{
+                "limit": 200_000.0,
+                "metrics": [
+                    { "name": "load.waiting_uncached_tokens" },
+                    { "name": "sent.tokens" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }),
+        json!({
+            "single": [{
+                "limit": 1000.0,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100.0 },
+                    { "name": "request.prompt_tokens" },
+                    { "name": "request.max_output_tokens", "multiplier": 0.5 }
+                ]
+            }]
+        }),
+    ];
+    for load_limits in valid_cases {
+        let doc = holding(json!({ "load_limits": load_limits }));
+        assert!(
+            taken_where_built(&doc, &StageRegistry::builtin()),
+            "{load_limits}"
+        );
+    }
+
+    let mut with_signal = holding(json!({
+        "load_limits": {
+            "single": [{
+                "limit": "signal.kv_cap",
+                "metrics": [
+                    { "name": "request.prompt_tokens" },
+                    { "name": "request.max_output_tokens" }
+                ]
+            }]
+        }
+    }));
+    with_signal.signals.insert(
+        "kv_cap".to_owned(),
+        serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 1000 })).expect("signal"),
+    );
+    assert!(taken_where_built(&with_signal, &StageRegistry::builtin()));
+
+    let epd = json!({
+        "plan": "epd",
+        "profile": { "encode": "p", "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let epd_doc = document(
+        json!({
+            "held": {
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 1000.0,
+                        "metrics": [{ "name": "load.running" }, { "name": "request.prompt_tokens" }]
+                    }],
+                    "decode": [{
+                        "limit": 1000.0,
+                        "metrics": [{ "name": "load.running" }, { "name": "request.max_output_tokens" }]
+                    }],
+                    "encode": [{
+                        "limit": 1000.0,
+                        "metrics": [{ "name": "load.queued" }, { "name": "request.prompt_tokens" }]
+                    }]
+                }
+            }
+        }),
+        json!([epd]),
+    );
+    assert!(taken_where_built(&epd_doc, &StageRegistry::builtin()));
+
+    for (load_limit_json, field, value) in [
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "request.prompt_tokens" }] }),
+            "metrics",
+            "request.prompt_tokens",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "request.max_output_tokens" }] }),
+            "metrics",
+            "request.max_output_tokens",
+        ),
+        (
+            json!({ "limit": "load.max_running", "metrics": [{ "name": "request.prompt_tokens" }] }),
+            "metrics",
+            "request.prompt_tokens",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "load.running" }, { "name": "request.unknown" }] }),
+            "metrics[1].name",
+            "request.unknown",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "load.running" }, { "name": "request.prompt_tokens" }, { "name": "request.prompt_tokens" }] }),
+            "metrics[2].name",
+            "request.prompt_tokens",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "load.running" }, { "name": "request.max_output_tokens", "multiplier": 0.0 }] }),
+            "metrics[1].multiplier",
+            "0",
+        ),
+    ] {
+        let doc = holding(json!({ "load_limits": { "single": [load_limit_json] } }));
+        let path = format!("admissions.held.load_limits.single[0].{field}");
+        assert_eq!(refused_field(&doc), bad(&path, value));
+    }
+
+    let scheduled_without_send = listing(load_limit(json!({
+        "metrics": [
+            { "name": "load.queued" },
+            { "name": "request.prompt_tokens" }
+        ]
+    })));
+    assert_eq!(
+        refused_field(&scheduled_without_send),
+        bad(
+            "admissions.held.load_limits.single",
+            "no `sent.` or `candidate.in_flight` metric"
+        )
     );
 }

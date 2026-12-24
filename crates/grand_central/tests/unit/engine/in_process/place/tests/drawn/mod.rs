@@ -403,11 +403,14 @@ fn a_request_placed_by_its_draw_owes_its_send_and_names_a_worker_that_stands() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
+async fn a_draw_reads_the_loads_the_engines_task_keeps_without_converting() {
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let reports: HashMap<_, _> = (0..8)
         .map(|at| {
             let queued = if at == 5 { 90_000 } else { 0 };
@@ -431,7 +434,11 @@ async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
         let placement = engine.place(&request).expect("a placement");
         assert!(!Arc::ptr_eq(&placement.worker, &list[5]), "turn {turn}");
     }
-    assert_eq!(engine.conversions(members.lent()), 1, "the look-ups paid");
+    assert_eq!(
+        engine.conversions(members.lent()),
+        0,
+        "draws never convert the list"
+    );
     task.abort();
 }
 
@@ -592,7 +599,10 @@ fn a_seed_reading_scorer_matches_the_ordinary_draw_across_pool_sizes() {
         }
         for size in [2usize, 8, 16, 64] {
             let list = pool(size);
-            let members = PublishedList::new(Arc::clone(&list));
+            let members = PublishedList::with_summary(
+                Arc::clone(&list),
+                smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+            );
             let loaded = engine.loaded();
             let spec = &loaded.document.spec;
             let own = loaded.members_of(members.lent());

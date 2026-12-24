@@ -38,6 +38,7 @@ use smg_worker::{
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
     },
+    metrics::writers::Metrics as WorkerMetrics,
     worker::EngineDial,
 };
 use tokio::sync::OnceCell;
@@ -451,8 +452,20 @@ impl EngineConnection for BackendClient {
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_kv_events(start_seq).await,
+            Self::Grpc(client) => {
+                client
+                    .subscribe_kv_events_at(start_seq, publisher_incarnation)
+                    .await
+            }
             Self::Zmq(_) => Err(tonic::Status::unimplemented(
                 "SubscribeKvEvents not supported over ZMQ",
             )),
@@ -551,6 +564,10 @@ impl EngineConnector for BackendConnector {
             .await
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        smg_grpc_client::channel::is_key_independent_connect_failure(reason)
     }
 }
 
@@ -786,6 +803,16 @@ impl EngineConnection for Fronted {
         self.front.subscribe_kv_events(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.front
+            .subscribe_kv_events_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records().await
     }
@@ -853,6 +880,10 @@ impl EngineConnector for Fronting {
 
     fn supports_tls(&self) -> bool {
         self.0.supports_tls()
+    }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        self.0.is_key_independent_connect_failure(reason)
     }
 
     async fn http_load_source(
@@ -962,7 +993,10 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     let BackendClient::Zmq(client) = client.as_ref() else {
         return Err(format!("encode worker {shown} is not a direct-ZMQ worker"));
     };
-    let at_send = &mut || std::mem::take(&mut count).count();
+    let at_send = &mut || {
+        WorkerMetrics::record_worker_request(worker);
+        std::mem::take(&mut count).count();
+    };
     client
         .encode_tokenspeed_at_send(request, rendezvous, at_send)
         .await
@@ -1029,6 +1063,7 @@ pub(crate) async fn send_sglang_encode_rpc(
             "encoder requires SGLang gRPC".into(),
         ));
     };
+    WorkerMetrics::record_worker_request(worker);
     count.count();
     client
         .encode_native(request, timeout)
@@ -1698,6 +1733,10 @@ mod tests {
         fn supports_tls(&self) -> bool {
             true
         }
+
+        fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+            reason == "dial timed out"
+        }
     }
 
     #[tokio::test]
@@ -1718,9 +1757,19 @@ mod tests {
         let source: Arc<dyn LoadSource> = Arc::new(NoLoads);
         let tls_wrap = Fronting::around(Arc::new(Sourced(source)));
         assert!(tls_wrap.supports_tls());
+        assert!(tls_wrap.is_key_independent_connect_failure("dial timed out"));
+        assert!(!tls_wrap.is_key_independent_connect_failure("auth rejected"));
 
         let plain_wrap = Fronting::around(Arc::new(Hosts));
         assert!(!plain_wrap.supports_tls());
+        assert!(!plain_wrap.is_key_independent_connect_failure("dial timed out"));
+
+        assert!(
+            BackendConnector.is_key_independent_connect_failure("no connection to peer within 10s")
+        );
+        assert!(!BackendConnector.is_key_independent_connect_failure(
+            "the worker's API key is not a valid header value"
+        ));
     }
 
     /// A host's connection that tells each call it takes, and answers as a

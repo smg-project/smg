@@ -37,7 +37,11 @@ from smg_grpc_servicer.rust_lifecycle import (
     configuration_exit,
     guarded_exit,
 )
-from smg_grpc_servicer.sglang.compat import get_disaggregation_types
+from smg_grpc_servicer.sglang.compat import (
+    get_disaggregation_types,
+    resolve_auto_parsers,
+    resolve_server_args,
+)
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
 from smg_grpc_servicer.sglang.model_artifacts import prepare_model_metadata
@@ -248,7 +252,10 @@ async def serve_grpc(
     # tokenizer role exactly as the upstream engine entry point does; the
     # scheduler subprocesses publish their own role when they start.
     # Re-publish is last-publish-wins upstream, so this is safe if the caller
-    # already published.
+    # already published, provided it resolved any ``auto`` parser first:
+    # SGLang refuses a declaration on a published record.
+    resolve_server_args(server_args)
+    resolve_auto_parsers(server_args)
     publish(server_args, role="tokenizer")
 
     # Tracing, as SGLang's own HTTP frontend initializes it in the process that
@@ -709,6 +716,9 @@ def _planned_warmup(server_args: ServerArgs, model_info: Any, channel: Any) -> A
         "is_generation": bool(getattr(model_info, "is_generation", True)),
         "max_context_length": getattr(model_info, "max_context_length", 0),
         "vocab_size": getattr(model_info, "vocab_size", 0),
+        "default_sampling_params_json": str(
+            getattr(model_info, "default_sampling_params_json", "") or ""
+        ),
     }
     # This servicer's generate path forwards no rank pin, so the plan is one
     # rank's (the engine's own load balancing places its requests).

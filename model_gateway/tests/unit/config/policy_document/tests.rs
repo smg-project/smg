@@ -1371,3 +1371,9 @@ fn the_default_selection_policy_is_left_out_and_another_is_refused_by_name() {
         })
     ));
 }
+
+#[test]
+fn gateway_request_id_header_is_reserved_on_refusal_blocks() {
+    use crate::middleware::request_id::REQUEST_ID;
+    assert!(RefusalSpec::is_gateway_reserved(REQUEST_ID.as_str()));
+}

@@ -1,13 +1,12 @@
 //! The load limits of the admissions that are on, and their rate limits, built for the engine
 //! that keeps them.
 //!
-//! An admission under `count-only` judges each request of a band it holds and counts what it
-//! would hold. It holds no request. Its load limits are the spec's: each load limit's metrics by
-//! the names of `has-room`, its limit less the headroom, its reopen mark, the pool of its role
-//! and that role's count of sends.
+//! An admission's load limits are the spec's: each load limit's metrics by the names of
+//! `has-room`, its limit less the headroom, its reopen mark, the pool of its role and that
+//! role's count of sends.
 //!
-//! An admission under `enforce` holds requests, under a host that says it holds them: the engine
-//! keeps the words of its hold beside its load limits ([`Hold`]).
+//! A written `scheduler` always enforces and holds requests, under a host that says it holds
+//! them: the engine keeps the words of its hold beside its load limits ([`Hold`]).
 //!
 //! What this build does not run is noted by its path, behind the checks of the admissions' shape
 //! and of what they ask of a host ([`check_admissions`](super::admission::check_admissions)): a
@@ -39,7 +38,7 @@ use crate::{
         framework::{
             admission::{
                 percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule,
-                OwnLimit,
+                OwnLimit, RequestTerms,
             },
             limits::Limit,
         },
@@ -116,6 +115,7 @@ pub(super) fn admitted_of(
             let mut terms = Vec::with_capacity(load_limit.metrics.len());
             let mut signal_terms = Vec::new();
             let mut uncached = 0.0;
+            let mut request_terms = RequestTerms::default();
             for (place, metric) in load_limit.metrics.iter().enumerate() {
                 let (written, multiplier) = (metric.name.as_str(), metric.multiplier);
                 if written == AdmissionLoadLimit::UNCACHED_TOKENS {
@@ -124,6 +124,14 @@ pub(super) fn admitted_of(
                 }
                 if written == AdmissionLoadLimit::IN_FLIGHT {
                     terms.push((CostTerm::InFlight, multiplier));
+                    continue;
+                }
+                if written == AdmissionLoadLimit::REQUEST_PROMPT_TOKENS {
+                    request_terms.prompt = multiplier;
+                    continue;
+                }
+                if written == AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS {
+                    request_terms.output = multiplier;
                     continue;
                 }
                 let at = At::new(format!("{}.metrics[{place}]", at.0));
@@ -212,6 +220,7 @@ pub(super) fn admitted_of(
                     .map(|(_, signal, multiplier)| (signal, multiplier))
                     .collect(),
                 capacity: own,
+                request_terms,
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
@@ -293,9 +302,8 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let least = retry.and_then(|retry| retry.min).unwrap_or(1);
     let most = retry.and_then(|retry| retry.max).unwrap_or(least);
     let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
-    let enforce = scheduler.mode == AdmissionMode::Enforce;
     let reach = |queue: &AdmissionQueue| {
-        if enforce && reached(queues, queue) {
+        if reached(queues, queue) {
             queue.preemptible
         } else {
             QueuePreemptible::Never
@@ -328,9 +336,9 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         .over(queues.iter().map(|queue| bands_of(queues, queue).1))
         .lowering(ceilings);
     let rights = queues.iter().filter(gives_entry);
-    let rights = rights.map(|queue| (queue.can_preempt && enforce, reach(queue)));
+    let rights = rights.map(|queue| (queue.can_preempt, reach(queue)));
     let hold = Hold {
-        enforce,
+        enforce: true,
         share,
         queue_timeout_ms: own.or(longest).unwrap_or(0),
         queue_size,

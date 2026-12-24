@@ -309,7 +309,7 @@ jobs:
       - name: Run Python unit tests
         run: |
           cd bindings/python
-          python3 -m pip install pytest pytest-asyncio pytest-cov pytest-xdist
+          python3 -m pip install pytest pytest-asyncio pytest-cov
           pytest -q tests --cov=smg --cov-config=.coveragerc --cov-report=term-missing --cov-fail-under=80
 
       - name: Run grpc_servicer unit tests
@@ -336,18 +336,18 @@ jobs:
       - name: Install the tools the tooling tests drive
         run: |
           bash scripts/ci_apt_install.sh sudo -y --no-install-recommends make
+          python -m pip install pytest-xdist
           bash scripts/ci_retry.sh 5 10 timeout 300 cargo --version
 
-      # Every test under scripts/tests runs: the Python files as one pytest run, the
-      # shell tests one by one. The tools the step above can install come from there; a
-      # test that needs one it cannot skips itself and says so under -rs. A new test
-      # file runs from its first commit instead of waiting for a name here;
-      # scripts/tests/test_ci_tooling_tests.py pins this step. `python -m pytest`, not
-      # the console script: it puts the repository root on sys.path, which the tests
-      # that import `scripts.<module>` need to collect.
+      # Four pytest workers run the Python tests in scripts/tests. Give each
+      # test its own paths and ports and keep it independent of test order.
+      # Shell tests run one at a time. Both commands pick up new files
+      # automatically. The -rs flag reports skips for missing tools.
+      # Use python -m pytest so tests can import scripts.<module> from
+      # the repository root. scripts/tests/test_ci_tooling_tests.py pins this step.
       - name: Run CI tooling unit tests
         run: |
-          python -m pytest -q -rs scripts/tests
+          python -m pytest -n 4 -q -rs scripts/tests
           for test in scripts/tests/test_*.sh; do bash "$test"; done
 
       # CPU-only unit tests for the e2e harness itself (connection-mode parsing,
@@ -557,6 +557,31 @@ jobs:
           sudo=""; command -v sudo >/dev/null 2>&1 && sudo=sudo
           export DEBIAN_FRONTEND=noninteractive
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
+
+      # These shards have slow tests spread over many binaries. Run them
+      # together under one thread limit. A runner without the download
+      # still runs the same tests with Cargo.
+      - name: Install cargo-nextest
+        if: contains(matrix.needs, 'nextest')
+        run: |
+          version=0.9.154
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
+            aarch64) sha=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;;
+            *) echo "::warning::No nextest binary for $arch, using cargo test"; exit 0 ;;
+          esac
+          dir=$(mktemp -d)
+          asset="cargo-nextest-$version-$arch-unknown-linux-gnu.tar.gz"
+          if ! curl -fsSL --max-time 30 -o "$dir/$asset" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/$asset"; then
+            echo "::warning::Could not download nextest, using cargo test"
+            exit 0
+          fi
+          echo "$sha  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir" cargo-nextest
+          echo "$dir" >> "$GITHUB_PATH"
+          echo "SMG_CI_NEXTEST=1" >> "$GITHUB_ENV"
 
       - name: Build the Rust tests
         id: build-rust-tests
@@ -1039,6 +1064,9 @@ jobs:
               - 'clients/**/*.rs'
               - 'examples/**/*.rs'
               - 'deploy/helm/smg/templates/grafana-dashboard.yaml'
+            rust-gateway-integration:
+              - *rust-gateway
+              - '.config/nextest.toml'
             rust-bindings:
               - *rust-gateway
               - 'bindings/python/Cargo.toml'
@@ -1046,6 +1074,7 @@ jobs:
               - 'bindings/python/src/**'
             rust-tokenizer:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/tokenizer/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
@@ -1053,9 +1082,11 @@ jobs:
               - 'crates/workflow/**'
             rust-multimodal:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/multimodal/**'
             rust-symphony:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/symphony/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
@@ -1088,6 +1119,7 @@ jobs:
               - 'crates/mcp/**'
             rust-engine:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
@@ -1112,6 +1144,7 @@ jobs:
               - 'crates/kv_index/**'
             rust-kv:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/kv_index/**'
               - 'crates/mesh/**'
               - 'crates/mm_rdma/**'
@@ -1360,6 +1393,7 @@ jobs:
               ("Cargo.toml",                                     FULL),
               ("Cargo.lock",                                     FULL),
               ("rust-toolchain.toml",                            FULL),
+              (".config/nextest.toml",                          NONE),
               (".cargo/audit.toml",                              NONE),
               (".cargo/**",                                      FULL),
               # this workflow, the GPU job and the actions the lanes run; an engine's
