@@ -495,12 +495,11 @@ What the syntax says, and what the assembler does with it:
   most) and never closes, the closing tag of the element directly around it following, is
   written `[]` or `{}` too: a closing tag is no value of a list or an object, so only the
   element's own close is missing. Whitespace it held is dropped there, though under the
-  element's own closing tag it is the element's text. One `Malformed { TagCutShort }` event
-  of no bytes stands before its fragment, nothing is refused, and the call stays whole.
-  The tag stays the
-  element's text under a declared string or integer, under an element with no declaration,
-  under a declared container that holds text already or whose empty value would nest past the
-  bound, and when it names an element further out; the call's own end closes no element so.
+  element's own closing tag it is the element's text. One `Malformed { OpenAtTheParentsClose }`
+  event of no bytes stands before its fragment, nothing is refused, and the call stays whole.
+  Where its empty value would nest past the bound, the tag stays the element's text without the
+  separator before it; behind the separator the element is refused as at its own close
+  (`InvalidArguments`), with the rest of the call.
   Nothing is taken from a value: the template writes it directly between the tags, with no
   escaping.
 - **A key written again keeps its first value.** A tag that names a key its object already holds
@@ -512,13 +511,15 @@ What the syntax says, and what the assembler does with it:
   it would, and what it would have written leaves as its bytes, `Dropped { MalformedCall }`, as
   they arrive. Nothing inside it is counted again or makes the call less whole, and one the call's
   end finds open is dropped with it, with these exceptions, which refuse the rest of the call as
-  they do without the repeat: a nesting past the bound; a close that names the element or one
-  around it while an element inside it is open (an inner close left out), after which every member
-  would land inside the dropped element; a close out of its place inside it whose named element
-  the call's end finds still open; a tag the end cut short between elements inside it; and the
-  call's end finding it, or an element inside it, before its text's close or its first child,
-  where tags read as a value's text may hold members (a streamed string the end finds open is
-  dropped quietly, as the end closes one without the repeat). A third value goes as the second.
+  they do without the repeat: a nesting past the bound; a tag the end cut short between elements
+  inside it; and the call's end finding it, or an element inside it, held for its close or with no
+  child yet, at the stop, or at a marker with the start of a tag in its text, where tags read as a
+  value's text may hold members (at a marker with plain text, and a streamed string anywhere, it
+  is dropped quietly, as the end closes one without the repeat). A close that names it or an
+  element around it while an element inside it is open (an inner close left out) closes through
+  to the element it names, as without the repeat: the skip ends there, the members after it are
+  written, and a close left out of an element outside the repeated one is counted
+  (`OpenAtTheParentsClose`). A third value goes as the second.
   The keys of the objects open are one list for the call, each object's run walked at a tag and
   dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
@@ -527,8 +528,9 @@ What the syntax says, and what the assembler does with it:
 - **A tag is `<`, a name and `>`**, the name any run of characters without whitespace or angle
   brackets, with a leading `/` for a closing tag. A `<` followed by anything else is
   text, so a comparison in a value stays text; a `<` that does spell a tag is one, inside a
-  value too, as every marker parser reads it. Inside a leaf, a tag other than the leaf's own
-  closing tag is the leaf's text; a closing tag that matches nothing open is refused, as is text
+  value too, as every marker parser reads it. Inside a leaf, an opening tag is the leaf's
+  text, and a closing tag other than the leaf's own is too, unless the separator stands before
+  it (above); between elements a closing tag that matches nothing open is refused, as is text
   where the syntax has tags (`tagged::refuse`: a `Malformed` event of no bytes counts it, the bytes
   leave as `Dropped { MalformedCall }`, never content).
 - **A declared parameter's tag ends a string left open.** Inside a string the tool declares,
@@ -539,8 +541,9 @@ What the syntax says, and what the assembler does with it:
   no bytes of its own behind one `Malformed { OpenAtASiblingsTag }` event of no bytes (before
   its closing quote, or before a nullable string's value held for its close), and the tag
   opens that parameter as a tag after any close does: a parameter the call's end then finds
-  begun and empty is refused as anywhere, and the call gets no close. Decided at the tag, as a
-  stream must: waiting for the string's own closing tag would hold its bytes back.
+  begun and empty reads as after a string the model closed, refused at the stop and closed empty
+  by the invoke's close. Decided at the tag, as a stream must: waiting for the string's own
+  closing tag would hold its bytes back.
   A tag that names nothing declared there, one with no separator before it, a string with no
   text yet and a string under a list read the tag as the string's text, as before.
 - **The name ends at its quote**, and the invoke tag at `>`; text between the two is refused,
@@ -549,23 +552,48 @@ What the syntax says, and what the assembler does with it:
 - **The separator keeps its place.** When nothing is held before it, it is `Dropped { Wrapper }`
   at once; when a value's text or an opening tag is held, its bytes go into the next
   fragment's source, so every event's bytes stay in the output's order.
+- **A closing tag behind the separator is structure.** The template writes its separator
+  before every tag it writes and never inside a value, so inside an element that holds text,
+  or nothing yet, a closing tag is the element's text unless the separator stands right
+  before it. Behind the separator a tag that names an open element further out says the model
+  left out the closes of what it opened inside, and the tag closes them all, innermost first,
+  then the element it names (`Assembler::close_through`): an element that holds text is written
+  with it, typed as its own close would type it, an element with nothing in it is the empty
+  value of its type, a container closes with the members it has, and what follows the tag is
+  read in the container the model went back to. One `Malformed { OpenAtTheParentsClose }`
+  event of no bytes stands before the first fragment, and nothing is refused. Two such tags
+  stay the element's text: one that pairs with an opening tag the value took as its text
+  behind a separator, with or without one before it (tags the model is writing inside a
+  declared string; a count, not a match of names), and any but the
+  element's own once a value held for its close has the start of a tag in its text, where what
+  the model meant is no longer known. A closing tag behind the separator that names nothing
+  open is the element's text too. Between elements, where the syntax has only tags, the
+  separator decides nothing: a closing tag that names an open element further out closes
+  through to it, and one that names nothing open is refused at no cost to the call (the
+  endings below).
 - **Two endings.** `Assembler::close` is the invoke's closing tag (`INVOKE_CLOSE`, the one
   terminal a started call's end carries), or the next invoke's opening or the block's close,
   which end the call with no bytes of their own: every open container and the arguments object
-  are closed when the syntax read the call whole; a leaf never written and an element without a
-  child are refused, as is a tag the end cut short between elements, and a call inside which
+  are closed when the syntax read the call whole, and so is an element the end finds open
+  holding text, or nothing yet: the marker is the model's own end of the call, so the element
+  is written with what it holds, as the closing tag of an element around it writes it, behind
+  one `Malformed { OpenAtTheParentsClose }` event of no bytes. A tag the end cut short is
+  refused, between elements on its own and inside an element with the element, and so is a
+  value held for its close with the start of a tag in its text; a call inside which
   the syntax refused bytes, there or earlier (a tail after the name's quote, text where it has
-  tags, a tag out of its place or cut short, the nesting past the bound; not a closing tag that
+  tags, a tag cut short, the nesting past the bound; not a closing tag that
   names nothing open, which is refused and counted but carries no member the client could
-  lose, so it costs the call nothing, where one that names an open element further out, an
-  inner close left out, is out of its place, since what follows it would land in the wrong
-  container), gets no close, its open containers included (the attributed assembler's rule):
+  lose, so it costs the call nothing), gets no close, its open containers included (the
+  attributed assembler's rule):
   the
   fragments stand, a strict JSON prefix and no whole value, the whitespace carried leaves as
   wrapping, and the stop announces no close for it; a streamed string innermost is closed first,
   the start of a tag held as its text, under one `Malformed { OpenAtTheMarker }` event of no
   bytes before its quote (`tagged::left_open`), since the model ended the call and the
-  value's bytes are complete, then the containers above it. An invoke that
+  value's bytes are complete, then the containers above it. The stream's stop inside the
+  invoke (`Assembler::stop`) ends the call the same way but for the element held open: output
+  that ends inside a value says nothing of the value's end, so a leaf never written and an
+  element without a child are refused there, and the call gets no close. An invoke that
   named no call takes whichever terminal ended it, so that it is
   refused the same way however it ended. `Assembler::finish` is a stream that was
   cut: nothing is closed, and a call that started still ends, with no bytes of its own, as
