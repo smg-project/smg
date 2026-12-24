@@ -757,11 +757,8 @@ impl StreamObserver {
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
             let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
-            if let Some(n) = usage
-                .get("prompt_tokens")
-                .and_then(as_u32)
-                .filter(|&n| n > 0)
-            {
+            let prompt = usage.get("prompt_tokens").and_then(as_u32);
+            if let Some(n) = prompt.filter(|&n| n > 0) {
                 self.prompt_tokens = n;
             }
             if let Some(n) = usage.get("completion_tokens").and_then(as_u32) {
@@ -772,6 +769,7 @@ impl StreamObserver {
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(as_u32)
                 .or_else(|| usage.get("cached_tokens").and_then(as_u32))
+                .filter(|_| prompt != Some(0))
             {
                 self.cached_tokens = n;
             }
@@ -2193,8 +2191,66 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_replaces_cached_tokens_and_keeps_prompt_tokens() {
+    fn zero_prompt_tokens_changes_neither_count_while_explicit_zero_replaces_cached() {
         let c = |s| delta_chunk("content", s);
+        let details_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}})),
+        ]);
+        assert_eq!(
+            (details_zero.prompt_tokens, details_zero.cached_tokens),
+            (32, 16)
+        );
+
+        let top_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 0})),
+        ]);
+        assert_eq!((top_zero.prompt_tokens, top_zero.cached_tokens), (32, 16));
+
+        let prompt_zero_cached_five = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 5}})),
+        ]);
+        assert_eq!(
+            (
+                prompt_zero_cached_five.prompt_tokens,
+                prompt_zero_cached_five.cached_tokens
+            ),
+            (32, 16)
+        );
+
+        let no_prompt_cached_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(json!({"prompt_tokens_details": {"cached_tokens": 0}})),
+        ]);
+        assert_eq!(
+            (
+                no_prompt_cached_zero.prompt_tokens,
+                no_prompt_cached_zero.cached_tokens
+            ),
+            (32, 0)
+        );
+
+        let positive_prompt_cached_zero = observe_ok(&[
+            c("a"),
+            usage_full(32, 16, 1),
+            usage_chunk(
+                json!({"prompt_tokens": 32, "prompt_tokens_details": {"cached_tokens": 0}}),
+            ),
+        ]);
+        assert_eq!(
+            (
+                positive_prompt_cached_zero.prompt_tokens,
+                positive_prompt_cached_zero.cached_tokens
+            ),
+            (32, 0)
+        );
+
         let prompt_zero_only = observe_ok(&[
             c("a"),
             usage_full(32, 16, 1),
@@ -2209,22 +2265,21 @@ mod tests {
         );
         assert_eq!(token_summary(&prompt_zero_only), ("ok", 5, true, 1, 0, 0));
 
-        let details_zero = observe_ok(&[
+        let single_zero_with_cached = observe_ok(&[
             c("a"),
-            usage_full(32, 16, 1),
-            usage_chunk(json!({"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}})),
+            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 5, "completion_tokens": 3})),
         ]);
         assert_eq!(
-            (details_zero.prompt_tokens, details_zero.cached_tokens),
-            (32, 0)
+            (
+                single_zero_with_cached.prompt_tokens,
+                single_zero_with_cached.cached_tokens
+            ),
+            (0, 0)
         );
-
-        let top_zero = observe_ok(&[
-            c("a"),
-            usage_full(32, 16, 1),
-            usage_chunk(json!({"prompt_tokens": 0, "cached_tokens": 0})),
-        ]);
-        assert_eq!((top_zero.prompt_tokens, top_zero.cached_tokens), (32, 0));
+        assert_eq!(
+            token_summary(&single_zero_with_cached),
+            ("ok", 3, true, 1, 0, 0)
+        );
 
         let single_zero = observe_ok(&[
             c("a"),
