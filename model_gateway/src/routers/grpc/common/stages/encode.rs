@@ -27,6 +27,7 @@ use smg_worker::{
     identity::basic::{
         is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
     },
+    metrics::writers::Metrics as WorkerMetrics,
     pd::prepared_input,
     worker::EngineDial,
 };
@@ -199,6 +200,10 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
+    pub(crate) fn worker(&self) -> &Arc<dyn Worker> {
+        &self.worker
+    }
+
     pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
@@ -279,13 +284,9 @@ impl PreparedEncodeItem {
                         Err(STALE_POOL_TLS_POLICY.to_string())
                     }
                     EncodeTarget::Grpc => {
-                        send_tokenspeed_encode_rpc(
-                            worker.base_url(),
-                            EngineDial::for_worker(worker)?,
-                            request,
-                            count,
-                        )
-                        .await
+                        let dial = EngineDial::for_worker(worker)?;
+                        WorkerMetrics::record_worker_request(worker);
+                        send_tokenspeed_encode_rpc(worker.base_url(), dial, request, count).await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await
@@ -795,6 +796,17 @@ pub(crate) struct PreparedInputJob {
 impl PreparedInputJob {
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
         self.deadline
+    }
+
+    /// Distinct encode workers that actually received parts in this prepared job.
+    pub(crate) fn encoders(&self) -> Arc<[Arc<dyn Worker>]> {
+        let mut encoders: Vec<Arc<dyn Worker>> = Vec::new();
+        for part in &self.parts {
+            if !encoders.iter().any(|seen| Arc::ptr_eq(seen, &part.worker)) {
+                encoders.push(Arc::clone(&part.worker));
+            }
+        }
+        encoders.into()
     }
 
     pub(crate) async fn dispatch(

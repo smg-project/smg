@@ -827,13 +827,21 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Takes back the mark one `DELETE` set for this id.
     pub fn clear_cancel_mark(&self, id: &WorkerId) {
-        if let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) {
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                self.cancelled_before_start.remove(id);
-                count.remove();
-            }
+        self.take_back_cancel_mark(id);
+    }
+
+    /// As [`Self::clear_cancel_mark`]; `false` when the job, or the job's end, had taken the mark.
+    pub fn take_back_cancel_mark(&self, id: &WorkerId) -> bool {
+        let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) else {
+            return false;
+        };
+        *count.get_mut() -= 1;
+        if *count.get() > 0 {
+            return self.cancelled_before_start.contains(id);
         }
+        let stood = self.cancelled_before_start.remove(id).is_some();
+        count.remove();
+        stood
     }
 
     /// Drops the cancel mark and every holder's count for an id whose job was never queued; a
