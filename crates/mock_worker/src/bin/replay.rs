@@ -28,6 +28,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    convert::Infallible,
     fs,
     io::Write,
     path::PathBuf,
@@ -38,6 +39,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use futures::StreamExt;
+use mock_worker::sse::{LineSplitter, SplitError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
@@ -1062,32 +1064,25 @@ agreement: {agree}/{} (gateway credit vs engine truth; {} rows shown)
 
 #[derive(Default)]
 struct SseReader {
-    line_buf: Vec<u8>,
-    skip_lf: bool,
+    lines: LineSplitter,
     data_lines: Vec<String>,
 }
 
 impl SseReader {
     fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) {
-        for &b in bytes {
-            if std::mem::take(&mut self.skip_lf) && b == b'\n' {
-                continue;
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.try_feed(bytes, |line| -> Result<(), Infallible> {
+            if line.is_empty() {
+                self.flush_frame(&mut on_value);
+            } else if let Some(rest) = String::from_utf8_lossy(line).strip_prefix("data:") {
+                self.data_lines.push(rest.trim().to_string());
             }
-            if b == b'\r' || b == b'\n' {
-                self.skip_lf = b == b'\r';
-                if self.line_buf.is_empty() {
-                    self.flush_frame(&mut on_value);
-                } else {
-                    if let Some(rest) =
-                        String::from_utf8_lossy(&self.line_buf).strip_prefix("data:")
-                    {
-                        self.data_lines.push(rest.trim().to_string());
-                    }
-                    self.line_buf.clear();
-                }
-            } else {
-                self.line_buf.push(b);
-            }
+            Ok(())
+        });
+        self.lines = lines;
+        match res {
+            Ok(()) | Err(SplitError::LineTooLong { .. }) => {}
+            Err(SplitError::Callback(never)) => match never {},
         }
     }
 
@@ -2844,6 +2839,17 @@ mod tests {
         assert_eq!(
             reader.feed_vec(stream.as_bytes()),
             vec![json!({"id": "x", "choices": [{"delta": {"content": "b"}}]})]
+        );
+    }
+
+    #[test]
+    fn sse_reader_accepts_line_above_one_mib() {
+        let content = "a".repeat(1024 * 1024 + 64);
+        let stream = format!("data: {{\"content\":\"{content}\"}}\n\n");
+        let mut reader = SseReader::default();
+        assert_eq!(
+            reader.feed_vec(stream.as_bytes()),
+            vec![json!({"content": content})]
         );
     }
 
