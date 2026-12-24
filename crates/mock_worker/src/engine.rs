@@ -539,19 +539,39 @@ pub struct NewRequest {
     pub events: mpsc::UnboundedSender<GenEvent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedEvent {
+    Queued(tokio::time::Instant),
+    Scheduled(tokio::time::Instant),
+    Preempted(tokio::time::Instant),
+}
+
 #[derive(Clone, Debug)]
 pub enum GenEvent {
     Token {
         token_id: u32,
         prompt_tokens: u32,
         cached_tokens: u32,
+        scheduling: Vec<SchedEvent>,
     },
     Done {
         finish_reason: &'static str,
         prompt_tokens: u32,
         completion_tokens: u32,
         cached_tokens: u32,
+        scheduling: Vec<SchedEvent>,
     },
+}
+
+impl GenEvent {
+    fn shift_scheduling(&mut self, offset: Duration) {
+        let (Self::Token { scheduling, .. } | Self::Done { scheduling, .. }) = self;
+        for event in scheduling {
+            let (SchedEvent::Queued(at) | SchedEvent::Scheduled(at) | SchedEvent::Preempted(at)) =
+                event;
+            *at += offset;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1078,6 +1098,15 @@ impl Engine {
 
     pub(crate) fn abort(&self, request_id: String) {
         let _ = self.tx.send(EngineMsg::Abort(request_id));
+    }
+
+    pub(crate) fn clock(&self) -> Instant {
+        self.shared.output_clock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.shared.in_flight.load(Ordering::Relaxed)
     }
 
     pub fn reset(&self) {
@@ -1659,8 +1688,9 @@ async fn run(
             tokio::time::sleep(hold).await;
         }
 
-        schedule.arm(tokio::time::Instant::now());
-        let mut step = state.step_pass(&params);
+        let pass_start = Instant::now();
+        schedule.arm(pass_start);
+        let mut step = state.step_pass(&params, pass_start);
         if step.duration > Duration::ZERO {
             match schedule.next(tokio::time::Instant::now(), step.duration) {
                 PassWait::SleepUntil(at) => tokio::time::sleep_until(at).await,
@@ -1677,8 +1707,10 @@ async fn run(
         // streams, so nothing a finished stream sets off can miss them.
         publish_to_global_l3(&params, &step.inserted, step.restored_tokens);
         if params.request_overhead_ms > 0.0 {
-            let at = Instant::now() + Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            state.deliver_sends(step.sends, |tx, ev| {
+            let overhead = Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
+            let at = Instant::now() + overhead;
+            state.deliver_sends(step.sends, |tx, mut ev| {
+                ev.shift_scheduling(overhead);
                 let _ = shared.deliver_tx.send((at, tx, ev));
             });
         } else {
@@ -1959,6 +1991,7 @@ struct RunningReq {
     rolling_hash: u64,
     token_seed: u32,
     choice: u32,
+    scheduling: Vec<SchedEvent>,
 }
 
 fn samples_first_token(generated: u32, max_new: u32) -> bool {
@@ -2001,6 +2034,7 @@ struct WaitingReq {
     enqueued_at: Instant,
     arrival_seq: u64,
     resume: Option<Resume>,
+    scheduling: Vec<SchedEvent>,
 }
 
 struct Admitted {
@@ -2339,7 +2373,13 @@ impl SchedulerState {
             }
             let r = self.running.remove(index);
             self.release(&r, p);
-            gone.push((r.events, r.prompt_tokens, r.generated, r.cached_tokens));
+            gone.push((
+                r.events,
+                r.prompt_tokens,
+                r.generated,
+                r.cached_tokens,
+                r.scheduling,
+            ));
         }
         let (mut start, mut at) = (0, 0);
         while gone.len() < held && start < self.waiting.len() {
@@ -2358,7 +2398,13 @@ impl SchedulerState {
                 for w in self.waiting.drain(start..at) {
                     let (generated, cached) =
                         w.resume.map_or((0, 0), |r| (r.generated, r.cached_tokens));
-                    gone.push((w.req.events, w.prompt_tokens, generated, cached));
+                    gone.push((
+                        w.req.events,
+                        w.prompt_tokens,
+                        generated,
+                        cached,
+                        w.scheduling,
+                    ));
                 }
             }
             start += 1;
@@ -2369,7 +2415,7 @@ impl SchedulerState {
         }
         gone.into_iter()
             .map(
-                |(events, prompt_tokens, completion_tokens, cached_tokens)| {
+                |(events, prompt_tokens, completion_tokens, cached_tokens, scheduling)| {
                     (
                         events,
                         GenEvent::Done {
@@ -2377,6 +2423,7 @@ impl SchedulerState {
                             prompt_tokens,
                             completion_tokens,
                             cached_tokens,
+                            scheduling,
                         },
                     )
                 },
@@ -2431,6 +2478,7 @@ impl SchedulerState {
             .or_default() += 1;
         let arrival_seq = self.next_arrival_seq;
         self.next_arrival_seq += 1;
+        let enqueued_at = Instant::now();
         self.waiting.push_back(WaitingReq {
             req,
             key_ids,
@@ -2439,9 +2487,10 @@ impl SchedulerState {
             prompt_tokens,
             uncached_tokens: prompt_tokens - cached,
             oracle_tokens,
-            enqueued_at: Instant::now(),
+            enqueued_at,
             arrival_seq,
             resume: None,
+            scheduling: vec![SchedEvent::Queued(enqueued_at)],
         });
     }
 
@@ -2498,7 +2547,7 @@ impl SchedulerState {
 
     #[cfg(test)]
     fn step(&mut self, p: &EngineParams) -> Step {
-        let mut step = self.step_pass(p);
+        let mut step = self.step_pass(p, Instant::now());
         if let Some(sample) = step.prefill_sample {
             let rate = self.record_prefill_sample(Instant::now() + step.duration, sample);
             step.snapshot.prefill_throughput = Some(rate);
@@ -2506,7 +2555,7 @@ impl SchedulerState {
         step
     }
 
-    fn step_pass(&mut self, p: &EngineParams) -> Step {
+    fn step_pass(&mut self, p: &EngineParams, at: Instant) -> Step {
         let mut kv: Vec<common::KvCacheEvent> = Vec::new();
         let mut spans: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut inserted: Vec<u64> = Vec::new();
@@ -2525,7 +2574,7 @@ impl SchedulerState {
         let cleared = std::mem::take(&mut self.reset_pending);
         if cleared {
             while !self.running.is_empty() {
-                self.preempt_last(p);
+                self.preempt_last_at(p, at);
             }
             self.pool = BlockPool::default();
             if p.prefix_cache {
@@ -2565,7 +2614,7 @@ impl SchedulerState {
                 let sample = completes
                     && samples_first_token(self.running[i].generated, self.running[i].max_new);
                 let add = chunk + u32::from(sample);
-                if self.ensure(i, add, p, &mut kv, &mut evicted).is_err() {
+                if self.ensure(i, add, p, &mut kv, &mut evicted, at).is_err() {
                     continue;
                 }
                 let stored = self.apply_prefill(i, chunk, p);
@@ -2582,7 +2631,7 @@ impl SchedulerState {
                 inserted.extend(completed.iter().map(|c| c.key));
                 self.push_stored(&mut kv, &mut spans, i, completed, p);
             } else if !p.prefill_first {
-                if self.ensure(i, 1, p, &mut kv, &mut evicted).is_err() {
+                if self.ensure(i, 1, p, &mut kv, &mut evicted, at).is_err() {
                     continue;
                 }
                 decode_ctx += u64::from(self.running[i].seq_len());
@@ -2705,6 +2754,8 @@ impl SchedulerState {
             if p.prefill_first && p.prefill_plan_ahead {
                 self.longest_run = self.longest_run.max(w.prompt_tokens);
             }
+            let mut scheduling = w.scheduling;
+            scheduling.push(SchedEvent::Scheduled(at));
             self.running.push(RunningReq {
                 request_id,
                 events,
@@ -2724,6 +2775,7 @@ impl SchedulerState {
                 rolling_hash: w.rolling_hash,
                 token_seed,
                 choice,
+                scheduling,
             });
             let idx = self.running.len() - 1;
             self.running[idx].held = self.running[idx].seq_keys[..cached_blocks].to_vec();
@@ -2751,7 +2803,7 @@ impl SchedulerState {
                     i += 1;
                     continue;
                 }
-                if self.ensure(i, 1, p, &mut kv, &mut evicted).is_err() {
+                if self.ensure(i, 1, p, &mut kv, &mut evicted, at).is_err() {
                     continue;
                 }
                 decode_ctx += u64::from(self.running[i].seq_len());
@@ -2766,7 +2818,7 @@ impl SchedulerState {
         }
 
         let mut running = std::mem::take(&mut self.running);
-        running.retain(|r| {
+        running.retain_mut(|r| {
             if r.finished() || r.events.is_closed() {
                 if r.finished() {
                     sends.push((
@@ -2776,6 +2828,7 @@ impl SchedulerState {
                             prompt_tokens: r.prompt_tokens,
                             completion_tokens: r.generated,
                             cached_tokens: r.cached_tokens,
+                            scheduling: std::mem::take(&mut r.scheduling),
                         },
                     ));
                 }
@@ -2881,6 +2934,7 @@ impl SchedulerState {
         p: &EngineParams,
         kv: &mut Vec<common::KvCacheEvent>,
         evicted: &mut Vec<u64>,
+        at: Instant,
     ) -> Result<(), SelfPreempted> {
         let bs = p.block_size.max(1);
         let before = self.running[idx].seq_len();
@@ -2899,7 +2953,7 @@ impl SchedulerState {
                 break Ok(());
             }
             let victim = self.running.len() - 1;
-            self.preempt_last(p);
+            self.preempt_last_at(p, at);
             if victim == idx {
                 break Err(SelfPreempted);
             }
@@ -2909,13 +2963,19 @@ impl SchedulerState {
         outcome
     }
 
+    #[cfg(test)]
     fn preempt_last(&mut self, p: &EngineParams) {
-        let Some(r) = self.running.pop() else {
+        self.preempt_last_at(p, Instant::now());
+    }
+
+    fn preempt_last_at(&mut self, p: &EngineParams, at: Instant) {
+        let Some(mut r) = self.running.pop() else {
             return;
         };
         debug_assert!(!r.finished(), "a finished request is never preempted");
         self.release(&r, p);
         self.preemptions += 1;
+        r.scheduling.push(SchedEvent::Preempted(at));
         let output = &r.output_ids[r.resumed_output as usize..];
         let mut seq = r.seq_prompt;
         seq.extend_from_slice(output);
@@ -2944,7 +3004,7 @@ impl SchedulerState {
             prompt_tokens: r.prompt_tokens,
             uncached_tokens: len - cached,
             oracle_tokens: 0,
-            enqueued_at: Instant::now(),
+            enqueued_at: at,
             arrival_seq: 0,
             resume: Some(Resume {
                 generated: r.generated,
@@ -2952,6 +3012,7 @@ impl SchedulerState {
                 cached_tokens: r.cached_tokens,
                 token_seed: r.token_seed,
             }),
+            scheduling: r.scheduling,
         });
     }
 
@@ -3028,12 +3089,14 @@ impl SchedulerState {
         }
         let r = &mut self.running[idx];
         r.partial = !r.pending.is_empty();
+        let scheduling = std::mem::take(&mut r.scheduling);
         sends.push((
             r.events.clone(),
             GenEvent::Token {
                 token_id,
                 prompt_tokens: r.prompt_tokens,
                 cached_tokens: r.cached_tokens,
+                scheduling,
             },
         ));
         stored
@@ -7281,6 +7344,147 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scheduling_events_record_admission_preemption_and_waiting_abort_in_order() {
+        let tag = |e: &SchedEvent| match e {
+            SchedEvent::Queued(at) => ('Q', *at),
+            SchedEvent::Scheduled(at) => ('S', *at),
+            SchedEvent::Preempted(at) => ('P', *at),
+        };
+        let check = |events: &[SchedEvent], want: &str| -> Vec<Instant> {
+            let pairs: Vec<_> = events.iter().map(tag).collect();
+            let got: String = pairs.iter().map(|(c, _)| c).collect();
+            assert_eq!(got, want);
+            let times: Vec<_> = pairs.into_iter().map(|(_, t)| t).collect();
+            assert!(times.windows(2).all(|w| w[0] <= w[1]));
+            times
+        };
+        let run_idle = |st: &mut SchedulerState, p: &EngineParams| {
+            for _ in 0..500 {
+                for (tx, ev) in st.step(p).sends {
+                    let _ = tx.send(ev);
+                }
+                if st.is_idle() {
+                    return;
+                }
+            }
+            panic!("scheduler did not drain");
+        };
+        let drain = |rx: &mut mpsc::UnboundedReceiver<GenEvent>| -> Vec<Vec<SchedEvent>> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|ev| match ev {
+                    GenEvent::Token { scheduling, .. } | GenEvent::Done { scheduling, .. } => {
+                        scheduling
+                    }
+                })
+                .collect()
+        };
+
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 64,
+            max_running: 64,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r_norm, mut rx_norm) = req("norm", (0..24).collect(), 3);
+        st.enqueue(r_norm, &p);
+        run_idle(&mut st, &p);
+        let norm = drain(&mut rx_norm);
+        assert_eq!(norm.len(), 4);
+        check(&norm[0], "QS");
+        assert!(norm[1..].iter().all(Vec::is_empty));
+
+        let (r_zero, mut rx_zero) = req("zero", (50..74).collect(), 0);
+        st.enqueue(r_zero, &p);
+        run_idle(&mut st, &p);
+        let zero = drain(&mut rx_zero);
+        assert_eq!(zero.len(), 1);
+        check(&zero[0], "QS");
+
+        let (r1, mut rx1) = req("p1", (0..24).collect(), 40);
+        let (r2, mut rx2) = req("p2", (100..124).collect(), 40);
+        st.enqueue(r1, &p);
+        st.enqueue(r2, &p);
+        run_idle(&mut st, &p);
+        assert!(st.preemptions >= 1);
+        let _ = drain(&mut rx1);
+        let p2 = drain(&mut rx2);
+        let t0 = check(&p2[0], "QS");
+        let resumed: Vec<_> = p2[1..].iter().filter(|ev| !ev.is_empty()).collect();
+        assert_eq!(resumed.len(), 1);
+        let t1 = check(resumed[0], "PS");
+        assert!(t0[1] <= t1[0]);
+
+        let tight = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 20,
+            max_batched_tokens: 12,
+            reserve_full_isl: false,
+            prefix_cache: false,
+            ..Default::default()
+        };
+        let mut st_pre = SchedulerState::new();
+        let (f1, mut rxf1) = req("f1", (1..=8).collect(), 12);
+        let (f2, mut rxf2) = req("f2", (101..=112).collect(), 2);
+        st_pre.enqueue(f1, &tight);
+        st_pre.enqueue(f2, &tight);
+        run_idle(&mut st_pre, &tight);
+        let _ = drain(&mut rxf1);
+        let f2_ev = drain(&mut rxf2);
+        assert_eq!(f2_ev.len(), 3);
+        check(&f2_ev[0], "QSPS");
+        assert!(f2_ev[1..].iter().all(Vec::is_empty));
+
+        let (waiter, _rx_wait) = req("waiter", (1..=8).collect(), 2);
+        st.enqueue(waiter, &p);
+        let aborted = st.abort("waiter", &p);
+        assert_eq!(aborted.len(), 1);
+        let GenEvent::Done {
+            finish_reason: "abort",
+            scheduling,
+            ..
+        } = &aborted[0].1
+        else {
+            panic!("expected abort Done, got {:?}", aborted[0].1);
+        };
+        check(scheduling, "Q");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_measures_modeled_prefill_interval_with_and_without_overhead() {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for overhead_ms in [0.0, 250.0] {
+            let engine = Engine::spawn(EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 8_000.0,
+                    decode_base_ms: 10.0,
+                    decode_per_req_ms: 0.0,
+                },
+                prefix_cache: false,
+                request_overhead_ms: overhead_ms,
+                ..Default::default()
+            });
+            let (request, mut rx) = req("paused", vec![7; 400], 2);
+            engine.submit(request);
+            let ev = rx.recv().await.expect("first token");
+            let delivered = Instant::now();
+            let GenEvent::Token { scheduling, .. } = ev else {
+                panic!("expected Token, got {ev:?}");
+            };
+            let [SchedEvent::Queued(q), SchedEvent::Scheduled(s)] = scheduling.as_slice() else {
+                panic!("expected [Queued, Scheduled], got {scheduling:?}");
+            };
+            assert!(q <= s && *s <= delivered);
+            let secs = |at: Instant| at.saturating_duration_since(engine.clock()).as_secs_f64();
+            let span = secs(delivered) - secs(*s);
+            assert!(
+                (span - 0.050).abs() < 1e-6,
+                "overhead={overhead_ms}: expected 0.050s modeled interval, got {span}"
+            );
+        }
+    }
+
     fn live() -> Engine {
         Engine::spawn(EngineParams::default())
     }
@@ -9828,6 +10032,7 @@ mod tests {
                         token_id,
                         prompt_tokens,
                         cached_tokens,
+                        ..
                     } => {
                         step_toks += 1;
                         self.tokens.push(token_id);
@@ -9846,6 +10051,7 @@ mod tests {
                         prompt_tokens,
                         completion_tokens,
                         cached_tokens,
+                        ..
                     } => {
                         assert_eq!(
                             completion_tokens,
