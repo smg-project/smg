@@ -694,6 +694,8 @@ enum OwnedFields<'a> {
     Other,
 }
 
+/// Emits owned `msgs` after caller role/tool-run normalization, draining narrow `content` and
+/// reasoning strings in place while leaving `tool_calls` intact for positional tool-name look-back.
 #[inline(never)]
 fn emit_messages_owned(
     out: &mut Vec<PromptSegment>,
@@ -830,7 +832,8 @@ fn push_role_message(
 
 /// The most recent assistant turn's index and how many tool results
 /// have followed it, so a tool message without a name resolves one by
-/// position without holding a borrow across iterations.
+/// position without holding a borrow across iterations (`emit_messages_owned`
+/// leaves `tool_calls` names intact so `name_by_position` reads the original turn).
 #[derive(Default)]
 struct ToolCallCursor {
     assistant_idx: Option<usize>,
@@ -1909,7 +1912,6 @@ mod tests {
             )
         };
 
-        // Borrowed narrow and wide renders never enter the owned loop or any owned helper.
         reset();
         let b_narrow =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&narrow), &p, None).unwrap();
@@ -1920,7 +1922,6 @@ mod tests {
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&wide), &p, None).unwrap();
         assert_eq!(counts(), (1, 0, 0), "borrowed wide");
 
-        // Owned narrow render enters only the owned loop and calls owned helpers for all 4 bodies + think.
         reset();
         let o_narrow =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(narrow), &p, None).unwrap();
@@ -1928,13 +1929,148 @@ mod tests {
         assert_eq!(o_narrow.segments, b_narrow.segments);
         assert_eq!(o_narrow.pending, b_narrow.pending);
 
-        // Owned wide render enters the owned loop but routes wide messages through borrowed helpers.
         reset();
         let o_wide =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(wide), &p, None).unwrap();
         assert_eq!(counts(), (0, 1, 0), "owned wide");
         assert_eq!(o_wide.segments, b_wide.segments);
         assert_eq!(o_wide.pending, b_wide.pending);
+
+        // Borrowed inputs rewritten by normalization become `Cow::Owned` and enter the owned loop.
+        let dev_msgs = vec![
+            json!({"role": "developer", "name": "sys", "content": "rules"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let sys_equiv = vec![
+            json!({"role": "system", "name": "sys", "content": "rules"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        reset();
+        let dev_out =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&dev_msgs), &p, None)
+                .unwrap();
+        assert_eq!(
+            counts(),
+            (0, 1, 2),
+            "borrowed developer normalized to owned"
+        );
+        let sys_out =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&sys_equiv), &p, None)
+                .unwrap();
+        assert_eq!(dev_out.segments, sys_out.segments);
+        assert_eq!(dev_out.pending, sys_out.pending);
+
+        let dirty_msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "alpha", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "beta", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "tool": "beta", "content": "r2"}),
+            json!({"role": "tool", "tool_call_id": "c1", "tool": "alpha", "content": "r1"}),
+        ];
+        reset();
+        let dirty_b =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&dirty_msgs), &p, None)
+                .unwrap();
+        assert_eq!(
+            counts(),
+            (0, 1, 3),
+            "borrowed dirty tool run normalized to owned"
+        );
+        let dirty_o =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(dirty_msgs), &p, None).unwrap();
+        assert_eq!(dirty_b.segments, dirty_o.segments);
+        assert_eq!(dirty_b.pending, dirty_o.pending);
+    }
+
+    #[test]
+    fn owned_loop_edge_branches_and_positional_lookback_match_borrowed() {
+        let p = params(Some(true), None);
+        let base_edges = vec![
+            Value::Null,
+            json!({"role": "unknown", "content": "skip-me"}),
+            json!({"content": "missing-role"}),
+            json!({
+                "role": "user",
+                "content": [
+                    Value::Null,
+                    {"type": "image", "text": "ignored-image-text"},
+                    {"type": "text", "text": "kept-text"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "reasoning_content": Value::Null,
+                "content": "empty-calls-reply",
+                "tool_calls": []
+            }),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "moved-thought",
+                "content": "moved-body",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]
+            }),
+            Value::Null,
+            json!({"role": "tool", "content": "positional-after-move"}),
+        ];
+
+        for (label, msgs) in [
+            ("narrow", base_edges.clone()),
+            (
+                "wide",
+                base_edges
+                    .into_iter()
+                    .map(|m| {
+                        if m.is_object() {
+                            pad_object(m, SMALL_OBJECT_MAX + 1, false)
+                        } else {
+                            m
+                        }
+                    })
+                    .collect(),
+            ),
+        ] {
+            let borrowed =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p, None)
+                    .unwrap();
+            let owned =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None).unwrap();
+            assert_eq!(owned.segments, borrowed.segments, "{label}: segments");
+            assert_eq!(owned.pending, borrowed.pending, "{label}: pending");
+            let joined = join_segments(&owned.segments);
+            assert!(!joined.contains("skip-me"), "{label}");
+            assert!(!joined.contains("missing-role"), "{label}");
+            assert!(!joined.contains("ignored-image-text"), "{label}");
+            assert!(
+                joined.contains("<|open|>think<|sep|><|close|>think<|sep|>"),
+                "{label}: Some(None) think channel missing"
+            );
+            assert!(
+                joined.contains("tool=\"lookup\" index=\"1\"<|sep|>positional-after-move"),
+                "{label}: positional lookback after move failed"
+            );
+        }
+
+        let malformed = vec![
+            json!({"role": "user", "content": "moved-before-err"}),
+            json!({
+                "role": "assistant",
+                "content": "bad",
+                "tool_calls": [{"id": "c1", "function": {"arguments": "{}"}}]
+            }),
+        ];
+        let b_err =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&malformed), &p, None)
+                .unwrap_err()
+                .to_string();
+        let o_err = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(malformed), &p, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(o_err, b_err);
     }
 
     use super::*;
