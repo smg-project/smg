@@ -88,7 +88,6 @@ use crate::{
         GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
         WorkerRow,
     },
-    tracking::HostCount,
 };
 
 mod host_count;
@@ -118,7 +117,7 @@ fn say_no_host_client(cause: &str) {
 struct Laid {
     remainder: Arc<RowRemainder>,
     object: Arc<dyn Worker>,
-    count: Arc<dyn HostCount>,
+    count: Arc<host_count::ObjectCount>,
     since: Arc<Since>,
     #[cfg(all(feature = "in-process", feature = "follower"))]
     previous: Option<Weak<dyn Worker>>,
@@ -450,6 +449,8 @@ pub struct Objects<G> {
     /// alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
+    #[cfg(feature = "controller")]
+    pub(crate) idle: Arc<host_count::IdleWake>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -523,6 +524,8 @@ impl<G: Generation> Objects<G> {
             staged: Mutex::new(Staged::default()),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
+            #[cfg(feature = "controller")]
+            idle: Arc::default(),
         }
     }
 
@@ -1326,12 +1329,12 @@ impl<G: Generation> Objects<G> {
         let remainder = Arc::new(beside);
         #[cfg(feature = "in-process")]
         let stated = self.stated_of(&remainder, object.as_ref());
-        let count = host_count::of(&object);
+        let count = self.host_count(&id, &object);
         // The registry is asked for it ahead of the entries' lock.
         let left = if self.standing(&id).is_some() {
             None
         } else {
-            self.registry.get(&id).as_ref().map(host_count::of)
+            self.registry.get(&id).map(|w| self.host_count(&id, &w))
         };
         let (standing, laid) = {
             let mut entries = self.held.write();
@@ -1434,7 +1437,7 @@ impl<G: Generation> Objects<G> {
         let stated = self.stated_of(&remainder, object.as_ref());
         let laid = Laid {
             remainder,
-            count: host_count::of(&object),
+            count: self.host_count(&id, &object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
             #[cfg(all(feature = "in-process", feature = "follower"))]

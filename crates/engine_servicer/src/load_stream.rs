@@ -171,6 +171,7 @@ impl LoadRecordStream {
                     snapshot: None,
                     load: Some(record),
                     publisher_incarnation: 0,
+                    replayed: false,
                 };
                 self.pending.push_back((batch, sample.measured_at));
             }
