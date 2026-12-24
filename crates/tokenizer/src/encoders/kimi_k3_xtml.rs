@@ -6754,30 +6754,38 @@ mod tests {
             ..Default::default()
         };
 
-        for (label, msgs, p) in [
-            ("a", &conv_a, &p_plain),
-            ("b", &conv_b, &p_plain),
-            ("c", &conv_c, &p_plain),
-            ("d", &conv_d, &p_tools),
-            ("e", &conv_e, &p_plain),
+        let p_chat = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+
+        // Served road (`render_kimi_k3_xtml_prompt_cow` emits DEFAULT_THINKING_EFFORT):
+        // assert exact (len, capacity) so every constant lowered by 1 reallocates here.
+        for (label, msgs, p, prefix, want_len, want_cap) in [
+            ("a", &conv_a, &p_plain, None, 38usize, 38usize),
+            ("b", &conv_b, &p_plain, None, 50, 56),
+            ("c", &conv_c, &p_plain, None, 374, 380),
+            ("d", &conv_d, &p_tools, None, 534, 542),
+            ("e", &conv_e, &p_plain, None, 38, 38),
+            ("a_chat", &conv_a, &p_chat, None, 22, 22),
+            ("c_chat", &conv_c, &p_chat, None, 304, 307),
+            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 39, 39),
+            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 38, 38),
+            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 23, 23),
         ] {
-            let want_cap = initial_segment_capacity(
-                msgs,
-                p.tools.is_some_and(|t| !t.is_empty()),
-                resolve_thinking(p.template_kwargs, p.thinking),
-                p.add_generation_prompt,
-            );
-            let rendered = render_xtml_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, None)
-                .unwrap_or_else(|e| panic!("shape {label}: {e}"));
-            assert!(
-                rendered.segments.len() <= want_cap,
-                "shape {label}: len={} exceeded hint={want_cap}",
-                rendered.segments.len()
+            let rendered =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
+                    .unwrap_or_else(|e| panic!("shape {label}: {e}"));
+            assert_eq!(
+                rendered.segments.len(),
+                want_len,
+                "shape {label}: served segment count drifted"
             );
             assert_eq!(
                 rendered.segments.capacity(),
                 want_cap,
-                "shape {label}: Vec<PromptSegment> reallocated (len={} start={want_cap} end={})",
+                "shape {label}: Vec<PromptSegment> reallocated or drifted (len={} cap={})",
                 rendered.segments.len(),
                 rendered.segments.capacity()
             );
