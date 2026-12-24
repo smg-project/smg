@@ -174,6 +174,7 @@ fn time_scale_kept(time_scale: u32) -> bool {
     i32::try_from(time_scale).is_ok_and(|time_scale| time_scale > 0)
 }
 
+/// Only an audio handler stops the demuxer from reading a video sample entry as a video stream.
 fn sole_audio_handler(trak: &[u8]) -> bool {
     let Some(trak) = boxes(trak) else {
         return false;
