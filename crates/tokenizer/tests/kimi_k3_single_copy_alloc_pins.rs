@@ -2,7 +2,6 @@
 
 mod common;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use common::counting_alloc::{bytes, calls, Counting};
 use llm_tokenizer::{
     chat_template::ChatTemplateParams,
@@ -15,27 +14,13 @@ use serde_json::{json, Map, Value};
 static GLOBAL: Counting = Counting;
 
 fn k3_byte_dir() -> std::io::Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir()?;
-    let mut model = String::new();
-    for b in 0u8..=255 {
-        model.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
-    }
-    std::fs::write(dir.path().join("tiktoken.model"), model)?;
-    let cfg = json!({
-        "added_tokens_decoder": {
-            "300": {"content": "<|open|>", "special": false},
-            "301": {"content": "<|close|>", "special": false},
-            "302": {"content": "<|sep|>", "special": false},
-            "303": {"content": "<|end_of_msg|>", "special": true},
-            "304": {"content": "<|media_pad|>", "special": true},
-        }
-    });
-    std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string())?;
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"architectures": ["KimiK3ForConditionalGeneration"], "model_type": "kimi_k3"}"#,
-    )?;
-    Ok(dir)
+    common::kimi_k3_byte_dir(json!({
+        "300": {"content": "<|open|>", "special": false},
+        "301": {"content": "<|close|>", "special": false},
+        "302": {"content": "<|sep|>", "special": false},
+        "303": {"content": "<|end_of_msg|>", "special": true},
+        "304": {"content": "<|media_pad|>", "special": true},
+    }))
 }
 
 fn pad_to_wide(mut value: Value) -> Value {
