@@ -106,7 +106,7 @@ impl RankState {
                 self.replay = None;
                 Admission::Apply
             }
-            Cursor::Live(last) if seq == last + 1 => {
+            Cursor::Live(last) if last.checked_add(1) == Some(seq) => {
                 self.cursor = Cursor::Live(seq);
                 self.track_incarnation(incarnation);
                 self.replay = None;
@@ -118,7 +118,7 @@ impl RankState {
                 let restarted = clears
                     || (fresh && seq < last)
                     || (seq <= 1 && seq < last)
-                    || seq + RESTART_WINDOW <= last;
+                    || last.saturating_sub(seq) >= RESTART_WINDOW;
                 if restarted {
                     self.cursor = Cursor::Live(seq);
                     self.track_incarnation(incarnation);

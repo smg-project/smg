@@ -1706,7 +1706,7 @@ type Key = (WorkerId, u16);
 
 /// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
 #[derive(Default)]
-pub(super) struct DeferredPayloads {
+pub(crate) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
 }
@@ -1726,13 +1726,13 @@ thread_local! {
 }
 
 /// Defers `Worker::load` panic payloads caught under `kept`; declare before `kept.lock()`.
-pub(super) struct LoadDefer<'a> {
+pub(crate) struct LoadDefer<'a> {
     active: bool,
     sink: &'a mut DeferredPayloads,
 }
 
 impl<'a> LoadDefer<'a> {
-    pub(super) fn enter(sink: &'a mut DeferredPayloads) -> Self {
+    pub(crate) fn enter(sink: &'a mut DeferredPayloads) -> Self {
         let active = LOAD_DEFER
             .try_with(|s| {
                 let (d, l) = s.get();
