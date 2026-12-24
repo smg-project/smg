@@ -691,7 +691,9 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn mark_sizing_dirty(&self) {
+    pub(crate) fn mark_sizing_dirty(&self) {
+        #[cfg(test)]
+        super::tests::run_the_dirty_step();
         let slot = self.sizing_slot.load(Acquire);
         if slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {

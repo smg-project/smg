@@ -22,7 +22,7 @@ use super::put_out::OfLease;
 use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},
-    member_among, reaches,
+    member_among,
     worker::one,
     Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
     Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
@@ -342,7 +342,7 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
-    fn takes(
+    pub(super) fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
@@ -442,51 +442,8 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
-        let mut whole = f64::INFINITY;
-        let mut best: Option<(f64, f64, f64, f64)> = None;
-        let mut keep = |s: f64, q: f64, m: f64| {
-            let t = s.min(q);
-            best = Some(best.map_or((s, q, t, m), |(a, b, most, at)| {
-                let (most, at) = if t > most { (t, m) } else { (most, at) };
-                (a.max(s), b.max(q), most, at)
-            }));
-        };
-        for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
-                continue;
-            }
-            let turn = member.restating.load(SeqCst);
-            let stated = member.stated.get(at)?;
-            let (held, cap) = stated.read();
-            if cap.is_infinite() {
-                return None;
-            }
-            let mark = self.hold.entries.ceiling_of(level, cap);
-            let req = if rule.reads_request() {
-                stated.room(level)
-            } else {
-                f64::INFINITY
-            };
-            if !rule.reads_sends() {
-                if req == f64::INFINITY {
-                    return None;
-                }
-                whole = whole.min(cap);
-                keep(f64::INFINITY, req, mark);
-                continue;
-            }
-            let ((used, _), added) = rule.live(member, turn, held, stated);
-            let load = used + added;
-            let room = if reaches(load, mark, 0.0) {
-                (mark - load).min(0.0)
-            } else {
-                mark - load
-            };
-            whole = whole.min(cap);
-            keep(room, req, mark);
-        }
-        let (room, request_room, most, mark) = best?;
+        let sizing = self.pools.get(rule.pool)?.sizing.as_deref()?;
+        let ((room, request_room), (most, mark), whole) = sizing.measure(self, (level, at))?;
         let measure = Measure {
             room,
             request_room,
@@ -529,10 +486,15 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        sizing
-            .members()
-            .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+        sizing.any_member(self, (pool, asked.0, asked.1, rejudge))
+    }
+
+    pub(super) fn drain_dirty_sizing(&self) {
+        for pool in &self.pools {
+            if let Some(sizing) = pool.sizing.as_deref() {
+                sizing.drain_dirty_all(self);
+            }
+        }
     }
 }
 

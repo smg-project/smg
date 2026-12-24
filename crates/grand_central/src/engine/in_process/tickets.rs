@@ -5,18 +5,19 @@ use std::{
     cell::Cell,
     cmp::Reverse,
     collections::BTreeSet,
+    fmt,
     future::Future,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{fence, AtomicBool, AtomicU32, Ordering},
-        Arc,
+        atomic::{fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
+        Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
 
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tokio::sync::Notify;
+use tokio::{runtime::Handle, sync::Notify};
 use tracing::info;
 
 pub(super) use self::{
@@ -654,11 +655,180 @@ impl Turned {
     }
 }
 
+const FALLBACK_IDLE: u8 = 0;
+const FALLBACK_SCHEDULED: u8 = 1;
+const FALLBACK_PENDING: u8 = 2;
+
+type FallbackWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Coordinates `orders` wake notifications with a single coalesced fallback task for hosts that
+/// drive upkeep with `sweep` alone instead of spawning `InProcess::run`.
+struct OrdersWake {
+    notify: Arc<Notify>,
+    drivers: AtomicUsize,
+    state: AtomicU8,
+    runtime: Mutex<(usize, Option<Handle>)>,
+    fallback: OnceLock<FallbackWakeFn>,
+}
+
+impl Default for OrdersWake {
+    fn default() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            drivers: AtomicUsize::new(0),
+            state: AtomicU8::new(FALLBACK_IDLE),
+            runtime: Mutex::new((0, None)),
+            fallback: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for OrdersWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrdersWake")
+            .field("drivers", &self.drivers.load(Ordering::Relaxed))
+            .field("state", &self.state.load(Ordering::Relaxed))
+            .field("has_fallback", &self.fallback.get().is_some())
+            .finish()
+    }
+}
+
+struct ResetFallback {
+    orders: Arc<OrdersWake>,
+    armed: bool,
+}
+
+impl Drop for ResetFallback {
+    fn drop(&mut self) {
+        if self.armed {
+            self.orders.state.store(FALLBACK_IDLE, Ordering::SeqCst);
+        }
+    }
+}
+
+impl OrdersWake {
+    fn notify_orders(self: &Arc<Self>) {
+        self.notify.notify_one();
+        if self.drivers.load(Ordering::SeqCst) == 0 {
+            self.schedule_fallback();
+        }
+    }
+
+    fn run_fallback(reset: &mut ResetFallback) -> bool {
+        reset
+            .orders
+            .state
+            .swap(FALLBACK_SCHEDULED, Ordering::SeqCst);
+        if let Some(wake) = reset.orders.fallback.get() {
+            wake();
+        }
+        if reset
+            .orders
+            .state
+            .compare_exchange(
+                FALLBACK_SCHEDULED,
+                FALLBACK_IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            reset.armed = false;
+            return true;
+        }
+        false
+    }
+
+    fn schedule_fallback(self: &Arc<Self>) {
+        if self.fallback.get().is_none() {
+            return;
+        }
+        let mut state = self.state.load(Ordering::SeqCst);
+        loop {
+            match state {
+                FALLBACK_IDLE => {
+                    let handle = Handle::try_current()
+                        .ok()
+                        .or_else(|| self.runtime.lock().1.clone());
+                    match self.state.compare_exchange_weak(
+                        FALLBACK_IDLE,
+                        FALLBACK_SCHEDULED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            let mut reset = ResetFallback {
+                                orders: Arc::clone(self),
+                                armed: true,
+                            };
+                            if let Some(handle) = handle {
+                                drop(handle.spawn(async move {
+                                    while !Self::run_fallback(&mut reset) {
+                                        tokio::task::yield_now().await;
+                                    }
+                                }));
+                            } else {
+                                while !Self::run_fallback(&mut reset) {}
+                            }
+                            return;
+                        }
+                        Err(actual) => state = actual,
+                    }
+                }
+                FALLBACK_SCHEDULED => {
+                    match self.state.compare_exchange_weak(
+                        FALLBACK_SCHEDULED,
+                        FALLBACK_PENDING,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) | Err(FALLBACK_PENDING) => return,
+                        Err(actual) => state = actual,
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+pub(super) struct WakeDriver {
+    orders: Arc<OrdersWake>,
+    tickets: Weak<Tickets>,
+}
+
+impl Drop for WakeDriver {
+    fn drop(&mut self) {
+        if self.orders.drivers.fetch_sub(1, Ordering::SeqCst) == 1
+            && self
+                .tickets
+                .upgrade()
+                .is_some_and(|tickets| tickets.has_deferred_orders())
+        {
+            self.orders.schedule_fallback();
+        }
+    }
+}
+
+struct WaiterRuntime(Option<Arc<OrdersWake>>);
+
+impl Drop for WaiterRuntime {
+    fn drop(&mut self) {
+        if let Some(orders) = &self.0 {
+            let mut rt = orders.runtime.lock();
+            rt.0 -= 1;
+            if rt.0 == 0 {
+                rt.1 = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum WakeOne {
     Waiter(Arc<Waiter>),
     Turned(Arc<Turned>),
-    Orders(Arc<Notify>),
+    Orders(Arc<OrdersWake>),
 }
 
 impl WakeOne {
@@ -666,7 +836,7 @@ impl WakeOne {
         match self {
             Self::Waiter(waiter) => waiter.wake.notify_one(),
             Self::Turned(turned) => turned.wake.notify_one(),
-            Self::Orders(orders) => orders.notify_one(),
+            Self::Orders(orders) => orders.notify_orders(),
         }
     }
 }
@@ -773,7 +943,7 @@ type OwedOrders = FxHashSet<(Arc<str>, Arc<str>)>;
 struct Told {
     gateways: FxHashMap<GatewayId, Arc<Turned>>,
     wakes: Wakes,
-    orders: Arc<Notify>,
+    orders: Arc<OrdersWake>,
     owed: OwedOrders,
     owed_all: bool,
 }
@@ -1229,7 +1399,7 @@ impl File {
             &mut self.turned,
             (order, &mut held.waiting),
             room,
-            passes,
+            (passes, false),
             now,
         );
         if order.is_empty() && Self::drop_empty_order(held, &mut self.spare_held, model) {
@@ -1242,14 +1412,14 @@ impl File {
         told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
-        passes: bool,
+        (passes, defer_sized): (bool, bool),
         now: Instant,
     ) {
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
         if passes && !unstaffed && !unlisted && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
-            if Self::starved::<true>(tickets, told, waiting, room, now) {
+            if Self::starved_for::<true>((tickets, told), waiting, (room, now, defer_sized), None) {
                 return;
             }
         }
@@ -1331,7 +1501,7 @@ impl File {
         room: &dyn Room,
         now: Instant,
     ) -> bool {
-        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now), None)
+        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now, false), None)
     }
 
     #[cold]
@@ -1339,12 +1509,15 @@ impl File {
     fn starved_for<const TURN: bool>(
         (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
         (order, waiting): (&mut Order, &mut u32),
-        (room, now): (&dyn Room, Instant),
+        (room, now, defer_sized): (&dyn Room, Instant, bool),
         arrival_band: Option<i32>,
     ) -> bool {
         let entries = room.entries();
         if TURN && entries.walks() {
-            Self::fits_ahead(tickets, turned, (order, waiting), room, now);
+            if Self::fits_ahead(tickets, turned, (order, waiting), (room, defer_sized), now) {
+                room.waits(!order.is_empty());
+                return true;
+            }
             return false;
         }
         let mut went = entries.ages();
@@ -1415,7 +1588,14 @@ impl File {
             });
         }
         if TURN && entries.every_turn() {
-            Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now, None);
+            Self::turns_ahead(
+                tickets,
+                turned,
+                (&mut *order, waiting),
+                (room, defer_sized),
+                now,
+                None,
+            );
             room.waits(!order.is_empty());
             return true;
         }
@@ -1502,7 +1682,7 @@ impl File {
                 let before = held.waiting;
                 let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
-                Self::starved_for::<false>(files, waiting, (room, now), Some(band));
+                Self::starved_for::<false>(files, waiting, (room, now, false), Some(band));
                 if held.waiting != before && !order.is_empty() {
                     self.turned.defer_order(order, &self.tickets);
                 }
@@ -1701,17 +1881,21 @@ impl File {
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
-        room: &dyn Room,
+        (room, defer_sized): (&dyn Room, bool),
         now: Instant,
-    ) {
+    ) -> bool {
         if room.entries().ages() {
             Self::starved::<false>(tickets, turned, (&mut *order, &mut *waiting), room, now);
         }
-        while let Some(&(_, id)) = order.first() {
+        while let Some(&(Reverse(band), id)) = order.first() {
             let Some(ticket) = tickets.get_mut(&id) else {
                 break;
             };
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
+                if defer_sized && room.entries().sizes(band) {
+                    turned.defer_order(order, tickets);
+                    return true;
+                }
                 break;
             }
             ticket.turn(now, TurnBooking::Room(room.number()));
@@ -1722,6 +1906,7 @@ impl File {
         if order.len() > 1 {
             Self::chosen(tickets, turned, (order, waiting), room, now);
         }
+        false
     }
 
     /// The caller gives no turn by arrival after this: it would retry a booking that failed here
@@ -1732,7 +1917,7 @@ impl File {
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
-        room: &dyn Room,
+        (room, defer_sized): (&dyn Room, bool),
         now: Instant,
         only: Option<i32>,
     ) {
@@ -1747,6 +1932,10 @@ impl File {
             let every = BandTerms::every_turn(by);
             if every && passed != Some(band) && held_back != Some(id) && !put_back(id) {
                 if order.len() > 1 {
+                    if defer_sized && entries.sizes(band) {
+                        turned.defer_order(order, tickets);
+                        return;
+                    }
                     let waiting = (&mut *order, &mut *waiting);
                     if Self::chosen(tickets, turned, waiting, room, now) {
                         passed = Some(band);
@@ -1779,6 +1968,10 @@ impl File {
                 continue;
             };
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
+                if defer_sized && entries.sizes(band) {
+                    turned.defer_order(order, tickets);
+                    return;
+                }
                 if every {
                     return;
                 }
@@ -1992,7 +2185,7 @@ impl File {
                 &mut self.tickets,
                 &mut self.turned,
                 waiting,
-                room,
+                (room, false),
                 now,
                 Some(band),
             );
@@ -2304,11 +2497,26 @@ impl File {
                     }
                     return;
                 }
+                let defer_sized = !refresh && rooms.needs_unobservable_refresh(&room);
                 Self::hand_owed_of(&room, |handed, passes| {
-                    Self::wake_order(tickets, told, (order, waiting), handed, passes, now);
+                    Self::wake_order(
+                        tickets,
+                        told,
+                        (order, waiting),
+                        handed,
+                        (passes, defer_sized),
+                        now,
+                    );
                 });
                 let passes = room.entries().passes();
-                Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
+                Self::wake_order(
+                    tickets,
+                    told,
+                    (order, waiting),
+                    &room,
+                    (passes, defer_sized),
+                    now,
+                );
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }
@@ -2412,13 +2620,30 @@ impl Tries {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Tickets {
     file: FileMutex,
+    orders: Arc<OrdersWake>,
     #[cfg(feature = "follower")]
     asked: asked::AskedTickets,
     #[cfg(feature = "controller")]
     pub(super) tries: Tries,
+}
+
+impl Default for Tickets {
+    fn default() -> Self {
+        let orders = Arc::new(OrdersWake::default());
+        let mut file = File::default();
+        file.turned.orders = Arc::clone(&orders);
+        Self {
+            file: FileMutex(Mutex::new(file)),
+            orders,
+            #[cfg(feature = "follower")]
+            asked: asked::AskedTickets::default(),
+            #[cfg(feature = "controller")]
+            tries: Tries::default(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2449,17 +2674,51 @@ impl Tickets {
     }
 
     pub(crate) fn orders_wake(&self) -> Arc<Notify> {
-        Arc::clone(&self.file.lock().turned.orders)
+        Arc::clone(&self.orders.notify)
+    }
+
+    pub(super) fn set_deferred_wake(&self, wake: FallbackWakeFn) {
+        let _ = self.orders.fallback.set(wake);
+    }
+
+    pub(super) fn enter_wake_driver(self: &Arc<Self>) -> WakeDriver {
+        self.orders.drivers.fetch_add(1, Ordering::SeqCst);
+        WakeDriver {
+            orders: Arc::clone(&self.orders),
+            tickets: Arc::downgrade(self),
+        }
+    }
+
+    fn has_deferred_orders(&self) -> bool {
+        let file = self.file.lock();
+        file.turned.owed_all || !file.turned.owed.is_empty()
+    }
+
+    fn enter_waiter_runtime(&self) -> WaiterRuntime {
+        if self.orders.fallback.get().is_none() {
+            return WaiterRuntime(None);
+        }
+        let Ok(handle) = Handle::try_current() else {
+            return WaiterRuntime(None);
+        };
+        let mut rt = self.orders.runtime.lock();
+        rt.0 += 1;
+        rt.1 = Some(handle);
+        drop(rt);
+        WaiterRuntime(Some(Arc::clone(&self.orders)))
     }
 
     pub(crate) fn under(rooms: &impl Rooms) -> Self {
-        let file = File {
+        let orders = Arc::new(OrdersWake::default());
+        let mut file = File {
             under: rooms.number(),
             base: membership::base() & (COUNT >> 1),
             ..File::default()
         };
+        file.turned.orders = Arc::clone(&orders);
         Self {
             file: FileMutex(Mutex::new(file)),
+            orders,
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
@@ -3952,7 +4211,9 @@ impl InProcess {
             let Some(waiter) = waiter else {
                 return Turn::Now;
             };
+            let runtime = self.tickets.enter_waiter_runtime();
             let ended = waiter.ended().await;
+            drop(runtime);
             wait.waits = false;
             #[cfg(feature = "follower")]
             if let Some(turn) = self.asked_turned(id, &waiter, ended) {

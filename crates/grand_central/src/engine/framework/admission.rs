@@ -423,7 +423,13 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
-    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+    fn live_units(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+        watch: Option<&Weak<Since>>,
+    ) -> Option<[f64; 3]> {
         if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
             return None;
         }
@@ -434,7 +440,9 @@ impl LoadLimitRule {
         let at = self.loads.then(|| load.report_at.load(SeqCst));
         let read = |c: &Option<Arc<DispatchCredit>>| match c {
             None => Some((0.0, 0.0, false)),
-            Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
+            Some(c) => c
+                .takes_ends()
+                .then(|| c.flying_live(load.worker, at, watch))?,
         };
         let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
         if (!(s.2 || l.2 || u.2) && sent != (0, 0, 0)) || load.restating.load(SeqCst) != turn {
@@ -466,7 +474,7 @@ impl LoadLimitRule {
         stated: &Stated,
         deferred: Option<&mut worker::DeferredPanics>,
     ) -> ((f64, f64), f64) {
-        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+        let Some([r, t, l]) = self.live_units(load, turn, held.1, None) else {
             let added = match deferred {
                 Some(deferred) => self.added_live(load, ReadMode::AdmitDeferred(deferred)),
                 None => self.added_on(load),
@@ -704,7 +712,7 @@ impl LoadLimits {
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
                 let slot = &mut pools[rule.pool].sizing;
-                slot.get_or_insert_with(Sizing::new);
+                slot.get_or_insert_with(|| Sizing::of(&hold, rule.pool, rules));
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -903,10 +911,7 @@ impl LoadLimits {
     }
 
     fn share_among(&self, among: u64) {
-        self.share.store(among, Relaxed);
-        if among != Hold::FOLLOWS.to_bits() {
-            self.latch.fetch_and(!BEFORE_COUNT, SeqCst);
-        }
+        sizing::publish_share(self, among);
     }
 
     fn publish_levels(&self, before: u64, closed: u64) -> Result<u64, u64> {
@@ -1108,7 +1113,7 @@ impl Drop for LoadLimits {
 /// A member, its sender tables and its bookings can all keep writing the same state.
 /// Departure waits for none of them.
 #[derive(Debug)]
-pub(super) struct Since {
+pub(crate) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
@@ -2238,28 +2243,53 @@ impl Held {
             {
                 cleared |= since.stabilize(!recheck && !reads_full);
             }
-            // Reconcile if load_panicked latched after the check above (in restated or recheck).
-            if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
-                record_panicked(&mut member.last_in_flight);
-                let late_cleared = since.stabilize(false);
-                let over = load.over.load(SeqCst);
-                cleared = late_cleared || (cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
-                let queue_rules = load_limits.queue_rules;
-                gained = gained
-                    && (0..entries.levels()).any(|level| {
-                        !has_room(was & queue_rules, level) && has_room(over & queue_rules, level)
-                    });
-                reads_full = load_limits
-                    .readings(load)
-                    .zip(&member.parts)
-                    .any(|((rule, _), part)| finite_in_flight(rule, part));
+            let mut panicked_reconciled = live_panicked;
+            let reconcile_late =
+                |cleared: &mut bool, gained: &mut bool, reads_full: &mut bool, last: &mut i64| {
+                    record_panicked(last);
+                    let late_cleared = since.stabilize(false);
+                    let over = load.over.load(SeqCst);
+                    *cleared =
+                        late_cleared || (*cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
+                    let queue_rules = load_limits.queue_rules;
+                    *gained = *gained
+                        && (0..entries.levels()).any(|level| {
+                            !has_room(was & queue_rules, level)
+                                && has_room(over & queue_rules, level)
+                        });
+                    *reads_full = load_limits
+                        .readings(load)
+                        .zip(&member.parts)
+                        .any(|((rule, _), part)| finite_in_flight(rule, part));
+                };
+            // Reconcile if load_panicked latched in restated, recheck, or sizing refresh.
+            if !panicked_reconciled && load.live_worker.is_some() && load.load_panicked.load(SeqCst)
+            {
+                reconcile_late(
+                    &mut cleared,
+                    &mut gained,
+                    &mut reads_full,
+                    &mut member.last_in_flight,
+                );
+                panicked_reconciled = true;
+            }
+            if let Some(sizing) = load_limits.sizing(pool) {
+                cleared |= sizing.refresh_slot(load_limits, since.sizing_slot.load(Acquire));
+                if !panicked_reconciled
+                    && load.live_worker.is_some()
+                    && load.load_panicked.load(SeqCst)
+                {
+                    reconcile_late(
+                        &mut cleared,
+                        &mut gained,
+                        &mut reads_full,
+                        &mut member.last_in_flight,
+                    );
+                }
             }
             if sized_pool && !reads_full && freed_sized_room {
                 let over = load.over.load(SeqCst) & load_limits.queue_rules;
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
-            }
-            if let Some(sizing) = load_limits.sizing(pool) {
-                sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
             }
             if (cleared
                 || gained
@@ -2291,6 +2321,7 @@ impl Held {
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                m.since.mark_sizing_dirty();
             }
         }
     }
@@ -2422,6 +2453,7 @@ impl Held {
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 let slot = sizing.register(&since.load, unobservable);
+                sizing.attach(slot, &since);
                 since.sizing_slot.store(slot, SeqCst);
             }
             if unobservable {
@@ -3723,6 +3755,8 @@ impl Admitted {
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
+        drop(kept);
+        load_limits.drain_dirty_sizing();
         reopened
     }
 
@@ -3852,6 +3886,9 @@ impl Admitted {
             for m in kept.workers.values().flat_map(|w| &w.of) {
                 if m.load_limits.reads_request() && m.load_limits.hold.follows() {
                     m.since.publish_request_room();
+                    if let Some(s) = m.load_limits.sizing(m.pool) {
+                        let _ = s.refresh_slot(&m.load_limits, m.since.sizing_slot.load(Acquire));
+                    }
                 }
             }
         }

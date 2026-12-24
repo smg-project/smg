@@ -203,7 +203,7 @@ pub struct InProcess {
     keeper_dispatch: told_loads::KeeperDispatch,
     epochs: AtomicU64,
     clock: DecisionClock,
-    held: HeldFaults,
+    held: Arc<HeldFaults>,
     band_cuts: AtomicU64,
     spec_applies: series::SpecApplies,
     /// Set permanently under `telling` after notifying the current spec. A controller client hears
@@ -641,7 +641,35 @@ impl PoolMembers {
 impl InProcess {
     /// An engine under `spec` with no host data; [`Self::start`] makes one with it.
     #[must_use]
-    pub fn new(mut spec: AppliedSpec) -> Self {
+    pub fn new(spec: AppliedSpec) -> Self {
+        Self::build(spec, DecisionClock::new(), true)
+    }
+
+    fn install_deferred_wake(
+        document: &Arc<ArcSwap<InForce>>,
+        tickets: &Arc<tickets::Tickets>,
+        held: &Arc<HeldFaults>,
+    ) {
+        let document_w = Arc::downgrade(document);
+        let tickets_w = Arc::downgrade(tickets);
+        let held_w = Arc::downgrade(held);
+        tickets.set_deferred_wake(Arc::new(move || {
+            let (Some(document), Some(tickets), Some(held)) =
+                (document_w.upgrade(), tickets_w.upgrade(), held_w.upgrade())
+            else {
+                return;
+            };
+            let now = tokio::time::Instant::now().into_std();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                tickets.wake_deferred_orders(&**document.load(), now);
+            })) {
+                release(payload);
+                held.upkeep.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    fn build(mut spec: AppliedSpec, clock: DecisionClock, auto_wake: bool) -> Self {
         // Sharing sets both session times from the spec.
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
@@ -655,6 +683,7 @@ impl InProcess {
             .admitted()
             .is_some_and(|admitted| admitted.reads_in_flight());
         let document = Arc::new(ArcSwap::from_pointee(document));
+        let held = Arc::new(HeldFaults::default());
         let document_w = Arc::downgrade(&document);
         let tickets_w = Arc::downgrade(&tickets);
         let in_flight_wake = InFlightWakeFn(Arc::new(move || {
@@ -673,6 +702,9 @@ impl InProcess {
                 tickets.reported(&**in_force, now);
             }
         }));
+        if auto_wake {
+            Self::install_deferred_wake(&document, &tickets, &held);
+        }
         let wake_id = Arc::as_ptr(&tickets).addr();
         let bookings = OnceLock::new();
         if let Some(admitted) = document.load().spec.engine().admitted() {
@@ -698,8 +730,8 @@ impl InProcess {
             #[cfg(feature = "controller")]
             keeper_dispatch: told_loads::KeeperDispatch::default(),
             epochs: AtomicU64::new(0),
-            clock: DecisionClock::new(),
-            held: HeldFaults::default(),
+            clock,
+            held,
             band_cuts: AtomicU64::new(0),
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
@@ -765,10 +797,7 @@ impl InProcess {
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
     #[must_use]
     pub(crate) fn with_origin(spec: AppliedSpec, origin: Instant) -> Self {
-        Self {
-            clock: DecisionClock::from_origin(origin),
-            ..Self::new(spec)
-        }
+        Self::build(spec, DecisionClock::from_origin(origin), false)
     }
 
     #[must_use]

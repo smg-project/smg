@@ -1,7 +1,10 @@
 //! The credit of the sends to one rank since its last report.
 
 #[cfg(feature = "in-process")]
-use std::sync::atomic::fence;
+use std::sync::{
+    atomic::{fence, AtomicBool},
+    Weak,
+};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -10,6 +13,8 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard};
 
+#[cfg(feature = "in-process")]
+use crate::engine::framework::admission::Since;
 use crate::{
     engine::view::{tokens_or_text, WorkerId},
     tracking::lease::Lease,
@@ -46,7 +51,8 @@ pub(crate) struct RankCredit {
     /// lane's lock, so a reader under one finds it as the last settle or release left it.
     folded: AtomicU32,
     folds: Mutex<Folds>,
-    lanes: [DispatchLane; DISPATCH_LANES],
+    lanes: [DispatchLane; DISPATCH_LANES - 1],
+    last_lane: WatcherLane,
 }
 
 /// The top bit marks an estimate, so either size is held under 2^31 (a larger one as the largest
@@ -162,6 +168,22 @@ impl Dispatches {
 struct DispatchLane {
     dispatches: Mutex<Dispatches>,
     ended: Ended,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+struct Watchers(Vec<Weak<Since>>);
+
+/// Eighth lane of a row's dispatches (`lanes[0..7]` hold the first seven), using its spare
+/// 24 bytes for row-local sizing watchers so credit releases take no global lock.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct WatcherLane {
+    dispatches: Mutex<Dispatches>,
+    #[cfg(feature = "in-process")]
+    watched: AtomicBool,
+    #[cfg(feature = "in-process")]
+    watchers: Mutex<Option<Box<Watchers>>>,
 }
 
 #[derive(Debug, Default)]
@@ -323,6 +345,7 @@ impl Default for RankCredit {
             folded: AtomicU32::new(0),
             folds: Mutex::default(),
             lanes: Default::default(),
+            last_lane: WatcherLane::default(),
         }
     }
 }
@@ -386,7 +409,7 @@ impl RankCredit {
     #[inline(always)]
     fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
         let at = lane_of_this_thread();
-        let mut dispatches = self.lanes[at].dispatches.lock();
+        let mut dispatches = self.lane(at).lock();
         dispatches.hold(at_micros, size);
         // `SeqCst`: a load limit reads this word behind its store of its table of senders, and a
         // send reads that table behind this add, so one side finds the other's write.
@@ -581,7 +604,16 @@ impl RankCredit {
     fn lock_lanes(&self) -> [MutexGuard<'_, Dispatches>; DISPATCH_LANES] {
         #[cfg(test)]
         tests::pause_before_lock_lanes();
-        std::array::from_fn(|i| self.lanes[i].dispatches.lock())
+        std::array::from_fn(|i| self.lane(i).lock())
+    }
+
+    #[inline(always)]
+    fn lane(&self, at: usize) -> &Mutex<Dispatches> {
+        if at < DISPATCH_LANES - 1 {
+            &self.lanes[at].dispatches
+        } else {
+            &self.last_lane.dispatches
+        }
     }
 
     #[inline(always)]
@@ -642,7 +674,8 @@ impl RankCredit {
 
     pub(crate) fn each_through(&self, through_micros: u64, mut each: impl FnMut(u64, u32)) {
         let mut held_lanes = self.lock_lanes();
-        if self.release_from.load(Ordering::Acquire) <= through_micros {
+        let released = self.release_from.load(Ordering::Acquire) <= through_micros;
+        if released {
             self.released_through()
                 .fetch_max(through_micros, Ordering::SeqCst);
             self.release_held(&mut held_lanes, through_micros);
@@ -651,6 +684,11 @@ impl RankCredit {
         }
         for &(at_micros, size) in held_lanes.iter().flat_map(|dispatches| &dispatches.0) {
             each(at_micros, size.tokens());
+        }
+        drop(held_lanes);
+        #[cfg(feature = "in-process")]
+        if released {
+            self.notify_watchers();
         }
     }
 
@@ -876,6 +914,8 @@ impl RankCredit {
         ended.sends[0].store(i64::from(counts.requests), Ordering::SeqCst);
         let tokens = i64::try_from(counts.tokens).unwrap_or(i64::MAX);
         ended.sends[1].store(tokens, Ordering::SeqCst);
+        drop(held_lanes);
+        self.notify_watchers();
     }
 
     fn newest_held(&self) -> u64 {
@@ -968,6 +1008,64 @@ impl RankCredit {
         (self.released_through().load(Ordering::SeqCst) <= max_since)
             .then_some((reqs.min(i128::from(u32::MAX)) as u32, toks as u64))
     }
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn watched(&self) -> &AtomicBool {
+        &self.last_lane.watched
+    }
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn watchers(&self) -> &Mutex<Option<Box<Watchers>>> {
+        &self.last_lane.watchers
+    }
+    #[cfg(feature = "in-process")]
+    pub(crate) fn watch(&self, s: &Weak<Since>) {
+        if s.strong_count() == 0 {
+            return;
+        }
+        let mut list = self.watchers().lock();
+        let w = &mut list.get_or_insert_with(Box::default).0;
+        if !w.iter().any(|e| e.ptr_eq(s)) {
+            w.retain(|e| e.strong_count() > 0);
+            w.push(s.clone());
+            self.watched().store(true, Ordering::SeqCst);
+        }
+        drop(list);
+        fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::run_the_watch_step();
+    }
+    #[cfg(feature = "in-process")]
+    fn notify_watchers(&self) {
+        fence(Ordering::SeqCst);
+        if !self.watched().load(Ordering::SeqCst) {
+            return;
+        }
+        let (mut stack, mut n, mut extra, mut dead) = ([const { None }; 4], 0, Vec::new(), None);
+        {
+            let mut list = self.watchers().lock();
+            if let Some(w) = list.as_mut().map(|b| &mut b.0) {
+                w.retain(|e| {
+                    let Some(s) = e.upgrade() else { return false };
+                    if n < stack.len() {
+                        stack[n] = Some(s);
+                        n += 1;
+                    } else {
+                        extra.push(s);
+                    }
+                    true
+                });
+                if w.is_empty() {
+                    dead = list.take();
+                    self.watched().store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        drop(dead);
+        for s in stack.into_iter().take(n).flatten().chain(extra) {
+            s.mark_sizing_dirty();
+        }
+    }
     #[cold]
     #[inline(never)]
     fn start_ended(&self, through_micros: u64) {
@@ -982,7 +1080,7 @@ impl RankCredit {
         let Some(&(oldest_micros, _)) = sends.first() else {
             return;
         };
-        let mut dispatches = self.lanes[at].dispatches.lock();
+        let mut dispatches = self.lane(at).lock();
         let (mut held, mut unsized_sends, mut estimates) = (0, 0, 0);
         for &(at_micros, size) in sends {
             dispatches.hold(at_micros, size);
@@ -1063,6 +1161,8 @@ impl RankCredit {
         // Loaded behind the locks, as a reader's own load is: under them
         // the value would be carried across the unlocking.
         drop(held_lanes);
+        #[cfg(feature = "in-process")]
+        self.notify_watchers();
         self.held.load(Ordering::Relaxed)
     }
 
