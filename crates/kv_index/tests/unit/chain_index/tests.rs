@@ -2206,6 +2206,144 @@ fn same_batch_refill_and_swaps_count_only_already_held_conflicts() {
 }
 
 #[test]
+fn repeated_key_replay_over_forwarded_chain_accounts_conflicts_and_keeps_all() {
+    let x = content(208, 0);
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: x,
+    };
+
+    let n = 256usize;
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("v");
+    let w = index.intern_worker("w").expect("w");
+    let (mut mv, mut mw, mut reference) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ReferenceIndexer::new(),
+    );
+    let vb: Vec<StoredBlock> = (1..=n as u64).map(blk).collect();
+    let wb: Vec<StoredBlock> = (1..=n as u64).map(|i| blk(1_000 + i)).collect();
+    index.apply_stored(v, &vb, None, &mut mv).expect("v");
+    index.apply_stored(w, &wb, None, &mut mw).expect("w");
+    reference.apply_stored(v, &vb, None).expect("ref v");
+    reference.apply_stored(w, &wb, None).expect("ref w");
+    for b in &vb[..n - 1] {
+        index.apply_removed(v, &[b.seq_hash], &mut mv);
+        reference.apply_removed(v, &[b.seq_hash]);
+    }
+    let replay = vec![wb[n - 1]; n];
+    index
+        .apply_stored(w, &replay, None, &mut mw)
+        .expect("replay");
+    reference
+        .apply_stored(w, &replay, None)
+        .expect("ref replay");
+    assert_eq!(index.worker_block_count(w), n);
+    assert_eq!(scores(&index, &vec![x; n]), vec![(w, n as u32)]);
+    assert_eq!(index.stats().engine_conflicts, n - 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    // A placement whose run split before `write_placements` still resolves to the same origin.
+    let split = ChainIndex::with_max_workers(8);
+    let vs = split.intern_worker("vs").expect("vs");
+    let ws = split.intern_worker("ws").expect("ws");
+    let (mut mvs, mut mws, mut ref_s) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ReferenceIndexer::new(),
+    );
+    let v3 = [blk(1), blk(2), blk(3)];
+    let w3 = [blk(10), blk(11), blk(12)];
+    split.apply_stored(vs, &v3, None, &mut mvs).expect("vs");
+    split.apply_stored(ws, &w3, None, &mut mws).expect("ws");
+    ref_s.apply_stored(vs, &v3, None).expect("ref vs");
+    ref_s.apply_stored(ws, &w3, None).expect("ref ws");
+    let r0 = mws.get(SequenceHash(10)).expect("r0").run;
+    split.apply_removed(vs, &[SequenceHash(1)], &mut mvs);
+    ref_s.apply_removed(vs, &[SequenceHash(1)]);
+    let dup = [blk(12), blk(12)];
+    let pending = [
+        Placed {
+            run: r0,
+            offset: 0,
+            start: 0,
+            count: 1,
+            already_held: true,
+        },
+        Placed {
+            run: r0,
+            offset: 2,
+            start: 1,
+            count: 1,
+            already_held: true,
+        },
+    ];
+    assert!(!split.write_placements(ws, &dup, &pending, &mut mws));
+    assert_eq!(split.worker_block_count(ws), 3);
+    assert_eq!(split.stats().engine_conflicts, 1);
+    assert_eq!(split.debug_blocks(), ref_s.blocks());
+}
+
+#[test]
+fn repeated_key_replay_keeps_all_holdings_under_concurrent_split() {
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    let x = content(209, 0);
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: x,
+    };
+    let n = 64usize;
+    let vb: Vec<StoredBlock> = (1..=n as u64).map(blk).collect();
+    let wb: Vec<StoredBlock> = (1..=n as u64).map(|i| blk(10_000 + i)).collect();
+    let replay = vec![wb[n - 1]; n];
+    let mut reference = ReferenceIndexer::new();
+    reference.apply_stored(0, &vb, None).expect("ref v");
+    reference.apply_stored(1, &wb, None).expect("ref w");
+    for b in &vb[..n - 1] {
+        reference.apply_removed(0, &[b.seq_hash]);
+    }
+    reference
+        .apply_stored(1, &replay, None)
+        .expect("ref replay");
+    let expected = reference.blocks();
+
+    for trial in 0..16usize {
+        let index = Arc::new(ChainIndex::with_max_workers(8));
+        let v = index.intern_worker("v").expect("v");
+        let w = index.intern_worker("w").expect("w");
+        let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+        index.apply_stored(v, &vb, None, &mut mv).expect("v");
+        index.apply_stored(w, &wb, None, &mut mw).expect("w");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let idx_v = Arc::clone(&index);
+        let b_v = Arc::clone(&barrier);
+        let vb_v = vb.clone();
+        let tv = thread::spawn(move || {
+            b_v.wait();
+            for b in &vb_v[..n - 1] {
+                idx_v.apply_removed(v, &[b.seq_hash], &mut mv);
+            }
+        });
+
+        barrier.wait();
+        index
+            .apply_stored(w, &replay, None, &mut mw)
+            .expect("replay");
+        tv.join().expect("v thread");
+
+        assert_eq!(index.worker_block_count(w), n, "trial={trial}");
+        assert_eq!(index.stats().engine_conflicts, n - 1, "trial={trial}");
+        assert_eq!(index.debug_blocks(), expected, "trial={trial}");
+    }
+}
+
+#[test]
 fn recycled_suffix_slot_does_not_hide_same_worker_engine_conflict() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("w");
@@ -2255,6 +2393,262 @@ fn recycled_suffix_slot_does_not_hide_same_worker_engine_conflict() {
     assert_eq!(index.worker_block_count(w), 2);
     assert_eq!(scores(&index, &[cc]), vec![(w, 1)]);
     assert_eq!(scores(&index, &[ca, cb, cc]), vec![(w, 1)]);
+}
+
+#[test]
+fn concurrent_recycled_suffix_slot_does_not_hide_same_worker_engine_conflict() {
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    let (ca, cb, cc, cx) = (
+        content(210, 0),
+        content(210, 1),
+        content(210, 2),
+        content(210, 3),
+    );
+    let blk = |h: u64, c: ContentHash| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: c,
+    };
+
+    // Deterministic check: both `resolve_from` and `forwards_from` reject a freed suffix slot
+    // that was reincarnated into another chain's forwarding path.
+    let det = ChainIndex::with_max_workers(8);
+    let dv = det.intern_worker("dv").expect("dv");
+    let dw = det.intern_worker("dw").expect("dw");
+    let (mut mdv, mut mdw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let dv_r1 = [blk(1, ca), blk(2, cb), blk(3, cc)];
+    let dw_r1 = [blk(11, ca), blk(12, cb), blk(13, cc)];
+    det.apply_stored(dv, &dv_r1, None, &mut mdv).expect("dv r1");
+    det.apply_stored(dw, &dw_r1, None, &mut mdw).expect("dw r1");
+    det.apply_stored(dw, &[blk(99, cc)], Some(SequenceHash(12)), &mut mdw)
+        .expect("det twin");
+    det.apply_removed(dw, &[SequenceHash(13)], &mut mdw);
+    let dv_rb = [blk(100, cx), blk(101, cx)];
+    let dw_rb = [blk(200, cx), blk(201, cx)];
+    det.apply_stored(dv, &dv_rb, None, &mut mdv).expect("dv rb");
+    det.apply_stored(dw, &dw_rb, None, &mut mdw).expect("dw rb");
+    let (rb_ref, rb_gen) = det
+        .resolve(mdw.get(SequenceHash(201)).expect("rb1"))
+        .expect("rb live");
+    det.apply_removed(dv, &[SequenceHash(2)], &mut mdv);
+    let (suffix_ref, old_gen) = det
+        .resolve(mdv.get(SequenceHash(3)).expect("c mapped"))
+        .expect("suffix live");
+    det.apply_removed(dv, &[SequenceHash(3)], &mut mdv);
+    det.apply_removed(dv, &[SequenceHash(100)], &mut mdv);
+    assert_eq!(det.slab.run(suffix_ref.run).generation(), old_gen + 1);
+    assert_eq!(det.resolve_from(suffix_ref, Some(old_gen)), None);
+    assert_eq!(
+        det.resolve_from(suffix_ref, Some(old_gen + 1)),
+        Some((suffix_ref, old_gen + 1))
+    );
+    assert!(!det.forwards_from(rb_ref, Some(rb_gen), |at, generation| {
+        at == suffix_ref && generation == Some(old_gen)
+    }));
+    assert!(det.forwards_from(rb_ref, Some(rb_gen), |at, generation| {
+        at == suffix_ref && generation == Some(old_gen + 1)
+    }));
+    assert!(
+        !det.forwards_from(rb_ref, Some(rb_gen + 1), |at, generation| {
+            at == suffix_ref && generation == Some(old_gen + 1)
+        })
+    );
+
+    // Concurrent race: `v` splits `r1`, kills its suffix, and recycles that slot via splitting
+    // `r_b` while `w` replays a batch moving stale twin `99` across `r_b`.
+    let n = 256usize;
+    let v_r1 = [blk(1, ca), blk(2, cb), blk(3, cc)];
+    let w_r1 = [blk(11, ca), blk(12, cb), blk(13, cc)];
+    let v_rb: Vec<StoredBlock> = (0..n as u64).map(|i| blk(1_000 + i, cx)).collect();
+    let w_rb: Vec<StoredBlock> = (0..n as u64).map(|i| blk(2_000 + i, cx)).collect();
+    let mut batch = vec![blk(2_000 + (n - 2) as u64, cx); n];
+    batch[0] = blk(99, cx);
+    batch[n - 1] = blk(99, cx);
+
+    for trial in 0..48usize {
+        let index = Arc::new(ChainIndex::with_max_workers(8));
+        let v = index.intern_worker("v").expect("v");
+        let w = index.intern_worker("w").expect("w");
+        let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+        index.apply_stored(v, &v_r1, None, &mut mv).expect("v r1");
+        index.apply_stored(w, &w_r1, None, &mut mw).expect("w r1");
+        index
+            .apply_stored(w, &[blk(99, cc)], Some(SequenceHash(12)), &mut mw)
+            .expect("twin");
+        index.apply_removed(w, &[SequenceHash(13)], &mut mw);
+        index.apply_stored(v, &v_rb, None, &mut mv).expect("v rb");
+        index.apply_stored(w, &w_rb, None, &mut mw).expect("w rb");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let idx_v = Arc::clone(&index);
+        let bar_v = Arc::clone(&barrier);
+        let spin = (trial % 32) * 100;
+        let tv = thread::spawn(move || {
+            bar_v.wait();
+            for _ in 0..spin {
+                std::hint::spin_loop();
+            }
+            idx_v.apply_removed(v, &[SequenceHash(2)], &mut mv);
+            idx_v.apply_removed(v, &[SequenceHash(3)], &mut mv);
+            idx_v.apply_removed(v, &[SequenceHash(1_000 + (n - 2) as u64)], &mut mv);
+        });
+
+        barrier.wait();
+        index.apply_stored(w, &batch, None, &mut mw).expect("batch");
+        tv.join().expect("v join");
+
+        assert_eq!(index.stats().engine_conflicts, n, "trial={trial}");
+    }
+}
+
+#[test]
+fn repeated_key_replay_with_concurrent_remover_and_branching_writer() {
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    let cx = content(211, 0);
+    let blk = |h: u64, c: ContentHash| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: c,
+    };
+
+    for n in [2usize, 4, 8, 16, 32, 64] {
+        let vb: Vec<StoredBlock> = (0..n as u64).map(|i| blk(10_000 + i, cx)).collect();
+        let ub: Vec<StoredBlock> = (0..n as u64).map(|i| blk(20_000 + i, cx)).collect();
+        let wb: Vec<StoredBlock> = (0..n as u64).map(|i| blk(30_000 + i, cx)).collect();
+
+        for trial in 0..8usize {
+            let index = Arc::new(ChainIndex::with_max_workers(8));
+            let v = index.intern_worker("v").expect("v");
+            let u = index.intern_worker("u").expect("u");
+            let w = index.intern_worker("w").expect("w");
+            let (mut mv, mut mu, mut mw) = (
+                ChainBlockMap::default(),
+                ChainBlockMap::default(),
+                ChainBlockMap::default(),
+            );
+            let mut reference = ReferenceIndexer::new();
+            index.apply_stored(v, &vb, None, &mut mv).expect("v init");
+            index.apply_stored(u, &ub, None, &mut mu).expect("u init");
+            index.apply_stored(w, &wb, None, &mut mw).expect("w init");
+            reference.apply_stored(v, &vb, None).expect("ref v init");
+            reference.apply_stored(u, &ub, None).expect("ref u init");
+            reference.apply_stored(w, &wb, None).expect("ref w init");
+
+            let (replay, expected_conflicts) = match (n >= 4, trial % 3) {
+                (_, 0) => (vec![wb[n - 1]; n], n - 1),
+                (true, 1) => {
+                    let k = 1 + (trial * 7) % (n - 1);
+                    (vec![wb[k]; k + 1], k)
+                }
+                (true, _) => {
+                    let m = 1 + (trial * 5) % (n - 2);
+                    let mut batch = vec![wb[m]; m + 1];
+                    batch.extend(std::iter::repeat_n(wb[n - 1], n - m - 1));
+                    (batch, m + (n - m - 2))
+                }
+                (false, _) => (vec![wb[n - 1]; n], n - 1),
+            };
+
+            let v_rm: Vec<usize> = match trial % 3 {
+                0 => (0..n - 1).collect(),
+                1 => (0..n - 1).rev().collect(),
+                _ => (0..n - 1).step_by(2).collect(),
+            };
+            let u_rm: Vec<usize> = match trial % 2 {
+                0 => (1..n - 1).step_by(2).collect(),
+                _ => (1..n - 1).step_by(3).rev().collect(),
+            };
+            let mut u_removed = vec![false; n];
+            for &idx in &u_rm {
+                u_removed[idx] = true;
+            }
+            let mut u_branches: Vec<(usize, StoredBlock)> = Vec::new();
+            for step in 0..3usize {
+                let candidate = (trial * 3 + step * 5) % n;
+                if !u_removed[candidate] {
+                    let seq = 600_000 + (n as u64) * 100 + (trial as u64) * 8 + step as u64;
+                    u_branches.push((candidate, blk(seq, content(212, seq as usize))));
+                }
+            }
+
+            for &idx in &v_rm {
+                reference.apply_removed(v, &[vb[idx].seq_hash]);
+            }
+            for &idx in &u_rm {
+                reference.apply_removed(u, &[ub[idx].seq_hash]);
+            }
+            for &(parent_idx, child_blk) in &u_branches {
+                reference
+                    .apply_stored(u, &[child_blk], Some(ub[parent_idx].seq_hash))
+                    .expect("ref u branch");
+            }
+            reference
+                .apply_stored(w, &replay, None)
+                .expect("ref w replay");
+
+            let barrier = Arc::new(Barrier::new(3));
+            let v_hashes: Vec<SequenceHash> = v_rm.iter().map(|&i| vb[i].seq_hash).collect();
+            let u_hashes: Vec<SequenceHash> = u_rm.iter().map(|&i| ub[i].seq_hash).collect();
+            let u_branch_ops: Vec<(SequenceHash, StoredBlock)> = u_branches
+                .iter()
+                .map(|&(p, b)| (ub[p].seq_hash, b))
+                .collect();
+
+            let idx_v = Arc::clone(&index);
+            let bar_v = Arc::clone(&barrier);
+            let tv = thread::spawn(move || {
+                bar_v.wait();
+                for h in v_hashes {
+                    idx_v.apply_removed(v, &[h], &mut mv);
+                }
+            });
+
+            let idx_u = Arc::clone(&index);
+            let bar_u = Arc::clone(&barrier);
+            let tu = thread::spawn(move || {
+                bar_u.wait();
+                let mut b_iter = u_branch_ops.into_iter();
+                for h in u_hashes {
+                    idx_u.apply_removed(u, &[h], &mut mu);
+                    if let Some((parent, child)) = b_iter.next() {
+                        idx_u
+                            .apply_stored(u, &[child], Some(parent), &mut mu)
+                            .expect("u branch");
+                    }
+                }
+                for (parent, child) in b_iter {
+                    idx_u
+                        .apply_stored(u, &[child], Some(parent), &mut mu)
+                        .expect("u branch tail");
+                }
+            });
+
+            barrier.wait();
+            index
+                .apply_stored(w, &replay, None, &mut mw)
+                .expect("w replay");
+            tv.join().expect("v join");
+            tu.join().expect("u join");
+
+            assert_eq!(index.worker_block_count(w), n, "n={n} trial={trial}");
+            assert_eq!(
+                index.stats().engine_conflicts,
+                expected_conflicts,
+                "n={n} trial={trial}"
+            );
+            assert_eq!(
+                index.debug_blocks(),
+                reference.blocks(),
+                "n={n} trial={trial}"
+            );
+        }
+    }
 }
 
 #[test]

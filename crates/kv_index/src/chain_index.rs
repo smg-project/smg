@@ -37,15 +37,15 @@
 //! own engine hashes key its lane map.
 //!
 //! The index assumes one engine hash per worker per (parent, content) position. A second name
-//! for a position the worker holds (a twin) is filed onto that position and counted in
-//! `engine_conflicts`, not stored twice: the worker still scores the position, but once the first
-//! name is removed the position goes with it while the second name is still in the lane map, and a
-//! store under that name cuts the run at the parent and goes on after it (`store_in_run`). The
-//! reference indexer keeps a position until its last name goes, so under twins the index holds at
-//! most what the reference holds and never scores a worker above it (the exactness suite's twins
-//! test). The normalizer guarantees one name per position for vLLM, whose hash is the chain hash,
-//! so the count stays zero in the gateway. A lane-map slot carries its key, so a probe is settled
-//! in the map with no read into the index per block.
+//! for a position the worker holds (a twin) is filed there and counted (`engine_conflicts`), not stored
+//! twice: the worker still scores the position, but once the first name is removed the position
+//! goes with it while the second name is still in the lane map, and a store under that name cuts
+//! the run at the parent and goes on after it (`store_in_run`). The reference indexer keeps a
+//! position until its last name goes, so under twins the index holds at most what the reference
+//! holds and never scores a worker above it (the exactness suite's twins test). The normalizer
+//! guarantees one name per position for vLLM, whose hash is the chain hash, so the count stays
+//! zero in the gateway. A lane-map slot carries its key, so a probe is settled in the map with
+//! no read into the index per block.
 //!
 //! Memory: a chain's content hashes sit in one array of 8-byte words shared by every worker
 //! holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind one header
@@ -88,6 +88,7 @@ use crate::{
 };
 
 mod arena;
+mod pair;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
@@ -95,6 +96,7 @@ pub(crate) mod tests;
 mod walk;
 
 use arena::*;
+use pair::*;
 use slab::*;
 
 const ROOT_SHARDS: u32 = 512;
@@ -710,8 +712,11 @@ impl ChainIndex {
         }
     }
 
-    fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
-        let mut expected: Option<u32> = None;
+    fn resolve(&self, at: BlockRef) -> Option<(BlockRef, u32)> {
+        self.resolve_from(at, None)
+    }
+
+    fn resolve_from(&self, mut at: BlockRef, mut expected: Option<u32>) -> Option<(BlockRef, u32)> {
         loop {
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
@@ -728,10 +733,18 @@ impl ChainIndex {
         self.forwards_until(from, |at| at == to)
     }
 
-    fn forwards_until(&self, mut at: BlockRef, hit: impl Fn(BlockRef) -> bool) -> bool {
-        let mut expected: Option<u32> = None;
+    fn forwards_until(&self, at: BlockRef, hit: impl Fn(BlockRef) -> bool) -> bool {
+        self.forwards_from(at, None, |pos, _| hit(pos))
+    }
+
+    fn forwards_from(
+        &self,
+        mut at: BlockRef,
+        mut expected: Option<u32>,
+        hit: impl Fn(BlockRef, Option<u32>) -> bool,
+    ) -> bool {
         loop {
-            if hit(at) {
+            if hit(at, expected) {
                 return expected.is_none_or(|wanted| self.slab.run(at.run).generation() == wanted);
             }
             match self.hop(at, expected) {
@@ -1364,8 +1377,8 @@ impl ChainIndex {
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
         // Only `already_held: false` placements grow the worker's holdings and must reach the map;
         // a restart drops held-only ones, whose partial move could force a split the retry avoids.
-        let commit =
-            !matches!(outcome, Walk::Restart) || pending.as_slice().iter().any(|p| !p.already_held);
+        let commit = !matches!(outcome, Walk::Restart)
+            || pending.as_slice().iter().any(|placed| !placed.already_held);
         if commit && self.write_placements(worker, blocks, pending.as_slice(), map) {
             return Walk::AtCap(0);
         }
@@ -1391,7 +1404,8 @@ impl ChainIndex {
         pending: &[Placed],
         map: &mut ChainBlockMap,
     ) -> bool {
-        let (mut moved, mut conflicts) = (Vec::new(), 0usize);
+        let mut moved = Vec::new();
+        let mut conflicts = 0usize;
         for placed in pending {
             let first = BlockRef {
                 run: placed.run,
@@ -1438,15 +1452,41 @@ impl ChainIndex {
         map: &ChainBlockMap,
         conflicts: &mut usize,
     ) -> Vec<BlockRef> {
-        let (mut pre_batch, mut passed) = (FxHashMap::default(), 0usize);
+        struct SeenMove {
+            origin: Option<(BlockRef, u32)>,
+            prev_held: bool,
+            at_origin: bool,
+        }
+        let mut pre_batch: FxHashMap<SequenceHash, SeenMove> = FxHashMap::default();
+        let mut passed = 0usize;
         for &(old, new, key, already_held) in &moved {
-            let seen = pre_batch.entry(key).or_insert((old, false));
-            *conflicts += usize::from(already_held && !self.forwards_to(seen.0, new));
-            passed += usize::from(std::mem::replace(&mut seen.1, already_held));
+            let seen = pre_batch.entry(key).or_insert_with(|| SeenMove {
+                origin: self.resolve(old),
+                prev_held: false,
+                at_origin: false,
+            });
+            seen.at_origin = false;
+            if let (Some((origin, origin_gen)), Some((target, target_gen))) =
+                (seen.origin, self.resolve(new))
+            {
+                if (origin, origin_gen) == (target, target_gen) {
+                    seen.at_origin = true;
+                } else if let Hop::Next(next, next_gen) = self.hop(origin, Some(origin_gen)) {
+                    // A concurrent split can advance `origin` after `resolve(old)`.
+                    // Advance monotonically with `next_gen` so a recycled suffix never aliases.
+                    seen.origin = self.resolve_from(next, Some(next_gen));
+                    // `seen.origin` is newer; match generations along `target -> advanced`.
+                    seen.at_origin = seen.origin.is_some_and(|(advanced, advanced_gen)| {
+                        self.forwards_from(target, Some(target_gen), |at, generation| {
+                            at == advanced && generation == Some(advanced_gen)
+                        })
+                    });
+                }
+            }
+            *conflicts += usize::from(already_held && !seen.at_origin);
+            passed += usize::from(std::mem::replace(&mut seen.prev_held, already_held));
         }
-        for (key, (origin, _)) in pre_batch {
-            passed += usize::from(map.get(key).is_some_and(|at| self.forwards_to(origin, at)));
-        }
+        passed += pre_batch.values().filter(|seen| seen.at_origin).count();
         if moved.len() == passed {
             return Vec::new();
         }
@@ -1699,20 +1739,22 @@ impl ChainIndex {
 
     #[inline(never)]
     fn match_run(contents: &[AtomicU64], remaining: &[StoredBlock]) -> usize {
-        let n = remaining.len().min(contents.len());
-        let (rc, rt) = remaining[..n].as_chunks::<8>();
-        let (cc, ct) = contents[..n].as_chunks::<8>();
+        let len = remaining.len().min(contents.len());
+        let (block_chunks, block_tail) = remaining[..len].as_chunks::<8>();
+        let (content_chunks, content_tail) = contents[..len].as_chunks::<8>();
         let mut matched = 0;
-        for (r, c) in rc.iter().zip(cc) {
+        for (block_chunk, content_chunk) in block_chunks.iter().zip(content_chunks) {
             for i in 0..8 {
-                if r[i].content_hash.0 != c[i].load(Ordering::Relaxed) {
+                if block_chunk[i].content_hash.0 != content_chunk[i].load(Ordering::Relaxed) {
                     return matched + i;
                 }
             }
             matched += 8;
         }
-        let eq = |p: &(&StoredBlock, &AtomicU64)| p.0.content_hash.0 == p.1.load(Ordering::Relaxed);
-        matched + rt.iter().zip(ct).take_while(eq).count()
+        let eq = |(block, content): &(&StoredBlock, &AtomicU64)| {
+            block.content_hash.0 == content.load(Ordering::Relaxed)
+        };
+        matched + block_tail.iter().zip(content_tail).take_while(eq).count()
     }
 
     #[inline]
@@ -1796,7 +1838,16 @@ impl ChainIndex {
         let data = run.block.load(Ordering::Relaxed) + base;
         let available = len - offset;
         let hashes = self.arena.words(data, available);
-        let skip = optimistic.map_or(0, |(v, m)| if run.confirm(v) { m } else { 0 });
+        let skip = optimistic.map_or(
+            0,
+            |(version, prematched)| {
+                if run.confirm(version) {
+                    prematched
+                } else {
+                    0
+                }
+            },
+        );
         let matched = skip + Self::match_run(&hashes[skip..], &remaining[skip..]);
         let reach = offset + matched;
         if reach > held {

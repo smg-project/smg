@@ -660,6 +660,59 @@ impl<H: KvEventHost> KvEventCollector<H> {
         self.apply_worker_stream(worker, true, true, desired).await;
     }
 
+    /// Restarts an active or ended `kind` subscription held by `worker`, or reconciles `worker` to
+    /// `kind` if absent or filed under another kind or slot. The slot's task is shared by every
+    /// rank of the engine, so restarting any member replaces the stream (and any `Events` index)
+    /// for all ranks while keeping `worker` in its slot; a dropped call still respawns unless
+    /// [`Self::reconcile_worker`] to `None` or [`Self::on_worker_removed`] intervenes.
+    pub async fn restart_worker_stream(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        if !Self::supports_kind(worker, kind) {
+            debug!(worker_url = %Endpoint::redacted_str(worker.url()), mode = %worker.connection_mode(), "non-gRPC worker, skipping KV event subscription");
+            return;
+        }
+        let url = worker.url().to_string();
+        let slot_key = Self::slot_key(worker);
+        let (key, settled) = loop {
+            let mut handles = self.worker_handles.lock().await;
+            let start = self.start();
+            if self.stopped.load(Ordering::Relaxed) || !Self::still_held(&start, worker) {
+                return;
+            }
+            if let Some(mut done) = Self::take_live_leaving(&mut handles, &url) {
+                drop(handles);
+                let _ = done.changed().await;
+                continue;
+            }
+            if handles.key_of(&url) == Some(slot_key)
+                && handles.member_kind(slot_key, worker) == Some(kind)
+            {
+                handles.clear_refused(slot_key, &url);
+                let settled = Self::settle(&mut handles, &start, slot_key, None);
+                break (slot_key.to_owned(), settled);
+            }
+            drop(handles);
+            self.reconcile_worker(worker, |_| Some(kind)).await;
+            return;
+        };
+        if let Settled::Stop(sub) = &settled {
+            if kind == SubscriptionKind::Events {
+                info!(worker_url = %Endpoint::redacted_str(&url), slot_kind = ?sub.kind, "Restarting KV event subscription for a fresh snapshot");
+            } else {
+                info!(worker_url = %Endpoint::redacted_str(&url), ?kind, slot_kind = ?sub.kind, "Restarting KV event subscription");
+            }
+        }
+        self.finish_removal(&key, settled).await;
+    }
+
+    fn take_live_leaving(handles: &mut Slots<Slot>, url: &str) -> Option<watch::Receiver<()>> {
+        let (_, done) = handles.leaving.get(url)?;
+        if done.has_changed().is_ok() {
+            return Some(done.clone());
+        }
+        handles.leaving.remove(url);
+        None
+    }
+
     /// Worker URLs currently filed in any subscription slot.
     pub async fn subscribed_urls(&self) -> Vec<String> {
         self.worker_handles.lock().await.urls()
@@ -706,13 +759,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 retire_on_drop.worker = None;
                 return;
             }
-            if let Some((_, mut done)) = handles.leaving.get(&url).cloned() {
-                if done.has_changed().is_ok() {
-                    drop(handles);
-                    let _ = done.changed().await;
-                    continue;
-                }
-                handles.leaving.remove(&url);
+            if let Some(mut done) = Self::take_live_leaving(&mut handles, &url) {
+                drop(handles);
+                let _ = done.changed().await;
+                continue;
             }
             let filed = handles.key_of(&url).map(str::to_owned);
             let same_kind = filed
@@ -1470,7 +1520,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     #[cfg(test)]
                     before_lift_turn: &before_lift_turn,
                 };
-                let refused = skipped.into_inner().then(|| writer.url());
+                let refused = skipped.into_inner().then_some(&writer);
                 Self::lift_turn(&start, key, id, panicked, &task_drained, refused).await;
             }
             // The task's last write is made: the worker may go.
@@ -1619,24 +1669,30 @@ impl<H: KvEventHost> KvEventCollector<H> {
         id: u64,
         panicked: bool,
         drained: &OnceLock<Vec<DrainedMember>>,
-        refused: Option<&str>,
+        refused: Option<&Arc<dyn Worker>>,
     ) {
         let mut handles = start.slots.lock().await;
         match handles.get_mut(key) {
             Some(Slot::Active(sub)) if sub.id == id => {
                 sub.ended = true;
                 let before = Self::roster(&handles, start, key);
-                if let Some(c) = refused {
-                    handles.refuse(key, c);
+                let refused_worker = refused.and_then(|c| {
+                    handles.refuse(key, c.url());
                     start
                         .has_waiting
                         .store(handles.any_waiting(), Ordering::Release);
+                    before
+                        .all()
+                        .iter()
+                        .find(|w| std::ptr::addr_eq(Arc::as_ptr(w), Arc::as_ptr(c)))
+                });
+                if let Some(w) = refused_worker {
+                    if liveness::retire_engine_stall_if(w, None, true, "load stream disabled") {
+                        notify_stream_retired(start.load_sink, w, None);
+                    }
                 }
                 let wants = handles.wants(key, &|w| Self::still_held(start, w));
-                if let Some(c) = refused.filter(|_| wants.is_some()) {
-                    if let Some(w) = before.all().iter().find(|w| w.url() == c) {
-                        liveness::retire_stream_stalls(std::slice::from_ref(w));
-                    }
+                if refused.is_some() && wants.is_some() {
                     Self::begin_removal(&mut handles, start, key);
                 } else {
                     liveness::retire_stream_stalls(before.all());
@@ -1717,12 +1773,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let Some(Slot::Removing(held)) = handles.remove(key) else {
             return;
         };
-        Self::subscription_gone(
+        Self::clear_slot_flags(
             handles,
             start,
             key,
             &held.worker_url,
-            &held.model_id,
             held.kind,
             held.runtime.as_ref(),
             &held.unavailable,
@@ -1731,8 +1786,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let (gauge, rt) = (m.unavailable.as_ref(), m.runtime.as_ref());
             Self::clear_flags(handles, start.avail_lock, &url, gauge, rt);
         }
-        Self::complete_retiring(handles, start, held.retiring);
         if start.stopped.load(Ordering::Relaxed) {
+            Self::complete_retiring(handles, start, held.retiring);
             let mut members = held.drained_members;
             if members.is_empty() {
                 let unconnected: Vec<_> = handles
@@ -1751,6 +1806,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // Before the respawn: `Self::roster` retains any unheld filed member still alive.
         drop((held._retained, held.pending_upgrade));
         Self::spawn_slot_task(handles, start, key);
+        Self::notify_model_left(handles, start, key, &held.model_id, held.kind);
+        Self::complete_retiring(handles, start, held.retiring);
     }
 
     fn complete_retiring(
@@ -1885,26 +1942,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
     }
 
     /// A subscription's task has ended and its slot is free: lower the
-    /// worker's gauge, clear its runtime subscription flags, and tell the host
-    /// when the model's last events subscription went with it. The caller
+    /// worker's gauge and clear its runtime subscription flags. The caller
     /// holds the slot lock.
-    #[expect(clippy::too_many_arguments, reason = "slot cleanup arguments")]
-    fn subscription_gone(
+    fn clear_slot_flags(
         handles: &Slots<Slot>,
         start: &Start<'_, H>,
         key: &str,
         worker_url: &str,
-        model_id: &str,
         kind: SubscriptionKind,
         runtime: Option<&Weak<WorkerRuntime>>,
         unavailable: &metrics::Gauge,
     ) {
-        // A backend without KV events is no longer a blind spot once its
-        // worker has left: lowered here, under the slot lock and only by
-        // whoever freed this subscription's slot, so a re-add of the URL
-        // that follows the removal cannot see its fresh gauge reset by a
-        // stale caller, and a caller that dropped `on_worker_removed` early
-        // does not leave it raised.
+        // Lowered under the slot lock only by whoever freed the slot: a stale caller cannot reset
+        // a re-add's fresh gauge, and a dropped `on_worker_removed` does not leave it raised.
         if kind == SubscriptionKind::Events || key == worker_url {
             Self::clear_flags(
                 handles,
@@ -1914,12 +1964,23 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 runtime,
             );
         }
-        // Runs under the slot lock, which `on_worker_added` holds from its `enroll` to its insert:
-        // a racing add is either counted below or enrolls after the host hears the model left.
-        if kind != SubscriptionKind::Events {
+    }
+
+    /// Tell the host when the model's last events subscription went with `key`,
+    /// after any replacement task for `key` has already spawned under the slot lock.
+    fn notify_model_left(
+        handles: &Slots<Slot>,
+        start: &Start<'_, H>,
+        key: &str,
+        model_id: &str,
+        kind: SubscriptionKind,
+    ) {
+        if kind != SubscriptionKind::Events || start.stopped.load(Ordering::Relaxed) {
             return;
         }
-        // A reservation counts until it is lifted: its task may still feed the sink.
+        // `on_worker_added` holds the slot lock from `enroll` to insert: a racing add is either
+        // counted below or enrolls after the host hears the model left. A reservation counts
+        // until it is lifted: its task may still feed the sink.
         let last_of_model = !handles.values().any(|slot| {
             let (other_kind, other_model) = match slot {
                 Slot::Active(other) => (other.kind, &other.model_id),
@@ -1927,7 +1988,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             };
             other_kind == SubscriptionKind::Events && other_model == model_id
         }) && !handles
-            .has_events_member(model_id, &|w| Self::still_held(start, w));
+            .has_events_member_except(key, model_id, &|w| Self::still_held(start, w));
         if last_of_model {
             start.host.model_left(model_id);
         }
@@ -2089,17 +2150,17 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     roster.swap(Arc::new(next))
                 });
                 if sub.ended || sub.done.has_changed().is_err() {
-                    Self::subscription_gone(
+                    Self::clear_slot_flags(
                         handles,
                         start,
                         key,
                         &sub.worker_url,
-                        &sub.model_id,
                         sub.kind,
                         sub.runtime.as_ref(),
                         &sub.unavailable,
                     );
                     Self::spawn_slot_task(handles, start, key);
+                    Self::notify_model_left(handles, start, key, &sub.model_id, sub.kind);
                     return Some(sub);
                 }
                 handles.insert(
@@ -10884,6 +10945,836 @@ mod tests {
                 && rt2.pushes_load_records()
                 && monitor.load_snapshot().get(w2.url()).is_some(),
             "retire_pushed_loads_if with stale seq must preserve fresh report and stall state"
+        );
+        collector.stop().await;
+    }
+
+    struct GatedRestartSink {
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+    }
+
+    impl KvEventSink for GatedRestartSink {
+        type Batch = KvEventBatch;
+        type Id = ();
+
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+
+        fn reconnected(&self, (): ()) {}
+
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+
+        fn removed(&self, (): ()) {}
+
+        fn removed_count(&self, (): ()) -> usize {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            0
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct GatedRestartHost {
+        sink: Arc<GatedRestartSink>,
+        opens: AtomicUsize,
+        model_lefts: AtomicUsize,
+        opened: tokio::sync::Notify,
+    }
+
+    impl GatedRestartHost {
+        fn new(gate: RemoveGate) -> Arc<Self> {
+            Arc::new(Self {
+                sink: Arc::new(GatedRestartSink {
+                    gate: parking_lot::Mutex::new(Some(gate)),
+                }),
+                opens: AtomicUsize::new(0),
+                model_lefts: AtomicUsize::new(0),
+                opened: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    impl KvEventHost for GatedRestartHost {
+        type Sink = GatedRestartSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+        fn open(
+            &self,
+            (): (),
+            _: &Arc<dyn Worker>,
+            _: &str,
+        ) -> Option<KvEventFeed<GatedRestartSink>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            self.opened.notify_waiters();
+            Some((Arc::clone(&self.sink), ()))
+        }
+
+        fn model_left(&self, _: &str) {
+            self.model_lefts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct ScriptedLookup {
+        worker: Arc<dyn Worker>,
+        answers: parking_lot::Mutex<Option<std::collections::VecDeque<bool>>>,
+    }
+
+    impl WorkerLookup for ScriptedLookup {
+        fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
+            if url != self.worker.url() {
+                return None;
+            }
+            let held = match self.answers.lock().as_mut() {
+                None => true,
+                Some(queue) => queue.pop_front().unwrap_or(false),
+            };
+            held.then(|| Arc::clone(&self.worker))
+        }
+    }
+
+    struct CountingRetireSink(parking_lot::Mutex<Vec<String>>);
+
+    impl PushedLoadSink for CountingRetireSink {
+        fn push_load(
+            self: Arc<Self>,
+            _: &Arc<dyn Worker>,
+            _: i32,
+            _: &crate::common_proto::EngineLoad,
+            _: std::time::Instant,
+        ) {
+        }
+
+        fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+
+        fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+            self.0.lock().push(worker.url().to_string());
+        }
+    }
+
+    #[traced_test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_worker_stream_logs_fresh_snapshot_and_checks_registry() {
+        let collector = Arc::new(new_collector());
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+
+        let zmq_url = "grpc://restart-zmq.invalid:9001";
+        let zmq: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(zmq_url)
+                .connection_mode(ConnectionMode::Zmq)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&zmq)).expect("register zmq");
+        collector
+            .on_worker_added(&zmq, SubscriptionKind::Loads)
+            .await;
+        let zmq_slot = collector.slot_ids(zmq_url).await.0.expect("zmq loads");
+        collector
+            .restart_worker_stream(&zmq, SubscriptionKind::Events)
+            .await;
+        assert_eq!(
+            collector.slot_ids(zmq_url).await.0,
+            Some(zmq_slot),
+            "unsupported Events restart must not stop active ZMQ Loads stream"
+        );
+
+        let http: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://restart-http.invalid:9001")
+                .connection_mode(ConnectionMode::Http)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&http)).expect("register http");
+        collector
+            .restart_worker_stream(&http, SubscriptionKind::Loads)
+            .await;
+        assert_eq!(collector.slot_ids(http.url()).await, (None, None));
+
+        let url = "grpc://restart-logs.invalid:9002";
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Events)
+            .await;
+        let started = collector.slot_ids(url).await.0.expect("started stream");
+        assert!(!logs_contain("for a fresh snapshot"));
+
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Events)
+            .await;
+        let restarted = collector.slot_ids(url).await.0.expect("restarted stream");
+        assert_ne!(restarted, started);
+        assert!(logs_contain(
+            "Restarting KV event subscription for a fresh snapshot"
+        ));
+
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Loads)
+            .await;
+        let switched = collector.slot_ids(url).await.0.expect("switched stream");
+        assert_ne!(switched, restarted);
+        assert!(logs_contain("updated subscription kind"));
+
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Loads)
+            .await;
+        let loads_restarted = collector
+            .slot_ids(url)
+            .await
+            .0
+            .expect("restarted loads stream");
+        assert_ne!(loads_restarted, switched);
+        logs_assert(|lines: &[&str]| {
+            let snapshots = lines
+                .iter()
+                .filter(|line| line.contains("for a fresh snapshot"))
+                .count();
+            let loads = lines
+                .iter()
+                .filter(|line| {
+                    line.contains("Restarting KV event subscription")
+                        && line.contains("Loads")
+                        && !line.contains("updated subscription kind")
+                })
+                .count();
+            match (snapshots, loads) {
+                (1, 1) => Ok(()),
+                other => Err(format!(
+                    "{other:?} snapshot/loads restart logs; expected (1, 1)"
+                )),
+            }
+        });
+
+        let moved_url = "grpc://restart-moved.invalid:9003";
+        let moved = unconnected_grpc_worker_at(moved_url);
+        registry.register(Arc::clone(&moved)).expect("register");
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            handles.join(
+                "grpc://wrong-slot.invalid:9003",
+                &moved,
+                "m".to_string(),
+                SubscriptionKind::Loads,
+            );
+        }
+        collector
+            .restart_worker_stream(&moved, SubscriptionKind::Loads)
+            .await;
+        assert_eq!(
+            collector.worker_handles.lock().await.key_of(moved_url),
+            Some(moved_url),
+            "mismatched slot key must delegate to reconcile_worker and move to slot_key"
+        );
+
+        let replacement = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(Arc::clone(&replacement));
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Loads)
+            .await;
+        assert_eq!(
+            collector.slot_ids(url).await.0,
+            Some(loads_restarted),
+            "stale worker replaced in registry must not restart active stream"
+        );
+
+        let rep_rt = replacement.runtime_state().expect("runtime");
+        rep_rt.note_engine_stall(true);
+        collector.stop().await;
+        collector
+            .restart_worker_stream(&replacement, SubscriptionKind::Events)
+            .await;
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert!(
+            rep_rt.engine_stalled(),
+            "stopped collector must return before delegating to reconcile_worker"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_restart_worker_stream_still_starts_replacement_stream() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let url = "grpc://restart-drop.invalid:9004";
+        let worker = unconnected_grpc_worker_at(url);
+
+        let opened1 = host.opened.notified();
+        tokio::pin!(opened1);
+        opened1.as_mut().enable();
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), opened1)
+            .await
+            .expect("initial events stream opens");
+        let before = collector.slot_ids(url).await.0.expect("events stream");
+
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("old task enters sink removal").expect("entered channel");
+            }
+            () = collector.restart_worker_stream(&worker, SubscriptionKind::Events) => {
+                panic!("restart waits for old task cleanup");
+            }
+        }
+        assert_eq!(collector.slot_ids(url).await, (None, Some(before)));
+        let mut done = match collector.worker_handles.lock().await.get(url) {
+            Some(Slot::Removing(res)) => res.done.clone(),
+            _ => panic!("expected Removing reservation"),
+        };
+
+        let opened2 = host.opened.notified();
+        tokio::pin!(opened2);
+        opened2.as_mut().enable();
+        let _ = release_tx.send(());
+        let _ = done.changed().await;
+        let (after, removing) = collector.slot_ids(url).await;
+        assert!(
+            after.is_some() && after != Some(before),
+            "dropped restart must still start replacement stream: ({after:?}, {removing:?})"
+        );
+        assert_eq!(removing, None);
+        tokio::time::timeout(Duration::from_secs(5), opened2)
+            .await
+            .expect("replacement stream opens");
+        assert_eq!(host.model_lefts.load(Ordering::Relaxed), 0);
+        assert!(worker
+            .runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.events_subscribed));
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn intervening_reconcile_none_prevents_restart_from_restarting_stream() {
+        use std::{future::Future, pin::pin, task::Context, time::Instant};
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+            worker::WorkerStatus,
+        };
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let url = "grpc://restart-stop.invalid:9005";
+        let worker = unconnected_grpc_worker_at(url);
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        let opened = host.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), opened)
+            .await
+            .expect("initial events stream opens");
+        let load = EngineLoad {
+            running_requests: 2,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt = worker.runtime_state().expect("runtime");
+        assert!(rt.pushes_load_records() && rt.engine_stalled());
+
+        let mut restart = pin!(collector.restart_worker_stream(&worker, SubscriptionKind::Events));
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("old task enters sink removal").expect("entered channel");
+            }
+            () = &mut restart => {
+                panic!("restart waits for old task cleanup");
+            }
+        }
+
+        let mut stop = pin!(collector.reconcile_worker(&worker, |_| None));
+        {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                stop.as_mut().poll(&mut cx).is_pending(),
+                "intervening reconcile(None) waits on Removing reservation"
+            );
+        }
+
+        let _ = release_tx.send(());
+        stop.await;
+        restart.await;
+
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert_eq!(host.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(host.model_lefts.load(Ordering::Relaxed), 1);
+        assert!(!rt.pushes_load_records() && !rt.engine_stalled());
+        assert!(monitor.load_snapshot().get(url).is_none());
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_last_events_worker_during_restart_still_notifies_model_left() {
+        use std::{collections::VecDeque, pin::pin};
+
+        let cases: [(&str, Vec<bool>, bool); 3] = [
+            ("grpc://restart-ml-1.invalid:9006", vec![true, false], false),
+            ("grpc://restart-ml-0.invalid:9007", vec![false], true),
+            (
+                "grpc://restart-ml-toctou.invalid:9008",
+                vec![false, true],
+                true,
+            ),
+        ];
+
+        for (url, answers, immediate) in cases {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = sync_mpsc::channel();
+            let host = GatedRestartHost::new((entered_tx, release_rx));
+            let collector = KvEventCollector::new(Arc::clone(&host));
+            let worker = unconnected_grpc_worker_at(url);
+            let lookup = Arc::new(ScriptedLookup {
+                worker: Arc::clone(&worker),
+                answers: parking_lot::Mutex::new(None),
+            });
+            let lookup_weak = Arc::downgrade(&lookup) as Weak<dyn WorkerLookup>;
+            assert!(collector.worker_registry.set(lookup_weak).is_ok());
+
+            let opened = host.opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            collector
+                .on_worker_added(&worker, SubscriptionKind::Events)
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), opened)
+                .await
+                .expect("initial events stream opens");
+
+            let mut restart =
+                pin!(collector.restart_worker_stream(&worker, SubscriptionKind::Events));
+            tokio::select! {
+                biased;
+                res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                    res.expect("old task enters sink removal").expect("entered channel");
+                }
+                () = &mut restart => {
+                    panic!("restart waits for old task cleanup");
+                }
+            }
+
+            *lookup.answers.lock() = Some(VecDeque::from(answers.clone()));
+            let _ = release_tx.send(());
+            restart.await;
+            if immediate {
+                assert_eq!(host.opens.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    host.model_lefts.load(Ordering::Relaxed),
+                    1,
+                    "model_left must fire immediately when replacement does not spawn ({answers:?})"
+                );
+            }
+
+            *lookup.answers.lock() = Some(VecDeque::new());
+            collector.on_worker_removed(url).await;
+            assert_eq!(collector.slot_ids(url).await, (None, None));
+            assert_eq!(
+                host.model_lefts.load(Ordering::Relaxed),
+                1,
+                "model_left must fire exactly once ({answers:?})"
+            );
+            collector.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_engine_loads_to_events_upgrade_defers_model_left_when_other_engine_lifts() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let engine1 = "grpc://upgrade-e1.invalid:9009";
+        let engine2 = "grpc://upgrade-e2.invalid:9010";
+        let w2 = unconnected_grpc_worker_at(engine2);
+        let (tx1, done1) = watch::channel(());
+        let (tx2, done2) = watch::channel(());
+        let id1 = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let id2 = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            handles.insert(
+                engine1.to_string(),
+                Slot::Removing(Reservation {
+                    id: id1,
+                    done: done1,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Events,
+                    runtime: None,
+                    worker_url: engine1.to_string(),
+                    unavailable: metrics::Gauge::noop(),
+                    departing: Vec::new(),
+                    retiring: Vec::new(),
+                    _retained: None,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
+                }),
+            );
+            handles.join(engine2, &w2, "m".to_string(), SubscriptionKind::Events);
+            handles.insert(
+                engine2.to_string(),
+                Slot::Removing(Reservation {
+                    id: id2,
+                    done: done2,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Loads,
+                    runtime: None,
+                    worker_url: engine2.to_string(),
+                    unavailable: metrics::Gauge::noop(),
+                    departing: Vec::new(),
+                    retiring: Vec::new(),
+                    _retained: None,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
+                }),
+            );
+            let start = collector.start();
+            KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &start, engine1, id1);
+        }
+
+        assert!(
+            !host.calls().iter().any(|c| c.starts_with("model_left")),
+            "lifting engine1 must not fire model_left while engine2 upgrades Loads -> Events: {:?}",
+            host.calls()
+        );
+        drop((tx1, tx2));
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn lift_reservation_with_chained_dead_events_reservation_notifies_model_left_once() {
+        let host = Arc::new(RecordingHost::default());
+        let sink = Arc::new(CountingRetireSink(parking_lot::Mutex::new(Vec::new())));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_load_sink(&sink);
+
+        let base = "grpc://chained-ml.invalid:9011";
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(0, 2)
+                .build(),
+        );
+        let url = worker.url().to_string();
+        let rt = worker.runtime_state().expect("runtime");
+        rt.note_load_record();
+
+        let (dead_tx, dead_done) = watch::channel(());
+        drop(dead_tx);
+        let (_live_tx, live_done) = watch::channel(());
+        let id_url = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let id_base = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            let join_gen = handles.join_gen(&worker);
+            let load_seq = rt.load_record_seq();
+            handles.insert(
+                url.clone(),
+                Slot::Removing(Reservation {
+                    id: id_url,
+                    done: dead_done,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Events,
+                    runtime: None,
+                    worker_url: url.clone(),
+                    unavailable: metrics::Gauge::noop(),
+                    departing: Vec::new(),
+                    retiring: Vec::new(),
+                    _retained: None,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
+                }),
+            );
+            handles.insert(
+                base.to_string(),
+                Slot::Removing(Reservation {
+                    id: id_base,
+                    done: live_done,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Events,
+                    runtime: None,
+                    worker_url: url.clone(),
+                    unavailable: metrics::Gauge::noop(),
+                    departing: Vec::new(),
+                    retiring: vec![PendingRetire {
+                        worker: Arc::downgrade(&worker),
+                        url: url.clone(),
+                        done: Arc::clone(&done_flag),
+                        cancel: cancel_flag,
+                        join_gen,
+                        load_seq,
+                    }],
+                    _retained: None,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
+                }),
+            );
+            let start = collector.start();
+            KvEventCollector::<RecordingHost>::lift_reservation(
+                &mut handles,
+                &start,
+                base,
+                id_base,
+            );
+        }
+
+        assert_eq!(host.calls(), ["model_left m"]);
+        assert!(!rt.pushes_load_records());
+        assert!(done_flag.load(Ordering::Relaxed));
+        assert_eq!(sink.0.lock().as_slice(), [url.as_str()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_restart_skips_respawn_and_model_left() {
+        use std::{future::Future, pin::pin, task::Context};
+
+        use crate::{health::liveness, identity::basic::StallReason};
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let url = "grpc://restart-stopped.invalid:9012";
+        let worker = unconnected_grpc_worker_at(url);
+        let rt = worker.runtime_state().expect("runtime");
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        let opened = host.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), opened)
+            .await
+            .expect("initial events stream opens");
+
+        let mut restart = pin!(collector.restart_worker_stream(&worker, SubscriptionKind::Events));
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("old task enters sink removal").expect("entered channel");
+            }
+            () = &mut restart => {
+                panic!("restart waits for old task cleanup");
+            }
+        }
+
+        let mut stop = pin!(collector.stop());
+        {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                stop.as_mut().poll(&mut cx).is_pending(),
+                "stop waits for Removing reservation to finish"
+            );
+        }
+        assert!(collector.stopped.load(Ordering::Acquire));
+
+        let _ = release_tx.send(());
+        stop.await;
+        restart.await;
+
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert_eq!(host.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            host.model_lefts.load(Ordering::Relaxed),
+            0,
+            "stop() must not invoke model_left when a Removing reservation lifts"
+        );
+        assert!(!rt.engine_stalled());
+        assert_eq!(worker.stall_reason(), None);
+
+        let ended_host = Arc::new(RecordingHost::default());
+        let ended_collector = KvEventCollector::new(Arc::clone(&ended_host));
+        ended_collector.stopped.store(true, Ordering::SeqCst);
+        let ended_url = "grpc://ended-stopped.invalid:9013";
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_done_tx, done) = watch::channel(());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stand-in ended subscription task for stopped begin_removal test"
+        )]
+        let handle = tokio::spawn(async {});
+        let mut handles = ended_collector.worker_handles.lock().await;
+        handles.insert(
+            ended_url.to_string(),
+            Slot::Active(WorkerSubscription {
+                id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
+                handle,
+                model_id: "m".to_string(),
+                kind: SubscriptionKind::Events,
+                worker_url: ended_url.to_string(),
+                roster: Weak::new(),
+                runtime: None,
+                shutdown_tx,
+                done,
+                join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
+                started: Arc::new(AtomicBool::new(true)),
+                drained_members: Arc::default(),
+                ended: true,
+                streamless: false,
+            }),
+        );
+        let start = ended_collector.start();
+        assert!(
+            KvEventCollector::<RecordingHost>::begin_removal(&mut handles, &start, ended_url)
+                .is_some()
+        );
+        assert!(
+            ended_host.calls().is_empty(),
+            "stopped collector must skip model_left in begin_removal_with"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_worker_stream_waits_for_leaving_cleanup_before_restarting() {
+        use std::{future::Future, pin::pin, task::Context};
+
+        use crate::test_support::{Script, ScriptedEngine};
+
+        let base = "grpc://restart-leaving.invalid:9014";
+        let engine = ScriptedEngine::new(Script::Open);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = Arc::new(RecordingHost {
+            remove_gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+            ..Default::default()
+        });
+        let registry = Arc::new(WorkerRegistry::new());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+
+        let rank0 = engine.rank_worker(base, 0, 2);
+        let rank1 = engine.rank_worker(base, 1, 2);
+        registry.register(Arc::clone(&rank0)).expect("register r0");
+        registry.register(Arc::clone(&rank1)).expect("register r1");
+        collector
+            .on_worker_added(&rank0, SubscriptionKind::Events)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+            .await
+            .expect("carrier subscribes");
+        collector
+            .on_worker_added(&rank1, SubscriptionKind::Events)
+            .await;
+
+        registry.remove_by_url(rank1.url());
+        let mut remove = pin!(collector.on_worker_removed(rank1.url()));
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("non-carrier enters remove_member_count").expect("entered channel");
+            }
+            () = &mut remove => {
+                panic!("non-carrier removal must wait on remove_member_count");
+            }
+        }
+
+        registry.register(Arc::clone(&rank1)).expect("re-register");
+        let mut restart = pin!(collector.restart_worker_stream(&rank1, SubscriptionKind::Events));
+        {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                restart.as_mut().poll(&mut cx).is_pending(),
+                "restart must wait on handles.leaving"
+            );
+        }
+
+        let _ = release_tx.send(());
+        remove.await;
+
+        collector
+            .on_worker_added(&rank1, SubscriptionKind::Events)
+            .await;
+        let before = collector.slot_ids(rank1.url()).await.0.expect("active");
+
+        restart.await;
+        let after = collector.slot_ids(rank1.url()).await.0.expect("restarted");
+        assert_ne!(
+            after, before,
+            "restart waiting on handles.leaving must restart stream rejoined in between"
+        );
+
+        let (closed_tx, closed_rx) = watch::channel(());
+        drop(closed_tx);
+        collector
+            .worker_handles
+            .lock()
+            .await
+            .leaving
+            .insert(rank1.url().to_string(), (0, closed_rx));
+        collector
+            .restart_worker_stream(&rank1, SubscriptionKind::Events)
+            .await;
+        assert!(
+            !collector
+                .worker_handles
+                .lock()
+                .await
+                .leaving
+                .contains_key(rank1.url()),
+            "closed leaving entry must be pruned"
         );
         collector.stop().await;
     }

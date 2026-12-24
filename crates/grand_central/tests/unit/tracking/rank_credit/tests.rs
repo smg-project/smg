@@ -46,6 +46,17 @@ pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
     BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
+#[cfg(feature = "in-process")]
+impl RankCredit {
+    pub(crate) fn told_behind(&self) -> (u64, u64, u64) {
+        (
+            self.done.load(Ordering::Acquire) >> DONE_BITS,
+            self.told().since.load(Ordering::Acquire),
+            self.told_delay().load(Ordering::Acquire),
+        )
+    }
+}
+
 /// Pins this thread's lane, so a test owns one lane per thread. A lane
 /// that a row does not have is refused here, not at the next dispatch.
 pub(crate) fn take_lane(lane: usize) {
