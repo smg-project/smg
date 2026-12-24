@@ -5905,6 +5905,41 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     )
 }
 
+pub(crate) fn resize_bicubic_torch_aa_into(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+) {
+    let want = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|pixels| pixels.checked_mul(3));
+    assert_eq!(Some(out.len()), want, "destination length mismatch");
+    let (in_w, in_h, data) = rgb_bytes(image);
+    if in_w == out_w as usize && in_h == out_h as usize {
+        out.copy_from_slice(&data);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    resize_pil_bytes_into::<3>(
+        &data,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+        Buffers::Pooled,
+        out,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    out.copy_from_slice(&super::torch_resample::resize_rgb(
+        &data,
+        in_w,
+        in_h,
+        out_w as usize,
+        out_h as usize,
+        PilResizeFilter::Bicubic,
+    ));
+}
+
 pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
     cfg!(target_arch = "x86_64") && w != h && w.max(h) != out && out != 0 && w.min(h) != 0
 }
@@ -15611,5 +15646,20 @@ mod whole_write_tests {
         assert_eq!(scratch.out.capacity(), out_cap);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&got_b), bits(&want_b));
+    }
+
+    #[test]
+    fn resize_bicubic_torch_aa_into_panics_on_mismatched_destination_length() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(24, 18, |x, y| {
+            image::Rgb([x as u8, y as u8, (x + y) as u8])
+        }));
+        for bad_len in [16 * 12 * 3 - 3, 16 * 12 * 3 + 3] {
+            let mut out = vec![0xA5u8; bad_len];
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::resize_bicubic_torch_aa_into(&img, 16, 12, &mut out);
+            }))
+            .is_err();
+            assert!(panicked, "expected panic for mismatched len {bad_len}");
+        }
     }
 }
