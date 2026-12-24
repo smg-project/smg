@@ -274,8 +274,8 @@ impl<H: JobHost> Drop for ClaimGuard<'_, H> {
         if self.held {
             return;
         }
-        JobQueue::<H>::record_own_status(&self.queue.status_map, &self.url, self.job_type, None);
         drop(self.reg_guard.take());
+        JobQueue::<H>::record_own_status(&self.queue.status_map, &self.url, self.job_type, None);
         if !self.refused {
             self.queue.start_kept_turn(self.job_type, &self.url);
         }
@@ -680,9 +680,9 @@ impl<H: JobHost> JobQueue<H> {
             if result.is_err() {
                 host.failed_with_id(&job, own_id.as_ref());
             }
-            Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
-            // As in `process_job`: after the failure hook, before the mark is ended.
+            // As in `process_job`: after the failure hook, before completion clears the status.
             drop(reg_guard.take());
+            Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
             if let Some(id) = own_id {
                 Self::end_mark(status_map, cancelled_before_start, &id);
             }
@@ -921,11 +921,11 @@ impl<H: JobHost> JobQueue<H> {
                 if result.is_err() {
                     host.failed_with_id(&job, own_id.as_ref());
                 }
-                Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
-                // The count goes after the host's failure hook, which releases the id that a retry
-                // would be given, and before the mark is ended: a `DELETE` that still finds the
-                // registration in flight finds a job that takes its mark.
+                // After the host's failure hook, which releases the id a retry would be handed;
+                // before completion clears the status and ends the mark, so no `DELETE` sees the
+                // count once `GET` shows completion and any mark set before is taken by `end_mark`.
                 drop(reg_guard);
+                Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
@@ -942,11 +942,11 @@ impl<H: JobHost> JobQueue<H> {
             }
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
+                drop(reg_guard);
                 status_map.insert(
                     worker_url.clone(),
                     JobStatus::failed(job_type, &worker_url, error_msg.clone()),
                 );
-                drop(reg_guard);
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",

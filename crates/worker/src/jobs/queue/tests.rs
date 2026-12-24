@@ -1264,3 +1264,122 @@ async fn a_kept_registration_counts_while_its_turn_runs() {
         "its count goes at its end"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registrations_count_goes_before_its_status_clears() {
+    fn wait_until_uncounted(queue: &JobQueue<Script<Work>>, url: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        for step in 0u32.. {
+            if !queue.has_registration_in_flight(url) || std::time::Instant::now() >= deadline {
+                break;
+            }
+            if step < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        queue.has_registration_in_flight(url)
+    }
+
+    // Through the dispatcher (`process_job`).
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Work>::new(false);
+    let add = Work::Other("ok-dispatched");
+    let url = add.key().to_string();
+    let claim = queue
+        .claim_guard_if_idle(&add)
+        .expect("an idle URL is claimed");
+    queue.submit_guarded(add, claim).await.unwrap();
+    assert!(matches!(
+        next(&mut started).await,
+        Work::Other("ok-dispatched")
+    ));
+    let queue_clone = Arc::clone(&queue);
+    let url_clone = url.clone();
+    let still_counted = tokio::task::spawn_blocking(move || {
+        let pin_status = queue_clone
+            .status_map
+            .get(&url_clone)
+            .expect("processing status");
+        release.send(()).unwrap();
+        let counted = wait_until_uncounted(&queue_clone, &url_clone);
+        drop(pin_status);
+        counted
+    })
+    .await
+    .unwrap();
+    assert!(
+        !still_counted,
+        "process_job must drop the registration count before record_job_completion clears the status"
+    );
+
+    // As a kept turn (`run_kept`).
+    let ScriptQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Work>::new(false);
+    let add = Work::Other("ok-kept");
+    let url = add.key().to_string();
+    JobQueue::<Script<Work>>::keep(&queue.kept, &url, add);
+    let ((), still_counted) = tokio::join!(
+        JobQueue::run_kept(
+            &url,
+            &host,
+            &queue.status_map,
+            &queue.active_registrations,
+            &queue.kept,
+            &queue.cancelled_before_start,
+        ),
+        async {
+            assert!(matches!(next(&mut started).await, Work::Other("ok-kept")));
+            let queue_clone = Arc::clone(&queue);
+            let url_clone = url.clone();
+            tokio::task::spawn_blocking(move || {
+                let pin_status = queue_clone
+                    .status_map
+                    .get(&url_clone)
+                    .expect("processing status");
+                release.send(()).unwrap();
+                let counted = wait_until_uncounted(&queue_clone, &url_clone);
+                drop(pin_status);
+                counted
+            })
+            .await
+            .unwrap()
+        }
+    );
+    assert!(
+        !still_counted,
+        "run_kept must drop the registration count before record_job_completion clears the status"
+    );
+    assert!(queue.get_status(&url).is_none());
+
+    // Dropped unused claim (`ClaimGuard::drop`).
+    let ScriptQueue {
+        host: _host, queue, ..
+    } = ScriptQueue::<Work>::new(false);
+    let add = Work::Other("dropped-claim");
+    let url = add.key().to_string();
+    let claim = queue
+        .claim_guard_if_idle(&add)
+        .expect("an idle URL is claimed");
+    let pin_status = queue.status_map.get(&url).expect("pending status");
+    let still_counted = std::thread::scope(|scope| {
+        scope.spawn(move || drop(claim));
+        let counted = wait_until_uncounted(&queue, &url);
+        drop(pin_status);
+        counted
+    });
+    assert!(
+        !still_counted,
+        "ClaimGuard::drop must drop the registration count before clearing the status"
+    );
+    assert!(queue.get_status(&url).is_none());
+}
