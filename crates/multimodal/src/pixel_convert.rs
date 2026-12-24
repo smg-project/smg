@@ -197,6 +197,14 @@ mod kernel_probes {
                 scalar: self.scalar + other.scalar,
             }
         }
+
+        pub(super) const fn times(self, n: usize) -> Self {
+            Self {
+                fma: self.fma * n,
+                avx2: self.avx2 * n,
+                scalar: self.scalar * n,
+            }
+        }
     }
 
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
@@ -6613,44 +6621,14 @@ pub(crate) mod tests {
         }
 
         assert!(disp_calls > 0 && nofma_calls > 0);
-        let want_disp_counts = if use_fma {
-            kernel_probes::SplitCounts {
-                fma: disp_calls,
-                avx2: 0,
-                scalar: 0,
-            }
-        } else if has_avx2_f16c {
-            kernel_probes::SplitCounts {
-                fma: 0,
-                avx2: disp_calls,
-                scalar: 0,
-            }
-        } else {
-            kernel_probes::SplitCounts {
-                fma: 0,
-                avx2: 0,
-                scalar: disp_calls,
-            }
-        };
         assert_eq!(
-            disp_counts, want_disp_counts,
+            disp_counts,
+            one_disp.times(disp_calls),
             "write_f16_affine dispatched road counts mismatch"
         );
-        let want_nofma_counts = if has_avx2_f16c {
-            kernel_probes::SplitCounts {
-                fma: 0,
-                avx2: nofma_calls,
-                scalar: 0,
-            }
-        } else {
-            kernel_probes::SplitCounts {
-                fma: 0,
-                avx2: 0,
-                scalar: nofma_calls,
-            }
-        };
         assert_eq!(
-            nofma_counts, want_nofma_counts,
+            nofma_counts,
+            one_nofma.times(nofma_calls),
             "write_f16_affine_nofma_for_test road counts mismatch"
         );
         let edge_cases = [
@@ -6916,47 +6894,17 @@ pub(crate) mod tests {
             "write_f32_broadcast_run test cases must distinguish FMA from separate mul+add"
         );
         assert!(disp_calls > 0);
-        let want_disp_counts = if use_fma {
-            kernel_probes::SplitCounts {
-                fma: disp_calls,
-                avx2: 0,
-                scalar: 0,
-            }
-        } else if expect_avx2 {
-            kernel_probes::SplitCounts {
-                fma: 0,
-                avx2: disp_calls,
-                scalar: 0,
-            }
-        } else {
-            kernel_probes::SplitCounts {
-                fma: 0,
-                avx2: 0,
-                scalar: disp_calls,
-            }
-        };
         assert_eq!(
-            disp_counts, want_disp_counts,
+            disp_counts,
+            one_disp.times(disp_calls),
             "write_f32_broadcast_run dispatched road counts mismatch"
         );
         #[cfg(not(target_feature = "avx2"))]
         {
             assert!(nofma_calls > 0);
-            let want_nofma_counts = if expect_avx2 {
-                kernel_probes::SplitCounts {
-                    fma: 0,
-                    avx2: nofma_calls,
-                    scalar: 0,
-                }
-            } else {
-                kernel_probes::SplitCounts {
-                    fma: 0,
-                    avx2: 0,
-                    scalar: nofma_calls,
-                }
-            };
             assert_eq!(
-                nofma_counts, want_nofma_counts,
+                nofma_counts,
+                one_nofma.times(nofma_calls),
                 "write_f32_broadcast_run_nofma_for_test road counts mismatch"
             );
         }
