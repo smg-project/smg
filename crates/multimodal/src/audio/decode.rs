@@ -1697,22 +1697,34 @@ mod tests {
             &mut Vec::new(),
             |s| f32::from(s) * S16_TO_F32_SCALE
         ));
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut mono = Vec::new();
-                let mut inter = Vec::new();
-                append_symphonia_mono(
-                    &GenericAudioBufferRef::S16(&s16_1),
-                    2,
-                    5,
-                    10,
-                    &mut mono,
-                    &mut inter,
-                );
-            })
-            .is_err(),
-            "mismatched num_planes != channels must panic in fallback"
-        );
+        let s32_3 = make_planar_buf(&[
+            vec![1_i32, 2, 3, 4, 5],
+            vec![5, 4, 3, 2, 1],
+            vec![2, 3, 4, 5, 6],
+        ]);
+        for (lbl, buf, ch) in [
+            ("s16 2ch on 1p", GenericAudioBufferRef::S16(&s16_1), 2_usize),
+            ("s32 1ch on 2p", GenericAudioBufferRef::S32(&s32_2), 1),
+            ("f32 1ch on 2p", GenericAudioBufferRef::F32(&f32_2), 1),
+            ("s32 2ch on 3p", GenericAudioBufferRef::S32(&s32_3), 2),
+            ("s32 3ch on 2p", GenericAudioBufferRef::S32(&s32_2), 3),
+        ] {
+            let _ = symphonia_planar_test::take();
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut mono = Vec::new();
+                    let mut inter = Vec::new();
+                    append_symphonia_mono(&buf, ch, 5, 5 * ch, &mut mono, &mut inter);
+                })
+                .is_err(),
+                "{lbl}: mismatched num_planes != channels must decline and panic in fallback"
+            );
+            assert_eq!(
+                symphonia_planar_test::take(),
+                (0, 1),
+                "{lbl}: fallback count"
+            );
+        }
         let zero_plane = AudioBuffer::<f32>::default();
         assert!(!append_planar_with(
             &zero_plane,
