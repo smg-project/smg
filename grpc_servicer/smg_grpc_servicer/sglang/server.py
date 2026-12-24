@@ -716,6 +716,9 @@ def _planned_warmup(server_args: ServerArgs, model_info: Any, channel: Any) -> A
         "is_generation": bool(getattr(model_info, "is_generation", True)),
         "max_context_length": getattr(model_info, "max_context_length", 0),
         "vocab_size": getattr(model_info, "vocab_size", 0),
+        "default_sampling_params_json": str(
+            getattr(model_info, "default_sampling_params_json", "") or ""
+        ),
     }
     # This servicer's generate path forwards no rank pin, so the plan is one
     # rank's (the engine's own load balancing places its requests).
