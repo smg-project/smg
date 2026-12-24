@@ -17341,38 +17341,39 @@ mod tests {
         let to_bits = |s: &[f32]| -> Vec<u32> { s.iter().map(|v| v.to_bits()).collect() };
         let expect_vert_4 = torch_aa_test::vert_4_available();
 
-        // Direct parity on 4-tap kernel across aligned/odd widths, wraparound, poisoned dst,
-        // and FMA-vs-plain sensitivity (moving split from 1 to 2 must change bits).
-        let kept = 8usize;
         let weights = [0.193_71_f32, 0.317_19_f32, 0.289_43_f32, 0.199_67_f32];
         let mut split_diff_found = false;
-        for &row in &[3usize, 6, 30, 32, 33, 63, 64, 67, 96, 105] {
-            let rows: Vec<f32> = (0..kept * row)
-                .map(|i| ((i.wrapping_mul(73).wrapping_add(19) % 256) as f32) * 1.137_19 - 87.31)
-                .collect();
-            for &first in &[0usize, 1, kept - 1, kept - 2] {
-                let want = vert_scalar_ref(&rows, row, first, kept, &weights, 4);
-                let mut got = vec![f32::from_bits(0x7fc0_dead); row];
-                let ran = torch_aa_vert_4(&mut got, &rows, row, first, kept, &weights);
-                assert_eq!(ran, expect_vert_4, "vert_4 dispatch mismatch");
-                if ran {
-                    assert_eq!(
-                        to_bits(&got),
-                        to_bits(&want),
-                        "vert_4 parity row={row} first={first}"
-                    );
-                }
-                let mut shifted = vec![0.0_f32; row];
-                let r0 = &rows[(first % kept) * row..][..row];
-                let r1 = &rows[((first + 1) % kept) * row..][..row];
-                let r2 = &rows[((first + 2) % kept) * row..][..row];
-                let r3 = &rows[((first + 3) % kept) * row..][..row];
-                for i in 0..row {
-                    let v = weights[0] * r0[i] + weights[1] * r1[i];
-                    shifted[i] = weights[3].mul_add(r3[i], weights[2].mul_add(r2[i], v));
-                }
-                if to_bits(&shifted) != to_bits(&want) {
-                    split_diff_found = true;
+        for &kept in &[4usize, 8] {
+            for &row in &[3usize, 6, 30, 32, 33, 63, 64, 67, 96, 105] {
+                let rows: Vec<f32> = (0..kept * row)
+                    .map(|i| {
+                        ((i.wrapping_mul(73).wrapping_add(19) % 256) as f32) * 1.137_19 - 87.31
+                    })
+                    .collect();
+                for &first in &[0usize, 1, kept - 1, kept - 2] {
+                    let want = vert_scalar_ref(&rows, row, first, kept, &weights, 4);
+                    let mut got = vec![f32::from_bits(0x7fc0_dead); row];
+                    let ran = torch_aa_vert_4(&mut got, &rows, row, first, kept, &weights);
+                    assert_eq!(ran, expect_vert_4, "vert_4 dispatch mismatch");
+                    if ran {
+                        assert_eq!(
+                            to_bits(&got),
+                            to_bits(&want),
+                            "vert_4 parity kept={kept} row={row} first={first}"
+                        );
+                    }
+                    let mut shifted = vec![0.0_f32; row];
+                    let r0 = &rows[(first % kept) * row..][..row];
+                    let r1 = &rows[((first + 1) % kept) * row..][..row];
+                    let r2 = &rows[((first + 2) % kept) * row..][..row];
+                    let r3 = &rows[((first + 3) % kept) * row..][..row];
+                    for i in 0..row {
+                        let v = weights[0] * r0[i] + weights[1] * r1[i];
+                        shifted[i] = weights[3].mul_add(r3[i], weights[2].mul_add(r2[i], v));
+                    }
+                    if to_bits(&shifted) != to_bits(&want) {
+                        split_diff_found = true;
+                    }
                 }
             }
         }
@@ -17417,11 +17418,11 @@ mod tests {
                 out
             };
 
-        // 1. 360p -> 384 (counts {2:2, 3:2, 4:380}) at odd width 23 (row = 69).
         let (iw, ih, ow, oh) = (41usize, 360usize, 23usize, 384usize);
         let img360: Vec<u8> = (0..iw * ih * 3)
             .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) % 256) as u8)
             .collect();
+        let want360 = resize_scalar_ref(&img360, iw, ih, ow, oh);
         let _ = torch_aa_test::take_vert_taps();
         let got360 =
             resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, ow as u32, oh as u32)
@@ -17429,13 +17430,38 @@ mod tests {
         let (c4, gen) = torch_aa_test::take_vert_taps();
         let want_360 = if expect_vert_4 { (380, 4) } else { (0, 384) };
         assert_eq!((c4, gen), want_360, "360p 4-tap dispatch");
+        assert_eq!(to_bits(&got360), to_bits(&want360), "360p odd-width parity");
+
+        let w360 = TorchAaBicubicWeights::new(iw as u32, ih as u32, ow as u32, oh as u32).unwrap();
+        let mut sc = TorchAaScratch::default();
+        let mut stripped = Vec::with_capacity(want360.len());
+        let _ = torch_aa_test::take_vert_taps();
+        w360.resize_strips_with_scratch(&img360, 16, &mut sc, |s| stripped.extend_from_slice(s))
+            .unwrap();
         assert_eq!(
-            to_bits(&got360),
-            to_bits(&resize_scalar_ref(&img360, iw, ih, ow, oh)),
-            "360p odd-width bit parity"
+            torch_aa_test::take_vert_taps(),
+            want_360,
+            "360p multi-strip dispatch"
+        );
+        assert_eq!(
+            to_bits(&stripped),
+            to_bits(&want360),
+            "360p multi-strip parity"
         );
 
-        // 2. 1080p -> 384 (counts {7:2, 10:2, 11:284, 12:96}) stays 100% on generic road.
+        let _ = torch_aa_test::take_vert_taps();
+        let got_nofma = torch_aa_test::without_fma(|| {
+            assert!(!torch_aa_test::vert_4_available());
+            resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, ow as u32, oh as u32)
+                .unwrap()
+        });
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            (0, 384),
+            "without_fma must stay on generic road"
+        );
+        assert_eq!(to_bits(&got_nofma), to_bits(&want360), "without_fma parity");
+
         let (iw2, ih2, ow2, oh2) = (37usize, 1080usize, 23usize, 384usize);
         let img1080: Vec<u8> = (0..iw2 * ih2 * 3)
             .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) % 256) as u8)
@@ -17455,7 +17481,6 @@ mod tests {
             "1080p bit parity"
         );
 
-        // 3. Neighbour count 5 (e.g. 60 -> 48 hits counts {3, 4, 5}) dispatches only count == 4.
         let (iw3, ih3, ow3, oh3) = (19usize, 60usize, 11usize, 48usize);
         let img_n: Vec<u8> = (0..iw3 * ih3 * 3)
             .map(|i| ((i.wrapping_mul(29).wrapping_add(3)) % 256) as u8)
@@ -17479,12 +17504,12 @@ mod tests {
         assert_eq!(
             torch_aa_test::take_vert_taps(),
             want_n,
-            "count 5 neighbour must stay on generic road"
+            "count 5 neighbor must stay on generic road"
         );
         assert_eq!(
             to_bits(&got_n),
             to_bits(&resize_scalar_ref(&img_n, iw3, ih3, ow3, oh3)),
-            "count 4/5 neighbour bit parity"
+            "count 4/5 neighbor bit parity"
         );
     }
 
