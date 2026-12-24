@@ -1,90 +1,24 @@
 //! Pins DeepSeek V3.2 `PreparedTools` native-text allocations and look-alike token IDs.
 
-#![expect(clippy::expect_used, reason = "test fixtures and assertions")]
-
 mod common;
 
-use common::counting_alloc::{bytes, calls, Counting};
+use common::{
+    counting_alloc::{bytes, calls, Counting},
+    deepseek_prepared_tokenizer, make_deepseek_tools, resolve_prompt_ids,
+};
 use llm_tokenizer::{
     chat_template::{ChatTemplateParams, PreparedTools},
-    huggingface::HuggingFaceTokenizer,
-    traits::{Encoder, PromptEncoding, Tokenizer},
+    traits::{PromptEncoding, Tokenizer},
 };
-use serde_json::{json, Map, Value};
+use serde_json::json;
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn v32_tokenizer() -> HuggingFaceTokenizer {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"architectures":["DeepseekV32ForCausalLM"]}"#,
-    )
-    .expect("write config.json");
-    let specials = [
-        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
-        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
-        "<\u{ff5c}User\u{ff5c}>",
-        "<\u{ff5c}Assistant\u{ff5c}>",
-        "<think>",
-        "</think>",
-        "\u{ff5c}DSML\u{ff5c}",
-    ];
-    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
-    let tok_path = dir.path().join("tokenizer.json");
-    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
-    HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
-        .expect("load deepseek v3.2 tokenizer")
-}
-
-fn make_tools(count: usize) -> Vec<Value> {
-    (0..count)
-        .map(|idx| {
-            let mut props = Map::new();
-            for f in 0..7 {
-                props.insert(
-                    format!("param_{idx}_{f}"),
-                    json!({
-                        "type": if f % 3 == 0 { "string" } else { "integer" },
-                        "description": format!("Detailed parameter {f} for tool_{idx}.")
-                    }),
-                );
-            }
-            json!({
-                "type": "function",
-                "function": {
-                    "name": format!("tool_{idx}"),
-                    "description": format!("Tool {idx} executes indexed backend operations."),
-                    "parameters": {
-                        "type": "object",
-                        "properties": Value::Object(props),
-                        "required": [format!("param_{idx}_0")],
-                        "additionalProperties": false
-                    }
-                }
-            })
-        })
-        .collect()
-}
-
-fn resolve_ids(
-    tok: &HuggingFaceTokenizer,
-    out: llm_tokenizer::traits::ChatTemplateOutput,
-) -> Vec<u32> {
-    match out.encoding {
-        PromptEncoding::FromText => tok
-            .encode(&out.text, false)
-            .expect("encode FromText")
-            .into_token_ids(),
-        PromptEncoding::Deferred(job) => job.run().expect("run Deferred").into_token_ids(),
-    }
-}
-
 #[test]
 fn deepseek_v32_prepared_tools_warm_skips_serialization_and_cold_matches_uncached() {
-    let tok = v32_tokenizer();
-    let tools = make_tools(4);
+    let tok = deepseek_prepared_tokenizer("DeepseekV32ForCausalLM");
+    let tools = make_deepseek_tools(4);
     let msgs = [
         json!({"role": "system", "content": "Be terse."}),
         json!({"role": "user", "content": "check metrics"}),
@@ -197,7 +131,7 @@ fn deepseek_v32_prepared_tools_warm_skips_serialization_and_cold_matches_uncache
         uncached_hostile.encoding,
         PromptEncoding::Deferred(_)
     ));
-    let want_ids = resolve_ids(&tok, uncached_hostile);
+    let want_ids = resolve_prompt_ids(&tok, uncached_hostile);
 
     let prep_hostile = PreparedTools::new(hostile_tools);
     let cold_hostile = tok
@@ -213,7 +147,7 @@ fn deepseek_v32_prepared_tools_warm_skips_serialization_and_cold_matches_uncache
         )
         .expect("cold hostile");
     assert!(matches!(cold_hostile.encoding, PromptEncoding::Deferred(_)));
-    assert_eq!(resolve_ids(&tok, cold_hostile), want_ids);
+    assert_eq!(resolve_prompt_ids(&tok, cold_hostile), want_ids);
 
     let warm_hostile = tok
         .apply_chat_template_with_encoding(
@@ -232,7 +166,7 @@ fn deepseek_v32_prepared_tools_warm_skips_serialization_and_cold_matches_uncache
         !warm_hostile.text.contains('\u{FDD0}') && !warm_hostile.text.contains('\u{FDD1}'),
         "forged marks must be stripped from cached tool description"
     );
-    let warm_ids = resolve_ids(&tok, warm_hostile);
+    let warm_ids = resolve_prompt_ids(&tok, warm_hostile);
     assert_eq!(warm_ids, want_ids);
     let user_id = tok
         .token_to_id("<\u{ff5c}User\u{ff5c}>")

@@ -130,7 +130,7 @@ fn req_fp(n: u64) -> u64 {
 }
 
 fn file_has_waiting(store: &MemoryStore, at: usize, key: (GatewayId, u64)) -> bool {
-    store.files[at].take().has_waiting(key)
+    store.files[at].take().has_waiting(key, None)
 }
 
 fn ask_counted(
@@ -139,7 +139,17 @@ fn ask_counted(
     request: u64,
     counts: &Arc<[AtomicU64; 2]>,
 ) {
-    store.asked_again_counted(gateway, request, TestCounts(counts));
+    store.asked_again_counted(gateway, request, None, TestCounts(counts));
+}
+
+fn ask_counted_before(
+    store: &MemoryStore,
+    gateway: GatewayId,
+    request: u64,
+    before: Instant,
+    counts: &Arc<[AtomicU64; 2]>,
+) {
+    store.asked_again_counted(gateway, request, Some(before), TestCounts(counts));
 }
 
 #[test]
@@ -428,4 +438,243 @@ fn sync_cross_file_scan_notifies_under_foreign_slot_respects_ring_and_skips_unre
     .is_err());
     assert!(MemoryStore::get(&store, gw, u_foreign).is_none());
     assert_eq!(tally(), [5, 5]);
+}
+
+#[test]
+fn foreign_cutoff_preserves_newer_leases_and_skips_active_shards_without_locking() {
+    let store = Arc::new(MemoryStore::new().with_decision_slots(3));
+    MemoryStore::set_term(&store, 1);
+    let t0 = store.clock_now();
+    let t1 = t0 + Duration::from_millis(1);
+    let t2 = t0 + Duration::from_millis(2);
+    let gw = GatewayId(17);
+    let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let tally = || [0, 1].map(|idx| counts[idx].load(Ordering::Relaxed));
+
+    let issue_at = |shard: u8, req: u64, at: Instant| {
+        let _acting = DecisionSlot::new(shard).enter();
+        store
+            .issue_decided(waiting_record(gw, req_fp(req), at), |_| {})
+            .expect("issue")
+            .id
+    };
+
+    // Foreign leases at t0 (< t1), t1 (== t1), and t2 (> t1) for the same key.
+    let older = issue_at(1, 701, t0);
+    let equal = issue_at(1, 701, t1);
+    let newer = issue_at(1, 701, t2);
+    let own_newer = issue_at(0, 702, t2);
+
+    let _acting = DecisionSlot::new(0).enter();
+    assert!(store.files[1]
+        .take()
+        .has_waiting((gw, req_fp(701)), Some(t1)));
+    assert!(!store.files[1]
+        .take()
+        .has_waiting((gw, req_fp(701)), Some(t0 - Duration::from_nanos(1))));
+
+    // Stale ask at cutoff `t1`: abandons `older` (< t1) and `equal` (== t1), leaves `newer` (> t1) standing.
+    ask_counted_before(&store, gw, req_fp(701), t1, &counts);
+    assert!(MemoryStore::get(&store, gw, older).is_none());
+    assert!(MemoryStore::get(&store, gw, equal).is_none());
+    assert!(MemoryStore::get(&store, gw, newer).is_some());
+    assert_eq!(tally(), [0, 1]);
+
+    // A second stale ask at `t1` finds no matching foreign lease <= t1 and records `none`.
+    ask_counted_before(&store, gw, req_fp(701), t1, &counts);
+    assert!(MemoryStore::get(&store, gw, newer).is_some());
+    assert_eq!(tally(), [1, 1]);
+
+    // Own shard is FIFO-ordered and still abandons `own_newer` regardless of foreign cutoff.
+    ask_counted_before(&store, gw, req_fp(702), t0, &counts);
+    assert!(MemoryStore::get(&store, gw, own_newer).is_none());
+    assert_eq!(tally(), [1, 2]);
+
+    // Ask at `t2` abandons `newer` (== t2).
+    ask_counted_before(&store, gw, req_fp(701), t2, &counts);
+    assert!(MemoryStore::get(&store, gw, newer).is_none());
+    assert_eq!(tally(), [1, 3]);
+
+    // Active shard (`!may_act`) is skipped before `try_take()` even when its turn is unlocked.
+    let busy_lease = issue_at(2, 703, t0);
+    let held2 = hold_shard(&store, 2);
+    ask_counted_before(&store, gw, req_fp(703), t2, &counts);
+    release_handle(held2);
+    assert!(MemoryStore::get(&store, gw, busy_lease).is_some());
+    assert_eq!(tally(), [2, 3]);
+}
+
+#[test]
+fn active_foreign_shard_turn_is_never_stalled_by_cross_file_asked_again() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    let store = Arc::new(MemoryStore::new().with_decision_slots(4));
+    MemoryStore::set_term(&store, 1);
+    let now = store.clock_now();
+    let gw = GatewayId(31);
+    {
+        let _acting = DecisionSlot::new(1).enter();
+        for i in 0..1_024_u64 {
+            let _ = store
+                .issue_decided(waiting_record(gw, req_fp(10_000 + i), now), |_| {})
+                .expect("seed live lease on active shard");
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let done = Arc::new(AtomicUsize::new(0));
+    let stalls = Arc::new(AtomicUsize::new(0));
+    let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let mut handles = Vec::new();
+
+    // Thread 1 holds `at_work` on shard 1 and probes `try_take()` continuously across 200+ rounds.
+    {
+        let (store, barrier, done, stalls) = (
+            Arc::clone(&store),
+            Arc::clone(&barrier),
+            Arc::clone(&done),
+            Arc::clone(&stalls),
+        );
+        handles.push(thread::spawn(move || {
+            let _acting = DecisionSlot::new(1).enter();
+            let _working = store.at_work();
+            barrier.wait();
+            let mut rounds = 0_usize;
+            while rounds < 200 || done.load(Ordering::Acquire) < 3 {
+                if store.files[1].try_take().is_none() {
+                    stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                rounds += 1;
+                thread::yield_now();
+            }
+        }));
+    }
+
+    // Shards 0, 2, 3 each hammer 200 rounds of cross-file `asked_again_counted`.
+    for slot in [0_u8, 2, 3] {
+        let (store, barrier, done, counts) = (
+            Arc::clone(&store),
+            Arc::clone(&barrier),
+            Arc::clone(&done),
+            Arc::clone(&counts),
+        );
+        handles.push(thread::spawn(move || {
+            let _acting = DecisionSlot::new(slot).enter();
+            barrier.wait();
+            for r in 0..200_u64 {
+                ask_counted_before(&store, gw, req_fp(900_000 + r), now, &counts);
+            }
+            done.fetch_add(1, Ordering::Release);
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("join thread");
+    }
+    assert_eq!(
+        stalls.load(Ordering::Relaxed),
+        0,
+        "active shard 1 turn must never be stalled by cross-file asked_again"
+    );
+    assert_eq!(
+        counts[0].load(Ordering::Relaxed) + counts[1].load(Ordering::Relaxed),
+        600
+    );
+}
+
+#[test]
+fn concurrent_foreign_cutoff_never_revokes_newer_leases() {
+    use std::sync::Barrier;
+
+    let store = Arc::new(MemoryStore::new().with_decision_slots(4));
+    MemoryStore::set_term(&store, 1);
+    let t0 = store.clock_now();
+    let cutoff = t0 + Duration::from_millis(10);
+    let older_t = cutoff - Duration::from_nanos(1);
+    let newer_t = cutoff + Duration::from_nanos(1);
+    let gw = GatewayId(32);
+
+    let barrier = Arc::new(Barrier::new(4));
+    let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let mut issuers = Vec::new();
+    let mut askers = Vec::new();
+
+    // Shards 1 and 2 each issue 200 older (cutoff - 1ns) and 200 newer (cutoff + 1ns) leases.
+    for slot in [1_u8, 2] {
+        let (store, barrier) = (Arc::clone(&store), Arc::clone(&barrier));
+        issuers.push(thread::spawn(move || {
+            let _acting = DecisionSlot::new(slot).enter();
+            let mut older_ids = Vec::with_capacity(200);
+            let mut newer_ids = Vec::with_capacity(200);
+            barrier.wait();
+            for r in 0..200_u64 {
+                let req = req_fp(50_000 + u64::from(slot) * 1_000 + r);
+                let old_id = store
+                    .issue_decided(waiting_record(gw, req, older_t), |_| {})
+                    .expect("issue older")
+                    .id;
+                let new_id = store
+                    .issue_decided(waiting_record(gw, req, newer_t), |_| {})
+                    .expect("issue newer")
+                    .id;
+                older_ids.push(old_id);
+                newer_ids.push(new_id);
+            }
+            (older_ids, newer_ids)
+        }));
+    }
+
+    // Shards 0 and 3 concurrently run 200 rounds of `asked_again_counted(..., Some(cutoff), ...)`.
+    for (slot, target_shard) in [(0_u8, 1_u64), (3_u8, 2_u64)] {
+        let (store, barrier, counts) = (
+            Arc::clone(&store),
+            Arc::clone(&barrier),
+            Arc::clone(&counts),
+        );
+        askers.push(thread::spawn(move || {
+            let _acting = DecisionSlot::new(slot).enter();
+            barrier.wait();
+            for r in 0..200_u64 {
+                let req = req_fp(50_000 + target_shard * 1_000 + r);
+                ask_counted_before(&store, gw, req, cutoff, &counts);
+            }
+        }));
+    }
+
+    let mut all_older = Vec::with_capacity(400);
+    let mut all_newer = Vec::with_capacity(400);
+    for h in issuers {
+        let (old_ids, new_ids) = h.join().expect("join issuer");
+        all_older.extend(old_ids);
+        all_newer.extend(new_ids);
+    }
+    for h in askers {
+        h.join().expect("join asker");
+    }
+
+    // Final deterministic sweep at `cutoff` catches any older lease issued after its concurrent ask.
+    let _acting = DecisionSlot::new(0).enter();
+    for target_shard in [1_u64, 2] {
+        for r in 0..200_u64 {
+            let req = req_fp(50_000 + target_shard * 1_000 + r);
+            ask_counted_before(&store, gw, req, cutoff, &counts);
+        }
+    }
+
+    let revoked_newer = all_newer
+        .iter()
+        .filter(|&&id| MemoryStore::get(&store, gw, id).is_none())
+        .count();
+    let surviving_older = all_older
+        .iter()
+        .filter(|&&id| MemoryStore::get(&store, gw, id).is_some())
+        .count();
+    assert_eq!(revoked_newer, 0, "no newer lease (> cutoff) may be revoked");
+    assert_eq!(
+        surviving_older, 0,
+        "every older lease (< cutoff) must be abandoned"
+    );
 }

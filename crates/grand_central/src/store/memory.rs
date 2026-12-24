@@ -2870,21 +2870,38 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn has_waiting(&self, (gateway, request): turn::RequestKey) -> bool {
-        self.records.iter().any(|(key, held)| {
-            key.0 == gateway && held.record.request == request && self.waits(key, held)
-        })
+    fn matches_asked_again(
+        &self,
+        key: &Key,
+        held: &Held,
+        (gateway, request): turn::RequestKey,
+        before: Option<Instant>,
+    ) -> bool {
+        key.0 == gateway
+            && held.record.request == request
+            && before.is_none_or(|cutoff| held.record.issued_at <= cutoff)
+            && self.waits(key, held)
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn end_asked_again(&mut self, (gateway, request): turn::RequestKey) -> Vec<Sides> {
+    pub(super) fn has_waiting(&self, target: turn::RequestKey, before: Option<Instant>) -> bool {
+        self.records
+            .iter()
+            .any(|(key, held)| self.matches_asked_again(key, held, target, before))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn end_asked_again(
+        &mut self,
+        target: turn::RequestKey,
+        before: Option<Instant>,
+    ) -> Vec<Sides> {
         let keys: Vec<Key> = self
             .records
             .iter()
             .filter_map(|(&key, held)| {
-                let matched =
-                    key.0 == gateway && held.record.request == request && self.waits(&key, held);
-                matched.then_some(key)
+                self.matches_asked_again(&key, held, target, before)
+                    .then_some(key)
             })
             .collect();
         keys.iter().filter_map(|key| self.abandon(key)).collect()
@@ -3138,7 +3155,7 @@ impl MemoryStore {
         }
 
         let ended = std::cell::Cell::new(false);
-        self.asked_again_counted(gateway, request, Capture(&ended));
+        self.asked_again_counted(gateway, request, None, Capture(&ended));
         ended.get()
     }
 
@@ -3148,6 +3165,7 @@ impl MemoryStore {
         &self,
         gateway: GatewayId,
         request: u64,
+        foreign_before: Option<Instant>,
         counter: impl CountAskedAgain,
     ) {
         let at = self.acting();
@@ -3156,7 +3174,7 @@ impl MemoryStore {
         if !self.applied(at, &mut leases) {
             return;
         }
-        self.scan_idle(at, leases, (gateway, request), counter);
+        self.scan_idle(at, leases, (gateway, request), foreign_before, counter);
     }
 
     #[cfg(feature = "controller")]

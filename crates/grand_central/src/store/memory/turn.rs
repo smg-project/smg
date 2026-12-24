@@ -880,7 +880,8 @@ mod cross {
 
     pub(in super::super) type RequestKey = (GatewayId, u64);
 
-    /// Records the outcome of an acted-on `asked_again` check without heap allocation.
+    /// Records the outcome of an acted-on `asked_again` check without heap allocation;
+    /// unwind safety is a store-level invariant for any `tell_through` notifier.
     pub(crate) trait CountAskedAgain {
         fn record(&self, ended: bool);
     }
@@ -918,9 +919,10 @@ mod cross {
             at: usize,
             leases: &mut Leases,
             key: RequestKey,
+            before: Option<Instant>,
             on_ended: impl FnOnce(),
         ) {
-            let found = leases.end_asked_again(key);
+            let found = leases.end_asked_again(key, before);
             if found.is_empty() {
                 return;
             }
@@ -937,10 +939,12 @@ mod cross {
             me: usize,
             mut own: Turn<'_>,
             key: RequestKey,
+            foreign_before: Option<Instant>,
             counter: impl CountAskedAgain,
         ) {
             let mut sync = SyncCount::new(counter);
-            self.end_retry(me, &mut own, key, || sync.mark_ended());
+            // Own shard drains its queue in FIFO order, so every waiting lease on `me` predates this ask.
+            self.end_retry(me, &mut own, key, None, || sync.mark_ended());
             // Turn lock order allows at most one file turn at a time: release `me` before foreign files.
             drop(own);
 
@@ -948,17 +952,22 @@ mod cross {
                 if at == me {
                     continue;
                 }
+                // Skip active shards before `try_take` so retries never stall a busy shard's turn mutex.
+                if !file.may_act() {
+                    continue;
+                }
                 // Non-blocking take prevents stalling on a contended turn or forming a lock cycle.
                 let Some(mut turn) = file.try_take() else {
                     continue;
                 };
-                // Check for a matching waiter before `applied` so unrelated files stay untouched.
-                if !turn.has_waiting(key) {
+                // Check for a matching waiter before `applied` so unrelated idle files stay untouched
+                // (deliberately skipping unapplied frames that could refile an expired remembered pair).
+                if !turn.has_waiting(key, foreign_before) {
                     continue;
                 }
                 // `applied` drains preceding ring frames first and returns `false` if `at_work`.
                 if self.applied(at, &mut turn) {
-                    self.end_retry(at, &mut turn, key, || sync.mark_ended());
+                    self.end_retry(at, &mut turn, key, foreign_before, || sync.mark_ended());
                 }
             }
         }

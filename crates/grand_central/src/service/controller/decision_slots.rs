@@ -1045,7 +1045,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => self.asked_again(request, gateway),
+                    None => self.asked_again(request, gateway, received),
                 }
             }
         }
@@ -1057,7 +1057,7 @@ impl Deciding {
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) {
+    fn asked_again(&self, request: &Checked, gateway: GatewayId, received: Instant) {
         use crate::store::memory::CountAskedAgain;
 
         struct DeciderAgain<'a>(&'a DecideStats);
@@ -1069,7 +1069,12 @@ impl Deciding {
         }
 
         let Reads { store, counts, .. } = &self.reads;
-        store.asked_again_counted(gateway, fingerprint(request.id()), DeciderAgain(counts));
+        store.asked_again_counted(
+            gateway,
+            fingerprint(request.id()),
+            Some(received),
+            DeciderAgain(counts),
+        );
     }
 
     #[cold]
