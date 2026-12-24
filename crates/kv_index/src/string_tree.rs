@@ -3,7 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -15,8 +15,9 @@ use rustc_hash::FxBuildHasher;
 
 use super::{
     common::{
-        credit_size_row, ensure_root_rows, intern_tenant, MatchResult, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        acquire_leaf_state, credit_size_row, ensure_root_rows, intern_tenant, EvictGuard,
+        MatchResult, SizeMap, TenantBitset, TenantHashBuilder, TenantId, TenantKey, TenantMap,
+        MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -130,6 +131,13 @@ fn take_chars(s: &str, n: usize) -> String {
         .nth(n)
         .map(|(idx, _)| s[..idx].to_string())
         .unwrap_or_else(|| s.to_string())
+}
+
+macro_rules! hook {
+    ($f:ident $(($($a:expr),*))?) => {{
+        #[cfg(test)]
+        tests::$f($($($a),*)?);
+    }};
 }
 
 #[cfg(test)]
@@ -251,6 +259,21 @@ fn get_epoch() -> u64 {
     EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Shared prefix-extension guard serialized against [`EvictGuard`].
+struct ExtendGuard<'a>(&'a AtomicU32);
+impl<'a> ExtendGuard<'a> {
+    fn lock(node: &'a Node) -> Self {
+        hook!(on_extend_lock(&node.leaf_state));
+        acquire_leaf_state(&node.leaf_state);
+        Self(&node.leaf_state)
+    }
+}
+impl Drop for ExtendGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct Node {
     /// Children nodes indexed by first character.
     /// Using custom hasher optimized for char keys.
@@ -261,6 +284,7 @@ struct Node {
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
     parent_ptr: AtomicUsize,
     last_tenant: RwLock<Option<TenantKey>>,
+    leaf_state: AtomicU32,
     /// Hash of the root-to-node path set by a hashed insert ending here; `0` when none did.
     path_hash: AtomicU64,
 }
@@ -312,6 +336,12 @@ impl Node {
     fn is_empty(&self) -> bool {
         self.children.is_empty() && self.tenant_last_access_time.is_empty()
     }
+}
+
+type ParentFilter<'a> = Option<(&'a NodeRef, &'a TenantHashMap<u64>)>;
+
+fn lost_on_parent(pf: ParentFilter<'_>, t: &TenantKey) -> bool {
+    pf.is_some_and(|(p, pt)| pt.contains_key(t) && !p.tenant_last_access_time.contains_key(t))
 }
 
 /// A split re-parents a node in the same `text` write section that truncates it, so walkers check
@@ -521,6 +551,7 @@ impl Tree {
                 parent: RwLock::new(None),
                 parent_ptr: AtomicUsize::new(0),
                 last_tenant: RwLock::new(None),
+                leaf_state: AtomicU32::new(0),
                 path_hash: AtomicU64::new(0),
             }),
             tenant_char_count: DashMap::with_hasher_and_shard_amount(
@@ -637,6 +668,55 @@ impl Tree {
         }
     }
 
+    fn node_link(node: &NodeRef) -> Option<(NodeRef, char)> {
+        let text = node.text.read();
+        let parent = node.parent.read().as_ref().and_then(Weak::upgrade)?;
+        Some((parent, text.first_char()?))
+    }
+
+    fn record_if_live(&self, node: &NodeRef, naming: Naming) {
+        let skip = match naming {
+            Naming::None => true,
+            Naming::Newest(h) => node.path_hash.load(Ordering::Relaxed) == h,
+            Naming::UnlessNamed(_) => node.path_hash.load(Ordering::Relaxed) != 0,
+        };
+        if skip || Arc::ptr_eq(node, &self.root) {
+            return;
+        }
+        while let Some((parent, first_char)) = Self::node_link(node) {
+            let edge = parent.children.get(&first_char);
+            if edge.as_ref().is_some_and(|e| Arc::ptr_eq(e.value(), node)) {
+                if !node.is_empty() {
+                    self.record(node, naming);
+                }
+                return;
+            }
+            drop(edge);
+            if node.text.read().first_char() == Some(first_char) && node_parent_is(node, &parent) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn make_leaf(&self, parent: &NodeRef, text: &str, t: &TenantKey, naming: Naming) -> NodeRef {
+        let leaf = Arc::new(Node {
+            children: new_children_map(),
+            text: RwLock::new(NodeText::new(text.to_string())),
+            tenant_last_access_time: new_tenant_map(),
+            parent: RwLock::new(Some(Arc::downgrade(parent))),
+            parent_ptr: AtomicUsize::new(Arc::as_ptr(parent) as usize),
+            last_tenant: RwLock::new(Some(TenantKey::clone(t))),
+            leaf_state: AtomicU32::new(0),
+            path_hash: AtomicU64::new(0),
+        });
+        self.add_tenant_chars(t, text.chars().count() + NODE_WEIGHT);
+        leaf.tenant_last_access_time
+            .insert(TenantKey::clone(t), get_epoch());
+        self.record(&leaf, naming);
+        leaf
+    }
+
     /// The entry stays when the exchange lost to this same hash: a request wrote that same entry,
     /// and removing it would leave a named node no lookup reaches.
     fn claim_unless_named(&self, node: &NodeRef, path_hash: u64) {
@@ -734,31 +814,17 @@ impl Tree {
                 (above, prev, remaining) = (None, Arc::clone(&self.root), text);
                 continue;
             }
+            let _extend = above.is_some().then(|| ExtendGuard::lock(&prev));
+            if above.is_some() && !prev.tenant_last_access_time.contains_key(&tenant_id) {
+                drop((_extend, edge));
+                (above, prev, remaining) = (None, Arc::clone(&self.root), text);
+                continue;
+            }
+            hook!(on_extend_publish(above.is_some()));
 
             let step = match prev.children.entry(first_char) {
                 Entry::Vacant(entry) => {
-                    // No match - create new node with remaining text (this is the leaf)
-                    // Compute remaining char count lazily - only here when creating leaf
-                    let remaining_char_count = remaining.chars().count();
-                    let epoch = get_epoch();
-
-                    let new_node = Arc::new(Node {
-                        children: new_children_map(),
-                        text: RwLock::new(NodeText::new(remaining.to_string())),
-                        tenant_last_access_time: new_tenant_map(),
-                        parent: RwLock::new(Some(Arc::downgrade(&prev))),
-                        parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
-                        last_tenant: RwLock::new(Some(TenantKey::clone(&tenant_id))),
-                        path_hash: AtomicU64::new(0),
-                    });
-
-                    self.add_tenant_chars(&tenant_id, remaining_char_count + NODE_WEIGHT);
-                    new_node
-                        .tenant_last_access_time
-                        .insert(TenantKey::clone(&tenant_id), epoch);
-                    self.record(&new_node, naming);
-
-                    entry.insert(new_node);
+                    entry.insert(self.make_leaf(&prev, remaining, &tenant_id, naming));
                     InsertStep::Done
                 }
 
@@ -796,6 +862,7 @@ impl Tree {
                             parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
                             tenant_last_access_time: tenant_map,
                             last_tenant: RwLock::new(last_tenant),
+                            leaf_state: AtomicU32::new(0),
                             path_hash: AtomicU64::new(0),
                         });
                         // The prefix node counts one node weight more per cloned tenant, before any
@@ -803,11 +870,21 @@ impl Tree {
                         for entry in &new_node.tenant_last_access_time {
                             self.add_tenant_chars(entry.key(), NODE_WEIGHT);
                         }
+                        // Attach and credit before exposing `new_node` via `matched_node.parent`.
+                        if new_node.attach_tenant_if_absent(&tenant_id, 0) {
+                            self.add_tenant_chars(&tenant_id, matched_text_count + NODE_WEIGHT);
+                        }
+                        let suffix = &remaining[shared_bytes..];
+                        if let Some(suffix_first) = suffix.chars().next() {
+                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, naming);
+                            new_node.children.insert(suffix_first, leaf);
+                        }
                         // Populate the split node's child link before exposing it via
                         // `matched_node.parent`, so upward readers never see a half-linked split.
                         new_node
                             .children
                             .insert(first_new_char, Arc::clone(&matched_node));
+                        hook!(on_split_link(&new_node));
                         *matched_node.parent.write() = Some(Arc::downgrade(&new_node));
                         matched_node
                             .parent_ptr
@@ -815,14 +892,12 @@ impl Tree {
                         *matched_node_text_write = contracted_text;
                         drop(matched_node_text_write);
 
-                        // Attach before publication: the node is unreachable, so the return is
-                        // authoritative and the prefix is credited exactly once even against a
-                        // concurrent same-tenant replay.
-                        if new_node.attach_tenant_if_absent(&tenant_id, 0) {
-                            self.add_tenant_chars(&tenant_id, matched_text_count + NODE_WEIGHT);
-                        }
+                        hook!(on_split_attach);
 
                         entry.insert(Arc::clone(&new_node));
+                        if !suffix.is_empty() {
+                            return;
+                        }
 
                         InsertStep::Continue {
                             next_prev: new_node,
@@ -835,6 +910,7 @@ impl Tree {
                             &matched_node,
                             &tenant_id,
                             matched_node_text_count + NODE_WEIGHT,
+                            0,
                         );
 
                         InsertStep::Continue {
@@ -845,6 +921,7 @@ impl Tree {
                 }
             };
 
+            drop(_extend);
             drop(edge);
             match step {
                 InsertStep::Done => return, // New leaf created with timestamp, we're done
@@ -861,10 +938,12 @@ impl Tree {
 
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
+        hook!(on_leaf_touch);
         let epoch = get_epoch();
-        prev.tenant_last_access_time
-            .insert(TenantKey::clone(&tenant_id), epoch);
-        self.record(&prev, naming);
+        if let Some(mut entry) = prev.tenant_last_access_time.get_mut(&tenant_id) {
+            *entry = epoch;
+        }
+        self.record_if_live(&prev, naming);
     }
 
     /// Matches `text` against the tree and returns the tenant to route to with the matched and
@@ -1082,6 +1161,12 @@ impl Tree {
                 continue;
             }
             let parent = if i == 0 { &self.root } else { &path[i - 1] };
+            let _extend = (i > 0).then(|| ExtendGuard::lock(parent));
+            if i > 0 && !parent.tenant_last_access_time.contains_key(&tenant_id) {
+                lost_edge = true;
+                break;
+            }
+            hook!(on_extend_publish(i > 0));
             let edge = parent.children.get(&keys[i]);
             if !edge
                 .as_ref()
@@ -1094,7 +1179,7 @@ impl Tree {
             // and clones the tenant map in one write section, so the match-time count could
             // over-credit.
             let text_guard = node.text.read();
-            self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT);
+            self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT, 0);
             drop(text_guard);
             drop(edge);
         }
@@ -1107,14 +1192,16 @@ impl Tree {
                 path_hash.map_or(Naming::None, Naming::Newest),
             );
         } else if remaining.is_empty() {
+            hook!(on_leaf_touch);
             let epoch = get_epoch();
             let leaf = match current {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), epoch);
-            self.record_hash(leaf, path_hash);
+            if let Some(mut entry) = leaf.tenant_last_access_time.get_mut(&tenant_id) {
+                *entry = epoch;
+            }
+            self.record_if_live(leaf, path_hash.map_or(Naming::None, Naming::Newest));
         } else {
             let resume = current.map(|i| {
                 let parent = if i == 0 { &self.root } else { &path[i - 1] };
@@ -1298,6 +1385,7 @@ impl Tree {
                 continue;
             }
 
+            let _evict = EvictGuard::lock(&node.leaf_state);
             let is_still_leaf = node.tenant_last_access_time.contains_key(tenant.as_ref())
                 && !node.children.iter().any(|child| {
                     child
@@ -1308,9 +1396,15 @@ impl Tree {
             if !is_still_leaf {
                 continue;
             }
+            hook!(on_evict_leaf);
+            if self.total_char_size() <= max_size {
+                break;
+            }
 
             let node_len = self.remove_tenant_from_node(&node, &tenant);
+            drop(_evict);
             self.sub_tenant_chars(&tenant, node_len);
+            hook!(on_evict_parent);
 
             let parent_opt = node.parent.read().as_ref().and_then(Weak::upgrade);
 
@@ -1596,31 +1690,42 @@ impl Tree {
     }
 
     /// The count is written ahead of the ownership and taken back if another insert attached first,
-    /// so a removal always finds the count it debits.
-    fn attach_counted(&self, node: &NodeRef, tenant_id: &TenantKey, size: usize) {
+    /// so a removal always finds the count it debits. Returns whether this call attached.
+    fn attach_counted(&self, node: &Node, tenant_id: &TenantKey, size: usize, stamp: u64) -> bool {
         if node.tenant_last_access_time.contains_key(tenant_id) {
-            return;
+            return false;
         }
         self.add_tenant_chars(tenant_id, size);
-        if !node.attach_tenant_if_absent(tenant_id, 0) {
+        if !node.attach_tenant_if_absent(tenant_id, stamp) {
             self.sub_tenant_chars(tenant_id, size);
-            // A removal of the tenant that ran since the count was written took it off the root, so
-            // the row leaves at zero; an eviction never takes the root and keeps a zero row.
-            if !self.root.tenant_last_access_time.contains_key(tenant_id) {
-                self.drop_count_at_zero(tenant_id);
-            }
+            return false;
         }
+        true
     }
 
+    /// A row debited to zero leaves once the root stops listing the tenant, which only a removal
+    /// does; the root is read under the count's shard lock, the ensure_root_rows_cold order.
     fn sub_tenant_chars(&self, tenant_id: &TenantId, chars: usize) {
         if chars == 0 {
             return;
         }
-        if let Some(mut count) = self.tenant_char_count.get_mut(tenant_id.as_ref()) {
-            let removed = chars.min(*count);
-            *count -= removed;
-            self.total_char_count.fetch_sub(removed, Ordering::Relaxed);
-        }
+        self.tenant_char_count
+            .remove_if_mut(tenant_id.as_ref(), |key, count| {
+                let removed = chars.min(*count);
+                *count -= removed;
+                self.total_char_count.fetch_sub(removed, Ordering::Relaxed);
+                if *count == 0
+                    && !self
+                        .root
+                        .tenant_last_access_time
+                        .contains_key(tenant_id.as_ref())
+                {
+                    self.root_tenants.remove(key.slot());
+                    true
+                } else {
+                    false
+                }
+            });
     }
 
     /// Not synchronized with concurrent mutation: callers must quiesce writers first.
@@ -2240,6 +2345,7 @@ impl Tree {
                 parent: RwLock::new(Some(Arc::downgrade(target))),
                 parent_ptr: AtomicUsize::new(Arc::as_ptr(target) as usize),
                 last_tenant: RwLock::new(None),
+                leaf_state: AtomicU32::new(0),
                 path_hash: AtomicU64::new(0),
             });
 
@@ -2449,7 +2555,7 @@ impl Tree {
             pending: PendingRemote,
         }
 
-        self.merge_remote_tenants(local_root, &remote_nodes[0].tenants, || {
+        self.merge_remote_tenants(local_root, None, &remote_nodes[0].tenants, || {
             local_root.text.read().char_count()
         });
         if remote_nodes[0].children.is_empty() {
@@ -2465,6 +2571,10 @@ impl Tree {
         }];
 
         while let Some(frame) = stack.last_mut() {
+            let pt = match frame.pending {
+                PendingRemote::Children { node_idx, .. }
+                | PendingRemote::Remainder { node_idx, .. } => &remote_nodes[node_idx].tenants,
+            };
             let (rc, remote_idx, remainder_text) = match &mut frame.pending {
                 PendingRemote::Children {
                     node_idx,
@@ -2491,14 +2601,35 @@ impl Tree {
                 }
             };
             let local = Arc::clone(&frame.local);
+            let pf = (!Arc::ptr_eq(&local, &self.root)).then_some((&local, pt));
+            let mut above = pf.and_then(|_| Self::node_link(&local));
             let remote_node = &remote_nodes[remote_idx];
+            let rt = &remote_node.tenants;
             let remote_text = remainder_text.as_ref().unwrap_or(&remote_node.text);
 
             let mut cloned_graft: Option<(NodeRef, TenantHashMap<usize>)> = None;
             loop {
+                let edge = above.as_ref().and_then(|(p, k)| p.children.get(k));
+                if pf.is_some() && !edge.as_deref().is_some_and(|e| Arc::ptr_eq(e, &local)) {
+                    drop(edge);
+                    above = above.and_then(|(ap, ak)| {
+                        Self::node_link(&local).filter(|(p, k)| !Arc::ptr_eq(p, &ap) || *k != ak)
+                    });
+                    if above.is_some() {
+                        continue;
+                    }
+                    stack.pop();
+                    break;
+                }
+                let _extend = pf.map(|(p, _)| ExtendGuard::lock(p));
+                hook!(on_extend_publish(pf.is_some() && cloned_graft.is_some()));
                 match local.children.entry(rc) {
                     Entry::Vacant(entry) => {
                         if let Some((cloned, deltas)) = cloned_graft.take() {
+                            if deltas.keys().any(|t| lost_on_parent(pf, t)) {
+                                drop((entry, _extend, edge));
+                                continue;
+                            }
                             for (tenant_id, chars) in deltas {
                                 self.add_tenant_chars(&tenant_id, chars);
                             }
@@ -2506,13 +2637,18 @@ impl Tree {
                             break;
                         }
                         // Drop `entry` before cloning so the shard write lock covers only delta credit and insert.
-                        drop(entry);
-                        cloned_graft = Some(Self::clone_subtree_as(
+                        drop((entry, _extend, edge));
+                        cloned_graft = Self::clone_subtree_as(
                             remote_nodes,
                             remote_idx,
                             remote_text.clone_text(),
                             Some(&local),
-                        ));
+                            pf,
+                        );
+                        hook!(on_clone_done(pf.is_some()));
+                        if cloned_graft.is_none() {
+                            break;
+                        }
                     }
                     Entry::Occupied(mut entry) => {
                         let local_child = Arc::clone(entry.get());
@@ -2522,9 +2658,7 @@ impl Tree {
                         let shared = shared_prefix_count(local_text.as_str(), remote_text.as_str());
 
                         if shared == local_chars && shared == remote_chars {
-                            self.merge_remote_tenants(&local_child, &remote_node.tenants, || {
-                                local_chars
-                            });
+                            self.merge_remote_tenants(&local_child, pf, rt, || local_chars);
                             drop(local_text);
                             drop(entry);
 
@@ -2538,9 +2672,7 @@ impl Tree {
                                 });
                             }
                         } else if shared == local_chars {
-                            self.merge_remote_tenants(&local_child, &remote_node.tenants, || {
-                                local_chars
-                            });
+                            self.merge_remote_tenants(&local_child, pf, rt, || local_chars);
                             drop(local_text);
                             drop(entry);
 
@@ -2582,12 +2714,13 @@ impl Tree {
                                 parent: RwLock::new(Some(Arc::downgrade(&local))),
                                 parent_ptr: AtomicUsize::new(Arc::as_ptr(&local) as usize),
                                 last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
+                                leaf_state: AtomicU32::new(0),
                                 path_hash: AtomicU64::new(0),
                             });
                             for t in &split_node.tenant_last_access_time {
                                 self.add_tenant_chars(t.key(), NODE_WEIGHT);
                             }
-                            self.merge_remote_tenants(&split_node, &remote_node.tenants, || shared);
+                            self.merge_remote_tenants(&split_node, pf, rt, || shared);
 
                             split_node
                                 .children
@@ -2632,25 +2765,21 @@ impl Tree {
     fn merge_remote_tenants(
         &self,
         node: &NodeRef,
+        parent: ParentFilter<'_>,
         remote_tenants: &TenantHashMap<u64>,
         edge_chars: impl Fn() -> usize,
     ) {
+        let weight = self.weight_of(node);
         for (tenant_id, &remote_epoch) in remote_tenants {
-            let is_new = !node.tenant_last_access_time.contains_key(tenant_id);
-
-            let should_update = node
-                .tenant_last_access_time
-                .get(tenant_id)
-                .map(|local_epoch| remote_epoch > *local_epoch)
-                .unwrap_or(true);
-
-            if should_update {
-                node.tenant_last_access_time
-                    .insert(TenantKey::clone(tenant_id), remote_epoch);
-
-                if is_new {
-                    self.add_tenant_chars(tenant_id, edge_chars() + self.weight_of(node));
-                }
+            if lost_on_parent(parent, tenant_id) {
+                continue;
+            }
+            if !node.tenant_last_access_time.contains_key(tenant_id)
+                && self.attach_counted(node, tenant_id, edge_chars() + weight, remote_epoch)
+            {
+                hook!(on_merge_attach(weight > 0));
+            } else if let Some(mut local_epoch) = node.tenant_last_access_time.get_mut(tenant_id) {
+                *local_epoch = (*local_epoch).max(remote_epoch);
             }
         }
     }
@@ -2666,9 +2795,6 @@ impl Tree {
             for entry in &curr.tenant_last_access_time {
                 let tenant_id = entry.key();
                 self.sub_tenant_chars(tenant_id, edge_chars + NODE_WEIGHT);
-                if !self.root.tenant_last_access_time.contains_key(tenant_id) {
-                    self.drop_count_at_zero(tenant_id);
-                }
             }
             for child_entry in &curr.children {
                 stack.push(Arc::clone(child_entry.value()));
@@ -2682,7 +2808,10 @@ impl Tree {
         root_idx: usize,
         root_text: NodeText,
         parent: Option<&NodeRef>,
-    ) -> (NodeRef, TenantHashMap<usize>) {
+        pf: ParentFilter<'_>,
+    ) -> Option<(NodeRef, TenantHashMap<usize>)> {
+        hook!(on_clone_start(pf.is_some()));
+        let lost = std::cell::RefCell::new(TenantHashMap::<bool>::default());
         let mut deltas: TenantHashMap<usize> = TenantHashMap::default();
         let build_node = |node: &RemoteNode,
                           text: NodeText,
@@ -2691,33 +2820,54 @@ impl Tree {
          -> NodeRef {
             let chars = text.char_count();
             let tenant_map = new_tenant_map();
+            let mut lost = lost.borrow_mut();
             for (tenant_id, &epoch) in &node.tenants {
+                if pf.is_some()
+                    && *lost.entry(TenantKey::clone(tenant_id)).or_insert_with(|| {
+                        hook!(on_clone_probe);
+                        lost_on_parent(pf, tenant_id)
+                    })
+                {
+                    continue;
+                }
                 tenant_map.insert(TenantKey::clone(tenant_id), epoch);
                 *deltas.entry(TenantKey::clone(tenant_id)).or_insert(0) += chars + NODE_WEIGHT;
             }
+            let last = node
+                .last_tenant
+                .clone()
+                .filter(|t| tenant_map.contains_key(t));
             Arc::new(Node {
                 children: new_children_map(),
                 text: RwLock::new(text),
                 tenant_last_access_time: tenant_map,
                 parent: RwLock::new(parent_ref.map(Arc::downgrade)),
                 parent_ptr: AtomicUsize::new(parent_ref.map_or(0, |p| Arc::as_ptr(p) as usize)),
-                last_tenant: RwLock::new(node.last_tenant.clone()),
+                last_tenant: RwLock::new(last),
+                leaf_state: AtomicU32::new(0),
                 path_hash: AtomicU64::new(0),
             })
         };
 
         let root_clone = build_node(&remote_nodes[root_idx], root_text, parent, &mut deltas);
         let mut stack = vec![(root_idx, Arc::clone(&root_clone))];
+        let mut edges = Vec::new();
         while let Some((src_idx, dst)) = stack.pop() {
             for &(key, child_idx) in &remote_nodes[src_idx].children {
+                hook!(on_clone_child(pf.is_some()));
                 let child = &remote_nodes[child_idx];
                 let dst_child = build_node(child, child.text.clone_text(), Some(&dst), &mut deltas);
                 dst.children.insert(key, Arc::clone(&dst_child));
+                if pf.is_some() && dst_child.tenant_last_access_time.is_empty() {
+                    edges.push((Arc::clone(&dst), key, Arc::clone(&dst_child)));
+                }
                 stack.push((child_idx, dst_child));
             }
         }
-
-        (root_clone, deltas)
+        for (p, k, _) in edges.into_iter().rev().filter(|(_, _, c)| c.is_empty()) {
+            p.children.remove(&k);
+        }
+        (pf.is_none() || !root_clone.is_empty()).then_some((root_clone, deltas))
     }
 }
 

@@ -25,7 +25,7 @@ mod service;
 mod session;
 mod settings;
 mod snapshot;
-pub(crate) use crate::document::operator::{spec_store, SpecRejected};
+pub(crate) use crate::document::operator::SpecRejected;
 pub(crate) mod tls;
 mod warm_lists;
 mod warm_up;
@@ -57,7 +57,6 @@ pub use self::{
     readiness::{Readiness, State},
     replication::election::{ElectionConfig, LeaseError, LeasePlace},
     run::{run, run_dialing},
-    spec_store::StoreRefused,
     tls::TlsError,
 };
 use self::{
@@ -68,13 +67,12 @@ use self::{
         standby::{Lag, LagWriter, Standby},
     },
     service::{Service, Shared},
-    spec_store::SpecStore,
     workers::worker_objects,
 };
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
-    document::operator::spec_file::SpecFile,
+    document::{operator::spec_file::SpecFile, spec::PolicySpec},
     service::{
         elector::{Elector, Fence},
         protocol::{ANSWER_WAIT, KEEPALIVE},
@@ -208,12 +206,6 @@ pub enum Error {
         #[source]
         source: SpecRejected,
     },
-    #[error("the spec store {}: {source}", .path.display())]
-    SpecStore {
-        path: PathBuf,
-        #[source]
-        source: StoreRefused,
-    },
     #[error("the election's lease: {0}")]
     Lease(#[source] LeaseError),
     #[error("the election thread: {0}")]
@@ -248,10 +240,11 @@ impl Controller {
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()
-            .answering_no_refusal_blocks()
+            .answering_refusal_blocks()
             .counting_no_worker_load()
             .asking_no_controller()
             .stating_places_by_frames()
+            .judged_also_by(PolicySpec::check_gateway_refusal_headers)
     }
 
     /// Validates the configuration, installs the process crypto provider, parses TLS, binds the
@@ -558,18 +551,42 @@ impl Controller {
     /// Takes the spec file at `path` as the spec source; refused when unreadable, invalid against
     /// [`Self::stage_registry`] or a second source.
     pub async fn spec_file(&mut self, path: impl Into<PathBuf>) -> Result<(), Error> {
+        self.spec_file_with(path, || ()).await
+    }
+
+    async fn spec_file_with<G>(
+        &mut self,
+        path: impl Into<PathBuf>,
+        before: impl FnOnce() -> G + Send + 'static,
+    ) -> Result<(), Error> {
         let path = path.into();
+        if self.spec_file.is_some() {
+            return Err(Error::SpecFile {
+                path,
+                source: SpecRejected::SecondSource,
+            });
+        }
         let generations = Arc::clone(&self.shared.generations);
-        // Under a shared lease a watch may publish only in the term that read the bytes.
+        // Stage the read off-thread so cancelling the future cannot commit past a later bind.
         let read = {
-            let (path, generations) = (path.clone(), Arc::clone(&generations));
-            tokio::task::spawn_blocking(move || SpecFile::start(path, generations))
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = before();
+                SpecFile::stage(path)
+            })
         };
-        match read.await {
-            Ok(Ok(file)) => self.spec_file = Some(file),
+        let staged = match read.await {
+            Ok(Ok(staged)) => staged,
             Ok(Err(source)) => return Err(Error::SpecFile { path, source }),
             Err(join) => return Err(Error::Task(join.to_string())),
-        }
+        };
+        let file = staged
+            .commit(Arc::clone(&generations))
+            .map_err(|source| Error::SpecFile {
+                path: path.clone(),
+                source,
+            })?;
+        self.spec_file = Some(file);
         info!(
             controller_id = %self.config.controller_id,
             path = %path.display(),
@@ -579,52 +596,6 @@ impl Controller {
         );
         self.metrics.spec(generations);
         Ok(())
-    }
-
-    /// Takes `dir` as the store of persistent specs, waiting up to [`Config::shutdown_grace`] for
-    /// its lock; refused beside a shared lease or when empty.
-    pub async fn spec_store(&mut self, dir: impl Into<PathBuf>) -> Result<(), Error> {
-        let path = dir.into();
-        let refused = |source| Error::SpecStore {
-            path: path.clone(),
-            source,
-        };
-        if self.config.election.lease.is_shared() {
-            return Err(refused(StoreRefused::BesideASharedLease));
-        }
-        // Avoid waiting on our own directory lock. The spec manager rechecks under its lock.
-        if self.shared.generations.bound() {
-            return Err(refused(StoreRefused::SecondSource));
-        }
-        let generations = Arc::clone(&self.shared.generations);
-        let metrics = Arc::clone(&self.metrics);
-        let controller_id = self.config.controller_id.clone();
-        let bound = {
-            let path = path.clone();
-            let wait = self.config.shutdown_grace;
-            // Keep the log and metrics with the bind in case the caller stops waiting.
-            tokio::task::spawn_blocking(move || {
-                let store = SpecStore::open_within(path, wait)?;
-                if store.is_empty() {
-                    return Err(StoreRefused::Empty);
-                }
-                let held = store.dir().to_owned();
-                generations.bind_store(store)?;
-                info!(
-                    controller_id = %controller_id,
-                    path = %held.display(),
-                    generation = generations.generation(),
-                    "spec store"
-                );
-                metrics.spec(generations);
-                Ok(())
-            })
-        };
-        match bound.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(source)) => Err(refused(source)),
-            Err(join) => Err(Error::Task(join.to_string())),
-        }
     }
 
     /// With a spec source bound, apply through it alone: a direct [`MemoryStore::apply`] checks
@@ -799,6 +770,11 @@ impl Controller {
         let sweep = shared.presence_task(stop.subscribe());
         tasks.spawn(async move {
             sweep.await;
+            Ok(())
+        });
+        let drains = Arc::clone(&shared).run_drains(stop.subscribe());
+        tasks.spawn(async move {
+            drains.await;
             Ok(())
         });
         // The store's engine has no task of its own to update admission load limits.

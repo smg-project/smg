@@ -373,6 +373,7 @@ fn a_rate_without_a_frame_count_names_the_missing_count() {
         total_frames: frames,
         container_frames: frames,
         from_container: false,
+        single_h264_track: false,
     };
     let cfg = VideoFetchConfig {
         sampling: FrameSampling::SteppedGroups {
@@ -417,6 +418,7 @@ fn managed_rounded_spread_reserves_pick_records_with_or_without_a_rate() {
             total_frames: Some(120),
             container_frames: Some(122),
             from_container: false,
+            single_h264_track: false,
         };
         assert_eq!(
             FrameSelection::from_metadata(probed, cfg)
@@ -456,6 +458,7 @@ fn a_container_claiming_no_frames_is_refused_under_the_rounded_spread_as_its_loa
         total_frames: Some(90),
         container_frames: claim,
         from_container: false,
+        single_h264_track: false,
     };
     let rounded = VideoFetchConfig {
         sampling: FrameSampling::EvenRounded,
@@ -496,6 +499,7 @@ fn a_clip_the_rate_walk_picks_nothing_of_is_refused_before_the_decode() {
         total_frames: frames,
         container_frames: frames,
         from_container: false,
+        single_h264_track: false,
     };
     let reason = refused_by_the_familys_rule(probed(Some(24.0), Some(5)), rate_walk_cfg(2.0, 2048))
         .expect("refused");
@@ -873,6 +877,7 @@ fn metadata(source_fps: Option<f64>, total_frames: Option<usize>) -> VideoMetada
         total_frames,
         container_frames: total_frames,
         from_container: false,
+        single_h264_track: false,
     }
 }
 
@@ -1573,6 +1578,124 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     assert!(
         peak > pixels && peak <= limit,
         "charged {peak} bytes for {pixels} bytes of pixels"
+    );
+}
+
+#[tokio::test]
+async fn a_container_size_mismatch_png_retry_drops_the_sizing_hint() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let Some(path) = small_clip(dir.path(), "narrow-no-probe-hint.mp4") else {
+        return;
+    };
+    narrow_first_sample_entry(&path, 32);
+    let mut metadata = probe_video_metadata(&path).await.expect("metadata");
+    assert!(metadata.from_container);
+    metadata.single_h264_track = true;
+    let config = up_to_cfg(4);
+    let selection =
+        FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
+    let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+
+    png_sizing_hint::LAST.with(|last| last.set(None));
+    probe_switch::UNAVAILABLE.with(|off| off.set(true));
+    let decoded = decode_video_with_ffmpeg_runners(
+        &path,
+        input_bytes,
+        config,
+        Some(metadata),
+        Some(&selection),
+        None,
+    )
+    .await;
+    probe_switch::UNAVAILABLE.with(|off| off.set(false));
+    assert!(matches!(decoded, Ok(DecodedVideoFrames::Images { .. })));
+    assert_eq!(
+        png_sizing_hint::LAST.with(std::cell::Cell::get),
+        Some(None),
+        "PNG retry after frame-size mismatch must not reuse disproved container dimensions"
+    );
+}
+
+#[tokio::test]
+async fn ffprobe_finite_overflow_is_refused_end_to_end_without_entering_unselected_road() {
+    let json =
+        br#"{"streams":[{"width":64,"height":64,"duration":"1e19","avg_frame_rate":"30/1"}]}"#;
+    let stated = parse_ffprobe_video_info(json).expect("ffprobe parses");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("overflow.mkv");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    unselected_switch::PASSES.with(|passes| passes.set(0));
+    unselected_switch::REFUSAL.with(|switch| {
+        switch.set(Some(|| {
+            MediaConnectorError::VideoDecode("unselected road entered".to_string())
+        }));
+    });
+    let result = decode_video_with_ffmpeg(&path, 0, VideoFetchConfig::default(), None).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    unselected_switch::REFUSAL.with(|switch| switch.set(None));
+    let passes = unselected_switch::PASSES.with(std::cell::Cell::get);
+    assert_eq!(
+        passes, 0,
+        "overflowing duration*fps must not enter the unselected road"
+    );
+    let Err(err) = result else {
+        panic!("overflowing duration*fps must be refused");
+    };
+    assert!(
+        is_video_budget_error(&err),
+        "expected video budget error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("SMG_VIDEO_MAX_DECODE_PIXELS"),
+        "unexpected error message: {err}"
+    );
+}
+
+#[tokio::test]
+async fn probe_derived_metadata_never_carries_the_h264_sizing_hint() {
+    let stated = ProbedVideoInfo {
+        width: Some(640),
+        height: Some(360),
+        duration_seconds: Some(2.0),
+        source_fps: Some(30.0),
+        total_frames: Some(60),
+        container_frames: Some(60),
+    };
+    let direct = video_metadata_from(stated, false).expect("direct metadata");
+    assert!(!direct.from_container);
+    assert!(!direct.single_h264_track);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("probe_only.mkv");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    let probed = probe_video_metadata(&path).await.expect("probed metadata");
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    assert!(!probed.from_container);
+    assert!(
+        !probed.single_h264_track,
+        "ffprobe-derived metadata must never carry the single-track H.264 sizing hint"
+    );
+
+    let available = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    let want_base = adaptive_decoder_threads(available, 1, None).to_string();
+    let frame_args = FfmpegFrameArgs::resampled("fps=1".to_string(), VideoFetchConfig::default());
+    let selection = FrameSelection::new(30.0, 60, 60, vec![0, 59]);
+    let cmd = ffmpeg_ppm_decode_command(&path, &frame_args, 1024, 1, probed, Some(&selection));
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let pos = args
+        .iter()
+        .position(|a| a == "-threads")
+        .expect("-threads flag");
+    assert_eq!(
+        args[pos + 1],
+        want_base,
+        "probe-derived metadata must use base decoder threads on a small clip"
     );
 }
 

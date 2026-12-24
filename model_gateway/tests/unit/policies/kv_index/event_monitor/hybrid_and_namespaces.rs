@@ -176,6 +176,8 @@ fn live_batch(seq: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
         dp_rank: None,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -201,6 +203,8 @@ fn snapshot_batch(
             unknown_before: 0,
         }),
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -234,9 +238,7 @@ fn reference_apply(reference: &mut ReferenceIndexer, worker: u32, batch: &KvEven
                     .map(|block| convert_kv_block(block, seed))
                     .collect();
                 let parent = stored.parent_block_hash.map(SequenceHash::from);
-                if reference.apply_stored(worker, &blocks, parent).is_err() {
-                    reference.apply_stored(worker, &blocks, None).unwrap();
-                }
+                let _ = reference.apply_stored(worker, &blocks, parent);
             }
             kv_cache_event::Data::Removed(removed) => {
                 let hashes: Vec<SequenceHash> = removed
@@ -455,6 +457,7 @@ fn namespace_gap_replay_and_eviction_preserve_per_namespace_isolation() {
             applied: 4,
             replay_pending: true,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -469,6 +472,7 @@ fn namespace_gap_replay_and_eviction_preserve_per_namespace_isolation() {
             applied: 6,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -559,6 +563,7 @@ fn namespace_duplicate_batches_do_not_resurrect_or_double_count_blocks() {
             applied: 12,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_ns_parity(
@@ -643,6 +648,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 1,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_ns_parity(
@@ -695,6 +701,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 20,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(index.worker_block_count(w1), 6);
@@ -732,6 +739,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 25,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(admit(&feed, id, &post_live), BatchOutcome::Applied);
@@ -745,6 +753,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 26,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     for phantom in [&pre_prompt, &pre_only, &post_restart, &abandoned_prompt] {
@@ -858,6 +867,7 @@ fn hybrid_publisher_restart_wipes_window_views_and_caps_depth_to_post_restart_wi
             applied: 2,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -958,6 +968,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
             applied: 9,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     let view = index.groups().get(w1).expect("hybrid worker group view");
@@ -1006,6 +1017,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
             applied: 12,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(admit(&feed1, id1, &post_live), BatchOutcome::Applied);
@@ -1016,6 +1028,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
             applied: 13,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(view.is_complete());
@@ -1143,6 +1156,7 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
             applied: 2,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -1245,4 +1259,201 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
         (10, 8)
     );
     assert_eq!(view.retained_blocks(), 14);
+}
+
+#[test]
+fn missing_parent_store_matches_reference_without_rerooting() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let mut reference = ReferenceIndexer::new();
+    let (feed, id, w1) = open_worker(&sink, &index, W1_URL);
+
+    let root_tokens = tokens_for(1, 1);
+    let orphan_tokens = tokens_for(1, 100);
+    let init = live_batch(1, vec![stored_in_ns(NS_BASE, None, &root_tokens, 10)]);
+    assert_eq!(admit(&feed, id, &init), BatchOutcome::Applied);
+    reference_apply(&mut reference, w1, &init);
+
+    let orphan = live_batch(
+        2,
+        vec![stored_in_ns(NS_BASE, Some(999), &orphan_tokens, 20)],
+    );
+    assert_eq!(admit(&feed, id, &orphan), BatchOutcome::Applied);
+    reference_apply(&mut reference, w1, &orphan);
+
+    assert_ns_parity(&index, &reference, w1, &orphan_tokens, &[(NS_BASE, 0)]);
+    assert_ns_parity(&index, &reference, w1, &root_tokens, &[(NS_BASE, 1)]);
+}
+
+#[test]
+fn window_only_backfilled_snapshot_replay_matches_live_application() {
+    use std::borrow::Cow;
+
+    use engine_servicer::{
+        kv_state::{LiveState, SnapshotChunks},
+        kv_wire::{
+            BlockHash, EventTail, Normalizer, WireBatch, WireEvent, WireRemoved, WireStored,
+            WireTokens,
+        },
+    };
+    use kv_index::compute_request_content_hashes;
+    use smg_worker::kv_events::apply::{apply_events, WorkerIndexState};
+
+    let wire_store = |hash: i64,
+                      parent: Option<i64>,
+                      tokens: Vec<u32>,
+                      kind: Option<&'static str>,
+                      window: Option<u32>| {
+        WireEvent::BlockStored(WireStored {
+            block_hashes: vec![BlockHash(hash)],
+            parent_block_hash: parent.map(BlockHash),
+            token_ids: WireTokens::Ids(tokens),
+            block_size: BLOCK_SIZE as i64,
+            lora_id: None,
+            lora_name: None,
+            cache_salt: None,
+            extra_keys: None,
+            tail: EventTail {
+                medium: Some(Cow::Borrowed("GPU")),
+                group_idx: Some(1),
+                kv_cache_spec_kind: kind.map(Cow::Borrowed),
+                kv_cache_spec_sliding_window: window,
+                ..Default::default()
+            },
+        })
+    };
+
+    let tok_a = vec![1, 2, 3, 4];
+    let tok_b = vec![5, 6, 7, 8];
+    let tok_c = vec![9, 10, 11, 12];
+    let mut prompt_ab = tok_a.clone();
+    prompt_ab.extend_from_slice(&tok_b);
+    let hashes_ab = compute_request_content_hashes(&prompt_ab, BLOCK_SIZE);
+
+    let mut normalizer = Normalizer::new();
+    let mut event_id = 0u64;
+    let b1 = normalizer.normalize_batch(
+        WireBatch {
+            ts: 1.0,
+            events: vec![wire_store(10, None, tok_a, None, None)],
+            dp_rank: Some(0),
+        },
+        1,
+        &mut event_id,
+    );
+    let b2 = normalizer.normalize_batch(
+        WireBatch {
+            ts: 2.0,
+            events: vec![
+                wire_store(20, Some(10), tok_b.clone(), None, None),
+                wire_store(20, Some(10), tok_b, None, None),
+                wire_store(30, None, tok_c, Some("sliding_window"), Some(128)),
+            ],
+            dp_rank: Some(0),
+        },
+        2,
+        &mut event_id,
+    );
+
+    let mut state = LiveState::new();
+    state.apply(&b1);
+    state.apply(&b2);
+    let snapshot: Vec<_> = SnapshotChunks::at(state.snapshot(), 2, 2.0, 0).collect();
+
+    let live_index = KvIndex::chain();
+    let live_w = live_index
+        .intern_worker("grpc://live:9000")
+        .expect("worker id");
+    let mut live_wb = WorkerIndexState::default();
+    apply_events(&b1.events, live_w, &live_index, &mut live_wb);
+    apply_events(&b2.events, live_w, &live_index, &mut live_wb);
+
+    let replay_index = KvIndex::chain();
+    let replay_w = replay_index
+        .intern_worker("grpc://replay:9000")
+        .expect("worker id");
+    assert_eq!(live_w, replay_w);
+    let mut replay_wb = WorkerIndexState::default();
+    for chunk in &snapshot {
+        apply_events(&chunk.events, replay_w, &replay_index, &mut replay_wb);
+    }
+
+    assert_eq!(replay_wb.counters.parentless_stores, 0);
+    assert_eq!(replay_index.debug_blocks(), live_index.debug_blocks());
+    assert_eq!(
+        live_index
+            .find_matches(&hashes_ab, false)
+            .scores
+            .get(&live_w)
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(
+        replay_index
+            .find_matches(&hashes_ab, false)
+            .scores
+            .get(&replay_w)
+            .copied(),
+        Some(2)
+    );
+
+    let remove_b = normalizer.normalize_batch(
+        WireBatch {
+            ts: 3.0,
+            events: vec![WireEvent::BlockRemoved(WireRemoved {
+                block_hashes: vec![BlockHash(20)],
+                tail: EventTail {
+                    medium: Some(Cow::Borrowed("GPU")),
+                    group_idx: Some(1),
+                    ..Default::default()
+                },
+            })],
+            dp_rank: Some(0),
+        },
+        3,
+        &mut event_id,
+    );
+
+    // One removal of B must keep its second live copy on both live and replayed indexes.
+    apply_events(&remove_b.events, live_w, &live_index, &mut live_wb);
+    apply_events(&remove_b.events, replay_w, &replay_index, &mut replay_wb);
+    assert_eq!(
+        live_index
+            .find_matches(&hashes_ab, false)
+            .scores
+            .get(&live_w)
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(
+        replay_index
+            .find_matches(&hashes_ab, false)
+            .scores
+            .get(&replay_w)
+            .copied(),
+        Some(2),
+        "single removal after window-only snapshot replay must keep the second copy of B"
+    );
+    assert_eq!(replay_index.debug_blocks(), live_index.debug_blocks());
+
+    // The second removal evicts B on both indexes.
+    apply_events(&remove_b.events, live_w, &live_index, &mut live_wb);
+    apply_events(&remove_b.events, replay_w, &replay_index, &mut replay_wb);
+    assert_eq!(
+        live_index
+            .find_matches(&hashes_ab, false)
+            .scores
+            .get(&live_w)
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(
+        replay_index
+            .find_matches(&hashes_ab, false)
+            .scores
+            .get(&replay_w)
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(replay_index.debug_blocks(), live_index.debug_blocks());
 }

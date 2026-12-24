@@ -1,17 +1,36 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, Weak,
+    },
 };
 
+use arc_swap::ArcSwap;
 use tokio::sync::watch;
 
-use super::subscription::SubscriptionKind;
+use super::{roster::EngineRoster, subscription::SubscriptionKind};
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
+
+pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
+pub(super) type DrainedMember = (Arc<dyn Worker>, u64, Arc<AtomicBool>);
+
+pub(super) struct DrainedActive {
+    pub abort: tokio::task::AbortHandle,
+    pub kind: SubscriptionKind,
+    pub roster: Weak<ArcSwap<EngineRoster>>,
+    pub drained_members: Arc<OnceLock<Vec<DrainedMember>>>,
+    pub done: watch::Receiver<()>,
+}
 
 pub(super) struct Member {
     pub worker: Weak<dyn Worker>,
     pub runtime: Option<Weak<WorkerRuntime>>,
     pub unavailable: Option<metrics::Gauge>,
+    pub live: DeliveryGate,
+    /// Set once the current slot task connects or delivers a load record to this membership;
+    /// replaced with a fresh flag whenever a new task spawns for the slot.
+    pub connected: Arc<AtomicBool>,
     pub model_id: String,
     pub kind: SubscriptionKind,
     pub refused: bool,
@@ -20,6 +39,9 @@ pub(super) struct Member {
 
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
+pub(super) type MemberConn = (Arc<dyn Worker>, Arc<AtomicBool>);
+pub(super) type DrainedSlot<T> = (String, T, Vec<MemberConn>, bool);
+type DrainingMember = (usize, Weak<dyn Worker>, Arc<AtomicBool>);
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
@@ -52,6 +74,95 @@ impl<T> EngineSlot<T> {
     }
 }
 
+struct GenEntry {
+    worker: Weak<dyn Worker>,
+    count: u64,
+    connected_drained: bool,
+    retrying_gen: Option<u64>,
+}
+
+/// Join and leave generations by object address. The `Weak` pins the allocation, so an address
+/// names one object while its entry stands, and pruning drops only dead objects: a live object's
+/// count never restarts (even on `Slots::drain`), so two equal reads mean no bump between.
+#[derive(Default)]
+pub(super) struct JoinGens {
+    gens: HashMap<usize, GenEntry>,
+    prune_at: usize,
+}
+
+impl JoinGens {
+    pub(super) fn get(&self, worker: &Arc<dyn Worker>) -> u64 {
+        self.gens
+            .get(&Arc::as_ptr(worker).addr())
+            .map_or(0, |e| e.count)
+    }
+
+    pub(super) fn is_connected_drained(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.gens
+            .get(&Arc::as_ptr(worker).addr())
+            .is_some_and(|e| e.connected_drained)
+    }
+
+    pub(super) fn unstarted_gen(&self, worker: &Arc<dyn Worker>) -> Option<u64> {
+        match self.gens.get(&Arc::as_ptr(worker).addr()) {
+            None => Some(0),
+            Some(e) if e.connected_drained => None,
+            Some(e) if e.count == 0 => Some(0),
+            Some(e) => e.retrying_gen.filter(|&g| g == e.count),
+        }
+    }
+
+    fn entry_mut(&mut self, worker: &Arc<dyn Worker>) -> &mut GenEntry {
+        let addr = Arc::as_ptr(worker).addr();
+        if !self.gens.contains_key(&addr) && self.gens.len() >= self.prune_at {
+            self.prune_dead();
+        }
+        self.gens.entry(addr).or_insert_with(|| GenEntry {
+            worker: Arc::downgrade(worker),
+            count: 0,
+            connected_drained: false,
+            retrying_gen: None,
+        })
+    }
+
+    fn bump(&mut self, worker: &Arc<dyn Worker>) -> &mut GenEntry {
+        let e = self.entry_mut(worker);
+        e.count += 1;
+        e
+    }
+
+    fn mark_joined(&mut self, worker: &Arc<dyn Worker>) {
+        let e = self.bump(worker);
+        e.connected_drained = false;
+        e.retrying_gen = None;
+    }
+
+    fn mark_connected_drained(&mut self, worker: &Arc<dyn Worker>) {
+        let e = self.bump(worker);
+        e.connected_drained = true;
+        e.retrying_gen = None;
+    }
+
+    fn record_retrying_gen(&mut self, worker: &Arc<dyn Worker>, expected: u64) {
+        if let Some(e) = self.gens.get_mut(&Arc::as_ptr(worker).addr()) {
+            if !e.connected_drained && e.count == expected {
+                e.retrying_gen = Some(expected);
+            }
+        }
+    }
+
+    fn clear_retrying_gen(&mut self, worker: &Arc<dyn Worker>) {
+        if let Some(e) = self.gens.get_mut(&Arc::as_ptr(worker).addr()) {
+            e.retrying_gen = None;
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        self.gens.retain(|_, e| e.worker.strong_count() > 0);
+        self.prune_at = self.gens.len().saturating_mul(2).max(64);
+    }
+}
+
 /// The slots by key. A slot stands while it has a member or a task; `get`,
 /// `get_mut`, `insert`, `remove` and `values` read and write the tasks as a
 /// map of them would.
@@ -60,7 +171,19 @@ pub(super) struct Slots<T> {
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
+    pub(super) retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
+    /// Mutated only under the collector's slot lock (via `join`, `leave`, `drain`,
+    /// `finish_draining`, `mark_connected_drained`, and retrying-gen helpers), and compared under
+    /// that lock; the inner mutex lets `arm_retire` and unstarted-stall cleanup snapshot before
+    /// awaiting the slot lock.
+    pub(super) join_gens: Arc<parking_lot::Mutex<JoinGens>>,
+    draining_by_task: HashMap<u64, (Vec<DrainingMember>, DrainedActive)>,
+    /// Active drained-task count by worker handle address; `Weak` entries in `draining_by_task` pin
+    /// each address.
+    draining_workers: HashMap<usize, usize>,
     waiting_count: usize,
+    #[cfg(test)]
+    pub(super) before_retire_stall: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<T> Default for Slots<T> {
@@ -69,7 +192,13 @@ impl<T> Default for Slots<T> {
             engines: HashMap::new(),
             keys: HashMap::new(),
             leaving: HashMap::new(),
+            retire_cancels: HashMap::new(),
+            join_gens: Arc::default(),
+            draining_by_task: HashMap::new(),
+            draining_workers: HashMap::new(),
             waiting_count: 0,
+            #[cfg(test)]
+            before_retire_stall: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -97,14 +226,111 @@ impl<T> Slots<T> {
         task
     }
 
-    /// Empty every slot: the members are dropped and the tasks handed out.
-    pub(super) fn drain(&mut self) -> Vec<(String, T)> {
+    /// Empty every slot: the members are dropped and each task is handed out with its live
+    /// members. Members of a slot whose task passes `active` get a generation bump, so no guard
+    /// armed before the drain clears a stall that task's stream may still set.
+    pub(super) fn drain(&mut self, mut active: impl FnMut(&T) -> bool) -> Vec<DrainedSlot<T>> {
         self.keys.clear();
+        self.retire_cancels.clear();
         self.waiting_count = 0;
-        self.engines
-            .drain()
-            .filter_map(|(key, slot)| Some((key, slot.task?)))
-            .collect()
+        let mut gens = self.join_gens.lock();
+        let mut out = Vec::with_capacity(self.engines.len());
+        for (key, slot) in self.engines.drain() {
+            let Some(task) = slot.task else {
+                continue;
+            };
+            let members: Vec<_> = slot
+                .members
+                .into_values()
+                .filter_map(|m| Some((m.worker.upgrade()?, m.connected)))
+                .collect();
+            let was_active = active(&task);
+            if was_active {
+                for (worker, _) in &members {
+                    gens.bump(worker);
+                }
+            }
+            out.push((key, task, members, was_active));
+        }
+        gens.prune_dead();
+        out
+    }
+
+    pub(super) fn mark_draining(&mut self, id: u64, members: &[MemberConn], active: DrainedActive) {
+        let mut tracked = Vec::with_capacity(members.len());
+        for (worker, connected) in members {
+            let addr = Arc::as_ptr(worker).addr();
+            *self.draining_workers.entry(addr).or_insert(0) += 1;
+            tracked.push((addr, Arc::downgrade(worker), Arc::clone(connected)));
+        }
+        if let Some((prev, _)) = self.draining_by_task.insert(id, (tracked, active)) {
+            for (addr, _, _) in prev {
+                self.decrement_draining(addr);
+            }
+        }
+    }
+
+    pub(super) fn draining_ids(&self) -> Vec<u64> {
+        self.draining_by_task.keys().copied().collect()
+    }
+
+    pub(super) fn draining_active(&self, id: u64) -> Option<&DrainedActive> {
+        self.draining_by_task.get(&id).map(|(_, active)| active)
+    }
+
+    pub(super) fn finish_draining(&mut self, id: u64) -> Option<DrainedActive> {
+        let (tracked, active) = self.draining_by_task.remove(&id)?;
+        for &(addr, _, _) in &tracked {
+            self.decrement_draining(addr);
+        }
+        let mut gens = self.join_gens.lock();
+        for (_, weak, connected) in tracked {
+            if connected.load(Ordering::SeqCst) {
+                if let Some(worker) = weak.upgrade() {
+                    gens.mark_connected_drained(&worker);
+                }
+            }
+        }
+        Some(active)
+    }
+
+    fn decrement_draining(&mut self, addr: usize) {
+        if let Some(count) = self.draining_workers.get_mut(&addr) {
+            if *count <= 1 {
+                self.draining_workers.remove(&addr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn is_draining(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.draining_workers
+            .contains_key(&Arc::as_ptr(worker).addr())
+    }
+
+    pub(super) fn join_gen(&self, worker: &Arc<dyn Worker>) -> u64 {
+        self.join_gens.lock().get(worker)
+    }
+
+    pub(super) fn is_connected_drained(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.join_gens.lock().is_connected_drained(worker)
+    }
+
+    pub(super) fn unstarted_gen(&self, worker: &Arc<dyn Worker>) -> Option<u64> {
+        self.join_gens.lock().unstarted_gen(worker)
+    }
+
+    pub(super) fn mark_connected_drained(&self, worker: &Arc<dyn Worker>) {
+        self.join_gens.lock().mark_connected_drained(worker);
+    }
+
+    pub(super) fn record_retrying_gen(&self, worker: &Arc<dyn Worker>, expected: u64) {
+        self.join_gens.lock().record_retrying_gen(worker, expected);
+    }
+
+    pub(super) fn clear_retrying_gen(&self, worker: &Arc<dyn Worker>) {
+        self.join_gens.lock().clear_retrying_gen(worker);
     }
 
     /// `worker` asks for a `kind` stream of the slot under `key`, in place of
@@ -121,6 +347,8 @@ impl<T> Slots<T> {
             runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
             unavailable: (kind == SubscriptionKind::Events)
                 .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
+            live: Arc::new(parking_lot::RwLock::new(true)),
+            connected: Arc::new(AtomicBool::new(false)),
             model_id,
             kind,
             refused: false,
@@ -130,15 +358,30 @@ impl<T> Slots<T> {
         if let Some(old) = filed.cloned() {
             self.leave(&old, worker.url());
         }
+        if let Some((cancel, _)) = self.retire_cancels.remove(worker.url()) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.join_gens.lock().mark_joined(worker);
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
         let old = slot.members.insert(worker.url().to_string(), member);
+        if let Some(prev) = &old {
+            *prev.live.write() = false;
+        }
         self.waiting_count -= usize::from(old.as_ref().is_some_and(|m| m.waiting_for_place));
         old
     }
 
     pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
         self.engines.get(key)?.members.get(url)
+    }
+
+    pub(super) fn reset_connected(&mut self, key: &str) {
+        if let Some(slot) = self.engines.get_mut(key) {
+            for member in slot.members.values_mut() {
+                member.connected = Arc::new(AtomicBool::new(false));
+            }
+        }
     }
 
     pub(super) fn refuse(&mut self, key: &str, url: &str) {
@@ -149,6 +392,19 @@ impl<T> Slots<T> {
         {
             self.waiting_count -= usize::from(std::mem::replace(&mut m.waiting_for_place, false));
             m.refused = true;
+            *m.live.write() = false;
+        }
+    }
+
+    pub(super) fn clear_refused(&mut self, key: &str, url: &str) {
+        if let Some(m) = self
+            .engines
+            .get_mut(key)
+            .and_then(|s| s.members.get_mut(url))
+        {
+            if std::mem::replace(&mut m.refused, false) {
+                m.live = Arc::new(parking_lot::RwLock::new(true));
+            }
         }
     }
 
@@ -168,9 +424,13 @@ impl<T> Slots<T> {
 
     pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Member> {
         let left = self.engines.get_mut(key)?.members.remove(worker_url)?;
+        *left.live.write() = false;
         self.waiting_count -= usize::from(left.waiting_for_place);
         self.keys.remove(worker_url);
         self.prune(key);
+        if let Some(worker) = left.worker.upgrade() {
+            self.join_gens.lock().bump(&worker);
+        }
         Some(left)
     }
 
@@ -187,6 +447,15 @@ impl<T> Slots<T> {
         live.collect()
     }
 
+    pub(super) fn workers_with_connected(&self, key: &str, held: Held<'_>) -> Vec<MemberConn> {
+        let slot = self.engines.get(key);
+        let members = slot.into_iter().flat_map(|slot| slot.members.values());
+        members
+            .filter(|m| !m.refused)
+            .filter_map(|m| Some((m.worker.upgrade().filter(held)?, Arc::clone(&m.connected))))
+            .collect()
+    }
+
     pub(super) fn events_members(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
         self.engines
             .get(key)
@@ -197,7 +466,12 @@ impl<T> Slots<T> {
             .collect()
     }
 
-    pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
+    pub(super) fn has_events_member_except(
+        &self,
+        skip_key: &str,
+        model: &str,
+        held: Held<'_>,
+    ) -> bool {
         let ok = |m: &Member| {
             !m.refused
                 && m.kind == SubscriptionKind::Events
@@ -205,8 +479,9 @@ impl<T> Slots<T> {
                 && m.worker.upgrade().as_ref().is_some_and(held)
         };
         self.engines
-            .values()
-            .flat_map(|s| s.members.values())
+            .iter()
+            .filter(|(key, _)| key.as_str() != skip_key)
+            .flat_map(|(_, slot)| slot.members.values())
             .any(ok)
     }
 
@@ -221,6 +496,15 @@ impl<T> Slots<T> {
             .get(key)
             .and_then(|slot| slot.members.get(worker.url()))
             .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
+    }
+
+    pub(super) fn member_kind(&self, key: &str, w: &Arc<dyn Worker>) -> Option<SubscriptionKind> {
+        let member = self.engines.get(key)?.members.get(w.url())?;
+        std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(w)).then_some(member.kind)
+    }
+
+    pub(super) fn urls(&self) -> Vec<String> {
+        self.keys.keys().cloned().collect()
     }
 
     pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {
@@ -313,7 +597,7 @@ mod tests {
         assert_eq!(slots.key_of(url), None);
 
         slots.join(ENGINE, &first, "m".to_string(), Loads);
-        assert!(slots.drain().is_empty(), "no task");
+        assert!(slots.drain(|_| true).is_empty(), "no task");
         assert_eq!(slots.key_of(url), None, "a drain forgets the URLs too");
     }
 
@@ -423,7 +707,13 @@ mod tests {
 
         slots.insert("grpc://elsewhere:9000".to_string(), 2);
         assert_eq!(slots.values().copied().collect::<Vec<_>>(), [2]);
-        assert_eq!(slots.drain(), [("grpc://elsewhere:9000".to_string(), 2)]);
+        let drained = slots.drain(|_| true);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            (drained[0].0.as_str(), drained[0].1),
+            ("grpc://elsewhere:9000", 2)
+        );
+        assert!(drained[0].2.is_empty());
         assert!(slots.engines.is_empty(), "a drain takes the members too");
     }
 
@@ -435,8 +725,8 @@ mod tests {
 
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
-        assert!(slots.has_events_member("m", &|_| true));
-        assert!(!slots.has_events_member("other", &|_| true));
+        assert!(slots.has_events_member_except("", "m", &|_| true));
+        assert!(!slots.has_events_member_except("", "other", &|_| true));
         assert_eq!(slots.events_members(ENGINE, &|_| true).len(), 1);
         assert_eq!(
             slots.member(ENGINE, events.url()).map(|m| m.kind),
@@ -449,9 +739,108 @@ mod tests {
             .runtime
             .and_then(|r| r.upgrade())
             .is_some_and(|rt| Arc::ptr_eq(&rt, &events_rt)));
-        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(!slots.has_events_member_except("", "m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
+    }
+
+    #[test]
+    fn join_cancels_only_joining_urls_pending_retirement_token() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut slots = Slots::<u8>::default();
+        let (rank0, rank1) = (rank_worker(0), rank_worker(1));
+        let token0 = Arc::new(AtomicBool::new(false));
+        let token1 = Arc::new(AtomicBool::new(false));
+        slots
+            .retire_cancels
+            .insert(rank0.url().to_string(), (Arc::clone(&token0), None));
+        slots.retire_cancels.insert(
+            rank1.url().to_string(),
+            (Arc::clone(&token1), Some(ENGINE.to_string())),
+        );
+
+        let rank0_b = rank_worker(0);
+        assert!(rank0_b.inherit_shared_state_from(&*rank0));
+        assert!(Arc::ptr_eq(
+            &rank0.runtime_state().expect("rt0"),
+            &rank0_b.runtime_state().expect("rt0_b")
+        ));
+
+        let gen0_before = slots.join_gen(&rank0);
+        let gen0_b_before = slots.join_gen(&rank0_b);
+        let gen1_before = slots.join_gen(&rank1);
+        slots.join(ENGINE, &rank0, "m".to_string(), Loads);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 1);
+        assert_eq!(slots.join_gen(&rank0_b), gen0_b_before);
+        assert_eq!(slots.join_gen(&rank1), gen1_before);
+        assert!(token0.load(Ordering::Relaxed));
+        assert!(!token1.load(Ordering::Relaxed));
+        assert!(!slots.retire_cancels.contains_key(rank0.url()));
+        assert!(slots.retire_cancels.contains_key(rank1.url()));
+
+        slots.leave(ENGINE, rank0.url());
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
+        assert_eq!(slots.join_gen(&rank0_b), gen0_b_before);
+
+        for _ in 0..63 {
+            let ephemeral = rank_worker(2);
+            slots.join(ENGINE, &ephemeral, "m".to_string(), Loads);
+        }
+        let rank3 = rank_worker(3);
+        slots.join(ENGINE, &rank3, "m".to_string(), Loads);
+        slots.insert(ENGINE.to_string(), 1);
+        assert_eq!(slots.join_gens.lock().gens.len(), 2);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
+        assert_eq!(slots.join_gen(&rank3), 1);
+
+        let removing_member: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://removing:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .dp_config(0, 4)
+                .build(),
+        );
+        slots.join(
+            "grpc://removing:9000",
+            &removing_member,
+            "m".to_string(),
+            Loads,
+        );
+        slots.insert("grpc://removing:9000".to_string(), 0);
+        let taskless_member: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://notask:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .dp_config(0, 4)
+                .build(),
+        );
+        slots.join(
+            "grpc://notask:9000",
+            &taskless_member,
+            "m".to_string(),
+            Loads,
+        );
+
+        {
+            let dead = rank_worker(2);
+            slots.join(ENGINE, &dead, "m".to_string(), Loads);
+        }
+        assert_eq!(slots.join_gens.lock().gens.len(), 5);
+        assert!(slots.retire_cancels.contains_key(rank1.url()));
+
+        slots.drain(|&task| task == 1);
+        assert!(slots.retire_cancels.is_empty());
+        assert_eq!(slots.join_gens.lock().gens.len(), 4);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
+        assert_eq!(slots.join_gen(&rank3), 2);
+        assert_eq!(slots.join_gen(&removing_member), 1);
+        assert_eq!(slots.join_gen(&taskless_member), 1);
+
+        drop((rank3, removing_member, taskless_member));
+        slots.drain(|_| true);
+        assert_eq!(slots.join_gens.lock().gens.len(), 1);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
     }
 
     #[test]
@@ -461,7 +850,7 @@ mod tests {
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
         assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
-        assert!(slots.has_events_member("m", &|_| true));
+        assert!(slots.has_events_member_except("", "m", &|_| true));
 
         assert!(slots.set_waiting(ENGINE, events.url(), true));
         assert!(slots.any_waiting());
@@ -476,7 +865,7 @@ mod tests {
             .member(ENGINE, events.url())
             .is_some_and(|m| m.refused));
         assert_eq!(wanted(&slots), Some((Loads, Some(1), "m".to_string())));
-        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(!slots.has_events_member_except("", "m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
         assert!(slots.holds(ENGINE, &events));
@@ -522,8 +911,51 @@ mod tests {
         assert_eq!(slots.waiting_count, 2);
         slots.leave(ENGINE, r0_v2.url());
         assert_eq!(slots.waiting_count, 1);
-        slots.drain();
+        slots.drain(|_| true);
         assert_eq!(slots.waiting_count, 0);
         assert!(!slots.any_waiting());
+    }
+
+    #[test]
+    fn clear_refused_reopens_refused_gate_and_preserves_live_gate() {
+        let mut slots = Slots::<u8>::default();
+        let (events, loads) = (rank_worker(0), rank_worker(1));
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(ENGINE, &loads, "m".to_string(), Loads);
+
+        let loads_gate = Arc::clone(&slots.member(ENGINE, loads.url()).expect("loads").live);
+        slots.clear_refused(ENGINE, loads.url());
+        let loads_gate_after = &slots.member(ENGINE, loads.url()).expect("loads").live;
+        assert!(Arc::ptr_eq(&loads_gate, loads_gate_after));
+        assert!(*loads_gate_after.read());
+
+        let old_events_gate = Arc::clone(&slots.member(ENGINE, events.url()).expect("events").live);
+        slots.refuse(ENGINE, events.url());
+        assert!(slots
+            .member(ENGINE, events.url())
+            .is_some_and(|m| m.refused));
+        assert!(!*old_events_gate.read());
+
+        slots.clear_refused(ENGINE, events.url());
+        let reopened = slots.member(ENGINE, events.url()).expect("events");
+        assert!(!reopened.refused);
+        assert!(!Arc::ptr_eq(&old_events_gate, &reopened.live));
+        assert!(!*old_events_gate.read());
+        assert!(*reopened.live.read());
+        assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
+    }
+
+    #[test]
+    fn has_events_member_except_skips_only_named_slot() {
+        let mut slots = Slots::<u8>::default();
+        let (events, other) = (rank_worker(0), rank_worker(1));
+        let other_engine = "grpc://other-slots:9000";
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(other_engine, &other, "m".to_string(), Events);
+        assert!(slots.has_events_member_except(ENGINE, "m", &|_| true));
+
+        slots.leave(other_engine, other.url());
+        assert!(!slots.has_events_member_except(ENGINE, "m", &|_| true));
+        assert!(slots.has_events_member_except(other_engine, "m", &|_| true));
     }
 }
