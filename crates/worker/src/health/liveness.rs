@@ -579,6 +579,40 @@ pub fn is_connection_code(code: tonic::Code) -> bool {
     )
 }
 
+pub(crate) const LOCAL_DIAL_ABORT_PROBE_SKIP: &str = "health probe skipped: local dial abort";
+
+pub(crate) fn is_local_dial_abort(s: &tonic::Status) -> bool {
+    use std::{error::Error, io};
+    let (m, src) = (s.message(), Error::source(s));
+    let io = src.and_then(|e| e.downcast_ref::<io::Error>());
+    let i = io.filter(|e| e.kind() == io::ErrorKind::Interrupted);
+    s.code() == tonic::Code::Unavailable
+        && (m.ends_with(": dial ended without an outcome")
+            || m.ends_with(": dial produced a connection on another runtime"))
+        && i.and_then(io::Error::get_ref)
+            .is_some_and(|e| !e.is::<io::Error>() && e.source().is_none() && e.to_string() == m)
+}
+
+#[cfg(test)]
+pub(crate) fn local_dial_abort_status(peer: &str, reason: &str) -> tonic::Status {
+    #[derive(Debug)]
+    struct SyntheticDialAbort(String);
+    impl std::fmt::Display for SyntheticDialAbort {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for SyntheticDialAbort {}
+
+    let msg = format!("{peer}: {reason}");
+    let mut status = tonic::Status::unavailable(msg.as_str());
+    status.set_source(Arc::new(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        SyntheticDialAbort(msg),
+    )));
+    status
+}
+
 fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> Option<StallReason> {
     state.map_or_else(|| worker.stall_reason(), WorkerRuntime::stall_reason)
 }
@@ -1383,6 +1417,99 @@ mod tests {
             assert_eq!(is_connection_code(code), expected, "{code:?}: {why}");
         }
         assert_eq!(codes.iter().filter(|&&code| expectation(code).0).count(), 4);
+    }
+
+    #[test]
+    fn is_local_dial_abort_matches_only_synthetic_interrupted_unavailable() {
+        use std::io;
+
+        #[derive(Debug)]
+        struct LeafMsg(&'static str);
+        impl std::fmt::Display for LeafMsg {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for LeafMsg {}
+
+        #[derive(Debug)]
+        struct WrappedMsg(&'static str, io::Error);
+        impl std::fmt::Display for WrappedMsg {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for WrappedMsg {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+
+        assert!(is_local_dial_abort(&local_dial_abort_status(
+            "127.0.0.1:1",
+            "dial ended without an outcome"
+        )));
+        assert!(is_local_dial_abort(&local_dial_abort_status(
+            "127.0.0.1:1",
+            "dial produced a connection on another runtime"
+        )));
+
+        let msg = "127.0.0.1:1: dial ended without an outcome";
+        let mut unmarked_io_other = tonic::Status::unavailable(msg);
+        unmarked_io_other.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            io::Error::other(msg),
+        )));
+        assert!(!is_local_dial_abort(&unmarked_io_other));
+
+        let mut with_source = tonic::Status::unavailable(msg);
+        with_source.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            WrappedMsg(msg, io::Error::other("inner")),
+        )));
+        assert!(!is_local_dial_abort(&with_source));
+
+        let mut mismatched_text = tonic::Status::unavailable(msg);
+        mismatched_text.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            LeafMsg("127.0.0.1:1: unrelated"),
+        )));
+        assert!(!is_local_dial_abort(&mismatched_text));
+
+        assert!(!is_local_dial_abort(&local_dial_abort_status(
+            "127.0.0.1:1",
+            "connection reset"
+        )));
+
+        let wire = tonic::Status::unavailable(msg);
+        assert!(!is_local_dial_abort(&wire));
+
+        let mut wrong_code = tonic::Status::internal(msg);
+        wrong_code.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            LeafMsg(msg),
+        )));
+        assert!(!is_local_dial_abort(&wrong_code));
+
+        let mut bare_interrupted = tonic::Status::unavailable(msg);
+        bare_interrupted.set_source(Arc::new(io::Error::from(io::ErrorKind::Interrupted)));
+        assert!(!is_local_dial_abort(&bare_interrupted));
+
+        let mut raw_eintr = tonic::Status::unavailable(msg);
+        raw_eintr.set_source(Arc::new(io::Error::from_raw_os_error(4)));
+        assert!(!is_local_dial_abort(&raw_eintr));
+
+        let connect_wrapped = tonic::Status::from_error(Box::new(tonic::ConnectError(Box::new(
+            io::Error::new(io::ErrorKind::Interrupted, LeafMsg(msg)),
+        ))));
+        assert!(!is_local_dial_abort(&connect_wrapped));
+
+        let mut timed_out = tonic::Status::unavailable(msg);
+        timed_out.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::TimedOut,
+            LeafMsg(msg),
+        )));
+        assert!(!is_local_dial_abort(&timed_out));
     }
 
     #[test]

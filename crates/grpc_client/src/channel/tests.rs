@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
@@ -19,6 +19,7 @@ use smg_worker::worker::{EngineDial, TransportState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
+    sync::{oneshot, watch},
     task::coop::{consume_budget, has_budget_remaining},
 };
 use tonic::codegen::{http, Body as _, Bytes, Service};
@@ -26,8 +27,8 @@ use tonic::codegen::{http, Body as _, Bytes, Service};
 use super::{
     bearer,
     connection::{
-        drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
+        drive, open, spent_clock_waker, End, CLOCK_POLLS, CONNECTION_WINDOW, KEEPALIVE_INTERVAL,
+        KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
@@ -438,7 +439,11 @@ where
         .shared
         .live
         .lock()
-        .expect("the test channel's connection lock") = Some(Connection { requests, end });
+        .expect("the test channel's connection lock") = Some(super::connection::Connection {
+        requests,
+        end,
+        pinned: super::connection::current_thread_runtime_id(),
+    });
     channel
 }
 
@@ -574,6 +579,16 @@ impl OkPeer {
             .lock()
             .expect("the peer's connections")
             .len()
+    }
+
+    async fn wait_for_connections(&self, expected: usize, context: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.connections() < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(context);
     }
 
     fn authorities(&self) -> Vec<String> {
@@ -1221,6 +1236,2349 @@ async fn the_profile_survives_unread_token_frames() {
     );
 }
 
+async fn attach_duplex(ch: &Channel, io: DuplexStream, sw: u32, cw: u32) -> Arc<End> {
+    let (requests, mut driver) = open(io, sw, cw).await.expect("h2 handshake");
+    let pings = driver.ping_pong().expect("pings");
+    let end = Arc::new(End::default());
+    let ended = Arc::clone(&end);
+    #[expect(clippy::disallowed_methods, reason = "test-only connection driver")]
+    tokio::spawn(async move {
+        let _ = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await;
+    });
+    *ch.shared.live.lock().unwrap() = Some(super::connection::Connection {
+        requests,
+        end: Arc::clone(&end),
+        pinned: super::connection::current_thread_runtime_id(),
+    });
+    end
+}
+
+#[tokio::test]
+async fn cancelled_caller_does_not_abort_in_flight_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (accepted_tx, accepted_rx) = oneshot::channel();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer")]
+    tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            let (io, _) = listener.accept().await.expect("accept first");
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let _ = accepted_tx.send(());
+            #[expect(clippy::disallowed_methods, reason = "test-only connection")]
+            tokio::spawn(serve_grpc_ok(io, |_| {}));
+
+            while let Ok((extra_io, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                #[expect(clippy::disallowed_methods, reason = "test-only connection")]
+                tokio::spawn(serve_grpc_ok(extra_io, |_| {}));
+            }
+        }
+    });
+
+    let mut ch = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = ch.shared.dial.lock().await;
+    let mut ch_first = ch.clone();
+    let mut first = Box::pin(call(
+        &mut ch_first,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(first);
+    drop(ch_first);
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .expect("in-flight dial completes after caller cancellation")
+        .expect("tcp accepted");
+
+    let response = call(&mut ch, request("/health", tonic::body::Body::empty()))
+        .await
+        .expect("retry uses connection published by surviving dial");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn connect_and_single_flight_dial_with_duration_max_timeout() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let mut direct = super::connect_channel_with_timeout(&peer.url, Duration::MAX)
+        .await
+        .expect("direct connect with Duration::MAX");
+    let resp = call(&mut direct, request("/health", tonic::body::Body::empty()))
+        .await
+        .expect("direct call succeeds");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let mut lazy = Channel::unconnected(&peer.url, Duration::MAX).expect("unconnected channel");
+    let resp2 = call(&mut lazy, request("/health", tonic::body::Body::empty()))
+        .await
+        .expect("single-flight dial connects without Instant overflow");
+    assert_eq!(resp2.status(), http::StatusCode::OK);
+    assert_eq!(peer.connections(), 2);
+    peer.stop().await;
+}
+
+#[test]
+fn unpolled_cancelled_dial_task_does_not_wedge_surviving_channel() {
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+    let peer = rt2.block_on(OkPeer::start("127.0.0.1:0"));
+    let mut channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    rt1.block_on(async {
+        let rt = tokio::runtime::Handle::current().id();
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .push(Arc::new(channel.shared.spawn_dial(rt)));
+    });
+    drop(rt1);
+
+    assert!(channel
+        .shared
+        .slots
+        .lock()
+        .unwrap()
+        .first()
+        .expect("unpolled task left finished handle")
+        .task
+        .is_finished());
+
+    rt2.block_on(async {
+        let resp = call(&mut channel, request("/health", tonic::body::Body::empty()))
+            .await
+            .expect("surviving channel discards dead dial task and connects on new runtime");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
+
+    rt2.block_on(peer.stop());
+}
+
+#[test]
+fn parked_runtime_dial_does_not_block_other_runtime() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+    let channel =
+        Channel::unconnected(&peer.url, Duration::from_millis(500)).expect("unconnected channel");
+    let mut ch1 = channel.clone();
+
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let mut parked_rpc = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt1.block_on(async {
+        assert!(futures::poll!(&mut parked_rpc).is_pending());
+    });
+
+    let parked_slot = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("parked dial occupies slot"),
+    );
+    assert!(!parked_slot.task.is_finished());
+
+    let mut ch2_a = channel.clone();
+    let mut ch2_b = channel.clone();
+    rt2.block_on(async {
+        let (resp_a, resp_b) = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::join(
+                call(&mut ch2_a, request("/health", tonic::body::Body::empty())),
+                call(&mut ch2_b, request("/health", tonic::body::Body::empty())),
+            ),
+        )
+        .await
+        .expect("rt2 must not hang behind parked rt1");
+        assert_eq!(
+            resp_a.expect("first rt2 caller connects").status(),
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            resp_b
+                .expect("second rt2 caller shares local dial")
+                .status(),
+            http::StatusCode::OK
+        );
+    });
+
+    assert!(channel.shared.live().is_some());
+    assert_eq!(peer.connections(), 1);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(parked_rpc);
+    drop(ch1);
+    drop(ch2_a);
+    drop(ch2_b);
+    drop(channel);
+
+    rt1.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !parked_slot.task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted parked dial task terminates when rt1 resumes");
+    });
+    assert_eq!(peer.connections(), 1);
+
+    drop(parked_slot);
+    drop(rt1);
+    drop(rt2);
+    rt_peer.block_on(peer.stop());
+}
+
+#[test]
+fn migrated_rpc_rejoins_acquisition_and_uses_local_timer_on_new_runtime() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+
+    let channel =
+        Channel::unconnected(&peer.url, Duration::from_millis(500)).expect("unconnected channel");
+    let mut ch1 = channel.clone();
+    let mut parked_rpc = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt1.block_on(async {
+        assert!(futures::poll!(&mut parked_rpc).is_pending());
+    });
+    let parked_slot = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("parked dial occupies slot"),
+    );
+    assert!(!parked_slot.task.is_finished());
+
+    rt2.block_on(async {
+        let resp = tokio::time::timeout(Duration::from_secs(5), parked_rpc)
+            .await
+            .expect("migrated RPC must not hang behind parked rt1")
+            .expect("migrated RPC connects on rt2");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    assert!(!parked_slot.task.is_finished());
+    assert_eq!(peer.connections(), 1);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(ch1);
+    drop(channel);
+    drop(parked_slot);
+
+    let rt2_paused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt2_paused");
+    let connect_timeout = Duration::from_millis(200);
+    let gated = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("gated channel");
+    let held = rt1.block_on(Arc::clone(&gated.shared.dial).lock_owned());
+    let mut g_dialer = gated.clone();
+    let mut g_waiter = gated.clone();
+    let mut dialer = Box::pin(call(
+        &mut g_dialer,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut waiter = Box::pin(call(
+        &mut g_waiter,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt1.block_on(async {
+        assert!(futures::poll!(&mut dialer).is_pending());
+        assert!(futures::poll!(&mut waiter).is_pending());
+    });
+    assert_eq!(gated.shared.dials.load(Ordering::Acquire), 1);
+    drop(dialer);
+    drop(g_dialer);
+
+    rt2_paused.block_on(async {
+        let err = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("migrated waiter must not hang on parked rt1's timer")
+            .expect_err("migrated waiter times out on rt2's local timer");
+        let status = tonic::Status::from_error(err);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 200ms")
+        );
+    });
+    assert_eq!(gated.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(g_waiter);
+    drop(gated);
+    drop(held);
+    drop(rt1);
+    drop(rt2);
+    drop(rt2_paused);
+    rt_peer.block_on(peer.stop());
+}
+
+#[test]
+fn slower_current_thread_dial_preserves_published_multi_thread_connection() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_ct = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_ct");
+    let rt_mt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_mt");
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let mut ch_ct = channel.clone();
+    let mut ct_rpc = Box::pin(call(
+        &mut ch_ct,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt_ct.block_on(async {
+        assert!(futures::poll!(&mut ct_rpc).is_pending());
+    });
+    drop(ct_rpc);
+    let ct_slot = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("current-thread dial occupies slot 1"),
+    );
+    assert_eq!(ct_slot.id, 1);
+    assert!(!ct_slot.task.is_finished());
+    assert!(channel.shared.live().is_none());
+
+    let mut ch_mt = channel.clone();
+    rt_mt.block_on(async {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&mut ch_mt, request("/health", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("multi-thread caller completes")
+        .expect("multi-thread caller connects");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    let mt_live = channel.shared.live().expect("multi-thread published live");
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert_eq!(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![1],
+    );
+
+    rt_ct.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ct_slot.task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("slower current-thread dial completes");
+    });
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
+    assert!(
+        Arc::ptr_eq(
+            &channel
+                .shared
+                .live()
+                .expect("live connection preserved")
+                .end,
+            &mt_live.end,
+        ),
+        "slower current-thread dial must not overwrite healthy multi-thread connection",
+    );
+
+    rt_mt.block_on(async {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&mut ch_mt, request("/health", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("subsequent multi-thread RPC completes")
+        .expect("subsequent multi-thread RPC reuses preserved connection");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    rt_ct.block_on(async {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&mut ch_ct, request("/health", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("current-thread RPC completes")
+        .expect("current-thread RPC also reuses preserved multi-thread connection");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert!(Arc::ptr_eq(
+        &channel
+            .shared
+            .live()
+            .expect("multi-thread live still active")
+            .end,
+        &mt_live.end,
+    ));
+
+    drop(ct_slot);
+    drop(mt_live);
+    drop(ch_ct);
+    drop(ch_mt);
+    drop(channel);
+    drop(rt_ct);
+    drop(rt_mt);
+    rt_peer.block_on(peer.stop());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_dial_slot_is_evicted_and_never_clobbers_replacement() {
+    let connect_timeout = Duration::from_millis(300);
+    let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
+
+    let mut ch1 = channel.clone();
+    let mut first = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    let slot1 = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("first dial occupies slot"),
+    );
+    drop(first);
+
+    tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+
+    let mut ch2 = channel.clone();
+    let mut second = Box::pin(call(
+        &mut ch2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    let active_ids: Vec<u64> = channel
+        .shared
+        .slots
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(active_ids, vec![2]);
+
+    let (c2_client, c2_server) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only replacement peer")]
+    let c2_peer = tokio::spawn(serve_grpc_ok(c2_server, |_| {}));
+    let c2_end = attach_duplex(&channel, c2_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+
+    let slot1 = Arc::try_unwrap(slot1)
+        .ok()
+        .expect("evicted slot has no other owners");
+    let join_err = tokio::time::timeout(Duration::from_secs(2), slot1.task)
+        .await
+        .expect("evicted dial task must be cancelled while gate is still held")
+        .expect_err("evicted dial task must return cancelled JoinError");
+    assert!(
+        join_err.is_cancelled(),
+        "expected cancelled JoinError, got {join_err:?}"
+    );
+    assert!(Arc::ptr_eq(
+        &channel.shared.live().expect("replacement stays live").end,
+        &c2_end,
+    ));
+
+    drop(second);
+    drop(ch1);
+    drop(ch2);
+    drop(channel);
+    drop(held);
+    c2_peer.abort();
+}
+
+#[test]
+fn parked_runtime_after_publication_does_not_wedge_other_runtime() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let wait_for_connections = |expected: usize, context: &str| {
+        rt_peer.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while peer.connections() < expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect(context);
+        });
+    };
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+
+    let mut ch_after =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let mut ch_after_1 = ch_after.clone();
+    rt1.block_on(async {
+        let held = ch_after.shared.dial.lock().await;
+        let mut first = Box::pin(call(
+            &mut ch_after_1,
+            request("/health", tonic::body::Body::empty()),
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        drop(first);
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ch_after.shared.live().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached dial publishes on rt1");
+    });
+    let published_on_rt1 = ch_after.shared.live().expect("rt1 published live");
+    wait_for_connections(1, "peer accepts rt1 connection");
+    assert_eq!(peer.connections(), 1);
+
+    rt2.block_on(async {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            call(
+                &mut ch_after,
+                request("/health", tonic::body::Body::empty()),
+            ),
+        )
+        .await
+        .expect("rt2 must not hang on parked rt1's published connection")
+        .expect("rt2 redials locally");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    assert_eq!(peer.connections(), 2);
+    assert!(!Arc::ptr_eq(
+        &published_on_rt1.end,
+        &ch_after.shared.live().expect("rt2 replaced live").end,
+    ));
+
+    let ch_waiting =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let mut ch_waiting_1 = ch_waiting.clone();
+    let mut ch_waiting_2 = ch_waiting.clone();
+    let held = rt1.block_on(Arc::clone(&ch_waiting.shared.dial).lock_owned());
+    rt1.block_on(async {
+        let mut first = Box::pin(call(
+            &mut ch_waiting_1,
+            request("/health", tonic::body::Body::empty()),
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        drop(first);
+    });
+    let mut rt2_waiter = Box::pin(call(
+        &mut ch_waiting_2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt2.block_on(async {
+        assert!(futures::poll!(&mut rt2_waiter).is_pending());
+    });
+    drop(held);
+    rt1.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ch_waiting.shared.live().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached dial publishes on rt1 while rt2 waits");
+    });
+    wait_for_connections(3, "peer accepts rt1 connection while rt2 waits");
+    assert_eq!(peer.connections(), 3);
+
+    rt2.block_on(async {
+        let resp = tokio::time::timeout(Duration::from_secs(2), rt2_waiter)
+            .await
+            .expect("queued rt2 waiter must not reuse parked rt1 connection")
+            .expect("queued rt2 waiter redials locally");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    assert_eq!(peer.connections(), 4);
+
+    drop(rt1);
+    drop(rt2);
+    rt_peer.block_on(peer.stop());
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_callers_share_pre_spawn_deadline_and_bound_total_wait() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None)
+        .expect("tls config")
+        .with_sni_hostname("engine.internal")
+        .expect("sni");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent listener");
+    let addr = listener.local_addr().expect("local addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only silent TLS peer")]
+    let peer = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            let mut held_sockets = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => {
+                        let Ok((sock, _)) = res else { break; };
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        held_sockets.push(sock);
+                    }
+                }
+            }
+        }
+    });
+
+    let connect_timeout = Duration::from_millis(300);
+    let channel = Channel::unconnected_with_tls(
+        &format!("grpcs://{addr}"),
+        connect_timeout,
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .expect("grpcs channel");
+
+    let held = channel.shared.dial.lock().await;
+    let started = tokio::time::Instant::now();
+    let mut ch_a = channel.clone();
+    let mut ch_b = channel.clone();
+    let mut caller_a = Box::pin(call(
+        &mut ch_a,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut caller_b = Box::pin(call(
+        &mut ch_b,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller_a).is_pending());
+    assert!(futures::poll!(&mut caller_b).is_pending());
+
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    drop(held);
+
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(caller_a, caller_b)
+    })
+    .await
+    .expect("concurrent callers must finish within connect timeout");
+    let elapsed = started.elapsed();
+    assert_eq!(elapsed, connect_timeout);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+    assert!(accepted.load(Ordering::SeqCst) <= 1);
+    for res in [res_a, res_b] {
+        let status = tonic::Status::from_error(res.expect_err("connect timeout"));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 300ms")
+        );
+    }
+    let _ = stop_tx.send(());
+    peer.await.expect("silent peer stopped");
+
+    let stalled = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held_forever = Arc::clone(&stalled.shared.dial).lock_owned().await;
+    let started_stalled = tokio::time::Instant::now();
+    let mut s_a = stalled.clone();
+    let mut s_b = stalled.clone();
+    let (err_a, err_b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            call(&mut s_a, request("/health", tonic::body::Body::empty())),
+            call(&mut s_b, request("/health", tonic::body::Body::empty())),
+        )
+    })
+    .await
+    .expect("stalled callers must evict at evict_at");
+    assert_eq!(
+        started_stalled.elapsed(),
+        connect_timeout + super::DIAL_SLOT_GRACE
+    );
+    for res in [err_a, err_b] {
+        let status = tonic::Status::from_error(res.expect_err("bounded resolution wait"));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 300ms")
+        );
+    }
+    drop(stalled);
+    drop(s_a);
+    drop(s_b);
+    drop(held_forever);
+}
+
+#[tokio::test]
+async fn delayed_dial_waiter_uses_newer_live_connection_after_replacement() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (drop_a_tx, drop_a_rx) = oneshot::channel::<()>();
+    let (stop_b_tx, stop_b_rx) = oneshot::channel::<()>();
+    let b_requests = Arc::new(AtomicUsize::new(0));
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let server = tokio::spawn({
+        let b_requests = Arc::clone(&b_requests);
+        async move {
+            let (conn_a, _) = listener.accept().await.expect("accept A");
+            let mut serve_a = Box::pin(serve_grpc_ok(conn_a, |_| {}));
+            tokio::select! {
+                () = &mut serve_a => {}
+                _ = drop_a_rx => {}
+            }
+            drop(serve_a);
+
+            let (conn_b, _) = listener.accept().await.expect("accept B");
+            let mut serve_b = Box::pin(serve_grpc_ok(conn_b, move |_| {
+                b_requests.fetch_add(1, Ordering::SeqCst);
+            }));
+            tokio::select! {
+                () = &mut serve_b => {}
+                _ = stop_b_rx => {}
+            }
+        }
+    });
+
+    let channel = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = channel.shared.dial.lock().await;
+    let mut ch_1 = channel.clone();
+    let mut ch_delayed = channel.clone();
+    let mut caller_1 = Box::pin(call(
+        &mut ch_1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut delayed = Box::pin(call(
+        &mut ch_delayed,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller_1).is_pending());
+    assert!(futures::poll!(&mut delayed).is_pending());
+
+    drop(held);
+    let resp_1 = caller_1.await.expect("caller 1 succeeds on conn A");
+    assert_eq!(resp_1.status(), http::StatusCode::OK);
+    let mut conn_a = channel.shared.live().expect("conn A published");
+
+    let _ = drop_a_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while poll_fn(|cx| conn_a.requests.poll_ready(cx)).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("conn A observed EOF");
+
+    let conn_b = channel
+        .shared
+        .dial()
+        .await
+        .expect("replacement conn B published");
+    assert!(!Arc::ptr_eq(&conn_a.end, &conn_b.end));
+
+    let resp_delayed = delayed
+        .await
+        .expect("delayed waiter must use replacement conn B instead of failing on dead A");
+    assert_eq!(resp_delayed.status(), http::StatusCode::OK);
+    assert_eq!(b_requests.load(Ordering::SeqCst), 1);
+
+    let _ = stop_b_tx.send(());
+    server.await.expect("server stopped");
+}
+
+#[tokio::test]
+async fn evicted_stale_dial_does_not_clobber_live_or_deliver_stale_conn() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let (c2_client, c2_server) = tokio::io::duplex(64 * 1024);
+    let c2_hits = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only replacement conn2 peer"
+    )]
+    let c2_peer = tokio::spawn({
+        let c2_hits = Arc::clone(&c2_hits);
+        async move {
+            serve_grpc_ok(c2_server, move |_| {
+                c2_hits.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        }
+    });
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = channel.shared.dial.lock().await;
+    let mut ch_waiter = channel.clone();
+    let mut waiter = Box::pin(call(
+        &mut ch_waiter,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    let evicted = channel
+        .shared
+        .slots
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("dial 1 occupies slot");
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !evicted.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("evicted dial finishes");
+    peer.wait_for_connections(1, "peer accepts evicted dial")
+        .await;
+    assert_eq!(
+        peer.connections(),
+        1,
+        "evicted dial completed its handshake"
+    );
+    assert!(
+        evicted.rx.borrow().is_none(),
+        "evicted dial must not publish an outcome after losing its slot"
+    );
+    assert!(
+        channel.shared.live().is_none(),
+        "evicted dial must not publish to live after losing its slot"
+    );
+
+    let conn2_end = attach_duplex(&channel, c2_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    let resp = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter completes")
+        .expect("waiter falls through to replacement conn2");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(
+        c2_hits.load(Ordering::SeqCst),
+        1,
+        "waiter must use live replacement conn2, never unpublished stale dial 1"
+    );
+    assert!(Arc::ptr_eq(
+        &channel.shared.live().expect("conn2 remains live").end,
+        &conn2_end,
+    ));
+
+    let evicted = Arc::try_unwrap(evicted)
+        .ok()
+        .expect("evicted slot has no other owners");
+    evicted
+        .task
+        .await
+        .expect("evicted dial task exited cleanly without panicking");
+    drop(ch_waiter);
+    drop(channel);
+    c2_peer.abort();
+    peer.stop().await;
+}
+
+#[tokio::test]
+async fn dropping_last_channel_aborts_in_flight_dial_task() {
+    let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
+        .expect("unconnected channel");
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
+    let mut ch = channel.clone();
+    let mut pending = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut pending).is_pending());
+    let slot = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("dial task occupies slot"),
+    );
+    assert!(!slot.task.is_finished());
+
+    drop(pending);
+    drop(ch);
+    drop(channel);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !slot.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Shared::drop aborts the in-flight dial task");
+    drop(held);
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test(start_paused = true)]
+async fn preface_h2_error_preserves_transport_failure_across_callers() {
+    let channel = Channel::from_connector(|| async {
+        let (client_io, server_io) = tokio::io::duplex(64);
+        drop(server_io);
+        Ok(client_io)
+    });
+    let held = channel.shared.dial.lock().await;
+    let mut ch_a = channel.clone();
+    let mut ch_b = channel.clone();
+    let mut caller_a = Box::pin(call(
+        &mut ch_a,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut caller_b = Box::pin(call(
+        &mut ch_b,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller_a).is_pending());
+    assert!(futures::poll!(&mut caller_b).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    drop(held);
+    let (res_a, res_b) = tokio::join!(caller_a, caller_b);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+    for res in [res_a, res_b] {
+        let status = tonic::Status::from_error(res.expect_err("preface failure"));
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert!(is_transport_failure(&status), "{status:?}");
+        assert_eq!(
+            io_error_kind_in(&status),
+            Some(io::ErrorKind::BrokenPipe),
+            "{status:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn premature_dial_task_exits_report_aborted_not_timeout() {
+    let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
+        .expect("unconnected channel");
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller).is_pending());
+
+    let slot1 = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("first dial occupies slot"),
+    );
+    slot1.task.abort();
+    while !slot1.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(futures::poll!(&mut caller).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    let slot2 = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("retry dial occupies slot"),
+    );
+    assert_ne!(slot1.id, slot2.id);
+    slot2.task.abort();
+    while !slot2.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    let err = tokio::time::timeout(Duration::from_secs(2), caller)
+        .await
+        .expect("aborted dials fail immediately without waiting connect_timeout")
+        .expect_err("two premature exits must fail");
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::Interrupted),
+        "{status:?}"
+    );
+    assert!(!has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("dial ended without an outcome"),
+        "{status:?}"
+    );
+    assert!(!is_transport_failure(&status), "{status:?}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn delayed_dial_waiter_redials_when_published_connection_died_before_resume() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (drop_a_tx, drop_a_rx) = oneshot::channel::<()>();
+    let (stop_b_tx, stop_b_rx) = oneshot::channel::<()>();
+    let b_requests = Arc::new(AtomicUsize::new(0));
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let server = tokio::spawn({
+        let b_requests = Arc::clone(&b_requests);
+        async move {
+            let (conn_a, _) = listener.accept().await.expect("accept A");
+            let mut serve_a = Box::pin(serve_grpc_ok(conn_a, |_| {}));
+            tokio::select! {
+                () = &mut serve_a => {}
+                _ = drop_a_rx => {}
+            }
+            drop(serve_a);
+
+            let (conn_b, _) = listener.accept().await.expect("accept B");
+            let mut serve_b = Box::pin(serve_grpc_ok(conn_b, move |_| {
+                b_requests.fetch_add(1, Ordering::SeqCst);
+            }));
+            tokio::select! {
+                () = &mut serve_b => {}
+                _ = stop_b_rx => {}
+            }
+        }
+    });
+
+    let channel = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = channel.shared.dial.lock().await;
+    let mut ch_1 = channel.clone();
+    let mut ch_delayed_1 = channel.clone();
+    let mut ch_delayed_2 = channel.clone();
+    let mut caller_1 = Box::pin(call(
+        &mut ch_1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut delayed_1 = Box::pin(call(
+        &mut ch_delayed_1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut delayed_2 = Box::pin(call(
+        &mut ch_delayed_2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller_1).is_pending());
+    assert!(futures::poll!(&mut delayed_1).is_pending());
+    assert!(futures::poll!(&mut delayed_2).is_pending());
+
+    drop(held);
+    let resp_1 = caller_1.await.expect("caller 1 succeeds on conn A");
+    assert_eq!(resp_1.status(), http::StatusCode::OK);
+    let mut conn_a = channel.shared.live().expect("conn A published");
+
+    let _ = drop_a_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while poll_fn(|cx| conn_a.requests.poll_ready(cx)).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("conn A observed EOF");
+    assert!(Arc::ptr_eq(
+        &channel
+            .shared
+            .live()
+            .expect("live still points to dead A")
+            .end,
+        &conn_a.end,
+    ));
+
+    let (resp_d1, resp_d2) = tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::join(delayed_1, delayed_2),
+    )
+    .await
+    .expect("delayed waiters complete");
+    assert_eq!(
+        resp_d1
+            .expect("first delayed waiter redials instead of failing on dead A")
+            .status(),
+        http::StatusCode::OK
+    );
+    assert_eq!(
+        resp_d2
+            .expect("second delayed waiter shares replacement redial")
+            .status(),
+        http::StatusCode::OK
+    );
+    assert_eq!(b_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert!(!Arc::ptr_eq(
+        &channel.shared.live().expect("live replaced by B").end,
+        &conn_a.end,
+    ));
+
+    let _ = stop_b_tx.send(());
+    server.await.expect("server stopped");
+}
+
+#[test]
+fn three_concurrent_current_thread_runtimes_each_dial_locally() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_c");
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+
+    let mut ch_a = channel.clone();
+    let mut ch_b = channel.clone();
+    let mut ch_c1 = channel.clone();
+    let mut ch_c2 = channel.clone();
+    let mut call_a = Box::pin(call(
+        &mut ch_a,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut call_b = Box::pin(call(
+        &mut ch_b,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut call_c1 = Box::pin(call(
+        &mut ch_c1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut call_c2 = Box::pin(call(
+        &mut ch_c2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut call_a).is_pending());
+    });
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut call_b).is_pending());
+    });
+    rt_c.block_on(async {
+        assert!(futures::poll!(&mut call_c1).is_pending());
+        assert!(futures::poll!(&mut call_c2).is_pending());
+    });
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 3);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
+
+    drop(held);
+    rt_a.block_on(async {
+        let resp = tokio::time::timeout(Duration::from_secs(5), call_a)
+            .await
+            .expect("rt_a completes")
+            .expect("rt_a succeeds on local dial");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    rt_b.block_on(async {
+        let resp = tokio::time::timeout(Duration::from_secs(5), call_b)
+            .await
+            .expect("rt_b completes")
+            .expect("rt_b succeeds on local dial");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    rt_c.block_on(async {
+        let (r1, r2) = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::join(call_c1, call_c2),
+        )
+        .await
+        .expect("rt_c completes");
+        assert_eq!(
+            r1.expect("rt_c first caller succeeds on local dial")
+                .status(),
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            r2.expect("rt_c second caller coalesces on local dial")
+                .status(),
+            http::StatusCode::OK
+        );
+    });
+    assert_eq!(peer.connections(), 3);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
+
+    drop(channel);
+    drop(ch_a);
+    drop(ch_b);
+    drop(ch_c1);
+    drop(ch_c2);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+    rt_peer.block_on(peer.stop());
+}
+
+#[tokio::test]
+async fn detached_dial_terminates_at_deadline_after_all_waiters_cancel() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None)
+        .expect("tls config")
+        .with_sni_hostname("engine.internal")
+        .expect("sni");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent listener");
+    let addr = listener.local_addr().expect("local addr");
+    let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+    let (eof_tx, eof_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only silent TLS peer")]
+    let peer = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept stalled dial");
+        let _ = accepted_tx.send(());
+        let mut buf = [0u8; 256];
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = eof_tx.send(());
+    });
+
+    let channel = Channel::unconnected_with_tls(
+        &format!("grpcs://{addr}"),
+        Duration::from_millis(150),
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .expect("grpcs channel");
+    let held = channel.shared.dial.lock().await;
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller).is_pending());
+    let slot = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("detached dial occupies slot"),
+    );
+    drop(caller);
+    drop(ch);
+    drop(held);
+
+    tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .expect("detached dial connected")
+        .expect("accepted signal");
+    tokio::time::timeout(Duration::from_secs(5), eof_rx)
+        .await
+        .expect("detached dial dropped socket at deadline without waiters")
+        .expect("eof signal");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !slot.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached dial task exited at deadline");
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
+    assert!(channel.shared.live().is_none());
+    peer.await.expect("peer finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_failed_dial_waiter_adopts_newer_live_connection() {
+    let (c2_client, c2_server) = tokio::io::duplex(64 * 1024);
+    let c2_hits = Arc::new(AtomicUsize::new(0));
+    #[expect(clippy::disallowed_methods, reason = "test-only replacement peer")]
+    let c2_peer = tokio::spawn({
+        let c2_hits = Arc::clone(&c2_hits);
+        async move {
+            serve_grpc_ok(c2_server, move |_| {
+                c2_hits.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        }
+    });
+
+    let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
+        .expect("unconnected channel");
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (tx, rx) = watch::channel(None);
+    let weak = Arc::downgrade(&channel.shared);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only failing dial task that completes on release_tx"
+    )]
+    let task = tokio::spawn(async move {
+        let _ = release_rx.await;
+        if let Some(shared) = weak.upgrade() {
+            let mut current = super::unpoison(&shared.slots);
+            if let Some(pos) = current.iter().position(|entry| entry.id == 1) {
+                current.swap_remove(pos);
+                let err = super::DialFailure::timed_out(&"127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT);
+                let _ = tx.send(Some(Err(Arc::new(tonic::ConnectError(err.into())))));
+            }
+        }
+    });
+    let dial_deadline = tokio::time::Instant::now() + DEFAULT_CONNECT_TIMEOUT;
+    let slot = Arc::new(super::DialSlot {
+        id: 1,
+        live_gen: 0,
+        dial_deadline,
+        evict_at: dial_deadline,
+        rx,
+        task,
+        pinned: super::connection::current_thread_runtime_id(),
+        runtime: tokio::runtime::Handle::current().id(),
+        timed_out: AtomicBool::new(false),
+    });
+    channel.shared.slots.lock().unwrap().push(Arc::clone(&slot));
+
+    let mut ch = channel.clone();
+    let mut waiter = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    let _ = release_tx.send(());
+    while !slot.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let _c2_end = attach_duplex(&channel, c2_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter completes")
+        .expect("delayed waiter adopts healthy newer live connection instead of stale dial error");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(c2_hits.load(Ordering::SeqCst), 1);
+
+    drop(ch);
+    drop(channel);
+    c2_peer.abort();
+}
+
+#[test]
+fn migrated_waiter_exhausting_foreign_runtime_dials_reports_clear_error() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_c");
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    drop(held_a);
+    rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while channel.shared.live().is_none()
+                || !channel.shared.slots.lock().unwrap().is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_a publishes conn_a");
+    });
+    let conn_a = channel.shared.live().expect("conn_a live");
+
+    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    drop(held_b);
+    rt_b.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while channel
+                .shared
+                .live()
+                .is_none_or(|c| Arc::ptr_eq(&c.end, &conn_a.end))
+                || !channel.shared.slots.lock().unwrap().is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_b publishes conn_b");
+    });
+
+    let err = rt_c.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), caller)
+            .await
+            .expect("rt_c finishes immediately")
+            .expect_err("double runtime migration exhausts retry")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::Interrupted),
+        "{status:?}"
+    );
+    assert!(!has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("dial produced a connection on another runtime"),
+        "{status:?}"
+    );
+    assert!(!is_transport_failure(&status), "{status:?}");
+
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+    rt_peer.block_on(peer.stop());
+}
+
+#[test]
+fn migrated_waiter_returning_to_original_runtime_reuses_retained_connection() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    drop(held_a);
+    rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while channel.shared.live().is_none()
+                || !channel.shared.slots.lock().unwrap().is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_a publishes conn_a");
+    });
+    let conn_a_end = Arc::clone(&channel.shared.live().expect("conn_a live").end);
+
+    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    drop(held_b);
+    rt_b.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while channel
+                .shared
+                .live()
+                .is_none_or(|c| Arc::ptr_eq(&c.end, &conn_a_end))
+                || !channel.shared.slots.lock().unwrap().is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_b publishes conn_b");
+    });
+    let conn_b = channel.shared.live().expect("conn_b live");
+    assert!(!Arc::ptr_eq(&conn_a_end, &conn_b.end));
+
+    let resp = rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), caller)
+            .await
+            .expect("rt_a completes")
+            .expect("rt_a -> rt_b -> rt_a reuses retained rt_a connection after rt_b replaced live")
+    });
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    rt_peer.block_on(peer.wait_for_connections(2, "peer accepted both rt_a and rt_b dials"));
+    assert_eq!(peer.connections(), 2);
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(
+        &channel.shared.live().expect("conn_b remains live").end,
+        &conn_b.end,
+    ));
+
+    drop(conn_b);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+    rt_peer.block_on(peer.stop());
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+fn migrated_waiter_consumes_published_preface_failure_across_runtimes() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_c");
+
+    let peer_handle = rt_peer.handle().clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let peer_tasks = Arc::new(Mutex::new(Vec::new()));
+    let channel = Channel::from_connector({
+        let attempts = Arc::clone(&attempts);
+        let peer_tasks = Arc::clone(&peer_tasks);
+        move || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let peer_handle = peer_handle.clone();
+            let peer_tasks = Arc::clone(&peer_tasks);
+            async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                if attempt == 0 {
+                    let task = peer_handle.spawn(serve_grpc_ok(server_io, |_| {}));
+                    peer_tasks.lock().unwrap().push(task);
+                } else {
+                    drop(server_io);
+                }
+                Ok(client_io)
+            }
+        }
+    });
+
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    drop(held_a);
+    rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while channel.shared.live().is_none()
+                || !channel.shared.slots.lock().unwrap().is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_a publishes conn_a");
+    });
+
+    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    let slot_b = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("rt_b dial occupies slot"),
+    );
+    drop(held_b);
+    rt_b.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !slot_b.task.is_finished() || slot_b.rx.borrow().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_b publishes preface failure");
+    });
+    assert!(slot_b.rx.borrow().as_ref().is_some_and(Result::is_err));
+
+    let err = rt_c.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), caller)
+            .await
+            .expect("rt_c consumes published preface failure immediately")
+            .expect_err("published preface failure must be returned")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(is_transport_failure(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::BrokenPipe),
+        "{status:?}"
+    );
+    assert_eq!(dial_failure_without_peer(&status), None, "{status:?}");
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    for task in peer_tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+    drop(slot_b);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+    drop(rt_peer);
+}
+
+#[test]
+fn migrated_waiter_reuses_usable_multi_thread_slot_without_consuming_retry() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_a = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_b");
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    let slot_id = channel
+        .shared
+        .slots
+        .lock()
+        .unwrap()
+        .first()
+        .expect("multi-thread dial occupies slot")
+        .id;
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    {
+        let slots = channel.shared.slots.lock().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].id, slot_id);
+    }
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    drop(held);
+    let resp = rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .expect("waiter completes on rt_a")
+            .expect("usable multi-thread slot must survive A->B->A migration")
+    });
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+    assert_eq!(peer.connections(), 1);
+
+    let rt_paused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_paused");
+    let gated =
+        Channel::unconnected("http://127.0.0.1:1", Duration::from_secs(2)).expect("gated channel");
+    let held_gated = rt_a.block_on(Arc::clone(&gated.shared.dial).lock_owned());
+    let mut g_ch = gated.clone();
+    let mut g_caller = Box::pin(call(
+        &mut g_ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut g_caller).is_pending());
+    });
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut g_caller).is_pending());
+    });
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut g_caller).is_pending());
+    });
+    assert_eq!(gated.shared.dials.load(Ordering::Acquire), 1);
+
+    let err = rt_paused.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), g_caller)
+            .await
+            .expect("recreated local timer fires at existing evict_at")
+            .expect_err("retry budget remains intact and times out on local dial")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 2s"),
+        "{status:?}"
+    );
+    assert_eq!(gated.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(g_ch);
+    drop(gated);
+    drop(held_gated);
+    drop(ch);
+    drop(channel);
+    drop(rt_paused);
+    drop(rt_a);
+    drop(rt_b);
+    rt_peer.block_on(peer.stop());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_slot_in_grace_is_excluded_from_new_acquisitions_but_serves_existing_waiters() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let connect_timeout = Duration::from_millis(300);
+    let channel = Channel::unconnected(&peer.url, connect_timeout).expect("unconnected channel");
+    let held = channel.shared.dial.lock().await;
+
+    let mut ch1 = channel.clone();
+    let mut first = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+    drop(first);
+    drop(ch1);
+
+    tokio::time::advance(connect_timeout).await;
+
+    let mut ch2 = channel.clone();
+    let mut second = Box::pin(call(
+        &mut ch2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    let active_ids: Vec<u64> = channel
+        .shared
+        .slots
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(active_ids, vec![1, 2]);
+
+    drop(held);
+    let resp = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("fresh caller completes")
+        .expect("fresh caller spawns new dial instead of inheriting expired slot");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    for _ in 0..1024 {
+        if channel.shared.slots.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        channel.shared.slots.lock().unwrap().is_empty(),
+        "both slots drain"
+    );
+    assert_eq!(peer.connections(), 1);
+    peer.stop().await;
+
+    let grace_channel =
+        Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("grace channel");
+    let held_grace = grace_channel.shared.dial.lock().await;
+    let started = tokio::time::Instant::now();
+    let mut g_ch = grace_channel.clone();
+    let mut existing = Box::pin(call(
+        &mut g_ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut existing).is_pending());
+    tokio::time::advance(Duration::from_millis(310)).await;
+    drop(held_grace);
+    let err = existing
+        .await
+        .expect_err("existing waiter receives slot's own timeout during eviction grace");
+    assert_eq!(started.elapsed(), Duration::from_millis(310));
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 300ms")
+    );
+}
+
+#[test]
+fn migrated_rpc_rejoins_pending_compatible_slot_across_current_thread_runtimes() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_c");
+
+    let channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut caller = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut caller).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
+
+    drop(held);
+    let resp = rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .expect("caller completes on rt_a")
+            .expect("A -> B -> A rejoins A's still-pending compatible slot")
+    });
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    let gated = Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("gated channel");
+    let held_gated = rt_a.block_on(Arc::clone(&gated.shared.dial).lock_owned());
+    let mut g_ch = gated.clone();
+    let mut g_caller = Box::pin(call(
+        &mut g_ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut g_caller).is_pending());
+    });
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut g_caller).is_pending());
+    });
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut g_caller).is_pending());
+    });
+    let err = rt_c.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), g_caller)
+            .await
+            .expect("rt_c fails immediately when retry spawn is exhausted")
+            .expect_err("A -> B -> A -> C without C slot hits retry limit")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(io_error_kind_in(&status), Some(io::ErrorKind::Interrupted));
+    assert!(!has_connect_error_in(&status));
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("dial produced a connection on another runtime")
+    );
+    assert_eq!(gated.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(g_ch);
+    drop(gated);
+    drop(held_gated);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+    rt_peer.block_on(peer.stop());
+}
+
+#[test]
+fn current_thread_waiter_adopts_globally_published_multi_thread_connection() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt_ct = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_ct");
+    let rt_mt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_mt");
+
+    let channel =
+        Channel::unconnected(&peer.url, Duration::from_secs(10)).expect("unconnected channel");
+    let (_hold_tx, hold_rx) = oneshot::channel::<()>();
+    let (_tx, rx) = watch::channel(None);
+    let ct_slot = rt_ct.block_on(async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only stalled current-thread dial"
+        )]
+        let task = tokio::spawn(async move {
+            let _ = hold_rx.await;
+        });
+        let dial_deadline = crate::RequestDeadline::after(Duration::from_secs(10)).at();
+        Arc::new(super::DialSlot {
+            id: 1,
+            live_gen: 0,
+            dial_deadline,
+            evict_at: dial_deadline + super::DIAL_SLOT_GRACE,
+            rx,
+            task,
+            pinned: super::connection::current_thread_runtime_id(),
+            runtime: tokio::runtime::Handle::current().id(),
+            timed_out: AtomicBool::new(false),
+        })
+    });
+    channel.shared.dials.store(1, Ordering::Release);
+    channel
+        .shared
+        .slots
+        .lock()
+        .unwrap()
+        .push(Arc::clone(&ct_slot));
+
+    let (ct_parked_tx, ct_parked_rx) = mpsc::channel::<()>();
+    let mut ch_ct = channel.clone();
+    let ct_thread = std::thread::spawn(move || {
+        rt_ct.block_on(async move {
+            let mut rpc = Box::pin(call(
+                &mut ch_ct,
+                request("/health", tonic::body::Body::empty()),
+            ));
+            assert!(futures::poll!(&mut rpc).is_pending());
+            let _ = ct_parked_tx.send(());
+            let resp = tokio::time::timeout(Duration::from_secs(2), rpc)
+                .await
+                .expect("current-thread waiter must wake immediately on global publish")
+                .expect("current-thread waiter adopts multi-thread connection");
+            assert_eq!(resp.status(), http::StatusCode::OK);
+        });
+        rt_ct
+    });
+    ct_parked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ct waiter parked on stalled slot");
+
+    let mut ch_mt = channel.clone();
+    rt_mt.block_on(async {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            call(&mut ch_mt, request("/health", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("multi-thread caller completes")
+        .expect("multi-thread caller connects");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    let rt_ct = ct_thread
+        .join()
+        .expect("current-thread waiter thread succeeded");
+    assert!(!ct_slot.task.is_finished());
+    assert_eq!(peer.connections(), 1);
+
+    drop(ct_slot);
+    drop(ch_mt);
+    drop(channel);
+    drop(rt_ct);
+    drop(rt_mt);
+    rt_peer.block_on(peer.stop());
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+fn current_thread_waiter_on_stalled_connector_adopts_multi_thread_connection() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let rt_ct = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_ct");
+    let rt_mt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_mt");
+
+    let peer_handle = rt_peer.handle().clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let peer_tasks = Arc::new(Mutex::new(Vec::new()));
+    let (ct_entered_tx, ct_entered_rx) = mpsc::channel::<()>();
+    let (_release_ct_tx, release_ct_rx) = oneshot::channel::<()>();
+    let ct_entered_tx = Arc::new(Mutex::new(Some(ct_entered_tx)));
+    let release_ct_rx = Arc::new(Mutex::new(Some(release_ct_rx)));
+
+    let channel = Channel::from_connector({
+        let attempts = Arc::clone(&attempts);
+        let hits = Arc::clone(&hits);
+        let peer_tasks = Arc::clone(&peer_tasks);
+        let ct_entered_tx = Arc::clone(&ct_entered_tx);
+        let release_ct_rx = Arc::clone(&release_ct_rx);
+        move || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let peer_handle = peer_handle.clone();
+            let hits = Arc::clone(&hits);
+            let peer_tasks = Arc::clone(&peer_tasks);
+            let entered = ct_entered_tx.lock().unwrap().take();
+            let release = if attempt == 0 {
+                release_ct_rx.lock().unwrap().take()
+            } else {
+                None
+            };
+            async move {
+                if let Some(release) = release {
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let _ = release.await;
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "stalled connector"));
+                }
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let task = peer_handle.spawn(serve_grpc_ok(server_io, move |_| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }));
+                peer_tasks.lock().unwrap().push(task);
+                Ok(client_io)
+            }
+        }
+    });
+
+    let mut ch_ct = channel.clone();
+    let ct_thread = std::thread::spawn(move || {
+        rt_ct.block_on(async move {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                call(&mut ch_ct, request("/health", tonic::body::Body::empty())),
+            )
+            .await
+            .expect("current-thread RPC must wake immediately when multi-thread dial publishes")
+            .expect("current-thread RPC adopts healthy multi-thread connection");
+            assert_eq!(resp.status(), http::StatusCode::OK);
+        });
+        rt_ct
+    });
+    ct_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("current-thread dial entered stalled connector");
+    let ct_slot = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("stalled current-thread dial occupies slot 1"),
+    );
+    assert_eq!(ct_slot.id, 1);
+
+    let mut ch_mt = channel.clone();
+    rt_mt.block_on(async {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            call(&mut ch_mt, request("/health", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("multi-thread RPC completes")
+        .expect("multi-thread RPC connects");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    let rt_ct = ct_thread
+        .join()
+        .expect("current-thread waiter adopted multi-thread connection");
+    assert!(!ct_slot.task.is_finished());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    for task in peer_tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+    drop(ct_slot);
+    drop(ch_mt);
+    drop(channel);
+    drop(rt_ct);
+    drop(rt_mt);
+    drop(rt_peer);
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test(start_paused = true)]
+async fn expired_single_flight_slot_never_invokes_one_shot_connector() {
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let channel = Channel::from_connector({
+        let invocations = Arc::clone(&invocations);
+        move || {
+            invocations.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err::<DuplexStream, _>(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "should not be invoked",
+            )))
+        }
+    });
+    let held = channel.shared.dial.lock().await;
+    let mut ch = channel.clone();
+    let mut expired = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut expired).is_pending());
+
+    tokio::time::advance(DEFAULT_CONNECT_TIMEOUT + Duration::from_millis(10)).await;
+    drop(held);
+
+    let err = expired.await.expect_err("expired slot must time out");
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(io_error_kind_in(&status), Some(io::ErrorKind::TimedOut));
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only one-shot peer")]
+    let peer_task = tokio::spawn(serve_grpc_ok(server_io, |_| {}));
+    let one_shot = Arc::new(Mutex::new(Some(client_io)));
+    let one_shot_invocations = Arc::new(AtomicUsize::new(0));
+    let one_shot_channel = Channel::from_connector({
+        let one_shot = Arc::clone(&one_shot);
+        let invocations = Arc::clone(&one_shot_invocations);
+        move || {
+            invocations.fetch_add(1, Ordering::SeqCst);
+            let io = one_shot.lock().unwrap().take();
+            std::future::ready(
+                io.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream consumed")),
+            )
+        }
+    });
+    let held2 = one_shot_channel.shared.dial.lock().await;
+    let mut ch1 = one_shot_channel.clone();
+    let mut stale = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut stale).is_pending());
+    drop(stale);
+    drop(ch1);
+
+    tokio::time::advance(DEFAULT_CONNECT_TIMEOUT + Duration::from_millis(10)).await;
+    let mut ch2 = one_shot_channel.clone();
+    let mut replacement = Box::pin(call(
+        &mut ch2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut replacement).is_pending());
+    assert_eq!(one_shot_channel.shared.dials.load(Ordering::Acquire), 2);
+    drop(held2);
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), replacement)
+        .await
+        .expect("replacement completes")
+        .expect("replacement receives preserved one-shot stream");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    for _ in 0..1024 {
+        if one_shot_channel.shared.slots.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        one_shot_channel.shared.slots.lock().unwrap().is_empty(),
+        "one-shot slots drain"
+    );
+    assert_eq!(one_shot_invocations.load(Ordering::SeqCst), 1);
+    drop(ch2);
+    drop(one_shot_channel);
+    peer_task.abort();
+}
+
 /// Serve `io` at the frame level: the server preface, SETTINGS and
 /// PING acknowledged (pings only when `answer_pings`), a count of the
 /// pings received, everything else ignored. Ends when the client closes.
@@ -1596,6 +3954,11 @@ async fn a_peer_that_ends_the_socket(end: SocketEnd) -> String {
         }
     });
     url
+}
+
+fn has_connect_error_in(status: &tonic::Status) -> bool {
+    std::iter::successors(std::error::Error::source(status), |e| e.source())
+        .any(|e| e.is::<tonic::ConnectError>())
 }
 
 fn io_error_kind_in(status: &tonic::Status) -> Option<io::ErrorKind> {
@@ -2681,11 +5044,28 @@ async fn transport_hook_does_not_report_connected_after_failed_for_dead_connecti
     }
     assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
 
-    ch.shared.notify(Some(&dead_end), TransportState::Connected);
+    ch.shared
+        .notify(Some(&dead_end), TransportState::Connected, 0);
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
         "delayed Connected for a closed/failed connection must not undo Failed"
+    );
+    ch.shared.notify(Some(&dead_end), TransportState::Failed, 0);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "duplicate Failed for the same live connection must fire once"
+    );
+    let stale_end = Arc::new(End::default());
+    ch.shared
+        .notify(Some(&stale_end), TransportState::Connected, 0);
+    ch.shared
+        .notify(Some(&stale_end), TransportState::Failed, 0);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "notifications for non-live connections must be ignored"
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
@@ -3472,4 +5852,1797 @@ async fn channel_dial_shares_one_deadline_across_connector_and_handshake() {
         Some(expected.as_str()),
         "{status:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_live_connection() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let connect_timeout = Duration::from_millis(300);
+    let ch = Channel::unconnected_with(&peer.url, connect_timeout, &dial).expect("channel");
+
+    let live_gen_1 = *ch.shared.published.borrow();
+    let deadline_1 = crate::RequestDeadline::after(connect_timeout);
+    let dial_deadline_1 = deadline_1.at();
+    let (tx1, rx1) = watch::channel(None);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let shared1 = Arc::clone(&ch.shared);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only overlapping grace-window dial slot"
+    )]
+    let slot1_task = tokio::spawn(async move {
+        let _ = release_rx.await;
+        let outcome = super::connection::connect(
+            &shared1.origin,
+            deadline_1,
+            None,
+            Some(Arc::downgrade(&shared1)),
+        )
+        .await;
+        shared1.finish_dial(1, outcome, &tx1);
+    });
+    ch.shared.dials.store(1, Ordering::Release);
+    ch.shared
+        .slots
+        .lock()
+        .unwrap()
+        .push(Arc::new(super::DialSlot {
+            id: 1,
+            live_gen: live_gen_1,
+            dial_deadline: dial_deadline_1,
+            evict_at: dial_deadline_1 + super::DIAL_SLOT_GRACE,
+            rx: rx1.clone(),
+            task: slot1_task,
+            pinned: super::connection::current_thread_runtime_id(),
+            runtime: tokio::runtime::Handle::current().id(),
+            timed_out: AtomicBool::new(false),
+        }));
+
+    tokio::time::advance(Duration::from_millis(310)).await;
+
+    let mut ch2 = ch.clone();
+    let mut second = Box::pin(call(
+        &mut ch2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(ch.shared.dials.load(Ordering::Acquire), 2);
+    let active_ids = || -> Vec<u64> {
+        ch.shared
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect()
+    };
+    assert_eq!(active_ids(), vec![1, 2]);
+
+    let health = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("slot 2 completes")
+        .expect("slot 2 connects during slot 1 grace window");
+    assert_eq!(health.status(), http::StatusCode::OK);
+    assert_eq!(active_ids(), vec![1]);
+    let conn_2 = ch.shared.live().expect("slot 2 published live connection");
+    assert_eq!(
+        conn_2.end.confirm_gen.load(Ordering::Acquire) & 1,
+        0,
+        "/health must leave conn_2 unconfirmed before slot 1 fails"
+    );
+    assert!(events.lock().expect("events").is_empty());
+
+    let _ = release_tx.send(());
+    for _ in 0..1024 {
+        if ch.shared.slots.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(ch.shared.slots.lock().unwrap().is_empty(), "slot 1 drains");
+    assert!(
+        matches!(rx1.borrow().as_ref(), Some(Err(_))),
+        "slot 1 must finish with its timeout failure after conn_2 published"
+    );
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "stale overlapping dial failure must not emit Failed while conn_2 is ready"
+    );
+    assert_eq!(
+        conn_2.end.confirm_gen.load(Ordering::Acquire),
+        0,
+        "stale overlapping dial failure must not poison conn_2 confirmation"
+    );
+
+    let resp = call(&mut ch2, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("business RPC reuses conn_2");
+    drain_recv_body(resp.into_body()).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected],
+        "conn_2 must confirm cleanly with no spurious Failed event"
+    );
+    assert_eq!(peer.connections(), 1);
+    assert!(Arc::ptr_eq(
+        &ch.shared.live().expect("conn_2 stays live").end,
+        &conn_2.end,
+    ));
+
+    drop(conn_2);
+    drop(ch2);
+    drop(ch);
+    peer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_hook_stalled_slot_eviction_reports_failed_once_across_concurrent_waiters() {
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let connect_timeout = Duration::from_millis(300);
+    let stalled =
+        Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial).expect("channel");
+    let held = Arc::clone(&stalled.shared.dial).lock_owned().await;
+    let started = tokio::time::Instant::now();
+    let mut s_a = stalled.clone();
+    let mut s_b = stalled.clone();
+    let mut s_c = stalled.clone();
+    let (err_a, err_b, err_c) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            call(&mut s_a, request("/health", tonic::body::Body::empty())),
+            call(&mut s_b, request("/health", tonic::body::Body::empty())),
+            call(&mut s_c, request("/health", tonic::body::Body::empty())),
+        )
+    })
+    .await
+    .expect("concurrent waiters on stalled slot must complete at evict_at");
+    assert_eq!(started.elapsed(), connect_timeout + super::DIAL_SLOT_GRACE);
+    for res in [err_a, err_b, err_c] {
+        let status =
+            tonic::Status::from_error(res.expect_err("stalled slot times out at evict_at"));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 300ms")
+        );
+    }
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "evicting one stalled slot must notify TransportState::Failed once across all waiters"
+    );
+    drop(stalled);
+    drop(s_a);
+    drop(s_b);
+    drop(s_c);
+    drop(held);
+}
+
+#[test]
+fn multi_thread_eviction_and_late_publication_never_deadlock() {
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime");
+        rt.block_on(async {
+            #[cfg(feature = "test-util")]
+            for _ in 0..4 {
+                let (in_hook_tx, in_hook_rx) = mpsc::channel::<()>();
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                let release_rx = Arc::new(Mutex::new(release_rx));
+                let slow_hook =
+                    EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+                        if state == TransportState::Failed {
+                            let _ = in_hook_tx.send(());
+                            let _ = release_rx
+                                .lock()
+                                .expect("release_rx")
+                                .recv_timeout(Duration::from_secs(5));
+                        }
+                    })));
+                let mut ch = Channel::unconnected_with(
+                    "http://127.0.0.1:1",
+                    DEFAULT_CONNECT_TIMEOUT,
+                    &slow_hook,
+                )
+                .expect("channel");
+                // The dial opens no socket: it is refused when this test says so.
+                let (fail_tx, fail_rx) = watch::channel(false);
+                Arc::get_mut(&mut ch.shared)
+                    .expect("no clone yet")
+                    .custom_dial = Some(Arc::new(move |_, _| {
+                    let mut fail_rx = fail_rx.clone();
+                    Box::pin(async move {
+                        let _ = fail_rx.wait_for(|fail| *fail).await;
+                        Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused").into())
+                    })
+                }));
+                let mut futs = Vec::new();
+                for _ in 0..4 {
+                    let mut clone = ch.clone();
+                    let mut fut = Box::pin(async move {
+                        call(&mut clone, request("/health", tonic::body::Body::empty())).await
+                    });
+                    assert!(futures::poll!(&mut fut).is_pending());
+                    futs.push(fut);
+                }
+                assert_eq!(ch.shared.dials.load(Ordering::Acquire), 1);
+                let mut handles = Vec::new();
+                for fut in futs {
+                    #[expect(clippy::disallowed_methods, reason = "test-only concurrent caller")]
+                    handles.push(tokio::spawn(fut));
+                }
+                let _ = fail_tx.send(true);
+                tokio::task::spawn_blocking(move || {
+                    in_hook_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("dial task entered Failed hook");
+                })
+                .await
+                .expect("hook wait task joined");
+                assert_eq!(
+                    ch.shared.dials.load(Ordering::Acquire),
+                    1,
+                    "no waiter dials again while the hook runs"
+                );
+                drop(release_tx);
+                for handle in handles {
+                    let err = tokio::time::timeout(Duration::from_secs(2), handle)
+                        .await
+                        .expect("waiter completed promptly after hook released")
+                        .expect("waiter task joined")
+                        .expect_err("the dial failed");
+                    let status = tonic::Status::from_error(err);
+                    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+                    assert_eq!(
+                        io_error_kind_in(&status),
+                        Some(io::ErrorKind::ConnectionRefused),
+                        "{status:?}"
+                    );
+                }
+                assert_eq!(ch.shared.dials.load(Ordering::Acquire), 1);
+                drop(ch);
+            }
+
+            let peer = OkPeer::start("127.0.0.1:0").await;
+            let brief_hook = EngineDial::default().with_transport_hook(Some(Arc::new(|state| {
+                if state == TransportState::Failed {
+                    let (_tx, rx) = mpsc::channel::<()>();
+                    let _ = rx.recv_timeout(Duration::from_millis(5));
+                }
+            })));
+            for iter in 0..12_u64 {
+                let connect_timeout = Duration::from_micros(200 * (iter % 4));
+                let ch = Channel::unconnected_with(&peer.url, connect_timeout, &brief_hook)
+                    .expect("channel");
+                let held = Arc::clone(&ch.shared.dial).lock_owned().await;
+                let yields = usize::try_from(iter % 5).expect("small");
+                #[expect(clippy::disallowed_methods, reason = "test-only gate release task")]
+                let releaser = tokio::spawn(async move {
+                    for _ in 0..yields {
+                        tokio::task::yield_now().await;
+                    }
+                    drop(held);
+                });
+                let mut handles = Vec::new();
+                for _ in 0..4 {
+                    let mut clone = ch.clone();
+                    #[expect(clippy::disallowed_methods, reason = "test-only concurrent caller")]
+                    handles.push(tokio::spawn(async move {
+                        call(&mut clone, request("/health", tonic::body::Body::empty())).await
+                    }));
+                }
+                for handle in handles {
+                    let outcome = handle.await.expect("waiter task joined");
+                    if let Err(err) = outcome {
+                        let status = tonic::Status::from_error(err);
+                        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+                    }
+                }
+                let _ = releaser.await;
+                drop(ch);
+            }
+            peer.stop().await;
+        });
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("multi-thread eviction and late publication must not deadlock");
+    worker.join().expect("helper thread finished cleanly");
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiter_at_its_deadline_reads_the_failure_a_slow_transport_hook_still_holds() {
+    let (in_hook_tx, in_hook_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    // The hook holds only the thread the dial fails on, never this test's own.
+    let test_thread = std::thread::current().id();
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        if state == TransportState::Failed {
+            let _ = in_hook_tx.send(());
+            if std::thread::current().id() != test_thread {
+                let _ = release_rx.lock().expect("release_rx").recv();
+            }
+        }
+    })));
+    let connect_timeout = Duration::from_millis(300);
+    let ch =
+        Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial).expect("channel");
+    let (tx, rx) = watch::channel(None);
+    let dial_deadline = tokio::time::Instant::now() + connect_timeout;
+    #[expect(clippy::disallowed_methods, reason = "test-only dial task")]
+    let task = tokio::spawn(std::future::pending());
+    ch.shared.dials.store(1, Ordering::Release);
+    ch.shared
+        .slots
+        .lock()
+        .unwrap()
+        .push(Arc::new(super::DialSlot {
+            id: 1,
+            live_gen: 0,
+            dial_deadline,
+            evict_at: dial_deadline + super::DIAL_SLOT_GRACE,
+            rx,
+            task,
+            pinned: super::connection::current_thread_runtime_id(),
+            runtime: tokio::runtime::Handle::current().id(),
+            timed_out: AtomicBool::new(false),
+        }));
+    let mut waiting = ch.clone();
+    let mut waiter = Box::pin(call(
+        &mut waiting,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    // The dial fails on a thread of its own, which then stays inside the hook.
+    let shared = Arc::clone(&ch.shared);
+    let finisher = std::thread::spawn(move || {
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        shared.finish_dial(1, Err(refused.into()), &tx);
+    });
+    in_hook_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the failed dial reaches the hook");
+    assert!(ch.shared.slots.lock().unwrap().is_empty());
+
+    let started = tokio::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(3600), waiter)
+        .await
+        .expect("the waiter does not wait for the hook to return")
+        .expect_err("the dial failed");
+    assert_eq!(started.elapsed(), connect_timeout + super::DIAL_SLOT_GRACE);
+    let status = tonic::Status::from_error(err);
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::ConnectionRefused),
+        "{status:?}"
+    );
+    assert_eq!(
+        ch.shared.dials.load(Ordering::Acquire),
+        1,
+        "the waiter did not dial again"
+    );
+    drop(release_tx);
+    finisher.join().expect("the dial task's last step");
+    drop(waiting);
+    drop(ch);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dial_task_makes_its_connection_live_in_the_step_that_removes_its_slot() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only in-memory peer")]
+    let peer = tokio::spawn(serve_grpc_ok(server, |_| {}));
+    let ch = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("channel");
+    let dialled = super::connection::connect_io(
+        client,
+        "in-memory".to_owned(),
+        crate::RequestDeadline::after(DEFAULT_CONNECT_TIMEOUT),
+        false,
+        None,
+    )
+    .await
+    .expect("in-memory connection");
+    let dialled_end = Arc::clone(&dialled.end);
+    let (tx, rx) = watch::channel(None);
+    let dial_deadline = tokio::time::Instant::now() + DEFAULT_CONNECT_TIMEOUT;
+    #[expect(clippy::disallowed_methods, reason = "test-only dial task")]
+    let task = tokio::spawn(std::future::pending());
+    ch.shared.dials.store(1, Ordering::Release);
+    ch.shared
+        .slots
+        .lock()
+        .unwrap()
+        .push(Arc::new(super::DialSlot {
+            id: 1,
+            live_gen: 0,
+            dial_deadline,
+            evict_at: dial_deadline + super::DIAL_SLOT_GRACE,
+            rx,
+            task,
+            pinned: super::connection::current_thread_runtime_id(),
+            runtime: tokio::runtime::Handle::current().id(),
+            timed_out: AtomicBool::new(false),
+        }));
+    let mut waiting = ch.clone();
+    let mut waiter = Box::pin(call(
+        &mut waiting,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    // The commit waits for `live`, which this test holds. A caller reads `slots` before it
+    // dials: whenever it can, the slot must still be there.
+    let finisher = {
+        let live = ch.shared.live.lock().unwrap();
+        let shared = Arc::clone(&ch.shared);
+        let finisher = std::thread::spawn(move || shared.finish_dial(1, Ok(dialled), &tx));
+        let mut held = 0;
+        while held < 10_000 && !finisher.is_finished() {
+            match ch.shared.slots.try_lock() {
+                Ok(slots) => assert_eq!(
+                    (slots.len(), held),
+                    (1, 0),
+                    "the slot left `slots` before its connection was live"
+                ),
+                Err(std::sync::TryLockError::WouldBlock) => held += 1,
+                Err(poisoned) => panic!("{poisoned}"),
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(held, 10_000, "the dial task commits while it holds `slots`");
+        assert!(live.is_none());
+        finisher
+    };
+    finisher.join().expect("the dial task's last step");
+    assert!(ch.shared.slots.lock().unwrap().is_empty());
+    assert!(Arc::ptr_eq(
+        &ch.shared
+            .live()
+            .expect("the dialled connection is live")
+            .end,
+        &dialled_end,
+    ));
+    let response = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the waiter is woken")
+        .expect("the waiter uses the dialled connection");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        ch.shared.dials.load(Ordering::Acquire),
+        1,
+        "no caller dialled again"
+    );
+    drop(response);
+    drop(waiting);
+    drop(ch);
+    peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn evicted_slot_post_wait_does_not_block_on_unpolled_task_abort() {
+    let connect_timeout = Duration::from_millis(200);
+    let ch = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = Arc::clone(&ch.shared.dial).lock_owned().await;
+    let mut ch1 = ch.clone();
+    let mut first = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+
+    tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+    assert!(
+        futures::poll!(&mut first).is_pending(),
+        "first poll past evict_at enters yield_now while slot 1 is still alive"
+    );
+
+    let mut ch2 = ch.clone();
+    let mut second = Box::pin(call(
+        &mut ch2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut second).is_pending());
+
+    let Poll::Ready(Err(err)) = futures::poll!(&mut first) else {
+        panic!("evicted slot must return timeout immediately without waiting on unpolled abort");
+    };
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+
+    drop(first);
+    drop(second);
+    drop(ch1);
+    drop(ch2);
+    drop(ch);
+    drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_hook_retain_eviction_reports_failed_once_with_surviving_waiter() {
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let connect_timeout = Duration::from_millis(300);
+    let ch =
+        Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial).expect("channel");
+    let held = Arc::clone(&ch.shared.dial).lock_owned().await;
+
+    let mut ch1 = ch.clone();
+    let mut first = Box::pin(call(
+        &mut ch1,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+
+    tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+
+    let mut ch2 = ch.clone();
+    let mut second = Box::pin(call(
+        &mut ch2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(ch.shared.dials.load(Ordering::Acquire), 2);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "retain eviction of expired slot must emit Failed once immediately"
+    );
+
+    let err = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("surviving waiter must complete promptly after retain eviction")
+        .expect_err("surviving waiter must observe timeout for evicted slot");
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(io_error_kind_in(&status), Some(io::ErrorKind::TimedOut));
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 300ms")
+    );
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "surviving waiter must not emit a duplicate Failed"
+    );
+
+    drop(second);
+    drop(ch1);
+    drop(ch2);
+    drop(ch);
+    drop(held);
+}
+
+#[test]
+fn transport_hook_parked_runtime_live_connection_does_not_suppress_failed_redial() {
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let ch =
+        Channel::unconnected_with(&peer.url, Duration::from_millis(500), &dial).expect("channel");
+
+    let mut ch1 = ch.clone();
+    rt1.block_on(async {
+        let resp = call(&mut ch1, request("/health", tonic::body::Body::empty()))
+            .await
+            .expect("rt1 connects and publishes live connection");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+    assert!(events.lock().expect("events").is_empty());
+
+    rt_peer.block_on(peer.stop());
+
+    let mut ch2 = ch.clone();
+    let err = rt2.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            call(&mut ch2, request("/health", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("rt2 redial fails promptly")
+        .expect_err("stopped peer fails rt2 redial")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "pre-existing parked runtime live connection must not suppress rt2 redial failure"
+    );
+
+    drop(ch1);
+    drop(ch2);
+    drop(ch);
+    drop(rt1);
+    drop(rt2);
+    drop(rt_peer);
+}
+
+#[test]
+fn transport_hook_failed_other_runtime_redial_allows_fresh_confirmation_on_working_connection() {
+    use http_body_util::BodyExt as _;
+
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let (drop_listener_tx, drop_listener_rx) = oneshot::channel::<()>();
+    let (listener_dropped_tx, listener_dropped_rx) = oneshot::channel::<()>();
+    let (close_conn_tx, close_conn_rx) = oneshot::channel::<()>();
+    let (url, peer_task) = rt_peer.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        #[expect(clippy::disallowed_methods, reason = "test-only open-socket peer")]
+        let task = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.expect("accept first");
+            #[expect(clippy::disallowed_methods, reason = "test-only h2 server")]
+            let conn = tokio::spawn(serve_grpc_ok(io, |_| {}));
+            let _ = drop_listener_rx.await;
+            drop(listener);
+            let _ = listener_dropped_tx.send(());
+            let _ = close_conn_rx.await;
+            conn.abort();
+        });
+        (url, task)
+    });
+
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let ch = Channel::unconnected_with(&url, Duration::from_millis(500), &dial).expect("channel");
+
+    let mut ch1 = ch.clone();
+    let mut pre_failure_body = rt1.block_on(async {
+        let resp = call(&mut ch1, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .expect("rt1 connects and receives headers");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let follow_up = call(&mut ch1, request("/health", tonic::body::Body::empty()))
+            .await
+            .expect("second response proves first response frames arrived");
+        assert_eq!(follow_up.status(), http::StatusCode::OK);
+        let mut body = resp.into_body();
+        let data = body
+            .frame()
+            .await
+            .expect("buffered data frame")
+            .expect("ok data frame");
+        assert!(data.is_data());
+        body
+    });
+    assert!(events.lock().expect("events").is_empty());
+
+    let _ = drop_listener_tx.send(());
+    rt_peer.block_on(async {
+        let _ = listener_dropped_rx.await;
+    });
+
+    let mut ch2 = ch.clone();
+    rt2.block_on(async {
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            call(&mut ch2, request("/Embed", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("rt2 refusal finishes promptly")
+        .expect_err("dropped listener refuses rt2 redial");
+        assert_eq!(
+            tonic::Status::from_error(err).code(),
+            tonic::Code::Unavailable
+        );
+    });
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    rt1.block_on(async {
+        let trailers = pre_failure_body
+            .frame()
+            .await
+            .expect("buffered trailers")
+            .expect("ok trailers");
+        assert!(trailers.is_trailers());
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "reply sent before failed redial must not emit Connected"
+    );
+
+    rt1.block_on(async {
+        let fresh = call(&mut ch1, request("/Embed", tonic::body::Body::empty()))
+            .await
+            .expect("fresh RPC succeeds on rt1's still-working connection");
+        assert_eq!(fresh.status(), http::StatusCode::OK);
+        drain_recv_body(fresh.into_body()).await;
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed, TransportState::Connected],
+        "fresh RPC sent after failed redial must confirm the still-working connection"
+    );
+
+    rt1.block_on(async {
+        let repeat = call(&mut ch1, request("/Embed", tonic::body::Body::empty()))
+            .await
+            .expect("repeat RPC succeeds");
+        drain_recv_body(repeat.into_body()).await;
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed, TransportState::Connected],
+        "confirmation must still fire once per failure epoch"
+    );
+
+    rt2.block_on(async {
+        assert!(
+            call(&mut ch2, request("/Embed", tonic::body::Body::empty()))
+                .await
+                .is_err()
+        );
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            TransportState::Failed,
+            TransportState::Connected,
+            TransportState::Failed,
+        ],
+    );
+
+    rt1.block_on(async {
+        let fresh_after_confirmed = call(&mut ch1, request("/Embed", tonic::body::Body::empty()))
+            .await
+            .expect("fresh RPC after second failure on previously confirmed connection");
+        drain_recv_body(fresh_after_confirmed.into_body()).await;
+        let repeat_after = call(&mut ch1, request("/Embed", tonic::body::Body::empty()))
+            .await
+            .expect("repeat RPC after second confirmation");
+        drain_recv_body(repeat_after.into_body()).await;
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            TransportState::Failed,
+            TransportState::Connected,
+            TransportState::Failed,
+            TransportState::Connected,
+        ],
+        "fresh RPC after a failure on a previously confirmed connection must re-confirm once"
+    );
+
+    let _ = close_conn_tx.send(());
+    let _ = rt_peer.block_on(peer_task);
+    drop(pre_failure_body);
+    drop(ch1);
+    drop(ch2);
+    drop(ch);
+    drop(rt1);
+    drop(rt2);
+    drop(rt_peer);
+}
+
+#[test]
+fn reentrant_transport_hook_never_deadlocks_channel() {
+    use futures::FutureExt as _;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let make_reentrant = || {
+                let slot: Arc<Mutex<Option<Channel>>> = Arc::new(Mutex::new(None));
+                let reentered = Arc::new(AtomicUsize::new(0));
+                let slot_hook = Arc::clone(&slot);
+                let count_hook = Arc::clone(&reentered);
+                let dial =
+                    EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+                        if state == TransportState::Failed {
+                            if let Some(mut clone) = slot_hook.lock().expect("slot").clone() {
+                                let mut fut = Box::pin(call(
+                                    &mut clone,
+                                    request("/health", tonic::body::Body::empty()),
+                                ));
+                                let _ = fut.as_mut().now_or_never();
+                                count_hook.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                    })));
+                (slot, reentered, dial)
+            };
+
+            let refused = testing::refused_endpoint();
+            let (slot1, reentered1, dial1) = make_reentrant();
+            let mut ch1 = Channel::unconnected_with(&refused.url, DEFAULT_CONNECT_TIMEOUT, &dial1)
+                .expect("ch1");
+            *slot1.lock().expect("slot1") = Some(ch1.clone());
+            let err1 = call(&mut ch1, request("/health", tonic::body::Body::empty()))
+                .await
+                .expect_err("refused dial fails");
+            assert_eq!(
+                tonic::Status::from_error(err1).code(),
+                tonic::Code::Unavailable
+            );
+            assert_eq!(reentered1.load(Ordering::Acquire), 1);
+            *slot1.lock().expect("slot1") = None;
+            drop(ch1);
+
+            let connect_timeout = Duration::from_millis(200);
+            let (slot2, reentered2, dial2) = make_reentrant();
+            let ch2 = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial2)
+                .expect("ch2");
+            *slot2.lock().expect("slot2") = Some(ch2.clone());
+            let held2 = Arc::clone(&ch2.shared.dial).lock_owned().await;
+            let mut c2a = ch2.clone();
+            let mut first = Box::pin(call(
+                &mut c2a,
+                request("/health", tonic::body::Body::empty()),
+            ));
+            assert!(futures::poll!(&mut first).is_pending());
+            tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+            let mut c2b = ch2.clone();
+            let mut second = Box::pin(call(
+                &mut c2b,
+                request("/health", tonic::body::Body::empty()),
+            ));
+            assert!(futures::poll!(&mut second).is_pending());
+            assert_eq!(reentered2.load(Ordering::Acquire), 1);
+            *slot2.lock().expect("slot2") = None;
+            drop(first);
+            drop(second);
+            drop(c2a);
+            drop(c2b);
+            drop(ch2);
+            drop(held2);
+
+            let (slot3, reentered3, dial3) = make_reentrant();
+            let mut ch3 = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial3)
+                .expect("ch3");
+            *slot3.lock().expect("slot3") = Some(ch3.clone());
+            let held3 = Arc::clone(&ch3.shared.dial).lock_owned().await;
+            let err3 = call(&mut ch3, request("/health", tonic::body::Body::empty()))
+                .await
+                .expect_err("stalled slot evicted at evict_at");
+            assert_eq!(
+                io_error_kind_in(&tonic::Status::from_error(err3)),
+                Some(io::ErrorKind::TimedOut)
+            );
+            assert_eq!(reentered3.load(Ordering::Acquire), 1);
+            *slot3.lock().expect("slot3") = None;
+            drop(ch3);
+            drop(held3);
+
+            // A dial fails while another slot has expired: the call its hook makes evicts that
+            // slot, which raises a second `Failed` from inside the hook of the first.
+            let cell4: Arc<Mutex<Option<Channel>>> = Arc::new(Mutex::new(None));
+            let depth4 = Arc::new(AtomicUsize::new(0));
+            let deepest4 = Arc::new(AtomicUsize::new(0));
+            let heard4 = Arc::new(AtomicUsize::new(0));
+            let dial4 = EngineDial::default().with_transport_hook(Some(Arc::new({
+                let (cell, depth) = (Arc::clone(&cell4), Arc::clone(&depth4));
+                let (deepest, heard) = (Arc::clone(&deepest4), Arc::clone(&heard4));
+                move |state| {
+                    let nested = depth.fetch_add(1, Ordering::AcqRel) + 1;
+                    deepest.fetch_max(nested, Ordering::AcqRel);
+                    if state == TransportState::Failed {
+                        if let Some(mut clone) = cell.lock().expect("cell").clone() {
+                            let mut fut = Box::pin(call(
+                                &mut clone,
+                                request("/health", tonic::body::Body::empty()),
+                            ));
+                            let _ = fut.as_mut().now_or_never();
+                        }
+                        heard.fetch_add(1, Ordering::AcqRel);
+                    }
+                    depth.fetch_sub(1, Ordering::AcqRel);
+                }
+            })));
+            let ch4 = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial4)
+                .expect("ch4");
+            *cell4.lock().expect("cell4") = Some(ch4.clone());
+            let held4 = Arc::clone(&ch4.shared.dial).lock_owned().await;
+            let mut c4 = ch4.clone();
+            let mut parked = Box::pin(call(
+                &mut c4,
+                request("/health", tonic::body::Body::empty()),
+            ));
+            assert!(futures::poll!(&mut parked).is_pending());
+            let (tx_b, rx_b) = watch::channel(None);
+            let later = tokio::time::Instant::now() + Duration::from_secs(60);
+            #[expect(clippy::disallowed_methods, reason = "test-only dial task")]
+            let task_b = tokio::spawn(std::future::pending());
+            ch4.shared.dials.store(2, Ordering::Release);
+            ch4.shared
+                .slots
+                .lock()
+                .unwrap()
+                .push(Arc::new(super::DialSlot {
+                    id: 2,
+                    live_gen: 0,
+                    dial_deadline: later,
+                    evict_at: later,
+                    rx: rx_b,
+                    task: task_b,
+                    pinned: super::connection::current_thread_runtime_id(),
+                    runtime: tokio::runtime::Handle::current().id(),
+                    timed_out: AtomicBool::new(false),
+                }));
+            tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+            assert_eq!(ch4.shared.slots.lock().unwrap().len(), 2);
+            let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+            ch4.shared.finish_dial(2, Err(refused.into()), &tx_b);
+            assert_eq!(
+                heard4.load(Ordering::Acquire),
+                2,
+                "the failed dial and the evicted slot each report Failed"
+            );
+            assert_eq!(
+                deepest4.load(Ordering::Acquire),
+                1,
+                "the second Failed waits for the hook of the first to return"
+            );
+            assert_eq!(ch4.shared.dials.load(Ordering::Acquire), 3);
+            *cell4.lock().expect("cell4") = None;
+            drop(parked);
+            drop(c4);
+            drop(ch4);
+            drop(held4);
+        });
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reentrant transport hook must not deadlock channel");
+    worker.join().expect("helper thread finished cleanly");
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+fn migrated_waiter_returning_to_original_runtime_propagates_published_failure() {
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+
+    let (fail_a_tx, fail_a_rx) = oneshot::channel::<()>();
+    let fail_a_rx = Arc::new(Mutex::new(Some(fail_a_rx)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let channel = Channel::from_connector({
+        let fail_a_rx = Arc::clone(&fail_a_rx);
+        let calls = Arc::clone(&calls);
+        move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let fail_a_rx = Arc::clone(&fail_a_rx);
+            async move {
+                if n == 0 {
+                    let rx = fail_a_rx.lock().unwrap().take().expect("first dial gate");
+                    let _ = rx.await;
+                    let (client_io, server_io) = tokio::io::duplex(64);
+                    drop(server_io);
+                    Ok(client_io)
+                } else {
+                    std::future::pending::<io::Result<DuplexStream>>().await
+                }
+            }
+        }
+    });
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    let slot_a = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("slot_a"),
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
+
+    let _ = fail_a_tx.send(());
+    rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !slot_a.task.is_finished() || slot_a.rx.borrow().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rt_a dial finishes with preface failure");
+    });
+    assert!(
+        slot_a.rx.borrow().as_ref().is_some_and(Result::is_err),
+        "slot_a must have published its preface error"
+    );
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 1);
+
+    let mut ch_a2 = channel.clone();
+    let mut other_a = Box::pin(call(
+        &mut ch_a2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut other_a).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
+
+    let err = rt_a.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("returning waiter completes immediately instead of joining unrelated A dial")
+            .expect_err("returning waiter propagates rt_a transport failure")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(has_connect_error_in(&status), "{status:?}");
+    assert!(is_transport_failure(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::BrokenPipe),
+        "{status:?}"
+    );
+    assert_eq!(dial_failure_without_peer(&status), None, "{status:?}");
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
+
+    drop(other_a);
+    drop(ch_a2);
+    drop(slot_a);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+}
+
+#[tokio::test(start_paused = true)]
+async fn premature_dial_aborts_classify_consistently_across_early_and_late_waiters() {
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let connect_timeout = Duration::from_millis(300);
+    let channel = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial)
+        .expect("unconnected channel");
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
+
+    let mut ch_early = channel.clone();
+    let mut ch_late = channel.clone();
+    let mut early = Box::pin(call(
+        &mut ch_early,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut late = Box::pin(call(
+        &mut ch_late,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut early).is_pending());
+    assert!(futures::poll!(&mut late).is_pending());
+
+    let slot1 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot1"));
+    slot1.task.abort();
+    while !slot1.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(futures::poll!(&mut early).is_pending());
+    assert!(futures::poll!(&mut late).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    let slot2 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot2"));
+    assert_ne!(slot1.id, slot2.id);
+    slot2.task.abort();
+    while !slot2.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    let early_err = early
+        .await
+        .expect_err("early waiter fails with local abort");
+    tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE + Duration::from_millis(50))
+        .await;
+    let late_err = late
+        .await
+        .expect_err("late waiter after evict_at still fails with local abort");
+
+    for (label, err) in [("early", early_err), ("late", late_err)] {
+        let status = tonic::Status::from_error(err);
+        assert_eq!(
+            status.code(),
+            tonic::Code::Unavailable,
+            "{label}: {status:?}"
+        );
+        assert_eq!(
+            io_error_kind_in(&status),
+            Some(io::ErrorKind::Interrupted),
+            "{label}: {status:?}"
+        );
+        assert!(!has_connect_error_in(&status), "{label}: {status:?}");
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("dial ended without an outcome"),
+            "{label}: {status:?}"
+        );
+        assert!(!is_transport_failure(&status), "{label}: {status:?}");
+    }
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "premature aborts must not emit TransportState::Failed"
+    );
+
+    let ch_only_late = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial)
+        .expect("second channel");
+    let held2 = Arc::clone(&ch_only_late.shared.dial).lock_owned().await;
+    let mut ch3 = ch_only_late.clone();
+    let mut solo = Box::pin(call(
+        &mut ch3,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut solo).is_pending());
+    let s1 = Arc::clone(
+        ch_only_late
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("s1"),
+    );
+    s1.task.abort();
+    while !s1.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(futures::poll!(&mut solo).is_pending());
+    let s2 = Arc::clone(
+        ch_only_late
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("s2"),
+    );
+    s2.task.abort();
+    while !s2.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE + Duration::from_millis(50))
+        .await;
+    let solo_status = tonic::Status::from_error(solo.await.expect_err("solo late abort"));
+    assert_eq!(
+        io_error_kind_in(&solo_status),
+        Some(io::ErrorKind::Interrupted),
+        "{solo_status:?}"
+    );
+    assert!(!has_connect_error_in(&solo_status), "{solo_status:?}");
+    assert!(events.lock().expect("events").is_empty());
+
+    drop(ch3);
+    drop(ch_only_late);
+    drop(ch_early);
+    drop(ch_late);
+    drop(channel);
+    drop(held2);
+    drop(held);
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn ready_bounds_redial_after_consecutive_immediately_dead_connections() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (drop1_tx, drop1_rx) = oneshot::channel::<()>();
+    let (drop2_tx, drop2_rx) = oneshot::channel::<()>();
+    let drops = Arc::new(Mutex::new([Some(drop1_rx), Some(drop2_rx)]));
+    let channel = Channel::from_connector({
+        let calls = Arc::clone(&calls);
+        let drops = Arc::clone(&drops);
+        move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let rx = drops.lock().unwrap().get_mut(n).and_then(Option::take);
+            async move {
+                let Some(rx) = rx else {
+                    return Err(io::Error::other("unexpected third dial"));
+                };
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                #[expect(clippy::disallowed_methods, reason = "test-only short-lived peer")]
+                tokio::spawn(async move {
+                    let mut serve = Box::pin(serve_grpc_ok(server_io, |_| {}));
+                    tokio::select! {
+                        () = &mut serve => {}
+                        _ = rx => {}
+                    }
+                });
+                Ok(client_io)
+            }
+        }
+    });
+
+    let held1 = channel.shared.dial.lock().await;
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut rpc).is_pending());
+    drop(held1);
+
+    let mut conn1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(c) = channel.shared.live() {
+                break c;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first connection published");
+    let _ = drop1_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while poll_fn(|cx| conn1.requests.poll_ready(cx)).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first connection observed EOF");
+
+    let held2 = channel.shared.dial.lock().await;
+    assert!(futures::poll!(&mut rpc).is_pending());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    drop(held2);
+
+    let mut conn2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(c) = channel.shared.live() {
+                if !Arc::ptr_eq(&c.end, &conn1.end) {
+                    break c;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second connection published");
+    let _ = drop2_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while poll_fn(|cx| conn2.requests.poll_ready(cx)).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second connection observed EOF");
+
+    let err = tokio::time::timeout(Duration::from_secs(2), rpc)
+        .await
+        .expect("ready fails cleanly after one redial")
+        .expect_err("second dead connection must return its transport failure");
+    let status = tonic::Status::from_error(err);
+    assert!(is_transport_failure(&status), "{status:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    drop(conn1);
+    drop(conn2);
+    drop(ch);
+    drop(channel);
+}
+
+#[test]
+fn transport_hook_parked_connection_buffered_reply_cannot_undo_failed_redial() {
+    use http_body_util::BodyExt as _;
+
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let ch =
+        Channel::unconnected_with(&peer.url, Duration::from_millis(500), &dial).expect("channel");
+
+    let mut ch1 = ch.clone();
+    let mut body = rt1.block_on(async {
+        let resp = call(&mut ch1, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .expect("rt1 connects and receives response headers");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let follow_up = call(&mut ch1, request("/health", tonic::body::Body::empty()))
+            .await
+            .expect("second response proves first response data and trailers arrived");
+        assert_eq!(follow_up.status(), http::StatusCode::OK);
+        let mut body = resp.into_body();
+        let data = body
+            .frame()
+            .await
+            .expect("buffered data frame")
+            .expect("ok data frame");
+        assert!(data.is_data());
+        body
+    });
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "unconfirmed response must not emit Connected before trailers are drained"
+    );
+
+    rt_peer.block_on(peer.stop());
+
+    let mut ch2 = ch.clone();
+    let err = rt2.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            call(&mut ch2, request("/s/m", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("rt2 redial fails promptly")
+        .expect_err("stopped peer fails rt2 redial")
+    });
+    assert_eq!(
+        tonic::Status::from_error(err).code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    rt2.block_on(async {
+        let trailers = body
+            .frame()
+            .await
+            .expect("buffered trailers arrive without driving rt1")
+            .expect("ok trailers");
+        assert!(trailers.is_trailers());
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "draining buffered reply from parked connection must not emit Connected and undo Failed"
+    );
+
+    drop(body);
+    drop(ch1);
+    drop(ch2);
+    drop(ch);
+    drop(rt1);
+    drop(rt2);
+    drop(rt_peer);
+}
+
+#[test]
+fn migrated_waiter_returning_to_original_runtime_replays_recorded_timeout() {
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_b");
+
+    let connect_timeout = Duration::from_millis(200);
+    let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    let slot_a = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("slot_a"),
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
+
+    let err = rt_a.block_on(async {
+        tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("returning waiter completes immediately on evicted rt_a timeout")
+            .expect_err("returning waiter must replay rt_a timeout")
+    });
+    assert!(slot_a.timed_out.load(Ordering::Acquire));
+    assert!(slot_a.rx.borrow().is_none());
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 1);
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 200ms"),
+        "{status:?}"
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(held);
+    drop(slot_a);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+}
+
+#[test]
+fn migrated_waiter_during_timeout_yield_consumes_published_failure() {
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_c");
+
+    let connect_timeout = Duration::from_millis(200);
+    let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    let slot_b = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == 2)
+            .expect("slot_b"),
+    );
+
+    rt_b.block_on(async {
+        tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+        assert!(
+            futures::poll!(&mut rpc).is_pending(),
+            "poll past evict_at must enter yield_now while slot_b is still alive"
+        );
+    });
+    assert!(slot_b.rx.borrow().is_none());
+
+    drop(held);
+    rt_b.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !slot_b.task.is_finished() || slot_b.rx.borrow().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("slot_b publishes its timeout before waiter resumes on rt_c");
+    });
+    assert!(slot_b.rx.borrow().as_ref().is_some_and(Result::is_err));
+
+    let err = rt_c.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("resumed waiter on rt_c completes immediately")
+            .expect_err("resumed waiter must return published timeout from slot_b")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 200ms"),
+        "{status:?}"
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(slot_b);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+}
+
+#[test]
+fn migrated_waiter_preserves_timeout_recorded_by_peer_waiter_before_exhaustion() {
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_c");
+
+    let connect_timeout = Duration::from_millis(200);
+    let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    let slot_b = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == 2)
+            .expect("slot_b"),
+    );
+
+    let mut ch_b2 = channel.clone();
+    let mut peer_b = Box::pin(call(
+        &mut ch_b2,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    rt_b.block_on(async {
+        tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+        assert!(
+            futures::poll!(&mut rpc).is_pending(),
+            "original waiter enters yield_now while slot_b is still alive"
+        );
+        assert!(
+            futures::poll!(&mut peer_b).is_pending(),
+            "second B waiter evicts stalled slot_b and records timed_out"
+        );
+    });
+    assert!(slot_b.timed_out.load(Ordering::Acquire));
+    assert!(slot_b.rx.borrow().is_none());
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
+
+    let err = rt_c.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("resumed waiter on rt_c completes immediately")
+            .expect_err("resumed waiter must preserve slot_b timeout instead of Interrupted")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 200ms"),
+        "{status:?}"
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
+
+    drop(peer_b);
+    drop(ch_b2);
+    drop(slot_b);
+    drop(ch);
+    drop(channel);
+    drop(held);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+}
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn premature_dial_abort_produces_skipped_basic_worker_health_probe() {
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
+        identity::{basic::Worker, builder::BasicWorkerBuilder, error::WorkerError},
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+
+    struct SharedChannelConnector(Channel);
+
+    impl std::fmt::Debug for SharedChannelConnector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SharedChannelConnector")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for SharedChannelConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            let client = crate::SglangSchedulerClient::from_channel(
+                self.0.clone(),
+                Arc::new(NoopTraceInjector),
+            );
+            Ok(Arc::new(client))
+        }
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("grpc only".into())
+        }
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
+        .expect("unconnected channel");
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
+    let worker = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new("grpc://127.0.0.1:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                failure_threshold: 1,
+                timeout_secs: 5,
+                ..Default::default()
+            })
+            .engine_connector(Arc::new(SharedChannelConnector(channel.clone())))
+            .build(),
+    );
+
+    let mut probe = Box::pin(worker.check_health_async());
+    assert!(futures::poll!(&mut probe).is_pending());
+
+    let slot1 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot1"));
+    slot1.task.abort();
+    while !slot1.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(futures::poll!(&mut probe).is_pending());
+    let slot2 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot2"));
+    slot2.task.abort();
+    while !slot2.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    let err = tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .expect("aborted health probe completes immediately")
+        .expect_err("skipped health probe returns marker error");
+    match err {
+        WorkerError::HealthCheckFailed { reason, .. } => {
+            assert_eq!(reason, "health probe skipped: local dial abort");
+        }
+        other => panic!("expected skipped HealthCheckFailed, got {other:?}"),
+    }
+
+    drop(slot1);
+    drop(slot2);
+    drop(held);
 }

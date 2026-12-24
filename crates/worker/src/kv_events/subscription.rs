@@ -1003,7 +1003,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
+                if !liveness::is_local_dial_abort(&e) && liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
                         liveness::on_contact_failed(member, "kv subscribe");
                     }
@@ -3799,6 +3799,118 @@ mod tests {
                     .expect("runtime state")
                     .transport_failure_pending(),
                 "rank {rank} must record transport failure on connection error"
+            );
+        }
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct LocalAbortEngine(Status);
+
+        #[async_trait::async_trait]
+        impl EngineConnection for LocalAbortEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                Err(self.0.clone())
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(self.0.clone())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for LocalAbortEngine {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::new(Self(self.0.clone())))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".into())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let local_abort =
+            liveness::local_dial_abort_status("dp-abort:9000", "dial ended without an outcome");
+        let abort_engine: Arc<dyn EngineConnector> = Arc::new(LocalAbortEngine(local_abort));
+        let aborted: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| {
+                Arc::new(
+                    BasicWorkerBuilder::new("grpc://dp-abort:9000")
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 4)
+                        .engine_connector(Arc::clone(&abort_engine))
+                        .build(),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&aborted)));
+        let sub = WorkerSubscription {
+            worker: &aborted[0],
+            worker_url: aborted[0].url(),
+            roster,
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
+        };
+        let (_leave, mut shutdown_rx) = oneshot::channel();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        for (rank, worker) in aborted.iter().enumerate() {
+            assert!(
+                !worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "rank {rank} must not record contact failure on local dial abort"
             );
         }
     }

@@ -3396,6 +3396,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Ok(Err(e)) => {
                 debug!("backend GetLoads failed for {}: {e}", worker.redacted_url());
+                if liveness::is_local_dial_abort(&e) {
+                    return Err(FetchFailure::Client);
+                }
                 if liveness::is_connection_code(e.code()) {
                     for member in members {
                         liveness::on_contact_failed(member, "load poll");
@@ -14886,6 +14889,131 @@ mod native_loads_tests {
         assert!(
             mon.load_snapshot().sample_for(&w_higher).is_none(),
             "retiring after eviction must still withdraw when file width raised the count past the placeholder rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_backend_load_excludes_local_dial_abort_from_contact_failure() {
+        fn unscripted<T>() -> Result<T, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+
+        #[derive(Debug)]
+        struct FailingBackend {
+            status: tonic::Status,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for FailingBackend {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+                Err(self.status.clone())
+            }
+            async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn start_profile(
+                &self,
+                _options: &ProfileOptions,
+            ) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+                unscripted()
+            }
+        }
+
+        #[derive(Debug)]
+        struct FailingConnector {
+            backend: Arc<FailingBackend>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for FailingConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::clone(&self.backend) as Arc<dyn EngineConnection>)
+            }
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("gRPC only".to_string())
+            }
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let make_worker = |url: &str, status: tonic::Status| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .model(ModelCard::new("a"))
+                    .engine_connector(Arc::new(FailingConnector {
+                        backend: Arc::new(FailingBackend { status }),
+                    }))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+
+        let local_abort =
+            liveness::local_dial_abort_status("abort:50051", "dial ended without an outcome");
+        let abort_worker = make_worker("grpc://abort-load.invalid:50051", local_abort);
+        let res = WorkerMonitor::fetch_backend_load(&[Arc::clone(&abort_worker)]).await;
+        assert_eq!(res.unwrap_err(), FetchFailure::Client);
+        assert!(
+            !abort_worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "local dial abort must not record contact failure"
+        );
+
+        let wire_worker = make_worker(
+            "grpc://wire-load.invalid:50051",
+            tonic::Status::unavailable("backend unavailable"),
+        );
+        let res = WorkerMonitor::fetch_backend_load(&[Arc::clone(&wire_worker)]).await;
+        assert_eq!(res.unwrap_err(), FetchFailure::Transport);
+        assert!(
+            wire_worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "wire Unavailable must still record contact failure"
         );
     }
 }

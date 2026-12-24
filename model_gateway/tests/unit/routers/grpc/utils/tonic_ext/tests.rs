@@ -505,3 +505,186 @@ fn a_fetch_failure_in_the_connectors_words_is_read_without_the_trailer() {
     assert_eq!(decode.media_fault(), None);
     assert_eq!(decode.breaker_status(), Some(400));
 }
+
+#[test]
+fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
+    use std::{io, time::Duration};
+
+    use smg_grpc_client::h2;
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::{net::TcpListener, runtime::Builder};
+    use tower::Service;
+
+    use crate::{
+        observability::metrics::metrics_labels,
+        routers::grpc::utils::{metrics::error_reason_for_response, stream_failure::UpstreamClass},
+    };
+
+    let rt_peer = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let (url, peer_task) = rt_peer.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("grpc://{}", listener.local_addr().expect("local addr"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only peer aborted before return"
+        )]
+        let task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(conn) = h2::server::handshake(stream).await {
+                    conns.push(conn);
+                }
+            }
+        });
+        (url, task)
+    });
+
+    let rt_a = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_a");
+    let rt_b = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_b");
+    let rt_c = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_c");
+    let rt_d = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_d");
+
+    let channel = rt_a
+        .block_on(smg_grpc_client::connect_channel(&url))
+        .expect("rt_a connects");
+    let mut ch = channel.clone();
+    let req = http::Request::builder()
+        .uri("/health")
+        .body(tonic::body::Body::empty())
+        .expect("request");
+    let mut rpc = Box::pin(ch.call(req));
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    rt_c.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    let err = rt_d.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("rt_d completes immediately")
+            .expect_err("migration exhaustion fails locally")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("dial produced a connection on another runtime")
+    );
+    assert_eq!(
+        status.client_message(),
+        "dial produced a connection on another runtime"
+    );
+    assert!(status.is_no_answer());
+    assert_eq!(status.breaker_status(), None);
+    assert_eq!(status.end_status(), None);
+    assert_eq!(status.error_reason(), metrics_labels::REASON_INTERNAL);
+    assert_eq!(
+        error_reason_for_response(
+            &status.to_http_error("unavailable", status.client_message().to_string())
+        ),
+        metrics_labels::REASON_INTERNAL
+    );
+    let abort_class = UpstreamClass::of(&status);
+    assert_eq!(abort_class.breaker_sample, None);
+    assert_eq!(abort_class.reason, metrics_labels::REASON_INTERNAL);
+
+    let nobody = RefusedAddress::reserve();
+    let closed = format!("grpc://{}", nobody.addr());
+    let Err(refused) = rt_a.block_on(smg_grpc_client::connect_channel(&closed)) else {
+        panic!("nothing listens on {closed}");
+    };
+    let refused_status = tonic::Status::from_error(Box::new(tonic::ConnectError(refused)));
+    assert_eq!(refused_status.code(), Code::Unavailable);
+    assert_eq!(refused_status.breaker_status(), Some(503));
+    assert_eq!(
+        refused_status.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+    let refused_class = UpstreamClass::of(&refused_status);
+    assert_eq!(refused_class.breaker_sample, Some(503));
+    assert_eq!(
+        refused_class.reason,
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+
+    let connect_interrupted = tonic::Status::from_error(Box::new(tonic::ConnectError(Box::new(
+        io::Error::new(io::ErrorKind::Interrupted, "eintr"),
+    ))));
+    assert_eq!(connect_interrupted.code(), Code::Unavailable);
+    assert_eq!(connect_interrupted.breaker_status(), Some(503));
+    assert_eq!(
+        connect_interrupted.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+
+    let mut raw_eintr = tonic::Status::unavailable("dial ended without an outcome");
+    raw_eintr.set_source(std::sync::Arc::new(io::Error::from_raw_os_error(4)));
+    assert_eq!(raw_eintr.breaker_status(), Some(503));
+    assert_eq!(
+        raw_eintr.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+
+    let mut bare_interrupted = tonic::Status::unavailable("dial ended without an outcome");
+    bare_interrupted.set_source(std::sync::Arc::new(io::Error::from(
+        io::ErrorKind::Interrupted,
+    )));
+    assert_eq!(bare_interrupted.breaker_status(), Some(503));
+    assert_eq!(
+        bare_interrupted.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+
+    let mut unmarked_io_other =
+        tonic::Status::unavailable("127.0.0.1:1: dial ended without an outcome");
+    unmarked_io_other.set_source(std::sync::Arc::new(io::Error::new(
+        io::ErrorKind::Interrupted,
+        io::Error::other("127.0.0.1:1: dial ended without an outcome"),
+    )));
+    assert_eq!(unmarked_io_other.breaker_status(), Some(503));
+    assert_eq!(
+        unmarked_io_other.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+
+    for wire_msg in [
+        "dial ended without an outcome",
+        "dial produced a connection on another runtime",
+    ] {
+        let wire = tonic::Status::unavailable(wire_msg);
+        assert_eq!(wire.breaker_status(), Some(503), "{wire_msg}");
+        assert_eq!(
+            wire.error_reason(),
+            metrics_labels::REASON_ENGINE_UNAVAILABLE,
+            "{wire_msg}"
+        );
+    }
+
+    drop(ch);
+    drop(channel);
+    peer_task.abort();
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+    drop(rt_d);
+    drop(rt_peer);
+}

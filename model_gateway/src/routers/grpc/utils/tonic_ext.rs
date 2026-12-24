@@ -48,8 +48,8 @@ pub(crate) trait TonicStatusExt {
 
     fn media_message(&self, fault: WorkerMediaFault) -> String;
 
-    /// `None` for local policy refusals, failed or refused constraints, media faults and responses
-    /// above the receive bound, which say nothing about worker health.
+    /// `None` for local policy refusals, local dial aborts, failed or refused constraints, media
+    /// faults and responses above the receive bound, which say nothing about worker health.
     fn breaker_status(&self) -> Option<u16>;
 
     fn end_status(&self) -> Option<(u16, bool)>;
@@ -89,6 +89,16 @@ fn is_message_size_refusal(status: &tonic::Status) -> bool {
         Code::OutOfRange => names_the_encoding_limit(status.message()),
         _ => false,
     }
+}
+
+fn is_local_dial_abort(status: &tonic::Status) -> bool {
+    let src = std::error::Error::source(status).and_then(|e| e.downcast_ref::<std::io::Error>());
+    status.code() == Code::Unavailable
+        && matches!(
+            dial_failure_without_peer(status),
+            Some("dial ended without an outcome" | "dial produced a connection on another runtime")
+        )
+        && src.is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)
 }
 
 /// Another worker's answer would be as large, so do not retry; recheck tonic 0.14's private
@@ -183,6 +193,7 @@ impl TonicStatusExt for tonic::Status {
             Code::Cancelled => REASON_TRANSPORT_DISCONNECT,
             Code::DeadlineExceeded => REASON_DEADLINE,
             Code::ResourceExhausted => REASON_OVERLOADED,
+            Code::Unavailable if is_local_dial_abort(self) => REASON_INTERNAL,
             Code::Unavailable => REASON_ENGINE_UNAVAILABLE,
             Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => {
                 REASON_INVALID_REQUEST
@@ -231,6 +242,7 @@ impl TonicStatusExt for tonic::Status {
 
     fn breaker_status(&self) -> Option<u16> {
         if policy_refusal(self).is_some()
+            || is_local_dial_abort(self)
             || is_constraint_failure(self)
             || is_constraint_refusal(self)
             || self.media_fault().is_some()

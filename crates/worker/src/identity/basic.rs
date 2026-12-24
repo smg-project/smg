@@ -1652,6 +1652,13 @@ impl BasicWorker {
                     );
                     Ok(healthy)
                 }
+                Err(err) if liveness::is_local_dial_abort(&err) => {
+                    tracing::debug!(url = %self.metadata.redacted_url, "gRPC health skipped: {err}");
+                    Err(WorkerError::HealthCheckFailed {
+                        url: self.metadata.spec.url.clone(),
+                        reason: liveness::LOCAL_DIAL_ABORT_PROBE_SKIP.to_string(),
+                    })
+                }
                 Err(err) => {
                     tracing::warn!(
                         "gRPC health RPC error for {}: {err:?}",

@@ -12,7 +12,7 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     task::{Context, Poll, Wake, Waker},
@@ -38,6 +38,7 @@ use super::{keep_alive_timeout_status, BoxError, Shared};
 use crate::RequestDeadline;
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
+#[derive(Clone)]
 pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
@@ -83,10 +84,24 @@ pub(super) const HEADER_TABLE_SIZE: u32 = 1024;
 /// right after a dial could exceed the peer's limit and have streams refused.
 pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 
+/// An open HTTP/2 connection. A connection dialled on a current-thread runtime records that
+/// runtime in `pinned` and serves only it (other runtimes dial their own), while production
+/// multi-thread runtimes keep `None`.
 #[derive(Clone, Debug)]
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
     pub(super) end: Arc<End>,
+    pub(super) pinned: Option<tokio::runtime::Id>,
+}
+
+pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
+    let h = tokio::runtime::Handle::current();
+    (h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread).then(|| h.id())
+}
+
+pub(super) fn usable_on_current(c: &Connection) -> bool {
+    c.pinned
+        .is_none_or(|id| tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == id))
 }
 
 /// How a connection ended, as the calls on it read their failures. h2
@@ -97,7 +112,7 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
-    pub(super) confirmed: AtomicBool,
+    pub(super) confirm_gen: AtomicU64,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
 }
@@ -176,7 +191,7 @@ impl DialFailure {
         )
     }
 
-    fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
+    pub(super) fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
             Self {
@@ -184,6 +199,14 @@ impl DialFailure {
                 without_peer: format!("no connection within {within:?}"),
             },
         )
+    }
+
+    pub(super) fn aborted(peer: &dyn fmt::Display, reason: &str) -> tonic::Status {
+        warn!("{peer}: {reason}");
+        let err = Self::at(peer, &io::Error::new(io::ErrorKind::Interrupted, reason));
+        let mut status = tonic::Status::unavailable(err.to_string());
+        status.set_source(Arc::new(err));
+        status
     }
 
     fn no_address(host: &str) -> io::Error {
@@ -202,16 +225,6 @@ impl DialFailure {
                 .downcast_ref::<io::Error>()
                 .and_then(io::Error::get_ref)
                 .and_then(|payload| payload.downcast_ref::<Self>())
-        })
-    }
-
-    pub(super) fn replay_of(error: &(dyn std::error::Error + 'static)) -> Self {
-        Self::of(error).cloned().unwrap_or_else(|| {
-            let text = error.to_string();
-            Self {
-                with_peer: text.clone(),
-                without_peer: text,
-            }
         })
     }
 
@@ -387,10 +400,14 @@ where
         ended.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(shared) = owner.and_then(|w| w.upgrade()) {
-            shared.notify(Some(&ended), TransportState::Failed);
+            shared.notify(Some(&ended), TransportState::Failed, 0);
         }
     });
-    Ok(Connection { requests, end })
+    Ok(Connection {
+        requests,
+        end,
+        pinned: current_thread_runtime_id(),
+    })
 }
 
 #[cfg(feature = "test-util")]
