@@ -1087,6 +1087,49 @@ async fn registrations_running(context: &AppContext) -> usize {
 }
 
 #[tokio::test]
+async fn a_delete_of_a_released_id_ends_no_registration_at_its_address() {
+    use smg_worker::test_support::RefusedAddress;
+
+    use crate::app_context::testing::live_app_context;
+    let refused = RefusedAddress::reserve();
+    let url = format!("http://127.0.0.1:{}", refused.port());
+    let context = live_app_context();
+    let registry = &context.worker_registry;
+    // The id of a `POST` that is gone (its job failed, or its request went away), and the fresh
+    // id of the `POST` whose registration runs now.
+    let released = registry.reserve_id_for_url(&url);
+    registry.release_reservation_if_id(&url, &released);
+    let standing = registry.reserve_id_for_url(&url);
+    assert_ne!(standing, released);
+
+    let job = add_worker(&url, WorkerRegistrationMode::CreateOnly);
+    let marks = DashSet::new();
+    let released_then_standing = async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while registrations_running(&context).await < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the registration runs within the bound");
+        let ended = cancel_registration_states(&context, &url, &released).await;
+        assert_eq!(ended, Ok(None), "the released id names no address");
+        assert_eq!(
+            registrations_running(&context).await,
+            1,
+            "the registration of the standing id still runs"
+        );
+        let ended = cancel_registration_states(&context, &url, &standing).await;
+        assert_eq!(ended, Ok(Some((1, false))), "the standing id ends its own");
+    };
+    let (result, ()) = tokio::join!(
+        execute_job(&job, &context, &marks, None),
+        released_then_standing,
+    );
+    assert!(result.is_err(), "the cancelled registration fails");
+}
+
+#[tokio::test]
 async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
@@ -1107,6 +1150,8 @@ async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
         expected_pool_tls_digest: None,
     };
     let jobs = [add(&first), add(&second)];
+    let first_id = context.worker_registry.reserve_id_for_url(&first);
+    let second_id = context.worker_registry.reserve_id_for_url(&second);
     let marks = DashSet::new();
     let cancel_one_then_the_other = async {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -1116,15 +1161,23 @@ async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
         })
         .await
         .expect("two registrations running within the bound");
-        let ended = cancel_registration_states(&context, &first).await;
-        assert_eq!(ended, Ok((1, false)), "the first address ends its own");
+        let ended = cancel_registration_states(&context, &first, &first_id).await;
+        assert_eq!(
+            ended,
+            Ok(Some((1, false))),
+            "the first address ends its own"
+        );
         assert_eq!(
             registrations_running(&context).await,
             1,
             "the second, apart by its userinfo alone, still runs"
         );
-        let ended = cancel_registration_states(&context, &second).await;
-        assert_eq!(ended, Ok((1, false)), "the second address ends its own");
+        let ended = cancel_registration_states(&context, &second, &second_id).await;
+        assert_eq!(
+            ended,
+            Ok(Some((1, false))),
+            "the second address ends its own"
+        );
     };
     let [job_a, job_b] = &jobs;
     let (result_a, result_b, ()) = tokio::join!(

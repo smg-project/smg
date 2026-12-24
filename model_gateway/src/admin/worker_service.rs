@@ -936,9 +936,15 @@ impl WorkerService {
         // An id with no worker is a POST's registration still in flight; removing it cancels that
         // job, which releases the id and the URL when it ends.
         if self.worker_registry.get(&worker_id).is_none() {
-            let cancelled = cancel_registration(job_queue, &url, &worker_id)
+            let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+            // Released while this request waited: nothing at the URL is this id's to remove.
+            let Some(cancelled) = ended else {
+                return Err(WorkerServiceError::NotFound {
+                    worker_id: worker_id_raw.to_string(),
+                });
+            };
             if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }
