@@ -52,6 +52,7 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
     applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
+    cleared: parking_lot::Mutex<Vec<(Option<String>, String, std::thread::ThreadId)>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
     applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
 }
@@ -64,6 +65,10 @@ impl MockTreeHandle {
 
     fn applied_calls(&self) -> Vec<(String, TreeKind, u64, String)> {
         self.applied.lock().clone()
+    }
+
+    fn cleared_calls(&self) -> Vec<(Option<String>, String, std::thread::ThreadId)> {
+        self.cleared.lock().clone()
     }
 
     fn set_repair_stream(&self, model_id: &str, tree_kind: TreeKind, entries: Vec<RepairEntry>) {
@@ -118,6 +123,14 @@ impl TreeHandle for MockTreeHandle {
             .count();
         self.applied_pages.lock().push(page.clone());
         applied
+    }
+
+    fn clear_worker(&self, model_id: Option<&str>, worker_url: &str) {
+        self.cleared.lock().push((
+            model_id.map(str::to_string),
+            worker_url.to_string(),
+            std::thread::current().id(),
+        ));
     }
 }
 
@@ -1787,4 +1800,643 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
         "a walk replaced inside its skip pulls at most a page budget of entries"
     );
     assert!(drain_page_publishes(&mesh).is_empty());
+}
+
+fn clear_namespace(mesh: &MeshKV) -> Arc<CrdtNamespace> {
+    mesh.configure_crdt_prefix(TREE_CLEAR_PREFIX, MergeStrategy::EpochMaxWins)
+}
+
+fn adapter_with_clears(
+    mesh: &MeshKV,
+    name: &str,
+    tree: Arc<dyn TreeHandle>,
+) -> (Arc<TreeSyncAdapter>, Arc<CrdtNamespace>) {
+    let clear_ns = clear_namespace(mesh);
+    let adapter = TreeSyncAdapter::new(
+        td_namespace(mesh),
+        req_namespace(mesh),
+        page_namespace(mesh),
+        tree,
+        empty_peers(),
+        name.into(),
+    )
+    .with_clear_namespace(clear_ns.clone());
+    (adapter, clear_ns)
+}
+
+fn origin_key(node_name: &str, model: Option<&str>, worker: &str) -> String {
+    let origin = kv_index::hash_node_path(node_name);
+    match model {
+        None => format!("{TREE_CLEAR_PREFIX}w:{origin:016x}:{worker}"),
+        Some(m) => format!("{TREE_CLEAR_PREFIX}m:{origin:016x}:{m}{POOL_MODEL_SEPARATOR}{worker}"),
+    }
+}
+
+#[tokio::test]
+async fn remote_clear_runs_on_spawn_blocking_supports_pool_models_and_skips_local_echo() {
+    let runtime_tid = std::thread::current().id();
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+    adapter.start();
+    adapter.note_tree_update();
+
+    let local_epoch = adapter.on_local_clear(None, "http://w1");
+    assert!(local_epoch > 0);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tree.cleared_calls().is_empty(),
+        "local put echo must not re-purge"
+    );
+
+    let higher = local_epoch + (1 << 16);
+    clear_ns.put(
+        &origin_key("node-b", None, "http://w1"),
+        encode_epoch_count(higher, 0).to_vec(),
+    );
+    clear_ns.put(
+        &origin_key("node-b", Some("pool-a\x1fllama-3"), "http://w2"),
+        encode_epoch_count(higher, 0).to_vec(),
+    );
+    assert_eq!(count_within(|| tree.cleared_calls().len(), 2).await, 2);
+
+    let calls = tree.cleared_calls();
+    for (_, _, tid) in &calls {
+        assert_ne!(
+            *tid, runtime_tid,
+            "remote clear purge must run on spawn_blocking, not the Tokio worker"
+        );
+    }
+    assert!(calls
+        .iter()
+        .any(|(m, w, _)| m.is_none() && w == "http://w1"));
+    assert!(calls
+        .iter()
+        .any(|(m, w, _)| { m.as_deref() == Some("pool-a\x1fllama-3") && w == "http://w2" }));
+
+    clear_ns.put(
+        &origin_key("node-c", None, "http://w1"),
+        encode_epoch_count(local_epoch, 0).to_vec(),
+    );
+    clear_ns.put(
+        &format!("{TREE_CLEAR_PREFIX}bad-key"),
+        encode_epoch_count(higher + (1 << 16), 0).to_vec(),
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(tree.cleared_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn simultaneous_cross_gateway_hlc_clears_converge_and_purge_loser() {
+    let mesh_a = MeshKV::new("node-a".into());
+    let mesh_b = MeshKV::new("node-b".into());
+    let tree_a = Arc::new(MockTreeHandle::default());
+    let tree_b = Arc::new(MockTreeHandle::default());
+    let (adapter_a, _ns_a) = adapter_with_clears(&mesh_a, "node-a", tree_a.clone());
+    let (adapter_b, _ns_b) = adapter_with_clears(&mesh_b, "node-b", tree_b.clone());
+    adapter_a.start();
+    adapter_b.start();
+    adapter_a.note_tree_update();
+    adapter_b.note_tree_update();
+
+    let ep_a = adapter_a.on_local_clear(None, "http://w1");
+    let ep_b = adapter_b.on_local_clear(None, "http://w1");
+    assert_ne!(
+        ep_a, ep_b,
+        "distinct gateways must emit distinct HLC epochs"
+    );
+
+    let ops_a = mesh_a.collect_round_batch().crdt_ops;
+    let ops_b = mesh_b.collect_round_batch().crdt_ops;
+    mesh_a.merge_crdt_log(&ops_b);
+    mesh_b.merge_crdt_log(&ops_a);
+
+    let winner = ep_a.max(ep_b);
+    let loser_tree = if ep_a < ep_b { &tree_a } else { &tree_b };
+    let winner_tree = if ep_a < ep_b { &tree_b } else { &tree_a };
+    assert_eq!(
+        count_within(|| loser_tree.cleared_calls().len(), 1).await,
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(winner_tree.cleared_calls().is_empty());
+    assert_eq!(adapter_a.epochs.lookup(None, "http://w1", false), winner);
+    assert_eq!(adapter_b.epochs.lookup(None, "http://w1", false), winner);
+}
+
+#[tokio::test]
+async fn restarted_adapter_reconciles_existing_clear_watermarks_on_start() {
+    let mesh = MeshKV::new("node-restarted".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-restarted", tree.clone());
+
+    let fresh = ((unix_now_ms() + 1_000) << 16) | 0x0043;
+    clear_ns.put(
+        &origin_key("node-peer", None, "http://w1"),
+        encode_epoch_count(fresh, 0).to_vec(),
+    );
+    adapter.note_tree_update();
+    adapter.start();
+    assert_eq!(count_within(|| tree.cleared_calls().len(), 1).await, 1);
+    assert_eq!(adapter.epochs.lookup(None, "http://w1", false), fresh);
+}
+
+#[tokio::test]
+async fn clear_subscription_uses_weak_reference() {
+    let mesh = MeshKV::new("node-a".into());
+    let (adapter, _ns) = adapter_with_clears(&mesh, "node-a", empty_handle());
+    adapter.start();
+
+    let ep = adapter.on_local_clear(None, "http://w1");
+    assert_eq!(adapter.epochs.lookup(None, "http://w1", false), ep);
+
+    let weak = Arc::downgrade(&adapter);
+    drop(adapter);
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+#[should_panic]
+async fn with_clear_namespace_rejects_wrong_merge_strategy() {
+    let mesh = MeshKV::new("node-a".into());
+    let bad_ns = mesh.configure_crdt_prefix(TREE_CLEAR_PREFIX, MergeStrategy::LastWriterWins);
+    let _ = adapter_with_empty_handle(&mesh).with_clear_namespace(bad_ns);
+}
+
+#[tokio::test]
+async fn historical_watermark_seeds_without_purging_live_entries() {
+    let mesh = MeshKV::new("node-restarted".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-restarted", tree.clone());
+    let historical = (1_000_000u64 << 16) | 1;
+    clear_ns.put(
+        &origin_key("node-peer", None, "http://w1"),
+        encode_epoch_count(historical, 0).to_vec(),
+    );
+    adapter.start();
+    assert_eq!(
+        count_within(
+            || usize::from(adapter.epochs.lookup(None, "http://w1", false) == historical),
+            1
+        )
+        .await,
+        1
+    );
+    assert!(
+        tree.cleared_calls().is_empty(),
+        "pre-update startup watermark must seed epochs without purging live trees"
+    );
+}
+
+#[tokio::test]
+async fn delayed_delta_and_repair_page_cannot_resurrect_cleared_worker() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.mark_known("model-1", TreeKind::String, 42);
+    let (adapter, _ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+    let clear_ep = adapter.on_local_clear(None, "http://w1");
+    assert!(clear_ep > 0);
+
+    let stale_delta = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: 42,
+        worker_url: "http://w1".into(),
+        epoch: 0,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&stale_delta).unwrap())],
+    );
+    assert!(
+        tree.applied_calls().is_empty(),
+        "stale pre-clear delta must be rejected after clear"
+    );
+
+    let session = Uuid::now_v7();
+    seed_outstanding(&adapter, "model-1", TreeKind::String, session, "node-b");
+    let stale_page = make_page(
+        session,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("purged", &[("http://w1", 42)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&stale_page)]);
+    assert!(
+        applied_pages(&tree).is_empty(),
+        "stale pre-clear repair entry must be rejected after clear"
+    );
+
+    let fresh_delta = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: 42,
+        worker_url: "http://w1".into(),
+        epoch: clear_ep,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&fresh_delta).unwrap())],
+    );
+    assert_eq!(tree.applied_calls().len(), 1);
+
+    let session2 = Uuid::now_v7();
+    seed_outstanding(&adapter, "model-1", TreeKind::String, session2, "node-b");
+    let fresh_page = make_page(
+        session2,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("post-clear", &[("http://w1", clear_ep)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&fresh_page)]);
+    assert_eq!(applied_pages(&tree).len(), 1);
+}
+
+#[tokio::test]
+async fn local_clear_advances_above_unapplied_stored_crdt_watermark() {
+    let mesh = MeshKV::new("node-a".into());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", empty_handle());
+    let future = ((unix_now_ms() + 60_000) << 16) | 0x1235;
+    clear_ns.put(
+        &origin_key("node-fast", None, "http://w1"),
+        encode_epoch_count(future, 0).to_vec(),
+    );
+    let ep_model = adapter.on_local_clear(Some("llama-3"), "http://w1");
+    assert!(
+        ep_model > future,
+        "model-scoped clear {ep_model} must advance above stored worker-wide watermark {future}"
+    );
+    let ep_worker = adapter.on_local_clear(None, "http://w1");
+    assert!(
+        ep_worker > ep_model,
+        "whole-worker clear {ep_worker} must advance above {ep_model}"
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_clears_after_shared_future_watermark_stay_distinct() {
+    let mesh_a = MeshKV::new("node-a".into());
+    let mesh_b = MeshKV::new("node-b".into());
+    let tree_a = Arc::new(MockTreeHandle::default());
+    let tree_b = Arc::new(MockTreeHandle::default());
+    let (adapter_a, _ns_a) = adapter_with_clears(&mesh_a, "node-a", tree_a.clone());
+    let (adapter_b, _ns_b) = adapter_with_clears(&mesh_b, "node-b", tree_b.clone());
+    adapter_a.start();
+    adapter_b.start();
+    adapter_a.note_tree_update();
+    adapter_b.note_tree_update();
+
+    let shared_future = ((unix_now_ms() + 60_000) << 16) | 0x0001;
+    adapter_a
+        .epochs
+        .advance_remote(None, "http://w1", shared_future, None);
+    adapter_b
+        .epochs
+        .advance_remote(None, "http://w1", shared_future, None);
+
+    let ep_a = adapter_a.on_local_clear(None, "http://w1");
+    let ep_b = adapter_b.on_local_clear(None, "http://w1");
+    assert!(ep_a > shared_future && ep_b > shared_future);
+    assert_ne!(
+        ep_a, ep_b,
+        "logical increments above a shared future watermark must keep distinct node tie-breakers"
+    );
+
+    let ops_a = mesh_a.collect_round_batch().crdt_ops;
+    let ops_b = mesh_b.collect_round_batch().crdt_ops;
+    mesh_a.merge_crdt_log(&ops_b);
+    mesh_b.merge_crdt_log(&ops_a);
+    let winner = ep_a.max(ep_b);
+    let loser_tree = if ep_a < ep_b { &tree_a } else { &tree_b };
+    assert_eq!(
+        count_within(|| loser_tree.cleared_calls().len(), 1).await,
+        1
+    );
+    assert_eq!(adapter_a.epochs.lookup(None, "http://w1", false), winner);
+    assert_eq!(adapter_b.epochs.lookup(None, "http://w1", false), winner);
+}
+
+#[tokio::test]
+async fn distinct_origins_publish_disjoint_clear_keys_for_three_peer_relay() {
+    let mesh_a = MeshKV::new("node-a".into());
+    let mesh_b = MeshKV::new("node-b".into());
+    let mesh_c = MeshKV::new("node-c".into());
+    let tree_c = Arc::new(MockTreeHandle::default());
+    let (adapter_a, _ns_a) = adapter_with_clears(&mesh_a, "node-a", empty_handle());
+    let (adapter_b, ns_b) = adapter_with_clears(&mesh_b, "node-b", empty_handle());
+    let (adapter_c, _ns_c) = adapter_with_clears(&mesh_c, "node-c", tree_c.clone());
+    adapter_c.start();
+    adapter_c.note_tree_update();
+
+    for i in 0..20 {
+        let _ = adapter_a.on_local_clear(None, &format!("http://warmup-{i}"));
+    }
+    let ep_a = adapter_a.on_local_clear(None, "http://w1");
+    let ops_a = mesh_a.collect_round_batch().crdt_ops;
+    mesh_c.merge_crdt_log(&ops_a);
+    assert_eq!(count_within(|| tree_c.cleared_calls().len(), 21).await, 21);
+    let acked_by_c: std::collections::HashMap<String, _> = ops_a
+        .operations()
+        .iter()
+        .map(|op| (op.key().to_string(), (op.timestamp(), op.replica_id())))
+        .collect();
+
+    adapter_b
+        .epochs
+        .advance_remote(None, "http://w1", ep_a, None);
+    let ep_b = adapter_b.on_local_clear(None, "http://w1");
+    assert!(ep_b > ep_a);
+    let key_b = ns_b.keys("")[0].clone();
+    mesh_a.merge_crdt_log(&mesh_b.collect_round_batch().crdt_ops);
+
+    let relayed_ops = mesh_a.collect_round_batch().crdt_ops;
+    let allowed: Vec<_> = relayed_ops
+        .operations()
+        .iter()
+        .filter(|op| {
+            acked_by_c
+                .get(op.key())
+                .is_none_or(|&acked| (op.timestamp(), op.replica_id()) > acked)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        allowed.iter().any(|op| op.key() == key_b),
+        "A->C watermark for A's key must still relay B's per-origin key"
+    );
+    let mut log_to_c = smg_mesh::OperationLog::new();
+    for op in allowed {
+        log_to_c.append(op);
+    }
+    mesh_c.merge_crdt_log(&log_to_c);
+    assert_eq!(count_within(|| tree_c.cleared_calls().len(), 22).await, 22);
+    assert_eq!(adapter_c.epochs.lookup(None, "http://w1", false), ep_b);
+}
+
+#[tokio::test]
+async fn host_local_ipc_worker_clear_is_never_published_or_applied_remotely() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+    adapter.start();
+    adapter.note_tree_update();
+    let _ = adapter.on_local_clear(None, "ipc:///tmp/engine.sock");
+    let _ = adapter.on_local_clear(None, "tcp://127.0.0.1:5555");
+    let _ = adapter.on_local_clear(None, "inproc://local");
+    assert!(
+        clear_ns.keys("").is_empty(),
+        "host-local IPC/ZMQ worker clears must not be published to tree:clear:"
+    );
+    let fresh = ((unix_now_ms() + 1_000) << 16) | 0x0007;
+    clear_ns.put(
+        &origin_key("node-b", None, "ipc:///tmp/engine.sock"),
+        encode_epoch_count(fresh, 0).to_vec(),
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tree.cleared_calls().is_empty(),
+        "inbound host-local IPC worker clear must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn unpublishable_url_still_runs_local_purge_closure() {
+    let mesh = MeshKV::new("node-a".into());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", empty_handle());
+    let mut purges = 0usize;
+    let _ = adapter.clear_local_batch(None, &[""], || purges += 1);
+    assert_eq!(purges, 1);
+    assert!(clear_ns.keys("").is_empty());
+
+    let mut batch_purges = 0usize;
+    let updates = adapter.clear_local_batch(
+        Some("llama-3"),
+        &["http://w1", "http://w2", "http://w3"],
+        || batch_purges += 1,
+    );
+    assert_eq!(batch_purges, 1, "batch removal must invoke purge once");
+    assert_eq!(updates.len(), 3);
+}
+
+#[tokio::test]
+async fn clock_behind_peer_flush_after_tree_update_still_purges() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+    adapter.start();
+
+    adapter.on_local_insert("model-1", delta(42, "http://w1"));
+    let ten_secs_behind = ((unix_now_ms().saturating_sub(10_000)) << 16) | 0x0007;
+    clear_ns.put(
+        &origin_key("node-behind", None, "http://w1"),
+        encode_epoch_count(ten_secs_behind, 0).to_vec(),
+    );
+    assert_eq!(
+        count_within(|| tree.cleared_calls().len(), 1).await,
+        1,
+        "live flush from a clock-behind peer must purge after tree updates have started"
+    );
+}
+
+#[tokio::test]
+async fn ahead_of_watermark_delta_and_repair_survive_subsequent_clear() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.mark_known("model-1", TreeKind::String, 42);
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+    adapter.start();
+
+    adapter.on_local_insert("model-1", delta(42, "http://w1"));
+    let clear_ep = ((unix_now_ms() + 1_000) << 16) | 0x0013;
+    let fresh_delta = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: 42,
+        worker_url: "http://w1".into(),
+        epoch: clear_ep,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&fresh_delta).unwrap())],
+    );
+    assert_eq!(
+        tree.cleared_calls().len(),
+        1,
+        "ahead-of-watermark delta must trigger the clear before applying the fresh insert"
+    );
+    assert_eq!(tree.applied_calls().len(), 1);
+
+    clear_ns.put(
+        &origin_key("node-peer", None, "http://w1"),
+        encode_epoch_count(clear_ep, 0).to_vec(),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        tree.cleared_calls().len(),
+        1,
+        "subsequent CRDT clear at the same epoch must not erase the fresh insert"
+    );
+
+    let clear_ep2 = clear_ep + (1 << 16);
+    let session = Uuid::now_v7();
+    seed_outstanding(&adapter, "model-1", TreeKind::String, session, "node-b");
+    let ahead_page = make_page(
+        session,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("post-clear-2", &[("http://w1", clear_ep2)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&ahead_page)]);
+    assert_eq!(tree.cleared_calls().len(), 2);
+    assert_eq!(applied_pages(&tree).len(), 1);
+
+    clear_ns.put(
+        &origin_key("node-peer", None, "http://w1"),
+        encode_epoch_count(clear_ep2, 0).to_vec(),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        tree.cleared_calls().len(),
+        2,
+        "subsequent CRDT clear after ahead-of-watermark repair must not erase the fresh page"
+    );
+}
+
+#[tokio::test]
+async fn same_name_restarted_writer_uses_fresh_incarnation_key() {
+    let mesh_old = MeshKV::new("node-a".into());
+    let mesh_relay = MeshKV::new("node-relay".into());
+    let mesh_c = MeshKV::new("node-c".into());
+    let tree_c = Arc::new(MockTreeHandle::default());
+    let (adapter_old, ns_old) = adapter_with_clears(&mesh_old, "node-a", empty_handle());
+    let (_adapter_relay, _ns_relay) =
+        adapter_with_clears(&mesh_relay, "node-relay", empty_handle());
+    let (adapter_c, _ns_c) = adapter_with_clears(&mesh_c, "node-c", tree_c.clone());
+    adapter_c.start();
+    adapter_c.note_tree_update();
+
+    for i in 0..20 {
+        let _ = adapter_old.on_local_clear(None, &format!("http://warmup-{i}"));
+    }
+    let ep_old = adapter_old.on_local_clear(None, "http://w1");
+    let ops_old = mesh_old.collect_round_batch().crdt_ops;
+    mesh_relay.merge_crdt_log(&ops_old);
+    let relay_ops_1 = mesh_relay.collect_round_batch().crdt_ops;
+    mesh_c.merge_crdt_log(&relay_ops_1);
+    assert_eq!(count_within(|| tree_c.cleared_calls().len(), 21).await, 21);
+    let acked_by_c: std::collections::HashMap<String, _> = relay_ops_1
+        .operations()
+        .iter()
+        .map(|op| (op.key().to_string(), (op.timestamp(), op.replica_id())))
+        .collect();
+
+    let mesh_restarted = MeshKV::new("node-a".into());
+    let (adapter_restarted, ns_restarted) =
+        adapter_with_clears(&mesh_restarted, "node-a", empty_handle());
+    adapter_restarted
+        .epochs
+        .advance_remote(None, "http://w1", ep_old, None);
+    let ep_new = adapter_restarted.on_local_clear(None, "http://w1");
+    assert!(ep_new > ep_old);
+    let key_new = ns_restarted.keys("")[0].clone();
+    assert!(!ns_old.keys("").contains(&key_new));
+
+    mesh_relay.merge_crdt_log(&mesh_restarted.collect_round_batch().crdt_ops);
+    let relay_ops_2 = mesh_relay.collect_round_batch().crdt_ops;
+    let allowed: Vec<_> = relay_ops_2
+        .operations()
+        .iter()
+        .filter(|op| {
+            acked_by_c
+                .get(op.key())
+                .is_none_or(|&acked| (op.timestamp(), op.replica_id()) > acked)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        allowed.iter().any(|op| op.key() == key_new),
+        "restarted writer's incarnation key must pass relay send watermark at low Lamport clock"
+    );
+    let mut log_to_c = smg_mesh::OperationLog::new();
+    for op in allowed {
+        log_to_c.append(op);
+    }
+    mesh_c.merge_crdt_log(&log_to_c);
+    assert_eq!(count_within(|| tree_c.cleared_calls().len(), 22).await, 22);
+    assert_eq!(adapter_c.epochs.lookup(None, "http://w1", false), ep_new);
+}
+
+#[tokio::test]
+async fn host_local_ipc_tenants_are_excluded_from_deltas_and_repairs() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.mark_known("model-1", TreeKind::String, 42);
+    tree.set_repair_stream(
+        "model-1",
+        TreeKind::String,
+        vec![
+            string_entry("local-only", &[("ipc:///tmp/engine.sock", 1)]),
+            string_entry("mixed", &[("ipc:///tmp/engine.sock", 1), ("http://w1", 1)]),
+        ],
+    );
+    let (adapter, _ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+
+    adapter.on_local_insert("model-1", delta(42, "ipc:///tmp/engine.sock"));
+    assert_eq!(
+        adapter.pending_delta_count_for_test("model-1"),
+        0,
+        "host-local IPC delta must not be buffered for mesh broadcast"
+    );
+
+    let inbound = vec![delta(42, "ipc:///tmp/engine.sock")];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&inbound).unwrap())],
+    );
+    assert!(
+        tree.applied_calls().is_empty(),
+        "inbound host-local IPC delta must be rejected even with no watermarks"
+    );
+
+    let session = Uuid::now_v7();
+    seed_outstanding(&adapter, "model-1", TreeKind::String, session, "node-b");
+    let page = make_page(
+        session,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("local", &[("ipc:///tmp/engine.sock", 1)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+    assert!(
+        applied_pages(&tree).is_empty(),
+        "inbound host-local IPC repair entry must be stripped even with no watermarks"
+    );
+
+    let req = TreeRepairRequest {
+        session_id: Uuid::now_v7(),
+        model_id: "model-1".into(),
+        tree_kind: TreeKind::String,
+        requester_peer_id: "node-b".into(),
+        target_peer_id: "node-a".into(),
+        reason: RepairReason::UnknownHash(42),
+        cursor: None,
+    };
+    adapter.respond_to_repair_request(req, || true);
+    let sent = drain_page_publishes(&mesh);
+    assert_eq!(sent.len(), 1);
+    let out_page: TreeRepairPage = bincode::deserialize(&sent[0].2).unwrap();
+    assert_eq!(
+        out_page.entries,
+        vec![string_entry("mixed", &[("http://w1", 1)])],
+        "outgoing repair stream must strip host-local IPC tenants even with no watermarks"
+    );
 }

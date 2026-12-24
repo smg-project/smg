@@ -139,3 +139,23 @@ fn an_insert_into_an_existing_buffer_allocates_nothing() {
         "an insert into an existing buffer borrows the model id: the owned key is built only for the model's first insert"
     );
 }
+
+#[test]
+fn an_insert_into_an_existing_buffer_after_a_clear_allocates_nothing() {
+    let adapter = adapter();
+    let clear_ep = adapter.on_local_clear(None, "http://w1");
+    let post_clear = |node_hash: u64| TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash,
+        worker_url: "http://w1".to_string(),
+        epoch: clear_ep,
+    };
+    let first = post_clear(1);
+    let ((), cold) = allocations_during(|| adapter.on_local_insert("model-1", first));
+    let second = post_clear(2);
+    let ((), warm) = allocations_during(|| adapter.on_local_insert("model-1", second));
+    eprintln!(
+        "allocation calls per post-clear local tree insert: the model's first {cold}, an insert into its existing buffer {warm}"
+    );
+    assert_eq!(warm, 0);
+}

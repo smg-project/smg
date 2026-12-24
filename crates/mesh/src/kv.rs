@@ -200,6 +200,7 @@ impl DrainRegistry {
 fn subscriber_capacity_for_prefix(prefix: &str) -> usize {
     match prefix {
         "worker:" => 1000,
+        "tree:clear:" => 1000,
         "policy:" => 100,
         "rl:" => 100,
         "config:" => 100,
@@ -558,6 +559,11 @@ impl MeshKV {
 
     pub fn is_prefix_configured(&self, prefix: &str) -> bool {
         self.configured_prefixes.read().contains(prefix)
+    }
+
+    /// Merges a peer's CRDT operation log into this store and notifies live subscribers.
+    pub fn merge_crdt_log(&self, log: &OperationLog) {
+        self.merge_crdt_ops(log.operations().to_vec());
     }
 }
 

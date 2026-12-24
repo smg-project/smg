@@ -711,6 +711,14 @@ impl CacheAwarePolicy {
     }
 
     pub(crate) fn clear_worker_cache(&self, url: &str) {
+        if let Some(adapter) = self.mesh_tree_sync.read().clone() {
+            adapter.clear_local_batch(None, &[url], || self.clear_worker_cache_local(url));
+        } else {
+            self.clear_worker_cache_local(url);
+        }
+    }
+
+    fn clear_worker_cache_local(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
@@ -725,6 +733,24 @@ impl CacheAwarePolicy {
     }
 
     pub(crate) fn remove_workers_from_model(&self, model_id: &str, worker_urls: &HashSet<String>) {
+        if worker_urls.is_empty() {
+            return;
+        }
+        if let Some(adapter) = self.mesh_tree_sync.read().clone() {
+            let refs: Vec<&str> = worker_urls.iter().map(String::as_str).collect();
+            adapter.clear_local_batch(Some(model_id), &refs, || {
+                self.remove_workers_from_model_local(model_id, worker_urls);
+            });
+        } else {
+            self.remove_workers_from_model_local(model_id, worker_urls);
+        }
+    }
+
+    pub(crate) fn remove_workers_from_model_local(
+        &self,
+        model_id: &str,
+        worker_urls: &HashSet<String>,
+    ) {
         let model_id = normalize_model_key(model_id);
         let tenants: Vec<TenantId> = worker_urls
             .iter()
@@ -839,6 +865,9 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
     /// same page.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
+
+    /// Purges `worker_url` locally (for `model_id` if `Some`, else all models) without broadcasting.
+    fn clear_worker(&self, _model_id: Option<&str>, _worker_url: &str) {}
 }
 
 impl TreeHandle for CacheAwarePolicy {
@@ -945,6 +974,13 @@ impl TreeHandle for CacheAwarePolicy {
             }
         }
         applied
+    }
+
+    fn clear_worker(&self, model: Option<&str>, url: &str) {
+        match model {
+            None => self.clear_worker_cache_local(url),
+            Some(m) => self.remove_workers_from_model_local(m, &HashSet::from([url.into()])),
+        }
     }
 }
 
@@ -3067,8 +3103,13 @@ impl CacheAwarePolicy {
         let aligned = tree.aligned_len(keyed.len());
         let path_hash = (self.mesh_attached() && aligned > 0)
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
+        let mesh = path_hash.and_then(|_| self.mesh_tree_sync.read().clone());
+        if let Some(adapter) = &mesh {
+            adapter.note_tree_update();
+        }
 
         let mut selected_idx: Option<usize> = None;
+        let mut insert_epoch = 0u64;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched = result.matched_token_count.saturating_sub(marker_len);
             let input = result.input_token_count.saturating_sub(marker_len);
@@ -3100,7 +3141,13 @@ impl CacheAwarePolicy {
                     info,
                 )
             };
-            selected_idx.map(|idx| workers[idx].url())
+            selected_idx.map(|idx| {
+                let url = workers[idx].url();
+                if let Some(adapter) = &mesh {
+                    insert_epoch = adapter.epochs.lookup(Some(model_id), url, false);
+                }
+                url
+            })
         });
 
         let matched_tokens = result.matched_token_count.saturating_sub(marker_len);
@@ -3129,7 +3176,7 @@ impl CacheAwarePolicy {
                     tree_kind: TreeKind::Token,
                     node_hash,
                     worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
+                    epoch: insert_epoch,
                 },
             );
         }
@@ -3159,6 +3206,11 @@ impl CacheAwarePolicy {
         let input_bytes = body.len();
         let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
+        let mut insert_epoch = 0u64;
+        let mesh = path_hash.and_then(|_| self.mesh_tree_sync.read().clone());
+        if let Some(adapter) = &mesh {
+            adapter.note_tree_update();
+        }
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched_chars = result.matched_char_count.saturating_sub(marker_len);
             let matched = if matched_chars == 0 {
@@ -3200,7 +3252,13 @@ impl CacheAwarePolicy {
                     info,
                 )
             };
-            selected_idx.map(|idx| workers[idx].url())
+            selected_idx.map(|idx| {
+                let url = workers[idx].url();
+                if let Some(adapter) = &mesh {
+                    insert_epoch = adapter.epochs.lookup(Some(model_id), url, false);
+                }
+                url
+            })
         });
 
         let holds = self.log_tree_decision(
@@ -3228,7 +3286,7 @@ impl CacheAwarePolicy {
                     tree_kind: TreeKind::String,
                     node_hash,
                     worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
+                    epoch: insert_epoch,
                 },
             );
         }

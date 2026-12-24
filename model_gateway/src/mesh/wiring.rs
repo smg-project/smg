@@ -17,7 +17,7 @@ use tracing::debug;
 use super::adapters::{
     tree_sync::{
         PeerList, RepairEntry, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
-        REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
+        REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX, TREE_CLEAR_PREFIX,
     },
     WorkerSyncAdapter,
 };
@@ -92,6 +92,9 @@ impl MeshAdapters {
             tree_handle,
             peers,
             node_name,
+        )
+        .with_clear_namespace(
+            mesh_kv.configure_crdt_prefix(TREE_CLEAR_PREFIX, MergeStrategy::EpochMaxWins),
         );
         worker.start();
         tree.start();
@@ -237,6 +240,10 @@ impl TreeHandle for PolicyRegistryTreeHandle {
             total = total.saturating_add(policy.apply_repair_page(page));
         });
         total
+    }
+
+    fn clear_worker(&self, model_id: Option<&str>, worker_url: &str) {
+        self.registry.clear_worker_local(model_id, worker_url);
     }
 }
 
