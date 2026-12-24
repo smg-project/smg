@@ -3641,17 +3641,41 @@ mod tests {
         let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
         static SPLIT_STATS: WireBandStats = WireBandStats::new();
 
-        for (w, h, task_counts) in [
-            (330u32, 250u32, &[1usize, 2, 3, 5, 8][..]),
-            (400, 300, &[1, 2, 3, 5, 8]),
-            (640, 480, &[8]),
-            (1280, 720, &[8]),
-            (1920, 1080, &[8]),
-            (1990, 10, &[1, 2, 3, 5, 8]),
-            (10, 1990, &[1, 2, 3, 5, 8]),
-            (28, 28, &[1, 2, 3, 5, 8]),
-            (2016, 2016, &[8]),
-        ] {
+        let cases: &[(u32, u32, usize, usize, usize)] = &[
+            (330, 250, 1, 1, 108),
+            (330, 250, 2, 2, 54),
+            (330, 250, 3, 3, 36),
+            (330, 250, 5, 5, 22),
+            (330, 250, 8, 8, 14),
+            (400, 300, 1, 1, 165),
+            (400, 300, 2, 2, 83),
+            (400, 300, 3, 3, 55),
+            (400, 300, 5, 5, 33),
+            (400, 300, 8, 8, 21),
+            (640, 480, 8, 8, 52),
+            (1280, 720, 8, 8, 150),
+            (1920, 1080, 8, 8, 337),
+            (336, 252, 8, 8, 14),
+            (420, 308, 8, 8, 21),
+            (1990, 10, 1, 1, 72),
+            (1990, 10, 2, 2, 36),
+            (1990, 10, 3, 3, 24),
+            (1990, 10, 5, 5, 15),
+            (1990, 10, 8, 8, 9),
+            (10, 1990, 1, 1, 72),
+            (10, 1990, 2, 2, 36),
+            (10, 1990, 3, 3, 24),
+            (10, 1990, 5, 5, 15),
+            (10, 1990, 8, 8, 9),
+            (28, 28, 1, 1, 1),
+            (28, 28, 2, 1, 1),
+            (28, 28, 3, 1, 1),
+            (28, 28, 5, 1, 1),
+            (28, 28, 8, 1, 1),
+            (2016, 2016, 8, 8, 648),
+        ];
+
+        for &(w, h, tasks, expected_tasks, expected_max_blocks) in cases {
             let image = crate::test_support::lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
             let (params, geometry) = proc.image_geometry(w, h).unwrap();
             assert_eq!(geometry.content, (h as usize, w as usize), "{w}x{h}");
@@ -3665,67 +3689,54 @@ mod tests {
             let full_blocks = full_br * full_bc;
             let len = grid_h * grid_w * params.features() * writer.element_size();
             let rgb = image.as_rgb8().unwrap().as_raw();
-            for &tasks in task_counts {
-                let band_blocks = if tasks <= 1 {
-                    blocks
-                } else {
-                    block_band_size(blocks, tasks)
-                };
-                let expected_tasks = if tasks <= 1 {
-                    1
-                } else {
-                    blocks.div_ceil(band_blocks)
-                };
-                let (old_stats, want) = with_wire_band_stats(&SPLIT_STATS, || {
-                    let mut out = vec![0x5Au8; len];
-                    write_image_wire_in_bands_of::<true, _>(
-                        rgb, geometry, params, &writer, &mut out, tasks,
-                    )
-                    .unwrap();
-                    out
-                });
-                let (got_stats, got) = with_wire_band_stats(&SPLIT_STATS, || {
-                    let mut out = vec![0xA5u8; len];
-                    write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks)
-                        .unwrap();
-                    out
-                });
-                assert_eq!(got, want, "GLM split bytes {w}x{h} tasks={tasks}");
-                assert_eq!(
-                    old_stats.tasks, expected_tasks,
-                    "old road tasks {w}x{h} tasks={tasks}"
-                );
-                assert_eq!(
-                    old_stats.max_task_blocks, band_blocks,
-                    "old road max task blocks {w}x{h} tasks={tasks}"
-                );
-                assert_eq!(
-                    got_stats.tasks, old_stats.tasks,
-                    "GLM task count must match old road {w}x{h} tasks={tasks}"
-                );
-                assert_eq!(
-                    got_stats.max_task_blocks, old_stats.max_task_blocks,
-                    "GLM largest task must match old road {w}x{h} tasks={tasks}"
-                );
-                let expect_fused = if can_dispatch && has_full {
-                    full_blocks
-                } else {
-                    0
-                };
-                let expect_edge = if can_dispatch && has_full && full_blocks < blocks {
-                    blocks - full_blocks
-                } else {
-                    0
-                };
-                assert_eq!(
-                    got_stats.fused_blocks, expect_fused,
-                    "GLM fused blocks {w}x{h} tasks={tasks}"
-                );
-                assert_eq!(
-                    got_stats.edge_blocks, expect_edge,
-                    "GLM edge blocks {w}x{h} tasks={tasks}"
-                );
-            }
+            let (old_stats, want) = with_wire_band_stats(&SPLIT_STATS, || {
+                let mut out = vec![0x5Au8; len];
+                write_image_wire_in_bands_of::<true, _>(
+                    rgb, geometry, params, &writer, &mut out, tasks,
+                )
+                .unwrap();
+                out
+            });
+            let (got_stats, got) = with_wire_band_stats(&SPLIT_STATS, || {
+                let mut out = vec![0xA5u8; len];
+                write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks).unwrap();
+                out
+            });
+            assert_eq!(got, want, "GLM split bytes {w}x{h} tasks={tasks}");
+            assert_eq!(
+                old_stats.tasks, expected_tasks,
+                "old road tasks {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                old_stats.max_task_blocks, expected_max_blocks,
+                "old road max task blocks {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                got_stats.tasks, expected_tasks,
+                "GLM task count {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                got_stats.max_task_blocks, expected_max_blocks,
+                "GLM largest task {w}x{h} tasks={tasks}"
+            );
+            let expect_fused = if can_dispatch && has_full {
+                full_blocks
+            } else {
+                0
+            };
+            let expect_edge = if can_dispatch && has_full && full_blocks < blocks {
+                blocks - full_blocks
+            } else {
+                0
+            };
+            assert_eq!(
+                got_stats.fused_blocks, expect_fused,
+                "GLM fused blocks {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                got_stats.edge_blocks, expect_edge,
+                "GLM edge blocks {w}x{h} tasks={tasks}"
+            );
         }
     }
 
