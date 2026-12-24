@@ -1369,9 +1369,9 @@ cached and oracle tokens it served, and `fleet.csv` samples every worker's
 load, cached blocks, preemptions and KV batches once a second for the whole
 run. Both CSV files (`requests.csv` and `fleet.csv`) are plain comma-separated
 rows without quoting: in a text cell, `,` is written as `;`, `\r` and `\n` as
-a space, and `"` as `'` (with a count printed once per file on stderr when any
-cell was altered); in `t4.md`, `|` is written as `\|` and line breaks as a
-space.
+a space, and `"` as `'`; in `t4.md`, `|` is written as `\|` (doubling any
+preceding `\`) and line breaks as a space. When any cell of a file was altered,
+`replay` prints the count for that file once on stderr.
 
 The mock fleet it is meant for is `mock-worker --engine realistic --admin-port`
 (the [Realistic engine](#realistic-engine) above; note the caveat that its timing

@@ -948,13 +948,36 @@ fn csv_cell<'a>(raw: &'a str, altered: &mut usize) -> Cow<'a, str> {
     )
 }
 
-/// Escapes `|` as `\|` and replaces CR/LF with a space for Markdown table cells.
+/// Escapes `|` as `\|` (doubling preceding `\`) and replaces CR/LF with a space for Markdown cells.
 fn md_cell<'a>(raw: &'a str, altered: &mut usize) -> Cow<'a, str> {
     if !raw.bytes().any(|b| matches!(b, b'|' | b'\r' | b'\n')) {
         return Cow::Borrowed(raw);
     }
     *altered += 1;
-    Cow::Owned(raw.replace('|', r"\|").replace(['\r', '\n'], " "))
+    let mut out = String::with_capacity(raw.len() + 2);
+    let mut slashes = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => slashes += 1,
+            '|' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('|');
+                slashes = 0;
+            }
+            '\r' | '\n' => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(' ');
+                slashes = 0;
+            }
+            other => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(other);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes));
+    Cow::Owned(out)
 }
 
 fn warn_sanitized(file: &str, altered: usize) {
@@ -1934,10 +1957,24 @@ mod tests {
 
     #[test]
     fn decision_table_escapes_pipes_and_line_breaks() {
+        let unescaped_pipes = |s: &str| {
+            let (mut n, mut slashes) = (0usize, 0usize);
+            for ch in s.chars() {
+                if ch == '\\' {
+                    slashes += 1;
+                } else {
+                    if ch == '|' && slashes % 2 == 0 {
+                        n += 1;
+                    }
+                    slashes = 0;
+                }
+            }
+            n
+        };
         let r = ReqResult {
             row: 3,
             status: "ok".to_string(),
-            worker: "grpc:w|1\r\nx".to_string(),
+            worker: "grpc:w\\|1\r\nx".to_string(),
             branch: "hit|a\nb\rc".to_string(),
             prompt_tokens: 640,
             cached_tokens: 512,
@@ -1947,11 +1984,10 @@ mod tests {
         let (table, altered) = decision_table(std::slice::from_ref(&r), 10);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 5, "table:\n{table}");
-        let pipes = |s: &str| s.replace(r"\|", "").matches('|').count();
-        assert_eq!(pipes(lines[2]), pipes(lines[0]));
+        assert_eq!(unescaped_pipes(lines[2]), unescaped_pipes(lines[0]));
         assert_eq!(
             lines[2],
-            r"| replay | 3 | w\|1  x | hit\|a b c | 640 | 512 | - | true |"
+            r"| replay | 3 | w\\\|1  x | hit\|a b c | 640 | 512 | - | true |"
         );
         assert_eq!(altered, 2);
     }
@@ -2026,11 +2062,14 @@ mod tests {
 
         let mut m = 0;
         assert_eq!(md_cell("event_hit", &mut m), "event_hit");
+        assert_eq!(md_cell(r"a\b", &mut m), r"a\b");
         assert_eq!(m, 0);
         assert_eq!(md_cell("a|b", &mut m), r"a\|b");
+        assert_eq!(md_cell(r"a\|b", &mut m), r"a\\\|b");
+        assert_eq!(md_cell(r"a\\|b", &mut m), r"a\\\\\|b");
         assert_eq!(md_cell("a\rb", &mut m), "a b");
         assert_eq!(md_cell("a\nb", &mut m), "a b");
-        assert_eq!(m, 3);
+        assert_eq!(m, 5);
     }
 
     #[test]
