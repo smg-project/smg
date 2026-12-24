@@ -1,0 +1,870 @@
+"""Tests for the pre-registered Mooncake encoder staging pool."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import gc
+import inspect
+import logging
+import sys
+import threading
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+from smg_grpc_servicer.sglang import epd_encoder
+
+
+class _FakeMooncakeEngine:
+    """In-memory Mooncake transfer engine recording registrations and RDMA writes."""
+
+    def __init__(self, *, fail_register_on=None):
+        self.registered = {}
+        self.register_calls = []
+        self.deregister_calls = []
+        self.transfers = []
+        self._fail_register_on = fail_register_on
+        self._lock = threading.Lock()
+
+    def register(self, ptr, length):
+        with self._lock:
+            call_idx = len(self.register_calls)
+            if self._fail_register_on is not None and call_idx in self._fail_register_on:
+                raise RuntimeError(f"injected register failure at call {call_idx}")
+            self.register_calls.append((ptr, length))
+            self.registered[ptr] = length
+
+    def deregister(self, ptr):
+        with self._lock:
+            self.deregister_calls.append(ptr)
+            if ptr not in self.registered:
+                raise RuntimeError(f"attempted to deregister unknown ptr 0x{ptr:x}")
+            del self.registered[ptr]
+
+    def is_covered(self, ptr, nbytes):
+        with self._lock:
+            return any(
+                base <= ptr and ptr + nbytes <= base + length
+                for base, length in self.registered.items()
+            )
+
+    def transfer_sync(self, session_id, src_ptr, dst_ptr, length):
+        assert self.is_covered(src_ptr, length), (
+            f"transfer source [0x{src_ptr:x}, +{length}) is not inside any registered MR"
+        )
+        raw = bytes((ctypes.c_ubyte * length).from_address(src_ptr))
+        with self._lock:
+            self.transfers.append((session_id, src_ptr, dst_ptr, length, raw))
+        return 0
+
+
+class _FakeDevice:
+    """Minimal stand-in for ``torch.device`` when ``torch`` is absent in unit-test CI."""
+
+    def __init__(self, spec, index=None):
+        if isinstance(spec, _FakeDevice):
+            self.type, self.index = spec.type, spec.index
+            return
+        if ":" in str(spec):
+            kind, idx = str(spec).split(":", 1)
+            self.type, self.index = kind, int(idx)
+        else:
+            self.type, self.index = str(spec), index
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, _FakeDevice) and self.type == other.type and self.index == other.index
+        )
+
+    def __repr__(self):
+        return f"device(type={self.type!r}, index={self.index!r})"
+
+
+class _FakeByteTensor:
+    """Minimal contiguous byte-slab stand-in for ``torch.Tensor`` in torch-less CI."""
+
+    def __init__(self, buf, offset, nbytes, device, dtype="uint8", shape=None):
+        self._buf = buf
+        self._offset = offset
+        self.nbytes = nbytes
+        self.device = device
+        self.dtype = dtype
+        self.shape = (nbytes,) if shape is None else shape
+        self._base_addr = ctypes.addressof((ctypes.c_ubyte * len(buf)).from_buffer(buf))
+
+    def data_ptr(self):
+        return self._base_addr + self._offset
+
+    def is_contiguous(self):
+        return True
+
+    def contiguous(self):
+        return self
+
+    def __getitem__(self, slc):
+        assert isinstance(slc, slice)
+        start = 0 if slc.start is None else slc.start
+        stop = self.nbytes if slc.stop is None else slc.stop
+        return _FakeByteTensor(self._buf, self._offset + start, stop - start, self.device)
+
+    def view(self, dtype):
+        return _FakeByteTensor(self._buf, self._offset, self.nbytes, self.device, dtype=dtype)
+
+    def reshape(self, shape):
+        return _FakeByteTensor(
+            self._buf, self._offset, self.nbytes, self.device, dtype=self.dtype, shape=shape
+        )
+
+    def copy_(self, src, non_blocking=False):
+        del non_blocking
+        self._buf[self._offset : self._offset + self.nbytes] = src._buf[
+            src._offset : src._offset + src.nbytes
+        ]
+        return self
+
+    def raw_bytes(self):
+        return bytes(self._buf[self._offset : self._offset + self.nbytes])
+
+
+def _install_fake_torch(monkeypatch):
+    """Install a minimal fake ``torch`` module so core pool tests run without PyTorch."""
+    fake_torch = SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        device=_FakeDevice,
+        no_grad=nullcontext,
+        empty=lambda size, dtype="uint8", device="cpu": _FakeByteTensor(
+            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
+        ),
+        get_device_module=lambda _t: SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    return fake_torch
+
+
+def _make_fake_encoder(
+    engine,
+    *,
+    rank=0,
+    transfer_backend="mooncake",
+    device="cpu",
+    gpu_id=0,
+    with_shared_mr=True,
+    embedding_pool=None,
+):
+    encoder = SimpleNamespace(
+        rank=rank,
+        transfer_backend=transfer_backend,
+        device=device,
+        gpu_id=gpu_id,
+        engine=engine,
+        embedding_pool=embedding_pool,
+        preprocessor=SimpleNamespace(
+            process_batch_mm_items=lambda *a, **k: None,
+            get_num_patches=lambda *a, **k: 1,
+            supports_modality=lambda *a, **k: True,
+            preproc_executor=SimpleNamespace(submit=lambda *a, **k: None),
+        ),
+    )
+    if with_shared_mr:
+
+        def _orig_register(mm_data, embedding):
+            engine.register(embedding.data_ptr(), embedding.nbytes)
+            mm_data._mr_ptr = embedding.data_ptr()
+
+        def _orig_deregister(mm_data):
+            if mm_data._mr_ptr is None:
+                return
+            engine.deregister(mm_data._mr_ptr)
+            mm_data._mr_ptr = None
+
+        encoder._register_shared_mr = _orig_register
+        encoder._deregister_shared_mr = _orig_deregister
+    return encoder
+
+
+def test_pool_lifecycle_alignment_coalescing_gc_and_deferred_close_without_torch(monkeypatch):
+    """Core allocator, GC backstop, deferred close, and rollback run even without PyTorch."""
+    fake_torch = _install_fake_torch(monkeypatch)
+    engine = _FakeMooncakeEngine()
+    pool = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=2048, engine=engine)
+    assert engine.register_calls == [(pool.base, 2048)], "slab must register once at init"
+
+    # Invalid pool sizes and invalid/oversize alloc requests are rejected cleanly.
+    for bad in (0, -256, True, "1024"):
+        with pytest.raises(ValueError, match="positive integer"):
+            epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=bad, engine=engine)
+    for bad_req in (0, -1, True, 2049):
+        assert pool.try_alloc(bad_req) is None, f"expected None for invalid request {bad_req!r}"
+
+    # 256-byte aligned offsets with exact view byte lengths.
+    v1, p1, s1 = pool.try_alloc(100)
+    v2, p2, s2 = pool.try_alloc(300)
+    v3, p3, s3 = pool.try_alloc(512)
+    assert (v1.nbytes, v2.nbytes, v3.nbytes) == (100, 300, 512)
+    assert (p1 - pool.base, p2 - pool.base, p3 - pool.base) == (0, 256, 768)
+    assert pool.in_flight_slots == 3
+    assert pool.in_flight_bytes == 256 + 512 + 512
+
+    # Out-of-order release coalesces back to full slab.
+    pool.release(s2)
+    pool.release(s1)
+    pool.release(s3)
+    assert pool.in_flight_slots == 0
+    full = pool.try_alloc(2048)
+    assert full is not None and full[1] == pool.base
+
+    # Dropping lease without explicit release_now reclaims via weakref.finalize on GC.
+    holder = SimpleNamespace(_smg_pool_lease=pool.acquire_lease(full[2]))
+    assert pool.try_alloc(64) is None
+    del holder
+    gc.collect()
+    assert pool.in_flight_slots == 0
+
+    # Deferred close retains buffer and delays deregister until final slot releases.
+    _, a1, id1 = pool.try_alloc(256)
+    _, a2, id2 = pool.try_alloc(256)
+    buffer_alive_at_deregister = []
+    orig_dereg = engine.deregister
+
+    def _track_dereg(ptr):
+        buffer_alive_at_deregister.append(pool._buffer is not None)
+        return orig_dereg(ptr)
+
+    engine.deregister = _track_dereg
+    pool.close()
+    assert pool.try_alloc(64) is None, "closing pool must reject new allocations"
+    assert engine.deregister_calls == [], "must not deregister while slots are live"
+    assert pool._buffer is not None and pool.contains_ptr(a1) and pool.contains_ptr(a2)
+
+    pool.release(id1)
+    assert engine.deregister_calls == []
+    pool.release(id2)
+    assert engine.deregister_calls == [pool.base]
+    assert buffer_alive_at_deregister == [True]
+    assert pool._buffer is None and not pool.contains_ptr(a1)
+
+    # Verify wrapped _register_shared_mr / _deregister_shared_mr copy, fallback, and rollback.
+    engine2 = _FakeMooncakeEngine()
+    enc = _make_fake_encoder(engine2)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
+    pool2 = epd_encoder._install_mooncake_staging_pool(enc)
+    assert pool2 is not None
+
+    src0 = _FakeByteTensor(bytearray(b"A" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
+    src1 = _FakeByteTensor(bytearray(b"B" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
+    src2 = _FakeByteTensor(bytearray(b"C" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
+    m0 = SimpleNamespace(req_id="r0", embedding=src0, _mr_ptr=None)
+    m1 = SimpleNamespace(req_id="r1", embedding=src1, _mr_ptr=None)
+    m2 = SimpleNamespace(req_id="r2", embedding=src2, _mr_ptr=None)
+
+    enc._register_shared_mr(m0, src0)
+    enc._register_shared_mr(m1, src1)
+    enc._register_shared_mr(m2, src2)  # pool full -> fallback
+    assert pool2.hits == 2 and pool2.fallbacks == 1
+    assert m0.embedding.raw_bytes() == b"A" * 256
+    assert m1.embedding.raw_bytes() == b"B" * 256
+    assert m2._mr_ptr == src2.data_ptr()
+    assert len(engine2.register_calls) == 2
+
+    enc._deregister_shared_mr(m0)
+    enc._deregister_shared_mr(m1)
+    enc._deregister_shared_mr(m2)
+    assert pool2.in_flight_slots == 0
+    assert engine2.deregister_calls == [src2.data_ptr()]
+
+    # Copy failure inside wrapped _register_shared_mr releases slot and leaves metadata clean.
+    class _Exploding:
+        nbytes = 256
+        device = fake_torch.device("cpu")
+        dtype = "f32"
+        shape = (64,)
+
+        def is_contiguous(self):
+            return False
+
+        def contiguous(self):
+            raise RuntimeError("injected contiguous failure")
+
+    bad_mm = SimpleNamespace(req_id="bad", embedding=None, _mr_ptr=None)
+    with pytest.raises(RuntimeError, match="injected contiguous failure"):
+        enc._register_shared_mr(bad_mm, _Exploding())
+    assert pool2.in_flight_slots == 0
+    assert bad_mm._mr_ptr is None and not hasattr(bad_mm, "_smg_pool_lease")
+    pool2.close()
+
+    # Failed engine.register at init drops buffer and leaves deregister uncalled.
+    bad_engine = _FakeMooncakeEngine(fail_register_on={0})
+    with pytest.raises(RuntimeError, match="injected register failure"):
+        epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=bad_engine)
+    assert bad_engine.register_calls == [] and bad_engine.deregister_calls == []
+
+
+def test_pin_stalled_transfer_retains_slot_and_skips_slab_deregister(monkeypatch):
+    """Stalled transfers on a pooled slot pin it past release/close and never deregister the slab."""
+    fake_torch = _install_fake_torch(monkeypatch)
+    engine = _FakeMooncakeEngine()
+    enc = _make_fake_encoder(engine)
+
+    def _orig_pin_stalled(future, *, embedding=None, mm_data=None, source_address=0, owns_mr=False):
+        del embedding
+        deregister_on_done = owns_mr
+        if mm_data is not None and mm_data._mr_ptr == source_address:
+            mm_data._mr_ptr = None
+            deregister_on_done = True
+
+        def _done(_fut):
+            if deregister_on_done:
+                engine.deregister(source_address)
+
+        future.add_done_callback(_done)
+
+    enc._pin_stalled_transfer = _orig_pin_stalled
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
+    pool = epd_encoder._install_mooncake_staging_pool(enc)
+    assert pool is not None
+
+    # Stage at offset 0 (source_address == pool.base): deregistering it would corrupt the slab.
+    src0 = _FakeByteTensor(bytearray(b"X" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
+    mm0 = SimpleNamespace(req_id="stalled-0", embedding=src0, _mr_ptr=None)
+    enc._register_shared_mr(mm0, src0)
+    assert mm0._mr_ptr == pool.base
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        f1, f2 = loop.create_future(), loop.create_future()
+        enc._pin_stalled_transfer(
+            f1, embedding=mm0.embedding, mm_data=mm0, source_address=pool.base, owns_mr=False
+        )
+        assert mm0._mr_ptr == pool.base, "other ranks must still observe shared MR ptr"
+        enc._pin_stalled_transfer(
+            f2, embedding=mm0.embedding, mm_data=mm0, source_address=pool.base, owns_mr=False
+        )
+
+        # Owner release and pool close must keep the slot and slab alive while DMA is stalled.
+        enc._deregister_shared_mr(mm0)
+        pool.close()
+        assert pool.in_flight_slots == 1, "slot must remain pinned while both transfers stall"
+        assert engine.deregister_calls == [], "slab must not deregister while stalled DMA runs"
+        assert pool._buffer is not None
+
+        f1.set_result(-1)
+        await asyncio.sleep(0)
+        assert pool.in_flight_slots == 1, "slot must remain pinned until second transfer completes"
+        assert engine.deregister_calls == []
+
+        f2.set_result(-1)
+        await asyncio.sleep(0)
+        assert pool.in_flight_slots == 0, "slot must release once all stalled transfers finish"
+        assert engine.deregister_calls == [pool.base], "deferred close must deregister slab once"
+        assert pool._buffer is None
+
+        # Non-pooled fallback MR still transfers deregistration ownership to _orig_pin_stalled.
+        fb = _FakeByteTensor(bytearray(b"Y" * 256), 0, 256, fake_torch.device("cpu"), dtype="f32")
+        mm_fb = SimpleNamespace(req_id="stalled-fb", embedding=fb, _mr_ptr=None)
+        enc._register_shared_mr(mm_fb, fb)  # pool is closing -> fallback per-request register
+        fb_ptr = fb.data_ptr()
+        assert mm_fb._mr_ptr == fb_ptr
+        f_fb = loop.create_future()
+        enc._pin_stalled_transfer(
+            f_fb, embedding=fb, mm_data=mm_fb, source_address=fb_ptr, owns_mr=False
+        )
+        assert mm_fb._mr_ptr is None
+        f_fb.set_result(-1)
+        await asyncio.sleep(0)
+        assert engine.deregister_calls == [pool.base, fb_ptr]
+
+    asyncio.run(_run())
+
+
+def test_env_var_parsing_rejects_invalid_values_and_honors_zero_and_auto_vram_cap(monkeypatch):
+    # Invalid values must fail fast even when the encoder would otherwise skip installation.
+    for bad in ("-1", "abc", "1.5", ""):
+        monkeypatch.setenv(epd_encoder.MOONCAKE_POOL_MB_ENV, bad)
+        zmq_encoder = _make_fake_encoder(None, transfer_backend="zmq_to_scheduler")
+        with pytest.raises(ValueError, match=epd_encoder.MOONCAKE_POOL_MB_ENV):
+            epd_encoder._install_mooncake_staging_pool(zmq_encoder)
+
+    # Zero explicitly disables the pool.
+    monkeypatch.setenv(epd_encoder.MOONCAKE_POOL_MB_ENV, "0")
+    engine = _FakeMooncakeEngine()
+    encoder = _make_fake_encoder(engine)
+    assert epd_encoder._install_mooncake_staging_pool(encoder) is None
+    assert engine.register_calls == []
+
+    # Auto VRAM cap: min(2048 MiB, free // 4) and disabled below 256 MiB free.
+    monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
+    fake_gpu = _FakeDevice("cuda", 0)
+    monkeypatch.setattr(epd_encoder, "_available_device_memory_bytes", lambda _dev: 138 * 1024**3)
+    assert epd_encoder._mooncake_staging_pool_bytes(fake_gpu) == 2048 * 1024 * 1024
+
+    monkeypatch.setattr(epd_encoder, "_available_device_memory_bytes", lambda _dev: 2 * 1024**3)
+    assert epd_encoder._mooncake_staging_pool_bytes(fake_gpu) == 512 * 1024 * 1024
+
+    monkeypatch.setattr(
+        epd_encoder, "_available_device_memory_bytes", lambda _dev: 200 * 1024 * 1024
+    )
+    assert epd_encoder._mooncake_staging_pool_bytes(fake_gpu) == 0
+
+
+def test_install_preconditions_skip_zmq_followers_older_sglang_and_native_pool(monkeypatch):
+    _install_fake_torch(monkeypatch)
+    monkeypatch.setenv(epd_encoder.MOONCAKE_POOL_MB_ENV, "1")
+
+    cases = [
+        _make_fake_encoder(_FakeMooncakeEngine(), transfer_backend="zmq_to_scheduler"),
+        _make_fake_encoder(_FakeMooncakeEngine(), rank=1),
+        _make_fake_encoder(_FakeMooncakeEngine(), with_shared_mr=False),
+        _make_fake_encoder(SimpleNamespace(register=lambda *a: None)),
+        _make_fake_encoder(None),
+        _make_fake_encoder(_FakeMooncakeEngine(), embedding_pool=object()),
+    ]
+    for enc in cases:
+        orig_reg = getattr(enc, "_register_shared_mr", None)
+        assert epd_encoder._install_mooncake_staging_pool(enc) is None
+        assert getattr(enc, "_register_shared_mr", None) is orig_reg
+        if isinstance(enc.engine, _FakeMooncakeEngine):
+            assert enc.engine.register_calls == []
+
+    # Installing twice is idempotent and registers only one slab.
+    engine = _FakeMooncakeEngine()
+    enc = _make_fake_encoder(engine)
+    pool1 = epd_encoder._install_mooncake_staging_pool(enc)
+    pool2 = epd_encoder._install_mooncake_staging_pool(enc)
+    assert pool1 is not None and pool1 is pool2
+    assert len(engine.register_calls) == 1
+    pool1.close()
+
+
+def test_install_falls_back_cleanly_on_startup_register_error(monkeypatch, caplog):
+    _install_fake_torch(monkeypatch)
+    monkeypatch.setenv(epd_encoder.MOONCAKE_POOL_MB_ENV, "1")
+    engine = _FakeMooncakeEngine(fail_register_on={0})
+    enc = _make_fake_encoder(engine)
+    orig_reg = enc._register_shared_mr
+    orig_dereg = enc._deregister_shared_mr
+
+    with caplog.at_level(logging.WARNING):
+        pool = epd_encoder._install_mooncake_staging_pool(enc)
+
+    assert pool is None
+    assert enc._register_shared_mr is orig_reg
+    assert enc._deregister_shared_mr is orig_dereg
+    assert "falling back to per-request MR registration" in caplog.text
+
+
+def test_pool_concurrent_threads_alloc_and_release_never_overlap_or_leak():
+    pytest.importorskip("torch")
+    engine = _FakeMooncakeEngine()
+    pool = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=64 * 1024, engine=engine)
+    active_ranges = {}
+    ranges_lock = threading.Lock()
+    errors = []
+
+    def worker(tid):
+        try:
+            for step in range(150):
+                nbytes = 128 + ((tid * 73 + step * 37) % 1500)
+                alloc = pool.try_alloc(nbytes)
+                if alloc is None:
+                    continue
+                raw_view, ptr, slot_id = alloc
+                try:
+                    with ranges_lock:
+                        for other_start, other_end in active_ranges.values():
+                            assert ptr + nbytes <= other_start or other_end <= ptr, (
+                                f"overlapping live slots: [{ptr:#x}, +{nbytes}) vs "
+                                f"[{other_start:#x}, {other_end:#x})"
+                            )
+                        active_ranges[slot_id] = (ptr, ptr + nbytes)
+                    fill = (tid * 31 + step) & 0xFF
+                    raw_view.fill_(fill)
+                    assert bool((raw_view == fill).all()), "concurrent write corrupted live slot"
+                finally:
+                    with ranges_lock:
+                        active_ranges.pop(slot_id, None)
+                    pool.release(slot_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, f"concurrent pool worker failed: {errors[0]!r}"
+    assert pool.in_flight_slots == 0
+    assert pool.in_flight_bytes == 0
+    full = pool.try_alloc(64 * 1024)
+    assert full is not None, "all freed concurrent slots must coalesce back to full slab"
+    pool.release(full[2])
+    pool.close()
+
+
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float32"])
+def test_staged_embeddings_copy_exact_data_without_per_request_mr(monkeypatch, dtype_name):
+    torch = pytest.importorskip("torch")
+    dtype = getattr(torch, dtype_name)
+    monkeypatch.setenv(epd_encoder.MOONCAKE_POOL_MB_ENV, "1")
+    engine = _FakeMooncakeEngine()
+    enc = _make_fake_encoder(engine)
+    epd_encoder.install_bridge(enc, "smg-image-grid-v1", 1024 * 1024)
+    pool = enc._smg_mooncake_staging_pool
+    assert pool is not None
+    assert len(engine.register_calls) == 1
+
+    # Non-contiguous slice with requires_grad=True verifies contiguous copy under no_grad.
+    base_tensor = torch.arange(64 * 16, dtype=dtype).reshape(64, 16)
+    non_contig = base_tensor[:, ::2].detach().requires_grad_(True)
+    assert not non_contig.is_contiguous()
+    expected = non_contig.detach().clone()
+
+    mm_data = SimpleNamespace(req_id="req-1", embedding=non_contig, _mr_ptr=None)
+    enc._register_shared_mr(mm_data, non_contig)
+
+    assert len(engine.register_calls) == 1, "pooled staging must perform zero per-request register"
+    assert mm_data.embedding is not non_contig
+    assert mm_data.embedding.is_contiguous()
+    assert mm_data.embedding.shape == expected.shape
+    assert mm_data.embedding.dtype == dtype
+    assert mm_data.embedding.nbytes == expected.nbytes
+    assert mm_data._mr_ptr == mm_data.embedding.data_ptr()
+    assert not mm_data.embedding.requires_grad
+    assert torch.equal(mm_data.embedding, expected)
+    assert engine.is_covered(mm_data._mr_ptr, mm_data.embedding.nbytes)
+    assert pool.in_flight_slots == 1
+
+    # Release clears metadata and returns the slot without touching engine.deregister.
+    enc._deregister_shared_mr(mm_data)
+    assert mm_data._mr_ptr is None
+    assert mm_data.embedding is None
+    assert mm_data._smg_pool_lease is None
+    assert pool.in_flight_slots == 0
+    assert engine.deregister_calls == []
+
+    # Repeat deregister and interior-ptr defensive guard never deregister the slab.
+    enc._deregister_shared_mr(mm_data)
+    stray = SimpleNamespace(req_id="stray", _mr_ptr=pool.base + 256)
+    enc._deregister_shared_mr(stray)
+    assert stray._mr_ptr is None
+    assert engine.deregister_calls == []
+
+    pool.close()
+    assert engine.deregister_calls == [pool.base]
+
+
+def test_full_and_oversize_fallback_and_mixed_batch_rollback(monkeypatch, caplog):
+    torch = pytest.importorskip("torch")
+    engine = _FakeMooncakeEngine()
+    enc = _make_fake_encoder(engine)
+
+    # Use a small 1024-byte pool (fits two 512-byte embeddings) to test exhaustion & oversize.
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 1024)
+    pool = epd_encoder._install_mooncake_staging_pool(enc)
+    assert pool is not None
+    assert len(engine.register_calls) == 1
+
+    items = []
+    for idx in range(4):
+        emb = torch.full((8, 16), float(idx), dtype=torch.float32)  # 512 bytes each
+        mm = SimpleNamespace(req_id=f"r-{idx}", embedding=emb, _mr_ptr=None)
+        items.append((mm, emb))
+
+    with caplog.at_level(logging.WARNING):
+        for mm, emb in items:
+            enc._register_shared_mr(mm, emb)
+
+    # First two land in pool; next two fall back to per-request engine.register.
+    assert pool.hits == 2
+    assert pool.fallbacks == 2
+    assert pool.in_flight_slots == 2
+    assert len(engine.register_calls) == 3, "slab + 2 fallback per-request registrations"
+    assert getattr(items[0][0], "_smg_pool_lease", None) is not None
+    assert getattr(items[1][0], "_smg_pool_lease", None) is not None
+    assert getattr(items[2][0], "_smg_pool_lease", None) is None
+    assert getattr(items[3][0], "_smg_pool_lease", None) is None
+    assert items[2][0]._mr_ptr == items[2][1].data_ptr()
+    assert items[3][0]._mr_ptr == items[3][1].data_ptr()
+
+    # Rate-limited warning fires once across the burst.
+    warn_records = [r for r in caplog.records if "fell back to per-request MR" in r.message]
+    assert len(warn_records) == 1, "fallback warning must be rate-limited"
+
+    # Mixed rollback releases pool slots and deregisters fallback MRs independently.
+    for mm, _ in items:
+        enc._deregister_shared_mr(mm)
+    assert pool.in_flight_slots == 0
+    assert sorted(engine.deregister_calls) == sorted(
+        [items[2][1].data_ptr(), items[3][1].data_ptr()]
+    )
+
+    # Single oversize embedding falls back cleanly.
+    big = torch.zeros((32, 16), dtype=torch.float32)  # 2048 bytes > 1024 pool
+    big_mm = SimpleNamespace(req_id="big", embedding=big, _mr_ptr=None)
+    enc._register_shared_mr(big_mm, big)
+    assert big_mm._mr_ptr == big.data_ptr()
+    assert getattr(big_mm, "_smg_pool_lease", None) is None
+    enc._deregister_shared_mr(big_mm)
+    assert big.data_ptr() in engine.deregister_calls
+
+    pool.close()
+    assert pool.base in engine.deregister_calls
+
+
+def test_resolve_encoder_device_combines_unindexed_device_with_gpu_id():
+    torch = pytest.importorskip("torch")
+    assert epd_encoder._resolve_encoder_device(
+        SimpleNamespace(device="cuda", gpu_id=3)
+    ) == torch.device("cuda", 3)
+    assert epd_encoder._resolve_encoder_device(
+        SimpleNamespace(device="cuda:2", gpu_id=0)
+    ) == torch.device("cuda", 2)
+    assert epd_encoder._resolve_encoder_device(
+        SimpleNamespace(device="cpu", gpu_id=0)
+    ) == torch.device("cpu")
+    param = torch.nn.Parameter(torch.zeros(1))
+    assert epd_encoder._resolve_encoder_device(
+        SimpleNamespace(
+            device=None, gpu_id=None, model=SimpleNamespace(parameters=lambda: iter([param]))
+        )
+    ) == torch.device("cpu")
+
+
+def test_serve_native_closes_mooncake_staging_pool_on_shutdown(tmp_path, monkeypatch):
+    _install_fake_torch(monkeypatch)
+    zmq = pytest.importorskip("zmq")
+    zmq_asyncio = pytest.importorskip("zmq.asyncio")
+
+    async def _run():
+        engine = _FakeMooncakeEngine()
+        pool = epd_encoder.MooncakeStagingPool(device="cpu", size_bytes=1024, engine=engine)
+        backend = SimpleNamespace(
+            encoder=SimpleNamespace(
+                transfer_backend="mooncake",
+                _smg_mooncake_staging_pool=pool,
+            ),
+            scheduler=SimpleNamespace(),
+        )
+        ctx = zmq_asyncio.Context()
+        cmd_url = f"ipc://{tmp_path}/cmd.sock"
+        evt_url = f"ipc://{tmp_path}/evt.sock"
+        cmd_sock = ctx.socket(zmq.PUSH)
+        evt_sock = ctx.socket(zmq.PULL)
+        cmd_sock.bind(cmd_url)
+        evt_sock.bind(evt_url)
+
+        config = {
+            "native_commands": cmd_url,
+            "native_events": evt_url,
+            "max_control_bytes": 1024,
+            "max_artifact_bytes": 1024,
+            "max_receivers": 2,
+            "shutdown_timeout_seconds": 1.0,
+        }
+        task = asyncio.create_task(epd_encoder.serve_native(config, backend))
+        try:
+            ready = await asyncio.wait_for(evt_sock.recv_json(), timeout=2.0)
+            assert ready == {"ready": True}
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            cmd_sock.close(linger=0)
+            evt_sock.close(linger=0)
+            ctx.term()
+
+        assert engine.deregister_calls == [pool.base], (
+            "serve_native shutdown must close staging pool"
+        )
+        assert pool._buffer is None
+
+    asyncio.run(_run())
+
+
+def test_real_sglang_stage_send_multirank_and_release_uses_zero_per_request_mr(monkeypatch):
+    """Exercise real SGLang MMEncoder._stage_embeddings, _send, and MooncakeDelivery.release."""
+    torch = pytest.importorskip("torch")
+    server_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.server")
+    preproc_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.preprocessor")
+    try:
+        from sglang.srt.managers.req_types import Modality
+    except ImportError:
+        from sglang.srt.managers.schedule_batch import Modality
+
+    MMEncoder = server_mod.MMEncoder
+    MooncakeDelivery = server_mod.MooncakeDelivery
+    EncodeContext = server_mod.EncodeContext
+    SendDestination = server_mod.SendDestination
+    EncoderPreprocessResult = preproc_mod.EncoderPreprocessResult
+
+    async def _run():
+        engine = _FakeMooncakeEngine()
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.rank = 0
+        encoder.transfer_backend = "mooncake"
+        encoder.use_mooncake = True
+        encoder.device = "cpu"
+        encoder.gpu_id = 0
+        encoder.engine = engine
+        encoder.req_states = {}
+        encoder.abandoned_req_ids = set()
+        encoder._embedding_dtype = torch.bfloat16
+        encoder._element_size = 2
+        encoder.delivery = MooncakeDelivery(encoder)
+        encoder.preprocessor = SimpleNamespace(
+            process_batch_mm_items=lambda *a, **k: None,
+            get_num_patches=lambda *a, **k: 1,
+            supports_modality=lambda *a, **k: True,
+            preproc_executor=SimpleNamespace(submit=lambda *a, **k: None),
+        )
+
+        # Pool holds 2 of the 3 requests (4 tokens x 32 dims x 2B = 256B each) so one
+        # fused batch exercises both pooled and fallback requests through real SGLang code.
+        monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
+        epd_encoder.install_bridge(encoder, "smg-image-grid-v1", 1024 * 1024)
+        pool = encoder._smg_mooncake_staging_pool
+        assert pool is not None
+        assert len(engine.register_calls) == 1
+
+        requests = [{"req_id": f"rid-{i}", "num_parts": 1, "part_idx": 0} for i in range(3)]
+        states = [encoder._acquire_encode_ref(r["req_id"]) for r in requests]
+        grid = torch.tensor([[1, 2, 2], [1, 2, 2], [1, 2, 2]], dtype=torch.int64)
+        ctx = EncodeContext(
+            req_id="rid-0",
+            modality=Modality.IMAGE,
+            preprocess_result=EncoderPreprocessResult(
+                mm_inputs={}, grid_thw=grid, token_counts=[4, 4, 4]
+            ),
+            get_feature_fn=lambda _items: None,
+            mm_feature=None,
+            num_items=3,
+            items_per_req=[1, 1, 1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+        fused = torch.stack(
+            [torch.full((4, 32), float(i + 1), dtype=torch.bfloat16) for i in range(3)],
+            dim=0,
+        ).reshape(12, 32)
+
+        results = encoder._stage_embeddings(ctx, requests, fused, keep_on_gpu=True)
+        if inspect.isawaitable(results):
+            results = await results
+        for st in states:
+            await encoder._release_encode_ref(st)
+
+        assert len(results) == 3
+        assert all(r == (256, 4, 32, None, None) for r in results)
+        assert pool.hits == 2 and pool.fallbacks == 1 and pool.in_flight_slots == 2
+        assert len(engine.register_calls) == 2, "only slab + 1 fallback MR should register"
+
+        # Wire copy_without_embedding must strip _mr_ptr and _smg_pool_lease.
+        wire = encoder.req_states["rid-0"].embedding_data.copy_without_embedding()
+        assert wire.embedding is None
+        assert wire._mr_ptr is None
+        assert not hasattr(wire, "_smg_pool_lease")
+
+        # Simulate 2 concurrent Prefill TP ranks sending rid-0 while release_request waits.
+        send_entered = asyncio.Event()
+        allow_finish = asyncio.Event()
+        in_transfer = 0
+
+        async def _gated_transfer(session_id, src_ptr, dst_ptr, size, **_kwargs):
+            nonlocal in_transfer
+            in_transfer += 1
+            if in_transfer == 2:
+                send_entered.set()
+            await allow_finish.wait()
+            return engine.transfer_sync(session_id, src_ptr, dst_ptr, size)
+
+        class _StubTracker:
+            def wait(self, timeout=None):
+                return None
+
+        class _StubSocket:
+            def setsockopt(self, *a, **k):
+                pass
+
+            def connect(self, *a, **k):
+                pass
+
+            def send_multipart(self, *a, **k):
+                return _StubTracker()
+
+            def close(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(
+            server_mod,
+            "get_disagg",
+            lambda: SimpleNamespace(encoder_transfer_backend="mooncake"),
+        )
+        monkeypatch.setattr(server_mod, "config_socket", lambda *a, **k: None)
+        encoder.sync_context = SimpleNamespace(socket=lambda _t: _StubSocket())
+        encoder.executor = None
+        encoder.send_timeout = 5.0
+        monkeypatch.setattr(encoder, "_run_mooncake_transfer", _gated_transfer)
+
+        st0 = encoder.req_states["rid-0"]
+        dst0 = SendDestination.from_host_port(
+            "127.0.0.1", 40001, session_id="p0", buffer_address=0x1000
+        )
+        dst1 = SendDestination.from_host_port(
+            "127.0.0.1", 40002, session_id="p1", buffer_address=0x2000
+        )
+
+        t0 = asyncio.create_task(encoder.send_to_destination(st0, dst0))
+        t1 = asyncio.create_task(encoder.send_to_destination(st0, dst1))
+        await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+
+        # Release initiated while both sends are active must wait and keep the slot pinned.
+        rel0 = asyncio.create_task(encoder.release_request("rid-0"))
+        await asyncio.sleep(0.02)
+        assert not rel0.done(), "release_request must wait until all active sends finish"
+        assert pool.in_flight_slots == 2, "pool slot must stay pinned while sends are active"
+
+        allow_finish.set()
+        send0_res, send1_res, rel0_res = await asyncio.gather(t0, t1, rel0, return_exceptions=True)
+        assert rel0_res is None, f"release_request failed: {rel0_res!r}"
+        for send_res in (send0_res, send1_res):
+            assert send_res is None or "cancelled after RDMA completion" in str(send_res), (
+                f"unexpected send failure: {send_res!r}"
+            )
+
+        assert pool.in_flight_slots == 1, "rid-0 slot must release once all sends finish"
+        assert len(engine.transfers) == 2
+        expected_bytes = bytes(fused[:4].contiguous().view(torch.uint8).numpy().tobytes())
+        assert all(raw == expected_bytes for _, _, _, _, raw in engine.transfers)
+        assert len(engine.register_calls) == 2, "zero per-send MR registrations on pooled rid-0"
+        assert engine.deregister_calls == [], "pooled rid-0 release must not call engine.deregister"
+
+        # Release remaining pooled (rid-1) and fallback (rid-2) requests.
+        if callable(getattr(encoder, "_pin_stalled_transfer", None)):
+            mm1 = encoder.req_states["rid-1"].embedding_data
+            stalled_fut = asyncio.get_running_loop().create_future()
+            encoder._pin_stalled_transfer(
+                stalled_fut,
+                embedding=mm1.embedding,
+                mm_data=mm1,
+                source_address=mm1.embedding.data_ptr(),
+                owns_mr=False,
+            )
+            await encoder.release_request("rid-1")
+            assert pool.in_flight_slots == 1, "stalled transfer must keep pooled rid-1 slot pinned"
+            stalled_fut.set_result(-1)
+            await asyncio.sleep(0)
+        else:
+            await encoder.release_request("rid-1")
+        fallback_ptr = encoder.req_states["rid-2"].embedding_data._mr_ptr
+        await encoder.release_request("rid-2")
+        assert pool.in_flight_slots == 0
+        assert engine.deregister_calls == [fallback_ptr], "only fallback MR deregisters"
+
+        pool.close()
+        assert engine.deregister_calls == [fallback_ptr, pool.base]
+
+    asyncio.run(_run())

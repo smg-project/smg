@@ -13,6 +13,7 @@ import struct
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -33,6 +34,10 @@ MAX_ABANDONED_RIDS = 4096
 ABANDONED_TTL_SECONDS = 125.0
 _DEFAULT_ITEM_CACHE_MB = 16384
 ITEM_CACHE_MB_ENV = "SMG_SGLANG_ENCODER_ITEM_CACHE_MB"
+_DEFAULT_MOONCAKE_POOL_MB = 2048
+_MIN_AUTO_MOONCAKE_POOL_FREE_BYTES = 256 * 1024 * 1024
+_STAGING_POOL_WARN_INTERVAL_SECONDS = 60.0
+MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
 _ROUTES = {
     "scheduler_receive_meta_data": "metadata",
     "scheduler_receive_url": "register",
@@ -1065,6 +1070,413 @@ def _tensor(value, *, copy=True):
     return _tensor_from_buffer(value.data, value.dtype, value.shape, copy=copy)
 
 
+def _resolve_encoder_device(encoder):
+    """Resolve the concrete torch device (including index) for rank-0 GPU staging."""
+    import torch
+
+    raw_device = getattr(encoder, "device", None)
+    gpu_id = getattr(encoder, "gpu_id", None)
+    valid_gpu_id = isinstance(gpu_id, int) and not isinstance(gpu_id, bool) and gpu_id >= 0
+    if raw_device is not None:
+        dev = torch.device(raw_device)
+        if dev.index is None and dev.type != "cpu":
+            if valid_gpu_id:
+                return torch.device(dev.type, gpu_id)
+            try:
+                return torch.device(dev.type, torch.get_device_module(dev.type).current_device())
+            except Exception:
+                return torch.device(dev.type, 0)
+        return dev
+    model = getattr(encoder, "model", None)
+    if model is not None and callable(getattr(model, "parameters", None)):
+        param = next(model.parameters(), None)
+        if param is not None:
+            return param.device
+    return torch.device("cuda", gpu_id if valid_gpu_id else 0)
+
+
+def _available_device_memory_bytes(device):
+    """Return free bytes on an accelerator device via ``mem_get_info``, or None if unavailable."""
+    import torch
+
+    if device.type == "cpu":
+        return None
+    try:
+        device_mod = torch.get_device_module(device.type)
+    except (AttributeError, RuntimeError):
+        return None
+    mem_get_info = getattr(device_mod, "mem_get_info", None)
+    if not callable(mem_get_info):
+        return None
+    try:
+        free_bytes, _total_bytes = (
+            mem_get_info(device.index) if device.index is not None else mem_get_info()
+        )
+    except Exception:
+        return None
+    return int(free_bytes) if isinstance(free_bytes, int) and free_bytes >= 0 else None
+
+
+def _mooncake_staging_pool_bytes(device, *, explicit_mb=None):
+    """Return the Mooncake encoder staging pool size in bytes, or 0 when disabled."""
+    if explicit_mb is not None:
+        return explicit_mb * 1024 * 1024
+    default_bytes = _DEFAULT_MOONCAKE_POOL_MB * 1024 * 1024
+    free_bytes = _available_device_memory_bytes(device)
+    if free_bytes is not None:
+        if free_bytes < _MIN_AUTO_MOONCAKE_POOL_FREE_BYTES:
+            return 0
+        quarter_mib = (free_bytes // 4) // (1024 * 1024)
+        return min(default_bytes, quarter_mib * 1024 * 1024)
+    return default_bytes
+
+
+class _StagingSlotLease:
+    """Refcounted ownership handle for one ``MooncakeStagingPool`` slot.
+
+    Uses ``weakref.finalize`` with no reference cycle so a slot is reclaimed even if an
+    unexpected exception path drops ``EmbeddingData`` without calling ``_deregister_shared_mr``.
+    Stalled transfers can pin the lease past ``release_now()`` until DMA completes.
+    """
+
+    def __init__(self, pool, slot_id):
+        """Bind a finalizer that returns ``slot_id`` to ``pool`` at most once."""
+        self._lock = threading.Lock()
+        self._pins = 0
+        self._owner_released = False
+        self._finalizer = weakref.finalize(self, pool.release, slot_id)
+
+    def acquire_pin(self):
+        """Retain the slot across a stalled transfer; return False if already released."""
+        with self._lock:
+            if not self._finalizer.alive:
+                return False
+            self._pins += 1
+            return True
+
+    def release_pin(self):
+        """Drop one stalled-transfer pin and free the slot if the owner already released."""
+        with self._lock:
+            if self._pins > 0:
+                self._pins -= 1
+            should_release = self._owner_released and self._pins == 0
+        if should_release:
+            self._finalizer()
+
+    def release_now(self):
+        """Release the owner's claim; frees the slot immediately unless stalled pins remain."""
+        with self._lock:
+            self._owner_released = True
+            should_release = self._pins == 0
+        if should_release:
+            self._finalizer()
+
+
+class MooncakeStagingPool:
+    """Pre-registered contiguous device slab for Mooncake encoder-to-prefill RDMA sends.
+
+    Allocates one byte tensor on the encoder's rank-0 device and registers it once with the
+    Mooncake transfer engine so per-request staging avoids serial ``ibv_reg_mr`` /
+    ``ibv_dereg_mr`` calls under ``encode_dispatch_lock``. Allocation is strictly non-blocking
+    so callers on rank 0's asyncio event loop never deadlock waiting for ``/send`` releases.
+    """
+
+    _ALIGN = 256
+
+    def __init__(self, *, device, size_bytes, engine):
+        """Allocate ``size_bytes`` on ``device`` and register the slab once with ``engine``."""
+        import torch
+
+        if type(size_bytes) is not int or size_bytes <= 0:
+            raise ValueError("MooncakeStagingPool size_bytes must be a positive integer")
+        self.device = torch.device(device)
+        self.size_bytes = size_bytes
+        self.engine = engine
+        self._buffer = torch.empty(size_bytes, dtype=torch.uint8, device=self.device)
+        self.base = int(self._buffer.data_ptr())
+        try:
+            engine.register(self.base, size_bytes)
+        except BaseException:
+            self._buffer = None
+            raise
+        self._segments_free = [(0, size_bytes)]
+        self._inflight = {}
+        self._next_slot_id = 0
+        self._total_inflight = 0
+        self._closing = False
+        self._deregistered = False
+        self._lock = threading.Lock()
+        self._last_fallback_warn = -math.inf
+        self.hits = 0
+        self.fallbacks = 0
+        logger.info(
+            "Mooncake encoder staging pool allocated: device=%s, size=%.1f MiB, base=0x%x",
+            self.device,
+            size_bytes / (1024 * 1024),
+            self.base,
+        )
+
+    @property
+    def in_flight_bytes(self):
+        """Return aligned bytes currently leased from the staging slab."""
+        with self._lock:
+            return self._total_inflight
+
+    @property
+    def in_flight_slots(self):
+        """Return the number of currently leased staging slots."""
+        with self._lock:
+            return len(self._inflight)
+
+    def contains_ptr(self, ptr):
+        """Return whether ``ptr`` falls within the currently registered slab address range."""
+        with self._lock:
+            if self._deregistered:
+                return False
+        return self.base <= ptr < self.base + self.size_bytes
+
+    def try_alloc(self, nbytes):
+        """Non-blocking first-fit allocation returning ``(raw_view, ptr, slot_id)`` or ``None``."""
+        if type(nbytes) is not int or nbytes <= 0:
+            return None
+        aligned = (nbytes + self._ALIGN - 1) & ~(self._ALIGN - 1)
+        if aligned > self.size_bytes:
+            return None
+        with self._lock:
+            if self._closing or self._buffer is None:
+                return None
+            for idx, (off, length) in enumerate(self._segments_free):
+                if length >= aligned:
+                    if length == aligned:
+                        self._segments_free.pop(idx)
+                    else:
+                        self._segments_free[idx] = (off + aligned, length - aligned)
+                    slot_id = self._next_slot_id
+                    self._next_slot_id += 1
+                    self._inflight[slot_id] = (off, aligned)
+                    self._total_inflight += aligned
+                    self.hits += 1
+                    raw_view = self._buffer[off : off + nbytes]
+                    return raw_view, self.base + off, slot_id
+        return None
+
+    def acquire_lease(self, slot_id):
+        """Create an at-most-once lease that releases ``slot_id`` deterministically or on GC."""
+        return _StagingSlotLease(self, slot_id)
+
+    def _coalesce_free_locked(self, off, length):
+        """Insert ``(off, length)`` into the sorted free list and merge adjacent segments."""
+        self._segments_free.append((off, length))
+        self._segments_free.sort()
+        merged = []
+        for s_off, s_len in self._segments_free:
+            if merged and merged[-1][0] + merged[-1][1] == s_off:
+                p_off, p_len = merged[-1]
+                merged[-1] = (p_off, p_len + s_len)
+            else:
+                merged.append((s_off, s_len))
+        self._segments_free = merged
+
+    def _teardown_registered_buffer(self, base):
+        """Deregister the pre-registered slab outside the pool lock and then drop the tensor."""
+        try:
+            if base is not None and self.engine is not None:
+                self.engine.deregister(base)
+        except Exception as err:
+            logger.warning("Mooncake encoder staging pool deregister failed: %s", err)
+        finally:
+            with self._lock:
+                self._buffer = None
+
+    def release(self, slot_id):
+        """Return a leased slot to the free list (idempotent) and finish deferred teardown."""
+        with self._lock:
+            seg = self._inflight.pop(slot_id, None)
+            if seg is None:
+                return
+            off, aligned = seg
+            self._total_inflight -= aligned
+            self._coalesce_free_locked(off, aligned)
+            should_teardown = self._closing and not self._inflight and not self._deregistered
+            if should_teardown:
+                self._deregistered = True
+                base = self.base
+            else:
+                base = None
+        if should_teardown:
+            self._teardown_registered_buffer(base)
+
+    def record_fallback(self, requested_bytes):
+        """Record a fallback to per-request MR registration with a rate-limited warning."""
+        now = time.monotonic()
+        should_warn = False
+        with self._lock:
+            self.fallbacks += 1
+            if now - self._last_fallback_warn >= _STAGING_POOL_WARN_INTERVAL_SECONDS:
+                self._last_fallback_warn = now
+                should_warn = True
+                inflight_bytes = self._total_inflight
+                inflight_slots = len(self._inflight)
+                closing = self._closing
+        if should_warn and not closing:
+            logger.warning(
+                "Mooncake encoder staging pool fell back to per-request MR registration "
+                "(requested=%.1f MiB, inflight=%.1f/%.1f MiB across %d slot(s)); "
+                "raise %s if this happens frequently",
+                requested_bytes / (1024 * 1024),
+                inflight_bytes / (1024 * 1024),
+                self.size_bytes / (1024 * 1024),
+                inflight_slots,
+                MOONCAKE_POOL_MB_ENV,
+            )
+
+    def close(self):
+        """Stop accepting allocations and deregister the slab once all in-flight slots drain."""
+        with self._lock:
+            self._closing = True
+            should_teardown = not self._inflight and not self._deregistered
+            if should_teardown:
+                self._deregistered = True
+                base = self.base
+            else:
+                base = None
+        if should_teardown:
+            self._teardown_registered_buffer(base)
+
+
+def _install_mooncake_staging_pool(encoder):
+    """Install a pre-registered Mooncake staging slab on rank-0 ``encoder`` when supported."""
+    raw = os.environ.get(MOONCAKE_POOL_MB_ENV)
+    explicit_mb = (
+        _parse_non_negative_int_env(MOONCAKE_POOL_MB_ENV, raw.strip()) if raw is not None else None
+    )
+    existing = getattr(encoder, "_smg_mooncake_staging_pool", None)
+    if existing is not None:
+        return existing
+    if (
+        getattr(encoder, "rank", 0) != 0
+        or getattr(encoder, "transfer_backend", None) != "mooncake"
+        or getattr(encoder, "embedding_pool", None) is not None
+    ):
+        return None
+    engine = getattr(encoder, "engine", None)
+    orig_register = getattr(encoder, "_register_shared_mr", None)
+    orig_deregister = getattr(encoder, "_deregister_shared_mr", None)
+    if (
+        engine is None
+        or not callable(getattr(engine, "register", None))
+        or not callable(getattr(engine, "deregister", None))
+        or not callable(orig_register)
+        or not callable(orig_deregister)
+    ):
+        return None
+
+    if explicit_mb == 0:
+        return None
+    device = _resolve_encoder_device(encoder)
+    pool_bytes = _mooncake_staging_pool_bytes(device, explicit_mb=explicit_mb)
+    if pool_bytes <= 0:
+        return None
+    try:
+        pool = MooncakeStagingPool(device=device, size_bytes=pool_bytes, engine=engine)
+    except Exception:
+        logger.warning(
+            "Failed to initialize Mooncake encoder staging pool (%d MiB); "
+            "falling back to per-request MR registration",
+            pool_bytes // (1024 * 1024),
+            exc_info=True,
+        )
+        return None
+
+    import torch
+
+    def register_shared_mr(mm_data, embedding):
+        if embedding is not None and embedding.nbytes > 0 and embedding.device == pool.device:
+            alloc = pool.try_alloc(embedding.nbytes)
+            if alloc is not None:
+                raw_view, ptr, slot_id = alloc
+                try:
+                    src = embedding if embedding.is_contiguous() else embedding.contiguous()
+                    staged = raw_view.view(embedding.dtype).reshape(embedding.shape)
+                    with torch.no_grad():
+                        staged.copy_(src, non_blocking=True)
+                    lease = pool.acquire_lease(slot_id)
+                except BaseException:
+                    pool.release(slot_id)
+                    raise
+                mm_data.embedding = staged
+                mm_data._mr_ptr = ptr
+                mm_data._smg_pool_lease = lease
+                return
+            pool.record_fallback(embedding.nbytes)
+        return orig_register(mm_data, embedding)
+
+    def deregister_shared_mr(mm_data):
+        lease = getattr(mm_data, "_smg_pool_lease", None)
+        if lease is not None:
+            mm_data._smg_pool_lease = None
+            mm_data._mr_ptr = None
+            mm_data.embedding = None
+            lease.release_now()
+            return
+        mr_ptr = getattr(mm_data, "_mr_ptr", None)
+        if isinstance(mr_ptr, int) and pool.contains_ptr(mr_ptr):
+            mm_data._mr_ptr = None
+            return
+        return orig_deregister(mm_data)
+
+    orig_pin_stalled = getattr(encoder, "_pin_stalled_transfer", None)
+    if callable(orig_pin_stalled):
+
+        def pin_stalled_transfer(
+            future, *, embedding=None, mm_data=None, source_address=0, owns_mr=False
+        ):
+            lease = getattr(mm_data, "_smg_pool_lease", None) if mm_data is not None else None
+            is_pooled = lease is not None or (
+                isinstance(source_address, int) and pool.contains_ptr(source_address)
+            )
+            if not is_pooled:
+                return orig_pin_stalled(
+                    future,
+                    embedding=embedding,
+                    mm_data=mm_data,
+                    source_address=source_address,
+                    owns_mr=owns_mr,
+                )
+            pinned = lease is not None and lease.acquire_pin()
+            saved_mr = getattr(mm_data, "_mr_ptr", None) if mm_data is not None else None
+            try:
+                # Hide _mr_ptr during orig_pin_stalled so SGLang pins (embedding, mm_data)
+                # without scheduling engine.deregister(source_address) on the shared slab.
+                if mm_data is not None and saved_mr == source_address:
+                    mm_data._mr_ptr = None
+                try:
+                    result = orig_pin_stalled(
+                        future,
+                        embedding=embedding,
+                        mm_data=mm_data,
+                        source_address=source_address,
+                        owns_mr=False,
+                    )
+                finally:
+                    if mm_data is not None and saved_mr == source_address:
+                        mm_data._mr_ptr = saved_mr
+                if pinned:
+                    future.add_done_callback(lambda _done, _lease=lease: _lease.release_pin())
+                return result
+            except BaseException:
+                if pinned:
+                    lease.release_pin()
+                raise
+
+        encoder._pin_stalled_transfer = pin_stalled_transfer
+
+    encoder._register_shared_mr = register_shared_mr
+    encoder._deregister_shared_mr = deregister_shared_mr
+    encoder._smg_mooncake_staging_pool = pool
+    return pool
+
+
 def install_bridge(encoder, processor_contract, max_artifact_bytes):
     """Install before serving on every rank; preserve native forward, TP, cache and sends."""
     if any(
@@ -1101,6 +1513,7 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     )
     if tp_size > 1 and encoder.rank != 0:
         _release_follower_inputs(encoder)
+    _install_mooncake_staging_pool(encoder)
     if hasattr(encoder, "cache_namespace"):
         encoder.cache_namespace = (
             "sha256:"
@@ -2205,6 +2618,9 @@ async def serve_native(config, backend, reserve_cpu=None):
                     await asyncio.wait_for(runner.cleanup(), timeout=max(0.05, remaining()))
                 except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
                     pass
+            staging_pool = getattr(backend.encoder, "_smg_mooncake_staging_pool", None)
+            if staging_pool is not None:
+                staging_pool.close()
             commands.close()
             events.close()
             context.term()
