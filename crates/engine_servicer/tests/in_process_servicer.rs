@@ -571,6 +571,10 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
         .expect("ok")
         .expect("seq 0");
     assert_eq!(first.sequence_number, 0);
+    assert!(
+        first.replayed,
+        "startup history catch-up is marked replayed"
+    );
     assert_eq!(first.load.expect("seq 0 load").running_requests, 5);
 
     // Burst past live_channel_capacity=2 before reading to trigger lag refill from history.
@@ -597,12 +601,17 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
             if let Some(load) = &batch.load {
                 assert_eq!(load.running_requests, 5);
                 if load.load_only {
+                    assert!(!batch.replayed);
                     continue;
                 }
                 if batch.sequence_number == 8 {
                     seq8_stamped = true;
                 }
             }
+            assert!(
+                !batch.replayed,
+                "a lag refill carries no mark: its age is the subscriber's own delay"
+            );
             seqs.push(batch.sequence_number);
         }
         (seqs, seq8_stamped)
@@ -617,6 +626,7 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
             .expect("trailing refresh batch");
         assert_eq!(refresh.sequence_number, 8);
         assert!(refresh.events.is_empty());
+        assert!(!refresh.replayed);
         let load = refresh.load.expect("trailing refresh load");
         assert!(load.load_only);
         assert_eq!(load.running_requests, 5);

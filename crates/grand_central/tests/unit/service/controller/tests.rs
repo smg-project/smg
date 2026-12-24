@@ -47,6 +47,7 @@ use crate::{
         proto::{self, busy::Reason, grand_central_server::GrandCentral as _},
     },
     store::{HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
+    tests::shutdown,
 };
 
 #[cfg(feature = "follower")]
@@ -326,9 +327,7 @@ async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         let first = loop {
@@ -370,9 +369,7 @@ async fn a_served_controller_keeps_no_sent_prefixes_of_a_model_whose_workers_lef
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         while shared.leading(Instant::now()).is_none() {
@@ -413,9 +410,7 @@ async fn a_served_controller_lays_a_worker_written_through_its_holder() {
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         while shared.leading(Instant::now()).is_none() {
@@ -461,9 +456,7 @@ async fn a_served_controller_probes_its_rows_while_it_leads() {
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         while shared.leading(Instant::now()).is_none() {
@@ -505,9 +498,7 @@ async fn a_served_controller_lets_a_stalled_restore_go_by_its_clock() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
     let shared = Arc::clone(&controller.shared);
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         let since = begun
@@ -710,13 +701,7 @@ async fn a_stop_during_a_stalled_renewal_waits_and_releases_the_lease() {
     let fence = controller.elector.fence();
     let (stop, stopped) = oneshot::channel::<()>();
     let mut serve = JoinSet::new();
-    serve.spawn(async move {
-        controller
-            .serve(async {
-                let _ = stopped.await;
-            })
-            .await
-    });
+    serve.spawn(async move { controller.serve(shutdown::requested(stopped)).await });
     let stalled = async {
         while fence.leader_term(Instant::now()) != Some(2) {
             tokio::time::sleep(Duration::from_millis(5)).await;

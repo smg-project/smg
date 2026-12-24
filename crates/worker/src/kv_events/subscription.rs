@@ -6526,4 +6526,148 @@ mod tests {
         assert!(!rt.pushes_load_records());
         collector.stop().await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_only_and_rate_limited_replayed_batches_do_not_observe_event_lag() {
+        use kv_index::{ApplyError, GroupViews, SequenceHash, StoredBlock, WorkerGroups};
+
+        use super::super::apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState};
+
+        #[derive(Default)]
+        struct NoopHeld;
+        impl HeldBlocks for NoopHeld {
+            fn contains_key(&self, _: SequenceHash) -> bool {
+                false
+            }
+            fn len(&self) -> usize {
+                0
+            }
+            fn hashes(&self) -> Vec<SequenceHash> {
+                Vec::new()
+            }
+        }
+
+        #[derive(Default)]
+        struct NoopIndex {
+            groups: GroupViews,
+        }
+        impl BlockIndex for NoopIndex {
+            type Held = NoopHeld;
+            fn apply_stored(
+                &self,
+                _: u32,
+                _: &[StoredBlock],
+                _: Option<SequenceHash>,
+                _: &mut NoopHeld,
+            ) -> Result<(), ApplyError> {
+                Ok(())
+            }
+            fn apply_removed(&self, _: u32, _: &[SequenceHash], _: &mut NoopHeld) {}
+            fn apply_cleared(&self, _: u32, _: &mut NoopHeld) {}
+            fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+                self.groups.get_or_create(worker)
+            }
+        }
+
+        struct LagRecordingSink {
+            url: &'static str,
+            indexer: NoopIndex,
+            state: Mutex<WorkerIndexState<NoopHeld>>,
+            observed: Mutex<Vec<(u64, bool, bool)>>,
+        }
+        impl KvEventSink for LagRecordingSink {
+            type Id = u8;
+            type Batch = KvEventBatch;
+            fn admit(
+                &self,
+                _: u8,
+                _: u16,
+                facts: BatchFacts,
+                batch: &KvEventBatch,
+            ) -> BatchOutcome {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let stats = apply_batch_measured(batch, self.url, 1, &self.indexer, &mut state);
+                self.observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((facts.sequence, batch.replayed, stats.lag.is_some()));
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: u8) {}
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        const OLD_TS: f64 = 1_700_000_000.0;
+        let load_only_batch = |seq: u64, sample: u64| KvEventBatch {
+            sequence_number: seq,
+            timestamp: OLD_TS,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            replayed: false,
+            load: Some(EngineLoad {
+                running_requests: 3,
+                sample,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rate_limited = |seq: u64, replayed: bool| KvEventBatch {
+            sequence_number: seq,
+            timestamp: OLD_TS,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            replayed,
+            load: None,
+            ..stored_batch(&[(i64::try_from(seq).expect("seq fits i64"), 16)])
+        };
+        let script = Script::Stream(vec![
+            Ok(load_only_batch(0, 1)),
+            Ok(rate_limited(1, true)),
+            Ok(load_only_batch(1, 2)),
+            Ok(rate_limited(2, false)),
+            Ok(load_only_batch(2, 3)),
+        ]);
+        let (worker, _engine) = connected(script);
+        let sink = Arc::new(LagRecordingSink {
+            url: URL,
+            indexer: NoopIndex::default(),
+            state: Mutex::new(WorkerIndexState::default()),
+            observed: Mutex::new(Vec::new()),
+        });
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 1 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+            incarnation: AtomicU64::new(0),
+        };
+        let (_keep, mut shutdown_rx) = oneshot::channel();
+        let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            *sink
+                .observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(1, true, false), (2, false, true)],
+            "load_only batches never enter apply; rate-limited replayed skips lag while live records it"
+        );
+    }
 }

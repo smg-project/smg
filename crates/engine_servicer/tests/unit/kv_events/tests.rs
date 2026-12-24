@@ -12,6 +12,7 @@ use zeromq::{PubSocket, RouterSocket, SocketEvent};
 use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
+mod replayed_join;
 mod slow_subscriber;
 
 struct FixedLoads {
@@ -887,6 +888,7 @@ async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
     let mut without_source = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx: rx_none,
         generation: 0,
@@ -927,6 +929,7 @@ async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
     let mut with_source = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx: rx_some,
         generation: 0,
@@ -994,6 +997,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -1138,6 +1142,7 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -1345,6 +1350,7 @@ async fn slow_if_changed_read_crossing_max_gap_stamps_instead_of_suppressing() {
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -1453,6 +1459,7 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -1611,6 +1618,7 @@ async fn coincident_trailing_refresh_and_tick_do_not_duplicate_rank_on_concurren
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -1728,6 +1736,7 @@ async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() 
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -1911,6 +1920,7 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -2044,6 +2054,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
             encoded(1, 11),
             encoded(1, 12),
         ]),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -2158,6 +2169,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     let mut snap_sub = Subscriber {
         snapshot: SnapshotPhase::Building(build),
         replay: VecDeque::from([encoded(1, 51)]),
+        refilled: false,
         pending_live: None,
         rx: rx2,
         generation: 0,
@@ -2260,6 +2272,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -2434,6 +2447,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -2631,6 +2645,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
     let mut snap_sub = Subscriber {
         snapshot: SnapshotPhase::Building(build),
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx: rx_snap,
         generation: 0,
@@ -2777,6 +2792,7 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -3251,6 +3267,16 @@ async fn read_end(stream: &mut BoxStream<common::KvEventBatch>) {
         .is_none());
 }
 
+/// The next `count` batches as `(sequence, replayed)`.
+async fn marks(stream: &mut BoxStream<common::KvEventBatch>, count: usize) -> Vec<(u64, bool)> {
+    let mut seen = Vec::with_capacity(count);
+    for _ in 0..count {
+        let batch = read(stream).await;
+        seen.push((batch.sequence_number, batch.replayed));
+    }
+    seen
+}
+
 #[tokio::test]
 async fn history_serves_a_cursor_inside_the_window_then_live() {
     let mut lab = start_lab(100, false).await;
@@ -3273,6 +3299,30 @@ async fn history_serves_a_cursor_inside_the_window_then_live() {
     assert_eq!(read(&mut caught_up).await.sequence_number, 7);
     assert_eq!(read(&mut stream).await.sequence_number, 7);
     assert_eq!(lab.relay.counts().served_from_history, 2);
+}
+
+#[tokio::test]
+async fn a_window_served_from_zero_or_from_a_cursor_is_marked_replayed_and_live_batches_are_not() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    for sequence in 1..=3 {
+        lab.publish(sequence, &batch2).await;
+    }
+    wait_relayed(&lab.relay, 4).await;
+
+    let mut from_zero = lab.subscribe(0).expect("the whole window");
+    assert_eq!(
+        marks(&mut from_zero, 4).await,
+        [(0, true), (1, true), (2, true), (3, true)]
+    );
+    let mut resumed = lab.subscribe(1).expect("inside the window");
+    assert_eq!(marks(&mut resumed, 2).await, [(2, true), (3, true)]);
+
+    lab.publish(4, &batch2).await;
+    for stream in [&mut from_zero, &mut resumed] {
+        assert_eq!(marks(stream, 1).await, [(4, false)]);
+    }
 }
 
 #[tokio::test]
@@ -4132,6 +4182,45 @@ async fn a_first_subscriber_makes_an_empty_relay_ask_the_replay_again() {
 }
 
 #[tokio::test]
+async fn what_the_relay_takes_from_the_engines_replay_reaches_a_subscriber_marked_replayed() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let mut stream = lab.subscribe(0).expect("live, nothing held");
+    lab.answer_replay(
+        0,
+        &[
+            (1, batch2.clone()),
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        marks(&mut stream, 3).await,
+        [(1, true), (2, true), (3, true)],
+        "the start replay"
+    );
+    lab.publish(4, &batch2).await;
+    assert_eq!(marks(&mut stream, 1).await, [(4, false)]);
+
+    lab.publish(7, &batch2).await;
+    lab.answer_replay(
+        5,
+        &[
+            (5, batch2.clone()),
+            (6, batch2.clone()),
+            (7, batch2.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        marks(&mut stream, 3).await,
+        [(5, true), (6, true), (7, false)],
+        "the replay gave 5 and 6, and 7 came live"
+    );
+}
+
+#[tokio::test]
 async fn a_start_replay_that_begins_past_the_publishers_start_marks_the_rest_unknown() {
     let mut lab = start_lab_without_replay_socket_yet().await;
     let (lab, replay_endpoint) = (&mut lab.0, lab.1);
@@ -4726,6 +4815,7 @@ fn synthetic_batch(seq: u64, blocks: i64) -> common::KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -5070,6 +5160,38 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
         (first_chunk.dp_rank, first_chunk.sequence_number),
         (Some(0), 170)
     );
+}
+
+#[tokio::test]
+async fn the_windows_since_a_snapshots_cut_are_marked_replayed() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let mut first = lab.subscribe(0).expect("a snapshot");
+    for seq in 101..=102 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 2 + 200 + 2).await;
+    let mut late = lab.subscribe(0).expect("the same snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    // The late joiner reads the batches since the cut from the window, so they come marked. The
+    // subscriber that started the build gets the same batches through the live channel, unmarked.
+    for (stream, marked) in [(&mut first, false), (&mut late, true)] {
+        loop {
+            let batch = read(stream).await;
+            assert!(!batch.replayed, "a chunk carries its own marker");
+            let chunk = batch.snapshot.expect("a chunk");
+            if chunk.index + 1 == chunk.count {
+                break;
+            }
+        }
+        assert_eq!(marks(stream, 2).await, [(101, marked), (102, marked)]);
+    }
+    lab.publish(0, 103, &store_payload(103.0, &[-103], None))
+        .await;
+    for stream in [&mut first, &mut late] {
+        assert_eq!(marks(stream, 1).await, [(103, false)]);
+    }
 }
 
 /// A subscriber that goes away before its snapshot is ready leaves no work
@@ -7346,6 +7468,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
     let mut subscriber = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -7399,6 +7522,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
     let mut evt_sub = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx: rx_evt,
         generation: 0,
@@ -7995,6 +8119,7 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
     let mut tick_sub = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::from([encoded(1, 2)]),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -8079,6 +8204,7 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
     let mut refresh_sub = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::from([encoded(0, 2), encoded(1, 2)]),
+        refilled: false,
         pending_live: None,
         rx: rx2,
         generation: 0,
@@ -8544,6 +8670,7 @@ async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
     let mut next_seq = 1_u64;
     for _ in 0..4 {
@@ -8621,6 +8748,7 @@ async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
     emit_batch(&relay, &rank0_batch(1));
     emit_batch(&relay, &rank0_batch(2));
@@ -11346,6 +11474,7 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
     let mut sub = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx,
         generation: 0,
@@ -11468,19 +11597,28 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
     assert_eq!(no_sample.publisher_incarnation, INC);
 
     loads.available.store(true, Ordering::Relaxed);
-    let beat = next_batch(&mut sub).await;
-    assert!(load_only_marker(&beat));
-    assert_eq!(beat.publisher_incarnation, INC);
+    let rank1_change = next_batch(&mut sub).await;
     assert_eq!(
-        beat.sequence_number,
-        if beat.dp_rank == Some(0) { 6 } else { 1 }
+        (rank1_change.dp_rank, rank1_change.sequence_number),
+        (Some(1), 1)
     );
+    assert!(load_only_marker(&rank1_change));
+    assert_eq!(rank1_change.publisher_incarnation, INC);
+
+    let rank0_beat = next_batch(&mut sub).await;
+    assert_eq!(
+        (rank0_beat.dp_rank, rank0_beat.sequence_number),
+        (Some(0), 6)
+    );
+    assert!(load_only_marker(&rank0_beat));
+    assert_eq!(rank0_beat.publisher_incarnation, INC);
 
     let (tx_bare, rx_bare) = broadcast::channel(4);
     let (bare_source, bare_installed) = load_slot(None);
     let mut bare = Subscriber {
         snapshot: SnapshotPhase::None,
         replay: VecDeque::new(),
+        refilled: false,
         pending_live: None,
         rx: rx_bare,
         generation: 0,
@@ -11604,18 +11742,19 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
     assert_ne!(inc_after, inc1);
     let restart_err = read_error(&mut initial).await;
     assert_eq!(restart_err.code(), tonic::Code::DataLoss);
-    let stale = refused(lab.relay.subscribe(common::SubscribeKvEventsRequest {
-        start_sequence_number: 5,
-        publisher_incarnation: inc1,
-        ..Default::default()
-    }));
-    assert_eq!(stale.code(), tonic::Code::OutOfRange);
 
     lab.relay.preload((0..=2).map(|seq| common::KvEventBatch {
         sequence_number: seq,
         dp_rank: Some(0),
         ..Default::default()
     }));
+    let stale = refused(lab.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 1,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(stale.code(), tonic::Code::OutOfRange);
+    assert!(stale.message().contains("publisher incarnation"));
     let mut fresh = lab.subscribe(0).expect("fresh after restart");
     for expected in 0..=2 {
         let batch = read(&mut fresh).await;
