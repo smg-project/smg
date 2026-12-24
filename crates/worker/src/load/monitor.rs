@@ -2166,9 +2166,11 @@ impl<G: Generation> WorkerMonitor<G> {
             return None;
         }
         engines.retain_mut(|answer| {
+            let recovery_only = answer.recovery_only;
             answer.engine.retain(|(worker, response)| {
                 let key = Arc::as_ptr(worker).addr();
-                if order.is_retired(key, answer.started) {
+                let empty = response.as_ref().is_none_or(|load| load.loads.is_empty());
+                if order.is_retired(key, answer.started) || (empty && recovery_only) {
                     return false;
                 }
                 if !self.load_state.is_current_incarnation(worker) {
@@ -3827,6 +3829,7 @@ struct PollAnswer {
     started: u64,
     version: Option<(u64, u64)>,
     engine: EngineAnswer,
+    recovery_only: bool,
     completed: u64,
 }
 
@@ -3845,6 +3848,7 @@ impl PollAnswer {
             started,
             version,
             engine,
+            recovery_only: false,
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -4021,33 +4025,45 @@ impl OpenFetches {
         let version = monitor.classic.as_ref().and_then(|sink| sink.version());
         for engine in polled_engines(workers) {
             let mut members = self.claims.claim(engine);
+            let mut recovery_only = Vec::new();
             members.retain(|worker| {
                 let mode = monitor.poll_mode_for(worker, now, interval);
                 monitor
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);
                 if mode == PollMode::Suppressed {
-                    self.claims.release([Arc::as_ptr(worker).addr()]);
+                    if liveness::needs_recovery(worker) {
+                        recovery_only.push(Arc::clone(worker));
+                    } else {
+                        self.claims.release([Arc::as_ptr(worker).addr()]);
+                    }
                 }
                 mode != PollMode::Suppressed
             });
-            let Some(first) = members.first() else {
-                continue;
-            };
-            self.asked.push(Arc::clone(first));
-            let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
-            let counts = Arc::clone(&monitor.poll_counts);
-            let connection_mode = group_key.connection_mode;
-            self.answers.push(Box::pin(async move {
-                let answer = WorkerMonitor::<G>::fetch_engine_loads(
-                    members,
-                    connection_mode,
-                    &native_loads_memo,
-                    &counts,
-                )
-                .await;
-                PollAnswer::new(now, started, version, answer)
-            }));
+            if let Some(first) = members.first() {
+                self.asked.push(Arc::clone(first));
+            }
+            let fetches = (!members.is_empty())
+                .then_some((members, false))
+                .into_iter()
+                .chain(recovery_only.into_iter().map(|worker| (vec![worker], true)));
+            for (members, recovery_only) in fetches {
+                let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
+                let counts = Arc::clone(&monitor.poll_counts);
+                let connection_mode = group_key.connection_mode;
+                self.answers.push(Box::pin(async move {
+                    let answer = WorkerMonitor::<G>::fetch_engine_loads(
+                        members,
+                        connection_mode,
+                        &native_loads_memo,
+                        &counts,
+                    )
+                    .await;
+                    let mut poll = PollAnswer::new(now, started, version, answer);
+                    poll.recovery_only = recovery_only;
+                    poll
+                }));
+            }
         }
     }
 }
@@ -4157,17 +4173,24 @@ async fn poll_group<G: Generation>(
             }
         })
         .await;
-        let late: Vec<Arc<dyn Worker>> = engines
+        let late_engines: Vec<Arc<dyn Worker>> = engines
             .iter()
-            .filter(|answer| answer.asked < now)
+            .filter(|answer| !answer.recovery_only && answer.asked < now)
             .filter_map(|answer| answer.engine.first())
             .map(|(worker, _)| Arc::clone(worker))
+            .collect();
+        let late_recovery: FxHashSet<usize> = engines
+            .iter()
+            .filter(|answer| answer.recovery_only && answer.asked < now)
+            .flat_map(|answer| &answer.engine)
+            .map(|(worker, _)| Arc::as_ptr(worker).addr())
             .collect();
         if open.answers.is_empty() {
             open.asked.clear();
         } else {
             let answered: FxHashSet<(bool, &str)> = engines
                 .iter()
+                .filter(|answer| !answer.recovery_only)
                 .filter_map(|answer| answer.engine.first())
                 .map(|(worker, _)| engine_of(worker.as_ref()))
                 .collect();
@@ -4186,12 +4209,28 @@ async fn poll_group<G: Generation>(
         open.claims.release(delivered);
         told = true;
 
-        if !late.is_empty() && ends.is_some_and(|ends| tokio::time::Instant::now() < ends) {
+        if (!late_engines.is_empty() || !late_recovery.is_empty())
+            && ends.is_some_and(|ends| tokio::time::Instant::now() < ends)
+        {
             started = monitor.polls.lock().retired;
             workers = listed();
             asks = !workers.is_empty() && monitor.loads_wanted(&workers);
             if asks {
-                let again = of_engines(&workers, &late, true);
+                let late_keys: FxHashSet<(bool, &str)> = late_engines
+                    .iter()
+                    .map(|worker| engine_of(worker.as_ref()))
+                    .collect();
+                let mut again: Vec<Arc<dyn Worker>> = workers
+                    .iter()
+                    .filter(|worker| {
+                        late_keys.contains(&engine_of(worker.as_ref()))
+                            || late_recovery.contains(&Arc::as_ptr(worker).addr())
+                    })
+                    .cloned()
+                    .collect();
+                if !open.asked.is_empty() {
+                    again = of_engines(&again, &open.asked, false);
+                }
                 open.ask(
                     monitor,
                     group_key,
@@ -11196,6 +11235,7 @@ mod native_loads_tests {
                 started: 0,
                 version: None,
                 engine: vec![(Arc::clone(&w), Some(poll))],
+                recovery_only: false,
                 completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
             }],
         ));
