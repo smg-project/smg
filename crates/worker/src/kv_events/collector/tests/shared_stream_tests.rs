@@ -6901,3 +6901,273 @@ async fn attached_replacement_keeps_stall_when_reader_connects_during_its_join()
 async fn attached_replacement_keeps_stall_when_reader_connects_ahead_of_roster_publish() {
     attached_replacement_racing_reader_connect(false).await;
 }
+
+#[traced_test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() {
+    use std::{future::Future, pin::pin, task::Context};
+
+    #[derive(Default)]
+    struct LoadAndConnectSink {
+        connected: parking_lot::Mutex<Vec<usize>>,
+        records: parking_lot::Mutex<Vec<(usize, i32, u32)>>,
+        changed: tokio::sync::Notify,
+    }
+
+    impl LoadAndConnectSink {
+        fn clear(&self) {
+            self.connected.lock().clear();
+            self.records.lock().clear();
+        }
+
+        async fn wait_for(&self, what: &str, mut pred: impl FnMut() -> bool) {
+            let fut = async {
+                loop {
+                    let notified = self.changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if pred() {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+    }
+
+    impl PushedLoadSink for LoadAndConnectSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.records
+                .lock()
+                .push((object(worker), dp_rank, record.running_requests));
+            self.changed.notify_waiters();
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.connected.lock().push(object(worker));
+            self.changed.notify_waiters();
+        }
+    }
+
+    let base = "grpc://shared-loads-restart.invalid:9019";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let sink = Arc::new(LoadAndConnectSink::default());
+    collector.set_load_sink(&sink);
+    let ranks = [engine.rank(base, 0), engine.rank(base, 1)];
+    for worker in &ranks {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    sink.wait_for("initial shared loads stream connects", || {
+        engine.calls() == 1 && !sink.connected.lock().is_empty()
+    })
+    .await;
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+    engine.send(1, 1);
+    sink.wait_for("initial stream delivers rank 1 record", || {
+        sink.records.lock().contains(&(object(&ranks[1]), 1, 1))
+    })
+    .await;
+
+    sink.clear();
+    engine.set_cached(&[(0, 77), (1, 88)]);
+    let mut restart = pin!(collector.restart_worker_stream(&ranks[0], SubscriptionKind::Loads));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            restart.as_mut().poll(&mut cx).is_pending(),
+            "restart waits for the old shared loads task to exit"
+        );
+    }
+
+    sink.wait_for(
+        "replacement stream connects and delivers cached sibling record",
+        || engine.calls() == 2 && sink.records.lock().contains(&(object(&ranks[1]), 1, 88)),
+    )
+    .await;
+    restart.await;
+
+    let connected = sink.connected.lock().clone();
+    assert!(
+        connected.contains(&object(&ranks[0])),
+        "restarting rank receives stream_connected from replacement stream: {connected:?}"
+    );
+    assert!(
+        connected.contains(&object(&ranks[1])),
+        "sibling rank receives stream_connected: {connected:?}"
+    );
+    let got = sink.records.lock().clone();
+    assert!(
+        got.contains(&(object(&ranks[0]), 0, 77)),
+        "restarting rank receives first cached record from replacement stream: {got:?}"
+    );
+    assert!(
+        got.contains(&(object(&ranks[1]), 1, 88)),
+        "sibling rank receives first cached record: {got:?}"
+    );
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+    assert!(
+        !logs_contain("fresh snapshot"),
+        "loads-only restart must not log fresh snapshot"
+    );
+    assert!(logs_contain("Restarting KV event subscription"));
+    assert!(logs_contain("Loads"));
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_worker_stream_restarts_an_ended_skipped_slot_with_live_delivery() {
+    struct AdmitNotifySink(tokio::sync::Notify);
+
+    impl KvEventSink for AdmitNotifySink {
+        type Batch = KvEventBatch;
+        type Id = ();
+
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            self.0.notify_waiters();
+            BatchOutcome::Skipped
+        }
+
+        fn reconnected(&self, (): ()) {}
+
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+
+        fn removed(&self, (): ()) {}
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct ToggleSkipHost {
+        refuses: AtomicBool,
+        calls: parking_lot::Mutex<Vec<String>>,
+        sink: Arc<AdmitNotifySink>,
+    }
+
+    impl KvEventHost for ToggleSkipHost {
+        type Sink = AdmitNotifySink;
+        type Ticket = ();
+
+        fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) {
+            self.calls
+                .lock()
+                .push(format!("enroll {model} {}", worker.url()));
+        }
+
+        fn open(
+            &self,
+            (): (),
+            worker: &Arc<dyn Worker>,
+            model: &str,
+        ) -> Option<KvEventFeed<AdmitNotifySink>> {
+            self.calls
+                .lock()
+                .push(format!("open {model} {}", worker.url()));
+            (!self.refuses.load(Ordering::Acquire)).then(|| (Arc::clone(&self.sink), ()))
+        }
+
+        fn model_left(&self, model: &str) {
+            self.calls.lock().push(format!("model_left {model}"));
+        }
+    }
+
+    #[derive(Default)]
+    struct LoadCollector(parking_lot::Mutex<Vec<(usize, i32, u32)>>);
+
+    impl PushedLoadSink for LoadCollector {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.0
+                .lock()
+                .push((object(worker), dp_rank, record.running_requests));
+        }
+
+        fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+    }
+
+    let base = "grpc://restart-skipped-live.invalid:9020";
+    let batch = KvEventBatch {
+        dp_rank: Some(0),
+        load: Some(EngineLoad {
+            running_requests: 42,
+            load_only: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = ScriptedEngine::new(Script::StreamOpen(vec![Ok(batch)]));
+    let admit_sink = Arc::new(AdmitNotifySink(tokio::sync::Notify::new()));
+    let host = Arc::new(ToggleSkipHost {
+        refuses: AtomicBool::new(true),
+        calls: parking_lot::Mutex::new(Vec::new()),
+        sink: Arc::clone(&admit_sink),
+    });
+    let loads = Arc::new(LoadCollector::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_load_sink(&loads);
+    let worker = engine.rank_worker(base, 0, 2);
+    let url = worker.url().to_string();
+
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+    let mut done = match collector.worker_handles.lock().await.get(base) {
+        Some(Slot::Active(sub)) => sub.done.clone(),
+        _ => panic!("expected active slot for skipped worker"),
+    };
+    let _ = done.changed().await;
+    assert!(collector.task_ended(&url).await);
+    let before = collector.slot_ids(&url).await.0.expect("ended slot");
+
+    host.refuses.store(false, Ordering::Release);
+    let admitted = admit_sink.0.notified();
+    tokio::pin!(admitted);
+    admitted.as_mut().enable();
+    collector
+        .restart_worker_stream(&worker, SubscriptionKind::Events)
+        .await;
+    let after = collector.slot_ids(&url).await.0.expect("restarted slot");
+    assert_ne!(after, before);
+
+    tokio::time::timeout(Duration::from_secs(5), admitted)
+        .await
+        .expect("restarted stream admitted batch");
+    assert_eq!(
+        loads.0.lock().as_slice(),
+        [(object(&worker), 0, 42)],
+        "clear_refused must reopen DeliveryGate so restarted skipped slot delivers loads"
+    );
+    assert_eq!(
+        host.calls.lock().as_slice(),
+        [
+            format!("enroll unknown {url}"),
+            format!("open unknown {url}"),
+            format!("enroll unknown {url}"),
+            format!("open unknown {url}"),
+        ]
+    );
+    collector.stop().await;
+}
