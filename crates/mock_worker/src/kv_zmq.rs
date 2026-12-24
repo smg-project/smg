@@ -607,9 +607,16 @@ fn block_size(stored: &common::KvBlocksStored) -> i64 {
 }
 
 fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option<&[u32]>) {
-    // vLLM omits optional fields (extra_keys, window) unless set.
+    // vLLM omits optional fields (extra_keys, window) unless set, and names
+    // cache_salt only on sequence block 0 (nil for later blocks in that store).
     let window = stored.kv_cache_spec_sliding_window;
-    let salt = stored.cache_salt.as_deref().filter(|s| !s.is_empty());
+    let salt = stored
+        .cache_salt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .filter(|_| {
+            stored.parent_block_hash.is_none() && span.is_none() && !stored.blocks.is_empty()
+        });
     msgpack::map_head(
         buf,
         10 + usize::from(salt.is_some()) + usize::from(window.is_some()),
@@ -647,9 +654,10 @@ fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option
     if let Some(salt) = salt {
         msgpack::string(buf, "extra_keys");
         msgpack::array_head(buf, stored.blocks.len());
-        for _ in &stored.blocks {
-            msgpack::array_head(buf, 1);
-            msgpack::string(buf, salt);
+        msgpack::array_head(buf, 1);
+        msgpack::string(buf, salt);
+        for _ in 1..stored.blocks.len() {
+            msgpack::nil(buf);
         }
     }
     msgpack::string(buf, "group_idx");
@@ -1183,6 +1191,27 @@ mod tests {
                 "vLLM window salt={salt:?}"
             );
         }
+
+        let mut root_none = sample_batch();
+        root_none.timestamp = 1_700_000_000.25;
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_none.events[0].data {
+            s.parent_block_hash = None;
+            s.cache_salt = None;
+        }
+        let mut root_empty = root_none.clone();
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_empty.events[0].data {
+            s.cache_salt = Some(String::new());
+        }
+        assert_eq!(
+            encode_batch(&root_empty, Some(3), Wire::Vllm, &[]),
+            encode_batch(&root_none, Some(3), Wire::Vllm, &[]),
+            "vLLM root store with empty salt equals unsalted root store"
+        );
+        assert_eq!(
+            encode_batch(&root_empty, None, Wire::Sglang, &[]),
+            encode_batch(&root_none, None, Wire::Sglang, &[]),
+            "SGLang root store with empty salt equals unsalted root store"
+        );
     }
 
     #[test]
@@ -1190,6 +1219,7 @@ mod tests {
         use common::kv_block_extra_key::Key;
 
         let mut batch = sample_batch();
+        batch.timestamp = 1_700_000_000.25;
         batch.events.truncate(1);
         if let Some(common::kv_cache_event::Data::Stored(s)) = &mut batch.events[0].data {
             s.parent_block_hash = None;
@@ -1221,12 +1251,14 @@ mod tests {
         let extra = field(&events[0], "extra_keys")
             .as_array()
             .expect("extra_keys");
-        assert_eq!(extra.len(), 2, "one extra_keys entry per block");
-        for entry in extra {
-            let items = entry.as_array().expect("block key list");
-            assert_eq!(items.len(), 1);
-            assert_eq!(items[0].as_str(), Some("tenant-a"));
-        }
+        assert_eq!(extra.len(), 2, "one extra_keys slot per block");
+        let first_items = extra[0].as_array().expect("block 0 key list");
+        assert_eq!(first_items.len(), 1);
+        assert_eq!(first_items[0].as_str(), Some("tenant-a"));
+        assert!(
+            extra[1].is_nil(),
+            "vLLM names cache_salt on block 0 only; later slots are nil"
+        );
 
         let mut windowed = batch.clone();
         if let Some(common::kv_cache_event::Data::Stored(s)) = &mut windowed.events[0].data {
@@ -1239,17 +1271,59 @@ mod tests {
         else {
             panic!("array");
         };
+        let win_ev = &win_root[1].as_array().expect("events")[0];
         assert_eq!(
-            keys(&win_root[1].as_array().expect("events")[0]).len(),
-            12,
-            "salted window store carries 12 keys"
+            keys(win_ev),
+            [
+                "type",
+                "block_hashes",
+                "parent_block_hash",
+                "token_ids",
+                "block_size",
+                "lora_id",
+                "medium",
+                "lora_name",
+                "extra_keys",
+                "group_idx",
+                "kv_cache_spec_kind",
+                "kv_cache_spec_sliding_window",
+            ]
+        );
+        let win_extra = field(win_ev, "extra_keys").as_array().expect("extra_keys");
+        assert_eq!(
+            win_extra,
+            &[Value::Array(vec![Value::from("tenant-a")]), Value::Nil]
         );
 
-        let mut child_with_salt = stored(&[20], Some(-2), &[&[9, 10, 11, 12]]);
+        let mut child_with_salt =
+            stored(&[20, 22], Some(-2), &[&[9, 10, 11, 12], &[13, 14, 15, 16]]);
+        let child_plain_bytes = encode_batch(
+            &common::KvEventBatch {
+                events: vec![child_with_salt.clone()],
+                ..batch.clone()
+            },
+            Some(0),
+            Wire::Vllm,
+            &[],
+        );
         if let Some(common::kv_cache_event::Data::Stored(s)) = &mut child_with_salt.data {
             s.cache_salt = Some("tenant-a".to_string());
         }
-        let child_inherited = stored(&[21], Some(20), &[&[13, 14, 15, 16]]);
+        let child_salted_bytes = encode_batch(
+            &common::KvEventBatch {
+                events: vec![child_with_salt.clone()],
+                ..batch.clone()
+            },
+            Some(0),
+            Wire::Vllm,
+            &[],
+        );
+        assert_eq!(
+            child_salted_bytes, child_plain_bytes,
+            "a child store omits extra_keys on the vLLM wire"
+        );
+
+        let child_inherited = stored(&[21], Some(22), &[&[17, 18, 19, 20]]);
         let mut chain_batch = batch.clone();
         chain_batch.events.push(child_with_salt);
         chain_batch.events.push(child_inherited);
@@ -1261,24 +1335,77 @@ mod tests {
         let relayed = relay.normalize_batch(wire, 1, &mut event_id);
         assert_eq!(relay.counts().dropped, [0; 9]);
         assert_eq!(relayed.events.len(), 3);
-        for (idx, expect_keys) in [(0, true), (1, true), (2, false)] {
-            let Some(common::kv_cache_event::Data::Stored(s)) = &relayed.events[idx].data else {
+        for (idx, ev) in relayed.events.iter().enumerate() {
+            let Some(common::kv_cache_event::Data::Stored(s)) = &ev.data else {
                 panic!("event {idx} is stored");
             };
             assert_eq!(s.cache_salt.as_deref(), Some("tenant-a"), "event {idx}");
             assert_eq!(s.lora_name, None, "event {idx}");
-            for block in &s.blocks {
-                if expect_keys {
+            for (b_idx, block) in s.blocks.iter().enumerate() {
+                if idx == 0 && b_idx == 0 {
                     assert_eq!(block.extra_keys.len(), 1);
                     assert_eq!(
                         block.extra_keys[0].key,
                         Some(Key::Text("tenant-a".to_string()))
                     );
                 } else {
-                    assert!(block.extra_keys.is_empty());
+                    assert!(
+                        block.extra_keys.is_empty(),
+                        "event {idx} block {b_idx} must carry no extra_keys"
+                    );
                 }
             }
         }
+
+        let child_wire: WireBatch =
+            rmp_serde::from_slice(&child_salted_bytes).expect("child decodes");
+        let mut cold_relay = Normalizer::new();
+        let mut cold_eid = 0;
+        let cold_norm = cold_relay.normalize_batch(child_wire, 1, &mut cold_eid);
+        let Some(common::kv_cache_event::Data::Stored(cold_child)) = &cold_norm.events[0].data
+        else {
+            panic!("cold child stored");
+        };
+        assert_eq!(
+            cold_child.cache_salt, None,
+            "a relay that never saw the root forwards child stores without a salt"
+        );
+
+        let mut sparse_root = batch.clone();
+        sparse_root.events = vec![stored(&[30], None, &[&[5, 6, 7, 8]])];
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut sparse_root.events[0].data {
+            s.group_idx = Some(1);
+            s.kv_cache_spec_kind = Some("sliding_window".to_string());
+            s.kv_cache_spec_sliding_window = Some(4);
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        let sparse_bytes = encode_batch(
+            &sparse_root,
+            Some(0),
+            Wire::Vllm,
+            &[(0, vec![1, 2, 3, 4, 5, 6, 7, 8])],
+        );
+        let Value::Array(sp_root) =
+            rmpv::decode::read_value(&mut sparse_bytes.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let sp_keys = keys(&sp_root[1].as_array().expect("events")[0]);
+        assert!(
+            !sp_keys.iter().any(|k| k == "extra_keys"),
+            "a root store whose span drops block 0 omits extra_keys: {sp_keys:?}"
+        );
+        let sp_wire: WireBatch = rmp_serde::from_slice(&sparse_bytes).expect("sparse decodes");
+        let mut sp_relay = Normalizer::new();
+        let mut sp_eid = 0;
+        let sp_norm = sp_relay.normalize_batch(sp_wire, 1, &mut sp_eid);
+        let Some(common::kv_cache_event::Data::Stored(sp_stored)) = &sp_norm.events[0].data else {
+            panic!("sparse stored");
+        };
+        assert_eq!(
+            sp_stored.cache_salt, None,
+            "a block-0-dropped sparse root store relays without a salt"
+        );
 
         let long_salt = "s".repeat(128);
         let non_ascii = "tenant-αβγ-🔑";
@@ -1299,16 +1426,18 @@ mod tests {
             assert_eq!(s.cache_salt.as_deref(), Some(salt));
         }
 
-        let mut empty_salt = sample_batch();
-        empty_salt.timestamp = 1_700_000_000.25;
-        let plain = encode_batch(&empty_salt, Some(3), Wire::Vllm, &[]);
-        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut empty_salt.events[0].data {
+        let mut root_plain = batch.clone();
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_plain.events[0].data {
+            s.cache_salt = None;
+        }
+        let plain = encode_batch(&root_plain, Some(3), Wire::Vllm, &[]);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_plain.events[0].data {
             s.cache_salt = Some(String::new());
         }
         assert_eq!(
-            encode_batch(&empty_salt, Some(3), Wire::Vllm, &[]),
+            encode_batch(&root_plain, Some(3), Wire::Vllm, &[]),
             plain,
-            "empty cache_salt writes byte-identical unsalted vLLM wire"
+            "empty cache_salt on a root store writes byte-identical unsalted vLLM wire"
         );
     }
 
@@ -1316,19 +1445,25 @@ mod tests {
     async fn engine_salted_events_relay_stores_parent_links_and_removals_over_vllm_wire() {
         let params = EngineParams {
             block_size: 4,
-            kv_capacity_tokens: 16,
+            kv_capacity_tokens: 24,
             ..EngineParams::default()
         };
         let engine = Engine::spawn(params);
         let mut kv = engine.subscribe_kv(0);
 
-        async fn run_one(engine: &Engine, id: &str, prompt: Vec<u32>, salt: Option<&str>) {
+        async fn run_one(
+            engine: &Engine,
+            id: &str,
+            prompt: Vec<u32>,
+            max_new: u32,
+            salt: Option<&str>,
+        ) {
             let (tx, mut rx) = mpsc::unbounded_channel();
             engine.submit_salted(
                 NewRequest {
                     request_id: id.to_string(),
                     prompt_token_ids: prompt,
-                    max_new: 1,
+                    max_new,
                     choice: 0,
                     events: tx,
                 },
@@ -1346,14 +1481,15 @@ mod tests {
 
         let p8: Vec<u32> = (0..8).collect();
         let p12: Vec<u32> = (0..12).collect();
-        run_one(&engine, "r1", p8, Some("tenant-a")).await;
-        run_one(&engine, "r2", p12.clone(), Some("tenant-a")).await;
-        run_one(&engine, "r3", p12.clone(), Some("tenant-b")).await;
-        run_one(&engine, "r4", p12, None).await;
+        run_one(&engine, "r1", p8, 1, Some("tenant-a")).await;
+        run_one(&engine, "r2", p12.clone(), 5, Some("tenant-a")).await;
+        run_one(&engine, "r3", (200..224).collect(), 1, Some("tenant-b")).await;
+        run_one(&engine, "r4", p12, 1, None).await;
 
         let target = u64::try_from(engine.load().num_kv_batches).unwrap_or(0);
         let mut relay = Normalizer::new();
         let mut event_id = 0;
+        let mut raw_batches = Vec::new();
         let mut stored_out = Vec::new();
         let mut removed_hashes = Vec::new();
         let mut seen = 0;
@@ -1365,6 +1501,7 @@ mod tests {
                 .expect("ok");
             seen = batch.sequence_number;
             let bytes = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+            raw_batches.push((batch.sequence_number, bytes.clone()));
             let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
             let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
             for ev in norm.events {
@@ -1378,28 +1515,258 @@ mod tests {
             }
         }
         assert_eq!(relay.counts().dropped, [0; 9]);
-        assert_eq!(stored_out.len(), 4);
+        assert_eq!(
+            stored_out.len(),
+            5,
+            "root, partial-hit prompt, decode, b, plain"
+        );
         assert_eq!(stored_out[0].cache_salt.as_deref(), Some("tenant-a"));
-        assert_eq!(stored_out[1].cache_salt.as_deref(), Some("tenant-a"));
+        assert_eq!(stored_out[0].blocks[0].extra_keys.len(), 1);
+        assert!(stored_out[0].blocks[1].extra_keys.is_empty());
+        assert_eq!(
+            stored_out[1].cache_salt.as_deref(),
+            Some("tenant-a"),
+            "partial-hit child prompt store inherits salt"
+        );
+        assert!(stored_out[1].blocks[0].extra_keys.is_empty());
         assert_eq!(
             stored_out[1].parent_block_hash,
-            Some(stored_out[0].blocks[1].block_hash),
-            "child links to same-salt parent"
+            Some(stored_out[0].blocks[1].block_hash)
         );
-        assert_eq!(stored_out[2].cache_salt.as_deref(), Some("tenant-b"));
-        assert_eq!(stored_out[2].parent_block_hash, None);
-        assert_eq!(stored_out[3].cache_salt, None);
+        assert_eq!(
+            stored_out[2].cache_salt.as_deref(),
+            Some("tenant-a"),
+            "decode store inherits salt"
+        );
+        assert!(stored_out[2].blocks[0].extra_keys.is_empty());
+        assert_eq!(
+            stored_out[2].parent_block_hash,
+            Some(stored_out[1].blocks[0].block_hash)
+        );
+        assert_eq!(stored_out[3].cache_salt.as_deref(), Some("tenant-b"));
         assert_eq!(stored_out[3].parent_block_hash, None);
-        let a_hashes: Vec<i64> = stored_out[0]
-            .blocks
+        assert_eq!(stored_out[4].cache_salt, None);
+        assert_eq!(stored_out[4].parent_block_hash, None);
+        let a_hashes: Vec<i64> = stored_out[0..3]
             .iter()
-            .chain(&stored_out[1].blocks)
-            .map(|b| b.block_hash)
+            .flat_map(|s| s.blocks.iter().map(|b| b.block_hash))
             .collect();
         assert!(
             a_hashes.iter().any(|h| removed_hashes.contains(h)),
             "removals carry the salted block hashes: removed={removed_hashes:?} a={a_hashes:?}"
         );
+
+        let mut cold_relay = Normalizer::new();
+        let mut cold_eid = 0;
+        let child_wire: WireBatch =
+            rmp_serde::from_slice(&raw_batches[1].1).expect("child batch decodes");
+        let cold_norm = cold_relay.normalize_batch(child_wire, raw_batches[1].0, &mut cold_eid);
+        let Some(common::kv_cache_event::Data::Stored(cold_s)) = &cold_norm.events[0].data else {
+            panic!("child stored");
+        };
+        assert_eq!(
+            cold_s.cache_salt, None,
+            "a relay that skipped the root forwards the engine's child store with no salt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vllm_relay_inherits_salts_across_preemption_and_three_concurrent_salts() {
+        use crate::engine::{SchedKind, TimingModel};
+
+        let slow = TimingModel::Linear {
+            prefill_tps: 1_000.0,
+            decode_base_ms: 5.0,
+            decode_per_req_ms: 0.0,
+        };
+
+        for (tag, kv_blocks, r1_max, r2_max, want_roots) in [
+            ("surviving-prefix", 7u64, 9u32, 12u32, 1usize),
+            ("evicted-root", 7u64, 20u32, 12u32, 2usize),
+        ] {
+            let engine = Engine::spawn(EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: kv_blocks * 4,
+                max_running: 4,
+                max_batched_tokens: 64,
+                reserve_full_isl: false,
+                timing: slow.clone(),
+                ..EngineParams::default()
+            });
+            let mut kv = engine.subscribe_kv(0);
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            engine.submit_salted(
+                NewRequest {
+                    request_id: format!("{tag}-plain"),
+                    prompt_token_ids: (100..108).collect(),
+                    max_new: r1_max,
+                    choice: 0,
+                    events: tx1,
+                },
+                None,
+            );
+            engine.submit_salted(
+                NewRequest {
+                    request_id: format!("{tag}-salted"),
+                    prompt_token_ids: (200..208).collect(),
+                    max_new: r2_max,
+                    choice: 0,
+                    events: tx2,
+                },
+                Some("pre-salt".to_string()),
+            );
+
+            let mut r2_preempted = false;
+            let mut r2_tokens: Vec<u32> = (200..208).collect();
+            while let Some(ev) = timeout(Duration::from_secs(60), rx1.recv())
+                .await
+                .expect("r1 completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            while let Some(ev) = timeout(Duration::from_secs(60), rx2.recv())
+                .await
+                .expect("r2 completes")
+            {
+                match ev {
+                    GenEvent::Token {
+                        token_id,
+                        scheduling,
+                        ..
+                    } => {
+                        r2_tokens.push(token_id);
+                        r2_preempted |= scheduling.iter().any(|e| e.kind == SchedKind::Preempted);
+                    }
+                    GenEvent::Done { scheduling, .. } => {
+                        r2_preempted |= scheduling.iter().any(|e| e.kind == SchedKind::Preempted);
+                        break;
+                    }
+                }
+            }
+            assert!(r2_preempted, "{tag}: salted request must be preempted");
+
+            let target = u64::try_from(engine.load().num_kv_batches).unwrap_or(0);
+            let mut relay = Normalizer::new();
+            let mut event_id = 0;
+            let mut seen = 0;
+            let mut salted_stores = 0usize;
+            let mut salted_roots = 0usize;
+            while seen < target {
+                let batch = timeout(Duration::from_secs(60), kv.next())
+                    .await
+                    .expect("batch")
+                    .expect("open")
+                    .expect("ok");
+                seen = batch.sequence_number;
+                let bytes = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+                let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
+                for ev in norm.events {
+                    if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                        let is_r2 = s
+                            .blocks
+                            .iter()
+                            .all(|b| r2_tokens.windows(4).any(|w| w == b.token_ids.as_slice()));
+                        if is_r2 {
+                            assert_eq!(
+                                s.cache_salt.as_deref(),
+                                Some("pre-salt"),
+                                "{tag}: relayed store lost pre-salt"
+                            );
+                            if s.parent_block_hash.is_none() {
+                                salted_roots += 1;
+                            }
+                            salted_stores += 1;
+                        } else {
+                            assert_eq!(
+                                s.cache_salt, None,
+                                "{tag}: plain request must stay unsalted"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(relay.counts().dropped, [0; 9], "{tag}");
+            assert_eq!(salted_roots, want_roots, "{tag}: root store count");
+            assert!(
+                salted_stores >= 3,
+                "{tag}: saw {salted_stores} salted stores"
+            );
+        }
+
+        let conc = Engine::spawn(EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 256,
+            max_running: 4,
+            max_batched_tokens: 64,
+            timing: slow,
+            ..EngineParams::default()
+        });
+        let mut kv = conc.subscribe_kv(0);
+        let mut rxs = Vec::new();
+        for (id, base, salt) in [
+            ("c-a", 1_000u32, Some("salt-a")),
+            ("c-b", 2_000u32, Some("salt-b")),
+            ("c-p", 3_000u32, None),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            conc.submit_salted(
+                NewRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: (base..base + 9).collect(),
+                    max_new: 4,
+                    choice: 0,
+                    events: tx,
+                },
+                salt.map(str::to_string),
+            );
+            rxs.push(rx);
+        }
+        for rx in &mut rxs {
+            while let Some(ev) = timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("concurrent completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+        let target = u64::try_from(conc.load().num_kv_batches).unwrap_or(0);
+        let mut relay = Normalizer::new();
+        let mut event_id = 0;
+        let mut seen = 0;
+        let mut counts = [0usize; 3];
+        while seen < target {
+            let batch = timeout(Duration::from_secs(60), kv.next())
+                .await
+                .expect("batch")
+                .expect("open")
+                .expect("ok");
+            seen = batch.sequence_number;
+            let bytes = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
+            for ev in norm.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    let first = s.blocks[0].token_ids[0];
+                    let (slot, want) = if (1_000..1_009).contains(&first) {
+                        (0, Some("salt-a"))
+                    } else if (2_000..2_009).contains(&first) {
+                        (1, Some("salt-b"))
+                    } else {
+                        (2, None)
+                    };
+                    assert_eq!(s.cache_salt.as_deref(), want, "first={first}");
+                    counts[slot] += 1;
+                }
+            }
+        }
+        assert_eq!(relay.counts().dropped, [0; 9]);
+        assert_eq!(counts, [2, 2, 2], "prompt and decode store per request");
     }
 
     #[test]
@@ -2103,10 +2470,11 @@ mod tests {
         groups.events.push(removed(&vec![-2; 70_000]));
         let mut salted = sample_batch();
         salted.events.clear();
-        for (group, kind, window, salt) in [
+        for (group, kind, window, parent, salt) in [
             (
                 0,
                 "full_attention".to_string(),
+                None,
                 None,
                 Some("tenant-a".to_string()),
             ),
@@ -2114,25 +2482,46 @@ mod tests {
                 1,
                 "sliding_window".to_string(),
                 Some(8),
+                None,
                 Some("tenant-a".to_string()),
             ),
-            (2, "full_attention".to_string(), None, Some("s".repeat(40))),
+            (
+                2,
+                "full_attention".to_string(),
+                None,
+                None,
+                Some("s".repeat(40)),
+            ),
             (
                 3,
                 "sliding_window".to_string(),
                 Some(1_024),
+                None,
                 Some("s".repeat(128)),
             ),
-            (4, "full_attention".to_string(), None, Some(String::new())),
+            (
+                4,
+                "full_attention".to_string(),
+                None,
+                Some(i64::MIN),
+                Some("tenant-a".to_string()),
+            ),
             (
                 5,
+                "full_attention".to_string(),
+                None,
+                None,
+                Some(String::new()),
+            ),
+            (
+                6,
                 "sliding_window".to_string(),
                 Some(8),
+                None,
                 Some(String::new()),
             ),
         ] {
             let blocks = vec![tokens.as_slice(); widths.len()];
-            let parent = (group > 0).then_some(i64::MIN);
             let mut event = stored(&widths, parent, &blocks);
             if let Some(common::kv_cache_event::Data::Stored(stored)) = &mut event.data {
                 stored.group_idx = Some(group);
@@ -2142,6 +2531,11 @@ mod tests {
             }
             salted.events.push(event);
         }
+        let mut empty_blocks = stored(&[], None, &[]);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut empty_blocks.data {
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        salted.events.push(empty_blocks);
         let long_span: Vec<u32> = (0..70_000).collect();
         let shapes = [
             (sample, vec![]),
@@ -2150,7 +2544,8 @@ mod tests {
             (repeated, vec![(4, vec![400]), (2, vec![200, 201])]),
             (groups.clone(), vec![]),
             (groups, vec![(0, (100..124).collect()), (2, long_span)]),
-            (salted, vec![]),
+            (salted.clone(), vec![]),
+            (salted, vec![(0, (100..124).collect())]),
         ];
         for (mut batch, spans) in shapes {
             if batch.timestamp <= 0.0 {
@@ -2277,12 +2672,21 @@ mod tests {
                 (key("medium"), Value::String("GPU".into())),
                 (key("lora_name"), Value::Nil),
             ];
-            if let Some(salt) = stored.cache_salt.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(salt) = stored
+                .cache_salt
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .filter(|_| {
+                    stored.parent_block_hash.is_none()
+                        && span.is_none()
+                        && !stored.blocks.is_empty()
+                })
+            {
                 entries.push((
                     key("extra_keys"),
                     Value::Array(
-                        (0..stored.blocks.len())
-                            .map(|_| Value::Array(vec![Value::String(salt.into())]))
+                        std::iter::once(Value::Array(vec![Value::String(salt.into())]))
+                            .chain(std::iter::repeat_n(Value::Nil, stored.blocks.len() - 1))
                             .collect(),
                     ),
                 ));

@@ -325,15 +325,15 @@ request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
 `num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
 when prefill completed, or `0` on a pre-token abort or error); subsequent
 outputs omit it, and a canned rank sends none outside a scripted answer. A
-realistic ZMQ rank (including a prefill rank under `--prefill-engine true`)
-keys its prefix cache by the request's `cache_salt` as opaque bytes and stamps
-it on stored KV events; no salt and an empty salt share the unsalted cache, and
-`POST /admin/truth/{worker}` queries the unsalted cache. A
 scripted answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
 saturating difference (or `0` when it has no output tokens and finishes with
-`abort` or `error`).
+`abort` or `error`). A realistic ZMQ rank (including a prefill rank under
+`--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
+opaque bytes and stamps it on stored KV events; no salt and an empty salt share
+the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
+cache.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -615,8 +615,10 @@ compatibility and pre-bind KV-event sockets before registering or sending READY.
 - Payload: vLLM's `EventBatch`, `[ts, events, data_parallel_rank]`; events are
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
-  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when the request
-  carried a non-empty `cache_salt` — one `[salt]` entry per block — `group_idx`,
+  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` on a non-empty salted
+  store with no parent and no span (`[salt]` for the first block and `nil` for
+  later entries, omitted on child, decode, and spanned stores so the relay
+  inherits the salt down the parent chain), `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
   one store per cache group of `--kv-cache-groups`, a sparse group's store
   carrying the step's whole `token_ids` span while its `block_hashes` name

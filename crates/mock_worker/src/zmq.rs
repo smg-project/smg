@@ -2010,6 +2010,7 @@ mod tests {
         let mut relay = Normalizer::new();
         let mut event_id = 0;
         let mut relayed_salts = Vec::new();
+        let mut first_extra_lens = None;
         let mut seen = 0;
         while seen < target_batches {
             let batch = tokio::time::timeout(Duration::from_secs(10), kv.next())
@@ -2023,10 +2024,24 @@ mod tests {
             let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
             for ev in norm.events {
                 if let Some(Data::Stored(stored)) = ev.data {
+                    if first_extra_lens.is_none() {
+                        first_extra_lens = Some(
+                            stored
+                                .blocks
+                                .iter()
+                                .map(|b| b.extra_keys.len())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
                     relayed_salts.push(stored.cache_salt);
                 }
             }
         }
+        assert_eq!(
+            first_extra_lens.as_deref(),
+            Some(&[1, 0][..]),
+            "vLLM wire names cache_salt on block 0 only"
+        );
         assert_eq!(
             relayed_salts,
             vec![

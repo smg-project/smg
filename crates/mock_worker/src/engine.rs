@@ -2784,7 +2784,11 @@ impl SchedulerState {
                         self.cache_hit_ewma = ewma(self.cache_hit_ewma, sample, 0.2);
                         let seed = match p.output_seed {
                             OutputSeed::RequestId => fnv_hash_str(&request_id),
-                            OutputSeed::Prompt => w.rolling_hash,
+                            OutputSeed::Prompt if w.cache_salt.is_none() => w.rolling_hash,
+                            OutputSeed::Prompt => {
+                                let ids = w.key_ids.as_deref().unwrap_or(&prompt_token_ids);
+                                prompt_blocks(ids, 0).1
+                            }
                         };
                         let seed = if choice == 0 {
                             seed
@@ -3344,8 +3348,13 @@ fn salt_seed(salt: Option<&str>) -> u64 {
     let Some(salt) = salt.filter(|s| !s.is_empty()) else {
         return FNV_OFFSET;
     };
+    let len = (salt.len() as u64).to_le_bytes();
     let mut h = FNV_OFFSET;
-    for &b in CACHE_SALT_DOMAIN.iter().chain(salt.as_bytes()) {
+    for &b in CACHE_SALT_DOMAIN
+        .iter()
+        .chain(len.iter())
+        .chain(salt.as_bytes())
+    {
         h ^= u64::from(b);
         h = h.wrapping_mul(FNV_PRIME);
     }
@@ -4964,6 +4973,65 @@ mod tests {
         assert_eq!(run(&mut st, "mk5", None, Some("m-salt")).0, 0);
     }
 
+    #[test]
+    fn cache_salt_length_prefix_separates_salt_and_token_boundaries() {
+        let p1 = EngineParams {
+            block_size: 1,
+            ..Default::default()
+        };
+        let mut fwd = SchedulerState::new();
+        assert_eq!(
+            rev_run(&mut fwd, &p1, &[0x3030_3030, 7], "a-warm", Some("a")).0,
+            0
+        );
+        assert_eq!(
+            rev_run(&mut fwd, &p1, &[7, 8], "a0000-probe", Some("a0000")).0,
+            0,
+            "salt 'a' followed by token 0x30303030 must not collide with salt 'a0000'"
+        );
+
+        let mut mirror = SchedulerState::new();
+        assert_eq!(
+            rev_run(&mut mirror, &p1, &[7, 8], "a0000-warm", Some("a0000")).0,
+            0
+        );
+        assert_eq!(
+            rev_run(&mut mirror, &p1, &[0x3030_3030, 7], "a-probe", Some("a")).0,
+            0
+        );
+        assert_eq!(
+            rev_run(&mut mirror, &p1, &[7, 8], "a0000-hit", Some("a0000")).0,
+            1
+        );
+
+        let long_salt = "a".repeat(300);
+        let cases: &[(&str, Vec<u32>)] = &[
+            ("a", vec![0x3030_3030, 0x6161_6161, 7, 8, 9]),
+            ("a0", vec![0x3030_3030, 7, 8, 9, 10]),
+            ("a0000", vec![7, 8, 9, 10, 11]),
+            ("a\0", vec![0x0000_0000, 7, 8, 9, 10]),
+            (long_salt.as_str(), vec![7, 8, 9, 10, 11]),
+        ];
+        for block_size in [1usize, 4usize] {
+            let mut by_salt: Vec<(&str, KeySet)> = Vec::new();
+            for (salt, prompt) in cases {
+                let keys: KeySet =
+                    prompt_blocks_with_seed(prompt, block_size, salt_seed(Some(salt)))
+                        .0
+                        .into_iter()
+                        .collect();
+                assert!(!keys.is_empty());
+                for (prev_salt, prev_keys) in &by_salt {
+                    assert!(
+                        keys.is_disjoint(prev_keys),
+                        "block_size={block_size}: salts {prev_salt:?} and {salt:?} shared a block key"
+                    );
+                }
+                by_salt.push((salt, keys));
+            }
+        }
+    }
+
     fn rev_run(
         st: &mut SchedulerState,
         p: &EngineParams,
@@ -5163,9 +5231,13 @@ mod tests {
     }
 
     #[test]
-    fn output_seed_prompt_varies_by_cache_salt_while_request_id_does_not() {
+    fn output_seed_prompt_and_request_id_are_independent_of_cache_salt() {
         let prompt: Vec<u32> = (1..=20).collect();
-        let draw = |seed: OutputSeed, id: &str, salt: Option<&str>| -> Vec<u32> {
+        let draw = |seed: OutputSeed,
+                    id: &str,
+                    key_ids: Option<Vec<u32>>,
+                    salt: Option<&str>|
+         -> (Vec<u32>, Vec<u64>) {
             let p = EngineParams {
                 block_size: 4,
                 output_seed: seed,
@@ -5173,12 +5245,18 @@ mod tests {
             };
             let mut st = SchedulerState::new();
             let (r, mut rx) = req(id, prompt.clone(), 8);
-            st.enqueue_salted(r, None, salt.map(str::to_string), &p);
+            st.enqueue_salted(r, key_ids, salt.map(str::to_string), &p);
             let mut out = Vec::new();
+            let mut hashes = Vec::new();
             for _ in 0..32 {
                 let step = st.step(&p);
                 for (tx, ev) in step.sends {
                     let _ = tx.send(ev);
+                }
+                if let Some(batch) = &step.batch {
+                    for s in stored_events(batch) {
+                        hashes.extend(s.blocks.iter().map(|b| b.block_hash as u64));
+                    }
                 }
                 while let Ok(ev) = rx.try_recv() {
                     if let GenEvent::Token { token_id, .. } = ev {
@@ -5189,35 +5267,55 @@ mod tests {
                     break;
                 }
             }
-            out
+            (out, hashes)
         };
 
-        let p_a1 = draw(OutputSeed::Prompt, "r1", Some("salt-a"));
-        let p_a2 = draw(OutputSeed::Prompt, "r2", Some("salt-a"));
-        let p_b = draw(OutputSeed::Prompt, "r3", Some("salt-b"));
-        let p_none = draw(OutputSeed::Prompt, "r4", None);
-        let p_empty = draw(OutputSeed::Prompt, "r5", Some(""));
+        let (p_a, h_a) = draw(OutputSeed::Prompt, "r1", None, Some("salt-a"));
+        let (p_b, h_b) = draw(OutputSeed::Prompt, "r2", None, Some("salt-b"));
+        let (p_none, h_none) = draw(OutputSeed::Prompt, "r3", None, None);
+        let (p_empty, h_empty) = draw(OutputSeed::Prompt, "r4", None, Some(""));
         assert_eq!(
-            p_a1, p_a2,
-            "same salt keeps OutputSeed::Prompt deterministic"
-        );
-        assert_ne!(
-            p_a1, p_b,
-            "distinct salts yield distinct OutputSeed::Prompt tokens"
-        );
-        assert_ne!(
-            p_a1, p_none,
-            "salted differs from unsalted under OutputSeed::Prompt"
+            p_a, p_b,
+            "equal ids give equal OutputSeed::Prompt output under different salts"
         );
         assert_eq!(
-            p_none, p_empty,
-            "empty salt matches unsalted OutputSeed::Prompt"
+            p_a, p_none,
+            "salted OutputSeed::Prompt matches unsalted output"
+        );
+        assert_eq!(p_none, p_empty);
+        assert_ne!(h_a, h_b, "block hashes still differ across salts");
+        assert_ne!(
+            h_a, h_none,
+            "salted block hashes still differ from unsalted"
+        );
+        assert_eq!(h_none, h_empty);
+
+        let mut media_keys = prompt.clone();
+        media_keys[0] = 900;
+        let (pm_a, hm_a) = draw(
+            OutputSeed::Prompt,
+            "m1",
+            Some(media_keys.clone()),
+            Some("salt-a"),
+        );
+        let (pm_b, hm_b) = draw(OutputSeed::Prompt, "m2", Some(media_keys), Some("salt-b"));
+        assert_ne!(
+            pm_a, p_a,
+            "media key_token_ids still change OutputSeed::Prompt output"
+        );
+        assert_eq!(
+            pm_a, pm_b,
+            "salt does not alter media OutputSeed::Prompt output"
+        );
+        assert_ne!(
+            hm_a, hm_b,
+            "media + distinct salts still produce distinct block hashes"
         );
 
-        let id_a = draw(OutputSeed::RequestId, "same-id", Some("salt-a"));
-        let id_b = draw(OutputSeed::RequestId, "same-id", Some("salt-b"));
-        let id_none = draw(OutputSeed::RequestId, "same-id", None);
-        let id_empty = draw(OutputSeed::RequestId, "same-id", Some(""));
+        let (id_a, _) = draw(OutputSeed::RequestId, "same-id", None, Some("salt-a"));
+        let (id_b, _) = draw(OutputSeed::RequestId, "same-id", None, Some("salt-b"));
+        let (id_none, _) = draw(OutputSeed::RequestId, "same-id", None, None);
+        let (id_empty, _) = draw(OutputSeed::RequestId, "same-id", None, Some(""));
         assert_eq!(id_a, id_b);
         assert_eq!(id_a, id_none);
         assert_eq!(id_a, id_empty);
@@ -5334,6 +5432,45 @@ mod tests {
         let (c, rec) = run_one(&recv8, "salt-plain-hit", p3, None).await;
         assert_eq!((c, rec.oracle_tokens), (0, 32));
 
+        let recv4 = Engine::spawn_named(
+            EngineParams {
+                block_size: 4,
+                timing: fast.clone(),
+                ..Default::default()
+            },
+            "salt-oracle-recv-bs4".into(),
+            false,
+        );
+        let p5: Vec<u32> = (99_500..99_534).collect();
+        run_one(&peer4, "salt-samebs-warm", p5.clone(), Some("fl-same-s1")).await;
+        let (c, rec) = run_one(&recv4, "salt-samebs-hit", p5.clone(), Some("fl-same-s1")).await;
+        assert_eq!(
+            (c, rec.oracle_tokens),
+            (0, 32),
+            "same-block-size peer contributes salted oracle tokens without L3 masking"
+        );
+        let (c, rec) = run_one(&recv4, "salt-samebs-other", p5.clone(), Some("fl-same-s2")).await;
+        assert_eq!((c, rec.oracle_tokens), (0, 0));
+        let (c, rec) = run_one(&recv4, "salt-samebs-none", p5, None).await;
+        assert_eq!((c, rec.oracle_tokens), (0, 0));
+
+        let p6: Vec<u32> = (99_600..99_634).collect();
+        run_one(&peer4, "salt-samebs-plain-warm", p6.clone(), None).await;
+        let (c, rec) = run_one(
+            &recv4,
+            "salt-samebs-plain-salted",
+            p6.clone(),
+            Some("fl-same-s1"),
+        )
+        .await;
+        assert_eq!(
+            (c, rec.oracle_tokens),
+            (0, 0),
+            "salted arrival ignores unsalted same-block-size peer"
+        );
+        let (c, rec) = run_one(&recv4, "salt-samebs-plain-hit", p6, None).await;
+        assert_eq!((c, rec.oracle_tokens), (0, 32));
+
         let l3_peer4 = Engine::spawn_named(
             EngineParams {
                 block_size: 4,
@@ -5364,10 +5501,20 @@ mod tests {
         )
         .await;
         let salted_p4 = prompt_blocks_with_seed(&p4, 4, salt_seed(Some("fl-l3-s1"))).0;
-        global_l3()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(&salted_p4[2..6], 1024);
+        {
+            let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
+            for k in &salted_p4[..2] {
+                if let Some(t) = l3.tick_of.remove(k) {
+                    l3.lru.remove(&(t, *k));
+                }
+            }
+            l3.insert(&salted_p4[2..6], 1024);
+            assert_eq!(
+                l3.match_prefix(&salted_p4),
+                0,
+                "tier alone must match no prefix before extending the peer's local hit"
+            );
+        }
         let (_, rec) = run_one(&l3_recv6, "salt-l3bs-hit", p4.clone(), Some("fl-l3-s1")).await;
         assert_eq!(
             rec.oracle_tokens, 24,
