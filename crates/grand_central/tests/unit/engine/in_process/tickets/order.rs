@@ -910,6 +910,10 @@ impl Room for AgedRoom {
         self.0.candidate(part, pools, band)
     }
 
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        self.0.turn_stands(part, pools, band)
+    }
+
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         self.0.arrives(part, pools, band)
     }
