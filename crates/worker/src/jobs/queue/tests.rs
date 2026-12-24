@@ -635,6 +635,15 @@ async fn a_take_back_tells_whether_its_mark_still_stood() {
     );
     assert!(!queue.take_back_cancel_mark(&id), "and so does the second");
     assert!(queue.mark_holders.is_empty());
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id));
+    assert!(
+        queue.take_back_cancel_mark(&id),
+        "the last holder takes back a mark that stood"
+    );
+    assert!(marks.is_empty() && queue.mark_holders.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

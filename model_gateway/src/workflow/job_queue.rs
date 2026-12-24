@@ -256,10 +256,11 @@ enum CleanupRemoval {
     Behind,
 }
 
-/// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
-/// state yet, or one the job took before it released the id, counts as one. `None` when the id no
-/// longer names the URL and the mark was not taken: it was released while this `DELETE` waited,
-/// and the registrations at the URL now are another id's.
+/// Returns how many registrations the `DELETE` ended. Two cases count as one: a mark left for a
+/// job that has not saved its state yet, and a mark that is gone when the second listing finds
+/// that the id no longer names the URL. `None` when a listing finds that and no job took this
+/// `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations at the
+/// URL now are another id's.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
