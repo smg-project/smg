@@ -1799,6 +1799,17 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Wait until queued stream-drop aborts are handed to the input socket or the client stops.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn flush_aborts(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.flush_aborts().await,
+            ZmqBackend::TokenSpeed(client) => client.flush_aborts().await,
+            ZmqBackend::Sglang(client) => client.flush_aborts().await,
+            ZmqBackend::Trtllm(client) => client.flush_aborts().await,
+        }
+    }
+
     /// Health as an RPC-shaped response, derived from local liveness.
     pub fn health_check(&self) -> vllm::HealthCheckResponse {
         let alive = self.is_alive();
@@ -5499,5 +5510,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected_rows
         );
+    }
+
+    #[tokio::test]
+    async fn flush_aborts_delivers_dropped_vllm_stream_abort_before_client_drop() {
+        for iteration in 0..10 {
+            let id = format!("flush-vllm-{iteration}");
+            let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+            let streams = client
+                .generate_vllm_streams(vllm_request(&id, None, false))
+                .await
+                .expect("submit vllm request");
+            let add = next_add(&mut engine).await;
+            assert_eq!(add.request_id, id);
+
+            drop(streams);
+            client.flush_aborts().await;
+            drop(client);
+
+            match tokio::time::timeout(Duration::from_secs(2), engine.recv()).await {
+                Ok(Ok(EngineInbound::Abort(ids))) => assert_eq!(ids, vec![id]),
+                other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::Entry, BTreeSet, HashMap, VecDeque},
+    collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{
@@ -2015,6 +2015,7 @@ struct Admitted {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 struct BlockPool {
     refs: KeyMap<u32>,
     tick_of: KeyMap<u64>,
@@ -2098,6 +2099,24 @@ impl BlockPool {
 
     fn fits(&self, n: u64, capacity: u64) -> bool {
         capacity.saturating_sub(self.referenced()) >= n
+    }
+
+    /// Reports what `fits(n, capacity)` would return after `hit` on every key in `prefix`,
+    /// without modifying the pool.
+    fn fits_with_prefix(&self, n: u64, capacity: u64, prefix: &[u64]) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let Some(slack) = capacity.saturating_sub(self.referenced()).checked_sub(n) else {
+            return false;
+        };
+        if (prefix.len() as u64).min(self.free_lru.len() as u64) <= slack {
+            return true;
+        }
+        let mut seen = KeySet::default();
+        prefix.iter().all(|k| {
+            !self.tick_of.contains_key(k) || !seen.insert(*k) || seen.len() as u64 <= slack
+        })
     }
 
     fn force_reserve(&mut self, n: u64, capacity: u64, evicted: &mut Vec<u64>) {
@@ -2609,32 +2628,30 @@ impl SchedulerState {
             let need = blocks_for(cached + add, bs) - cached_blocks as u64;
             let need_full =
                 blocks_for(cached + remaining + u32::from(first), bs) - cached_blocks as u64;
-            // Reference the cached prefix before making room, so the eviction
-            // cannot take the very blocks this request is about to reuse.
-            for k in &front.keys[..cached_blocks] {
-                self.pool.hit(*k);
-            }
-            let mut freed = Vec::new();
             let capacity = p.capacity_blocks();
-            let reserved = (!p.reserve_full_isl || self.pool.fits(need_full, capacity))
-                && self.pool.reserve(need, capacity, &mut freed);
-            let room = if reserved {
-                true
-            } else if self.running.is_empty() {
-                self.pool.force_reserve(need, capacity, &mut freed);
-                true
+            let prefix = &front.keys[..cached_blocks];
+            let gate = if p.reserve_full_isl {
+                need_full.max(need)
             } else {
-                false
+                need
             };
-            evicted.extend(freed.iter().copied());
-            self.push_removed(&mut kv, freed, p);
-            if !room {
-                let Some(front) = self.waiting.front() else {
-                    break;
-                };
-                self.pool.unref_request(&front.keys[..cached_blocks]);
+            // Check room before referencing the prefix so a refused request leaves the pool untouched.
+            if !self.running.is_empty() && !self.pool.fits_with_prefix(gate, capacity, prefix) {
                 break;
             }
+            // Reference the cached prefix before making room, so the eviction
+            // cannot take the very blocks this request is about to reuse.
+            for k in prefix {
+                self.pool.hit(*k);
+            }
+            debug_assert!(
+                self.running.is_empty() || self.pool.fits(gate, capacity),
+                "pre-hit room check must match post-hit pool state"
+            );
+            let mut freed = Vec::new();
+            self.pool.force_reserve(need, capacity, &mut freed);
+            evicted.extend(freed.iter().copied());
+            self.push_removed(&mut kv, freed, p);
             let running_at_admit = self.running.len() as u32;
             let waiting_at_admit = self.waiting.len() as u32;
             let Some(w) = self.waiting.pop_front() else {
@@ -3218,6 +3235,7 @@ fn fnv_hash_str(s: &str) -> u64 {
 }
 
 type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
+type KeySet = HashSet<u64, BuildHasherDefault<KeyHasher>>;
 
 #[derive(Default)]
 struct KeyHasher(u64);
@@ -6416,8 +6434,34 @@ mod tests {
         assert_eq!(order, vec![4, 3, 5, 2, 1]);
     }
 
+    fn removed_hashes(step: &Step) -> Vec<u64> {
+        step.batch
+            .iter()
+            .flat_map(|b| &b.events)
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Removed(r)) => Some(&r.block_hashes),
+                _ => None,
+            })
+            .flat_map(|hs| hs.iter().map(|&h| h as u64))
+            .collect()
+    }
+
+    fn seed_idle_pair(p: &EngineParams) -> (SchedulerState, Vec<u64>, Vec<u64>) {
+        let mut st = SchedulerState::new();
+        let (a, b): (Vec<u32>, Vec<u32>) = ((1..=8).collect(), (100..108).collect());
+        let (ak, bk) = (Engine::block_keys(&a, 4), Engine::block_keys(&b, 4));
+        for (id, prompt) in [("seed-a", a), ("seed-b", b)] {
+            let (r, _rx) = req(id, prompt, 0);
+            st.enqueue(r, p);
+            while !st.is_idle() {
+                st.step(p);
+            }
+        }
+        (st, ak, bk)
+    }
+
     #[test]
-    fn a_failed_admission_releases_its_cached_prefix_tail_first() {
+    fn a_failed_admission_keeps_cached_prefix_in_tail_first_order() {
         let p = base_params(4, 20, 64, 4);
         let mut st = SchedulerState::new();
         let seed_prompt: Vec<u32> = (1..=12).collect();
@@ -6435,25 +6479,19 @@ mod tests {
         let pass1 = st.step(&p);
         assert_eq!(pass1.evicted, vec![keys[2]], "holder evicts the idle tail");
         assert_eq!(st.running.len(), 1);
-        assert_eq!(st.waiting.len(), 1, "waiter hit [k0, k1] and rolled back");
+        assert_eq!(
+            st.waiting.len(),
+            1,
+            "waiter with cached [k0, k1] stays queued without room"
+        );
 
         let pass2 = st.step(&p);
-        let removed: Vec<u64> = pass2
-            .batch
-            .iter()
-            .flat_map(|b| &b.events)
-            .filter_map(|e| match &e.data {
-                Some(common::kv_cache_event::Data::Removed(r)) => Some(&r.block_hashes),
-                _ => None,
-            })
-            .flat_map(|hs| hs.iter().map(|&h| h as u64))
-            .collect();
         assert_eq!(
             pass2.evicted,
             vec![keys[1]],
-            "pressure after rollback evicts prefix tail k1, not head k0"
+            "pressure after refused admission evicts prefix tail k1, not head k0"
         );
-        assert_eq!(removed, vec![keys[1]]);
+        assert_eq!(removed_hashes(&pass2), vec![keys[1]]);
         assert!(st.pool.refs.contains_key(&keys[0]), "prefix head survives");
 
         st.step(&p);
@@ -6464,7 +6502,7 @@ mod tests {
             pass4.admitted[0].cached_tokens, 4,
             "waiter still reuses surviving prefix head k0"
         );
-        verify_pool(&st, &p, "plain rollback admission");
+        verify_pool(&st, &p, "plain refused admission");
     }
 
     #[test]
@@ -6491,8 +6529,12 @@ mod tests {
         st.enqueue(waiter, &p);
         let pass1 = st.step(&p);
         assert_eq!(pass1.evicted, vec![keys[2]]);
-        assert_eq!(st.waiting.len(), 1, "waiter hit [k0, k1] and rolled back");
-        verify_pool(&st, &p, "after rollback");
+        assert_eq!(
+            st.waiting.len(),
+            1,
+            "waiter with cached [k0, k1] stays queued without room"
+        );
+        verify_pool(&st, &p, "after refused admission");
 
         let pass2 = st.step(&p);
         verify_pool(&st, &p, "after pressure eviction");
@@ -6509,6 +6551,173 @@ mod tests {
             vec![keys[1]],
             "window-only pressure evicts k1 so k0 cannot vanish under retained k1"
         );
+    }
+
+    #[test]
+    fn a_refused_admission_does_not_keep_an_old_prefix_above_newer_idle_blocks() {
+        let configs = [
+            ("plain", base_params(4, 24, 64, 4)),
+            (
+                "window_only",
+                EngineParams {
+                    kv_cache_groups: vec![KvCacheGroup {
+                        kind: "sliding_window".into(),
+                        sliding_window: 8,
+                    }],
+                    ..base_params(4, 24, 64, 4)
+                },
+            ),
+        ];
+        for (name, p) in configs {
+            let mut st = SchedulerState::new();
+            let (old, newer): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (301..=308).collect());
+            let (ok, nk) = (Engine::block_keys(&old, 4), Engine::block_keys(&newer, 4));
+            for (id, prompt) in [("old", old), ("newer", newer)] {
+                let (r, _rx) = req(id, prompt, 0);
+                st.enqueue(r, &p);
+                st.step(&p);
+            }
+            let (holder, _rx_h) = req("holder", (100..107).collect(), 6);
+            let (waiter, _rx_w) = req("waiter", (1..=8).chain(500..512).collect(), 0);
+            st.enqueue(holder, &p);
+            st.enqueue(waiter, &p);
+            assert_eq!(st.step(&p).evicted, vec![ok[2]], "{name}: pass2");
+            let pass3 = st.step(&p);
+            assert_eq!(pass3.evicted, vec![ok[1]], "{name}: pass3");
+            assert_eq!(removed_hashes(&pass3), vec![ok[1]], "{name}: pass3 Removed");
+            for _ in 4..=6 {
+                assert!(st.step(&p).evicted.is_empty(), "{name}: quiet pass");
+                assert_eq!(st.waiting.len(), 1, "{name}: waiter stays queued");
+            }
+            let pass7 = st.step(&p);
+            assert_eq!(pass7.evicted, vec![ok[0]], "{name}: pass7");
+            assert_eq!(removed_hashes(&pass7), vec![ok[0]], "{name}: pass7 Removed");
+            assert!(
+                st.running.is_empty()
+                    && st.pool.refs.contains_key(&nk[0])
+                    && st.pool.refs.contains_key(&nk[1]),
+                "{name}: newer blocks survive"
+            );
+            let pass8 = st.step(&p);
+            assert_eq!(
+                pass8.admitted[0].cached_tokens, 0,
+                "{name}: old prefix gone"
+            );
+            assert!(
+                pass8.evicted.starts_with(&[nk[1], nk[0]]),
+                "{name}: {:?}",
+                pass8.evicted
+            );
+            verify_pool(&st, &p, name);
+        }
+    }
+
+    #[test]
+    fn a_refused_admission_leaves_the_pool_identical() {
+        let p = base_params(4, 20, 64, 4);
+        let mut st = SchedulerState::new();
+        let (seed, _rx_s) = req("seed", (1..=8).collect(), 0);
+        st.enqueue(seed, &p);
+        st.step(&p);
+        let (holder, _rx_h) = req("holder", (100..108).collect(), 6);
+        st.enqueue(holder, &p);
+        st.step(&p);
+        let (waiter, _rx_w) = req("waiter", (1..=8).chain(200..208).collect(), 0);
+        st.enqueue(waiter, &p);
+        let before = st.pool.clone();
+        let pass = st.step(&p);
+        assert!(pass.evicted.is_empty() && st.waiting.len() == 1);
+        assert_eq!(st.pool, before, "fresh refused admission touched pool");
+        verify_pool(&st, &p, "fresh refused admission");
+    }
+
+    #[test]
+    fn a_refused_readmission_after_preemption_leaves_the_pool_identical() {
+        let p_pre = base_params(4, 16, 64, 4);
+        let mut st = SchedulerState::new();
+        let r2_prompt: Vec<u32> = (1..=7).collect();
+        let k0 = Engine::block_keys(&r2_prompt, 4)[0];
+        let (r1, _rx_1) = req("r1", (100..107).collect(), 6);
+        let (r2, _rx_2) = req("r2", r2_prompt, 6);
+        st.enqueue(r1, &p_pre);
+        st.enqueue(r2, &p_pre);
+        st.step(&p_pre);
+        st.step(&p_pre);
+        assert_eq!(st.preemptions, 1);
+        assert!(st.waiting[0].resume.is_some() && st.pool.tick_of.contains_key(&k0));
+        let before = st.pool.clone();
+        let pass = st.step(&p_pre);
+        assert!(pass.evicted.is_empty() && st.waiting.len() == 1 && st.waiting[0].resume.is_some());
+        assert_eq!(st.pool, before, "preempted refused admission touched pool");
+        verify_pool(&st, &p_pre, "preempted refused admission");
+    }
+
+    #[test]
+    fn an_admission_with_the_full_isl_gate_keeps_its_idle_prefix_and_evicts_others() {
+        let p = base_params(4, 20, 64, 4);
+        let (mut st, ak, bk) = seed_idle_pair(&p);
+        let (holder, _rx_h) = req("holder", (200..201).collect(), 3);
+        st.enqueue(holder, &p);
+        assert!(st.step(&p).evicted.is_empty());
+        let (admit, _rx_a) = req("admit", (1..=8).chain(300..307).collect(), 2);
+        st.enqueue(admit, &p);
+        let pass = st.step(&p);
+        assert_eq!(
+            (pass.admitted[0].cached_tokens, &pass.evicted),
+            (8, &vec![bk[1], bk[0]])
+        );
+        assert_eq!(removed_hashes(&pass), vec![bk[1], bk[0]]);
+        assert_eq!(
+            (st.pool.refs.get(&ak[0]), st.pool.refs.get(&ak[1])),
+            (Some(&1), Some(&1))
+        );
+        verify_pool(&st, &p, "full isl admission");
+    }
+
+    #[test]
+    fn an_admission_without_the_full_isl_gate_keeps_its_idle_prefix_and_evicts_others() {
+        let p = EngineParams {
+            reserve_full_isl: false,
+            ..base_params(4, 20, 5, 4)
+        };
+        let (mut st, ak, bk) = seed_idle_pair(&p);
+        let (holder, _rx_h) = req("holder", (200..201).collect(), 3);
+        st.enqueue(holder, &p);
+        st.step(&p);
+        let (admit, _rx_a) = req("admit", (1..=8).chain(300..312).collect(), 0);
+        st.enqueue(admit, &p);
+        let pass = st.step(&p);
+        assert_eq!(
+            (pass.admitted[0].cached_tokens, &pass.evicted),
+            (8, &vec![bk[1]])
+        );
+        assert_eq!(removed_hashes(&pass), vec![bk[1]]);
+        assert!(st.pool.refs.contains_key(&bk[0]));
+        assert_eq!(
+            (st.pool.refs.get(&ak[0]), st.pool.refs.get(&ak[1])),
+            (Some(&1), Some(&1))
+        );
+        verify_pool(&st, &p, "no-full-isl admission");
+    }
+
+    #[test]
+    fn an_admission_into_an_idle_engine_keeps_its_idle_prefix_and_evicts_others() {
+        let p = base_params(4, 20, 64, 4);
+        let (mut st, ak, bk) = seed_idle_pair(&p);
+        let (admit, _rx_a) = req("admit", (1..=8).chain(300..315).collect(), 2);
+        st.enqueue(admit, &p);
+        let pass = st.step(&p);
+        assert_eq!(
+            (pass.admitted[0].cached_tokens, &pass.evicted),
+            (8, &vec![bk[1], bk[0]])
+        );
+        assert_eq!(removed_hashes(&pass), vec![bk[1], bk[0]]);
+        assert_eq!(st.pool.allocated, 6);
+        assert_eq!(
+            (st.pool.refs.get(&ak[0]), st.pool.refs.get(&ak[1])),
+            (Some(&1), Some(&1))
+        );
+        verify_pool(&st, &p, "forced idle admission");
     }
 
     #[test]
@@ -6693,6 +6902,48 @@ mod tests {
         assert!(partial.reserve(2, 4, &mut evicted));
         assert_eq!(evicted, vec![4, 3, 2, 1]);
         assert_eq!(partial.allocated, 4);
+    }
+
+    #[test]
+    fn fits_with_prefix_counts_distinct_idle_blocks_without_mutating_pool() {
+        let mut pool = BlockPool {
+            allocated: 4,
+            ..Default::default()
+        };
+        for h in 1..=4u64 {
+            assert!(pool.register(h));
+        }
+        pool.unref_request(&[1, 2]);
+        let before = pool.clone();
+        assert!(pool.fits_with_prefix(0, 1, &[1, 2]));
+        assert!(pool.fits_with_prefix(2, 5, &[3, 4]));
+        assert!(pool.fits_with_prefix(2, 5, &[1, 1, 3]));
+        assert!(!pool.fits_with_prefix(2, 5, &[1, 2]));
+        for prefix in [
+            &[][..],
+            &[1],
+            &[2, 1],
+            &[1, 1, 3],
+            &[3, 4],
+            &[1, 2, 3, 4],
+            &[9],
+            &[1, 9, 2],
+        ] {
+            for n in 0..=6 {
+                for capacity in 0..=6 {
+                    let mut after = pool.clone();
+                    for &k in prefix {
+                        after.hit(k);
+                    }
+                    assert_eq!(
+                        pool.fits_with_prefix(n, capacity, prefix),
+                        after.fits(n, capacity),
+                        "prefix={prefix:?} n={n} capacity={capacity}"
+                    );
+                }
+            }
+        }
+        assert_eq!(pool, before);
     }
 
     #[test]

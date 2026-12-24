@@ -672,7 +672,7 @@ async fn completion_response(
         state.ops.name(),
         &prompt_ids,
         Some(&prompt_text),
-        extract_n(&parsed),
+        extract_n(route, &parsed),
     ) {
         Ok(Some(answers)) => {
             request.admit();
@@ -1828,20 +1828,30 @@ fn fnv1a(h: u32, bytes: &[u8]) -> u32 {
         .fold(h, |h, b| (h ^ u32::from(*b)).wrapping_mul(16_777_619))
 }
 
-fn extract_n(v: &Value) -> usize {
-    v.get("n")
-        .and_then(Value::as_u64)
+fn extract_n(route: Route, v: &Value) -> usize {
+    let n = match route {
+        Route::Generate => v.get("sampling_params").and_then(|params| params.get("n")),
+        Route::Chat | Route::Completions => v.get("n"),
+    };
+    n.and_then(Value::as_u64)
         .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX))
         .max(1)
 }
 
 fn extract_max_tokens(v: &Value) -> Option<u32> {
     for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
-        if let Some(n) = v.get(key).and_then(Value::as_u64) {
-            return Some(n as u32);
+        if let Some(n) = v
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            return Some(n);
         }
     }
-    None
+    v.get("sampling_params")
+        .and_then(|params| params.get("max_new_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 fn next_request_id() -> String {
@@ -1994,15 +2004,124 @@ mod tests {
 
     #[test]
     fn the_request_limit_is_read_under_each_of_its_names() {
+        let over = u64::from(u32::MAX) + 1;
         for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
             assert_eq!(extract_max_tokens(&json!({ key: 7 })), Some(7), "{key}");
+            assert_eq!(
+                extract_max_tokens(&json!({ key: u32::MAX })),
+                Some(u32::MAX),
+                "{key} u32::MAX"
+            );
+            assert_eq!(
+                extract_max_tokens(&json!({ key: over })),
+                None,
+                "{key} > u32"
+            );
+            assert_eq!(
+                extract_max_tokens(&json!({ key: 1, "sampling_params": { "max_new_tokens": 9 } })),
+                Some(1),
+                "top-level {key} wins over nested sampling_params.max_new_tokens"
+            );
+            assert_eq!(
+                extract_max_tokens(
+                    &json!({ key: over, "sampling_params": { "max_new_tokens": 9 } })
+                ),
+                Some(9),
+                "oversized top-level {key} falls through to nested"
+            );
         }
+        for n in [7, 0, u32::MAX] {
+            let body = json!({ "sampling_params": { "max_new_tokens": n } });
+            assert_eq!(extract_max_tokens(&body), Some(n), "nested {n}");
+        }
+        assert_eq!(extract_max_tokens(&json!({ "max_tokens": 0 })), Some(0));
         assert_eq!(extract_max_tokens(&json!({ "stream": true })), None);
         assert_eq!(
             extract_max_tokens(&json!({ "max_completion_tokens": 3, "max_tokens": 9 })),
             Some(3),
             "the current name wins over the deprecated one"
         );
+        assert_eq!(
+            extract_max_tokens(&json!({ "max_completion_tokens": over, "max_tokens": 9 })),
+            Some(9),
+            "oversized max_completion_tokens falls through to max_tokens"
+        );
+        for bad in [
+            json!(-1),
+            json!(2.5),
+            json!(2.0),
+            json!("2"),
+            json!(null),
+            json!(over),
+        ] {
+            let body = json!({ "sampling_params": { "max_new_tokens": bad } });
+            assert_eq!(extract_max_tokens(&body), None, "nested {bad}");
+        }
+        for bad in [json!(null), json!(7), json!("7"), json!([7]), json!(true)] {
+            let body = json!({ "sampling_params": bad });
+            assert_eq!(extract_max_tokens(&body), None, "sampling_params {bad}");
+        }
+    }
+
+    #[test]
+    fn the_choice_count_is_read_from_each_routes_field() {
+        let over_limit = script::CHOICES_LIMIT + 1;
+        let max_usize = usize::try_from(u64::MAX).unwrap_or(usize::MAX);
+        let over_u64_top: Value =
+            serde_json::from_str(r#"{"n":18446744073709551616}"#).expect("json");
+        let over_u64_nested: Value =
+            serde_json::from_str(r#"{"sampling_params":{"n":18446744073709551616}}"#)
+                .expect("json");
+        for (body, gen_want, openai_want) in [
+            (json!({"text": "hi"}), 1, 1),
+            (json!({"n": 3}), 1, 3),
+            (json!({"sampling_params": {"n": 2}}), 2, 1),
+            (json!({"n": 3, "sampling_params": {"n": 2}}), 2, 3),
+            (json!({"n": 0, "sampling_params": {"n": 2}}), 2, 1),
+            (json!({"n": 3, "sampling_params": {"n": 0}}), 1, 3),
+            (json!({"n": over_limit}), 1, over_limit),
+            (json!({"sampling_params": {"n": over_limit}}), over_limit, 1),
+            (json!({"n": u64::MAX}), 1, max_usize),
+            (json!({"sampling_params": {"n": u64::MAX}}), max_usize, 1),
+            (over_u64_top, 1, 1),
+            (over_u64_nested, 1, 1),
+        ] {
+            assert_eq!(extract_n(Route::Generate, &body), gen_want, "gen {body}");
+            for route in [Route::Chat, Route::Completions] {
+                assert_eq!(extract_n(route, &body), openai_want, "openai {body}");
+            }
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!("2"),
+            json!(2.5),
+            json!(2.0),
+            json!(null),
+        ] {
+            assert_eq!(
+                extract_n(
+                    Route::Generate,
+                    &json!({"n": 3, "sampling_params": {"n": bad}})
+                ),
+                1,
+                "gen {bad}"
+            );
+            for route in [Route::Chat, Route::Completions] {
+                assert_eq!(
+                    extract_n(route, &json!({"n": bad, "sampling_params": {"n": 2}})),
+                    1,
+                    "openai {bad}"
+                );
+            }
+        }
+        for bad in [json!(null), json!(7), json!("7"), json!([2]), json!(true)] {
+            assert_eq!(
+                extract_n(Route::Generate, &json!({"n": 3, "sampling_params": bad})),
+                1,
+                "sampling_params {bad}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2541,6 +2660,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn realistic_generate_honors_sampling_params_max_new_tokens() {
+        let state = realistic_state("http:realistic-generate-nested-limit", 8);
+        let post = |body: Value| {
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+        for limit in [3usize, 12usize] {
+            let plain = json!({"text": "hello world", "sampling_params": {"max_new_tokens": limit}, "stream": false});
+            let resp = post(plain).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_of(resp).await;
+            assert_eq!(body["usage"]["completion_tokens"], limit, "{body}");
+            assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
+
+            let streamed = json!({
+                "text": "hello world",
+                "sampling_params": {"max_new_tokens": limit},
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            let resp = post(streamed).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let chunks = sse_chunks(&text_of(resp).await);
+            assert_eq!(chunks.len(), limit + 2, "{chunks:?}");
+            assert!(chunks[..limit]
+                .iter()
+                .all(|chunk| chunk.pointer("/choices/0/finish_reason") == Some(&Value::Null)));
+            assert_eq!(chunks[limit]["choices"][0]["finish_reason"], "length");
+            assert_eq!(chunks[limit + 1]["usage"]["completion_tokens"], limit);
+        }
+    }
+
+    #[tokio::test]
     async fn realistic_chat_and_messages_routes_agree_on_the_finish_reason() {
         let state = realistic_state("http:realistic-chat-messages-finish", 8);
         let request = |stream: bool| {
@@ -2866,6 +3021,60 @@ mod tests {
                 && frames.ends_with("data: [DONE]\n\n"),
             "{frames}"
         );
+    }
+
+    #[tokio::test]
+    async fn scripted_generate_cuts_to_sampling_params_max_new_tokens() {
+        let name = "http:scripted-generate-nested-limit";
+        let state = state_of(None, None, name);
+        let answer = || {
+            let spec = json!({"output_text": ["one", " two", " three"], "finish_reason": "stop", "matched_stop": "\n"});
+            Answer::parse(&spec).expect("an answer")
+        };
+        script::enqueue(name, vec![answer(), answer()]).expect("a known worker");
+        let ask = |limit: u32| {
+            let body =
+                json!({"text": "count for me", "sampling_params": {"max_new_tokens": limit}});
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        let cut = json_of(ask(2).await).await;
+        assert_eq!(cut["choices"][0]["message"]["content"], "one two", "{cut}");
+        assert_eq!(cut["choices"][0]["finish_reason"], "length", "{cut}");
+        assert!(cut["choices"][0]["matched_stop"].is_null(), "{cut}");
+        assert_eq!(cut["usage"]["completion_tokens"], 2, "{cut}");
+
+        let whole = json_of(ask(8).await).await;
+        assert_eq!(whole["choices"][0]["message"]["content"], "one two three");
+        assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
+        assert_eq!(whole["choices"][0]["matched_stop"], "\n", "{whole}");
+        assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
+    }
+
+    #[tokio::test]
+    async fn canned_generate_keeps_configured_output_tokens_when_nested_limit_differs() {
+        let state = state_of(None, None, "http:canned-generate-nested-limit");
+        let ask = |stream: bool| {
+            let body = json!({"text": "hello", "sampling_params": {"max_new_tokens": 10}, "stream": stream});
+            handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+        };
+
+        let plain = json_of(ask(false).await).await;
+        assert_eq!(plain["meta_info"]["completion_tokens"], 2, "{plain}");
+        assert_eq!(plain["meta_info"]["finish_reason"]["type"], "stop");
+
+        let chunks = sse_chunks(&text_of(ask(true).await).await);
+        assert_eq!(chunks.len(), 1, "{chunks:?}");
+        assert_eq!(chunks[0]["meta_info"]["completion_tokens"], 2, "{chunks:?}");
+        assert_eq!(chunks[0]["meta_info"]["finish_reason"]["type"], "stop");
     }
 
     #[tokio::test]

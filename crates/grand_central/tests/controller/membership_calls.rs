@@ -15,6 +15,8 @@ mod net;
 )]
 #[path = "../common/replicas.rs"]
 mod replicas;
+#[path = "../common/shutdown.rs"]
+mod shutdown;
 
 use std::{
     ffi::OsStr,
@@ -523,9 +525,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
     let (store, workers) = (controller.store(), controller.workers());
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
@@ -694,9 +694,7 @@ async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
     let store = controller.store();
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
@@ -741,9 +739,7 @@ async fn a_registered_worker_is_ready_after_its_first_passing_check() {
     let engine_url = format!("grpc://{engine}");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,

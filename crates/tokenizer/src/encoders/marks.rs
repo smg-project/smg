@@ -480,6 +480,9 @@ pub(super) trait PromptSink: std::fmt::Write {
     fn push_str(&mut self, text: &str);
     fn push_control(&mut self, marked_token: &str);
     fn push_marked(&mut self, marked: &str);
+    /// Returns the underlying buffer only for sinks storing `START`/`END`-marked
+    /// text to be flattened later; flat and span sinks must return `None`.
+    fn marked_buf(&mut self) -> Option<&mut String>;
 }
 
 impl PromptSink for String {
@@ -494,6 +497,10 @@ impl PromptSink for String {
     #[inline]
     fn push_marked(&mut self, marked: &str) {
         String::push_str(self, marked);
+    }
+    #[inline]
+    fn marked_buf(&mut self) -> Option<&mut String> {
+        Some(self)
     }
 }
 
@@ -519,6 +526,10 @@ impl PromptSink for SpanPrompt {
         })
         .expect("push_marked requires paired control marks");
     }
+    #[inline]
+    fn marked_buf(&mut self) -> Option<&mut String> {
+        None
+    }
 }
 
 impl<S: PromptSink + ?Sized> PromptSink for &mut S {
@@ -533,6 +544,10 @@ impl<S: PromptSink + ?Sized> PromptSink for &mut S {
     #[inline]
     fn push_marked(&mut self, marked: &str) {
         (**self).push_marked(marked);
+    }
+    #[inline]
+    fn marked_buf(&mut self) -> Option<&mut String> {
+        (**self).marked_buf()
     }
 }
 
