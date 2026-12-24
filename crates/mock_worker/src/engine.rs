@@ -1510,7 +1510,7 @@ impl Engine {
 
     pub(crate) fn subscribe_kv_checked(&self, start_seq: u64) -> (KvEventStream, u64, bool) {
         let live_rx = self.shared.kv_tx.subscribe();
-        let (replay, min_generation, inc, unreplayed) = {
+        let (replay, stored, min_generation, inc, unreplayed) = {
             let buf = self
                 .shared
                 .kv_replay
@@ -1518,6 +1518,7 @@ impl Engine {
                 .unwrap_or_else(|p| p.into_inner());
             let first = buf.partition_point(|b| b.sequence_number <= start_seq);
             let mut items: Vec<_> = buf.range(first..).cloned().collect();
+            let stored = items.len();
             let inc = self.shared.kv_incarnation.load(Ordering::Acquire);
             // Emit seq 0 until a restarted rank publishes so resumes clear stale blocks.
             if self.shared.faults.restart_notice.load(Ordering::Relaxed) {
@@ -1530,13 +1531,16 @@ impl Engine {
             }
             let f = &self.shared.faults;
             let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
-            (items, f.generation.load(Ordering::Relaxed), inc, unreplayed)
+            let generation = f.generation.load(Ordering::Relaxed);
+            (items, stored, generation, inc, unreplayed)
         };
-        let replay_stream = stream::iter(
-            replay
-                .into_iter()
-                .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
-        );
+        // A restart notice behind the stored batches is stamped at this call: it is no replay.
+        let marked = replay.into_iter().enumerate().map(move |(at, batch)| {
+            let mut batch = Arc::unwrap_or_clone(batch);
+            batch.replayed = at < stored;
+            Ok(batch)
+        });
+        let replay_stream = stream::iter(marked);
         let live_stream = stream::unfold(live_rx, move |mut rx| async move {
             loop {
                 match rx.recv().await {
@@ -2628,9 +2632,7 @@ impl SchedulerState {
                 let Some(front) = self.waiting.front() else {
                     break;
                 };
-                for k in &front.keys[..cached_blocks] {
-                    self.pool.unref(*k);
-                }
+                self.pool.unref_request(&front.keys[..cached_blocks]);
                 break;
             }
             let running_at_admit = self.running.len() as u32;
@@ -2816,6 +2818,7 @@ impl SchedulerState {
                 snapshot: None,
                 load: None,
                 publisher_incarnation: 0,
+                replayed: false,
             })
         };
 
@@ -6414,6 +6417,101 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_admission_releases_its_cached_prefix_tail_first() {
+        let p = base_params(4, 20, 64, 4);
+        let mut st = SchedulerState::new();
+        let seed_prompt: Vec<u32> = (1..=12).collect();
+        let keys = Engine::block_keys(&seed_prompt, 4);
+        let (seed, _rx_seed) = req("seed", seed_prompt, 0);
+        st.enqueue(seed, &p);
+        st.step(&p);
+        assert_eq!(st.pool.cached(), 3);
+
+        let (holder, _rx_holder) = req("holder", (100..111).collect(), 3);
+        let waiter_prompt: Vec<u32> = (1..=8).chain(200..212).collect();
+        let (waiter, _rx_waiter) = req("waiter", waiter_prompt, 2);
+        st.enqueue(holder, &p);
+        st.enqueue(waiter, &p);
+        let pass1 = st.step(&p);
+        assert_eq!(pass1.evicted, vec![keys[2]], "holder evicts the idle tail");
+        assert_eq!(st.running.len(), 1);
+        assert_eq!(st.waiting.len(), 1, "waiter hit [k0, k1] and rolled back");
+
+        let pass2 = st.step(&p);
+        let removed: Vec<u64> = pass2
+            .batch
+            .iter()
+            .flat_map(|b| &b.events)
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Removed(r)) => Some(&r.block_hashes),
+                _ => None,
+            })
+            .flat_map(|hs| hs.iter().map(|&h| h as u64))
+            .collect();
+        assert_eq!(
+            pass2.evicted,
+            vec![keys[1]],
+            "pressure after rollback evicts prefix tail k1, not head k0"
+        );
+        assert_eq!(removed, vec![keys[1]]);
+        assert!(st.pool.refs.contains_key(&keys[0]), "prefix head survives");
+
+        st.step(&p);
+        assert!(st.running.is_empty(), "holder finished");
+        let pass4 = st.step(&p);
+        assert_eq!(pass4.admitted.len(), 1);
+        assert_eq!(
+            pass4.admitted[0].cached_tokens, 4,
+            "waiter still reuses surviving prefix head k0"
+        );
+        verify_pool(&st, &p, "plain rollback admission");
+    }
+
+    #[test]
+    fn a_failed_admission_does_not_leave_window_only_prefix_head_unreferenced() {
+        let p = EngineParams {
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".into(),
+                sliding_window: 4,
+            }],
+            ..base_params(4, 20, 64, 4)
+        };
+        let mut st = SchedulerState::new();
+        let seed_prompt: Vec<u32> = (1..=12).collect();
+        let keys = Engine::block_keys(&seed_prompt, 4);
+        let (seed, _rx_seed) = req("seed", seed_prompt, 0);
+        st.enqueue(seed, &p);
+        st.step(&p);
+        verify_pool(&st, &p, "seed");
+
+        let (holder, _rx_holder) = req("holder", (100..111).collect(), 3);
+        let waiter_prompt: Vec<u32> = (1..=8).chain(200..212).collect();
+        let (waiter, _rx_waiter) = req("waiter", waiter_prompt, 2);
+        st.enqueue(holder, &p);
+        st.enqueue(waiter, &p);
+        let pass1 = st.step(&p);
+        assert_eq!(pass1.evicted, vec![keys[2]]);
+        assert_eq!(st.waiting.len(), 1, "waiter hit [k0, k1] and rolled back");
+        verify_pool(&st, &p, "after rollback");
+
+        let pass2 = st.step(&p);
+        verify_pool(&st, &p, "after pressure eviction");
+
+        st.step(&p);
+        assert!(st.running.is_empty(), "holder finished");
+        verify_pool(&st, &p, "after holder done");
+
+        st.step(&p);
+        assert_eq!(st.running.len(), 1, "waiter admitted");
+        verify_pool(&st, &p, "after waiter admitted");
+        assert_eq!(
+            pass2.evicted,
+            vec![keys[1]],
+            "window-only pressure evicts k1 so k0 cannot vanish under retained k1"
+        );
+    }
+
+    #[test]
     fn kv_pressure_evicts_lru_and_emits_removed_before_stored() {
         let p = EngineParams {
             block_size: 4,
@@ -7039,6 +7137,54 @@ mod tests {
         );
         let status = engine.fault_status();
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn replay_stream_marks_batches_replayed_and_live_stream_does_not() {
+        let engine = live();
+        let mut live_stream = engine.subscribe_kv(0);
+        let _rx1 = submit(&engine, "a", vec![1; 64]);
+        let first_live = next_batch(&mut live_stream, Duration::from_secs(5))
+            .await
+            .expect("live batch");
+        assert!(
+            !first_live.replayed,
+            "live batches must have replayed=false"
+        );
+
+        let mut replay_stream = engine.subscribe_kv(0);
+        let replayed = next_batch(&mut replay_stream, Duration::from_secs(5))
+            .await
+            .expect("replayed batch");
+        assert_eq!(replayed.sequence_number, first_live.sequence_number);
+        assert!(
+            replayed.replayed,
+            "replay stream batches must have replayed=true"
+        );
+
+        let _rx2 = submit(&engine, "b", vec![2; 64]);
+        let after_replay = next_batch(&mut replay_stream, Duration::from_secs(5))
+            .await
+            .expect("live batch after replay");
+        assert_eq!(after_replay.sequence_number, first_live.sequence_number + 1);
+        assert!(
+            !after_replay.replayed,
+            "live batches after replay must have replayed=false"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_notice_is_stamped_at_its_send_and_carries_no_replay_mark() {
+        let engine = live();
+        engine.restart_publisher().await;
+        let asked_at = unix_seconds();
+        let mut stream = engine.subscribe_kv(0);
+        let notice = next_batch(&mut stream, Duration::from_secs(5))
+            .await
+            .expect("the restart notice");
+        assert_eq!(notice.sequence_number, 0);
+        assert!(notice.timestamp >= asked_at, "stamped at the subscription");
+        assert!(!notice.replayed, "a notice is no stored batch");
     }
 
     #[tokio::test]
@@ -10140,11 +10286,21 @@ mod tests {
             kv_cache_groups: vec![sw(8)],
             ..base_params(4, 20, 5, 4)
         };
+        let win_only_1blk = EngineParams {
+            kv_cache_groups: vec![sw(4)],
+            ..base_params(4, 20, 5, 4)
+        };
+        let win_mamba = EngineParams {
+            kv_cache_groups: vec![sw(8), mamba.clone()],
+            ..base_params(4, 20, 5, 4)
+        };
         let configs = [
             ("hybrid_bs4", hybrid(4, 20, 5, 8), (12, 8, 600)),
             ("hybrid_bs1", hybrid(1, 12, 4, 4), (6, 6, 600)),
             ("hybrid_bs16", hybrid(16, 64, 20, 8), (36, 12, 600)),
-            ("window_only", win_only, (12, 8, 600)),
+            ("window_only", win_only, (16, 8, 600)),
+            ("window_only_1blk", win_only_1blk, (12, 8, 600)),
+            ("window_mamba", win_mamba, (16, 8, 600)),
         ];
         let want = COV_REMOVED | COV_CACHED;
         for (name, p, shape) in &configs {

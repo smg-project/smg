@@ -50,6 +50,7 @@ fn snapshot_chunk() -> common::KvEventBatch {
         }),
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
