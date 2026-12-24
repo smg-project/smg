@@ -25,7 +25,7 @@ use super::{
     member_among, reaches,
     worker::one,
     Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, VETOED, WAITS,
 };
 use crate::{
     engine::{
@@ -351,7 +351,8 @@ impl LoadLimits {
         rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & mask, level) {
+        let over = load.over.load(SeqCst);
+        if !has_room(over & mask, level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -360,7 +361,7 @@ impl LoadLimits {
         let takes = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {
-            return takes;
+            return takes && (over & VETOED == 0 || self.pools[pool].lifts_vetoes());
         }
         rejudge && self.takes_after_restate(load, pool, (level, part), next)
     }
@@ -414,7 +415,8 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !has_room(self.pool_word(pool, load.over.load(SeqCst)), level) {
+            let over = load.over.load(SeqCst);
+            if !has_room(self.pool_word(pool, over), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -427,7 +429,7 @@ impl LoadLimits {
             let takes = self.takes_rules(load, pool, (level, part), turn);
             let next = load.restating.load(SeqCst);
             if next == turn {
-                return takes;
+                return takes && (over & VETOED == 0 || self.pools[pool].lifts_vetoes());
             }
             turn = next;
         }
@@ -532,6 +534,8 @@ impl LoadLimits {
             return true;
         };
         let mask = self.pool_mask(pool);
+        #[cfg(test)]
+        super::tests::run_the_scan_step();
         sizing
             .members()
             .iter()

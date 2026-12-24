@@ -1256,6 +1256,7 @@ pub(crate) fn clear_set_step() {
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_SCAN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_the_rejudge_step() {
@@ -1276,6 +1277,16 @@ pub(super) fn run_the_room_step() {
 
 pub(crate) fn at_the_room_step(step: impl FnOnce() + 'static) {
     AT_THE_ROOM_STEP.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_scan_step() {
+    if let Some(step) = AT_THE_SCAN.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+fn at_the_scan_step(step: impl FnOnce() + 'static) {
+    AT_THE_SCAN.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
@@ -5732,7 +5743,7 @@ fn transitioning_to_all_vetoed_reopens_and_leaving_last_unvetoed_wakes_waiters()
 
 #[test]
 fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
-    use super::edges::Said;
+    use super::edges::{Edge, Said};
 
     let mut report_only = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
     let start = Instant::now();
@@ -5800,7 +5811,14 @@ fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
     queue.staffed(&q_loads, start);
     assert!(queue.load_limits.pools[0].lifts_vetoes());
     assert_eq!(queue.load_limits.pools[0].free_at(0), 1);
+    assert_eq!(queue.first(), (5.0, 8.0, 2));
     assert_eq!(queue.load_limits.workers_counted(0), 2);
+    let mut q_said = [Said::default()];
+    let mut q_edges = Vec::new();
+    queue
+        .load_limits
+        .edges(&mut q_said, |_, edge| q_edges.push(edge));
+    assert!(q_edges.is_empty());
 
     let q_join = ready_worker("http://worker-2:8000", MODEL);
     let q_join_id = worker_id(&*q_join);
@@ -5824,6 +5842,12 @@ fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
     assert!(queue.overloaded(0));
     assert!(queue.overloaded(1));
     assert!(!queue.overloaded(2));
+    assert_eq!(queue.first(), (0.0, 0.0, 0));
+    assert_eq!(queue.load_limits.workers_counted(0), 0);
+    queue
+        .load_limits
+        .edges(&mut q_said, |_, edge| q_edges.push(edge));
+    assert_eq!(q_edges, vec![Edge::Stale]);
 
     queue.workers = Arc::from([Arc::clone(&queue.workers[0]), Arc::clone(&queue.workers[1])]);
     queue.ids.truncate(2);
@@ -5834,6 +5858,41 @@ fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
     );
     assert_eq!(queue.load_limits.workers_counted(0), 2);
     assert_eq!(queue.load_limits.pools[0].free_at(0), 1);
+    q_edges.clear();
+    queue
+        .load_limits
+        .edges(&mut q_said, |_, edge| q_edges.push(edge));
+    assert_eq!(q_edges, vec![Edge::Fresh]);
+
+    let t3 = t2 + Duration::from_millis(10);
+    let q_join2 = ready_worker("http://worker-3:8000", MODEL);
+    let q_join2_id = worker_id(&*q_join2);
+    queue.workers = Arc::from([
+        Arc::clone(&queue.workers[0]),
+        Arc::clone(&queue.workers[1]),
+        Arc::clone(&q_join2),
+    ]);
+    queue.ids.push(q_join2_id);
+    queue.staffed(&q_loads, t3);
+    assert_eq!(queue.first(), (0.0, 0.0, 0));
+    assert_eq!(queue.load_limits.workers_counted(0), 0);
+    q_edges.clear();
+    queue
+        .load_limits
+        .edges(&mut q_said, |_, edge| q_edges.push(edge));
+    assert_eq!(q_edges, vec![Edge::Stale]);
+
+    let t4 = t3 + Duration::from_millis(10);
+    let q_reported = queue.loads(&[(0, 1), (1, 4), (2, 0)], t4);
+    queue.admitted.reported(&q_reported, &queue.clock, t4);
+    assert!(!queue.load_limits.pools[0].lifts_vetoes());
+    assert_eq!(queue.first(), (0.0, 4.0, 1));
+    assert_eq!(queue.load_limits.workers_counted(0), 1);
+    q_edges.clear();
+    queue
+        .load_limits
+        .edges(&mut q_said, |_, edge| q_edges.push(edge));
+    assert_eq!(q_edges, vec![Edge::Fresh]);
 }
 
 #[test]
@@ -6324,6 +6383,71 @@ fn stalled_and_overload_vetoed_worker_keeps_veto_in_verdicts() {
         room.overloaded(1),
         "stalled and overload-vetoed worker must stay overloaded even when pool lifts vetoes"
     );
+}
+
+#[test]
+fn sized_scan_revalidates_lifted_veto_when_unvetoed_peer_clears_mid_scan() {
+    use std::{rc::Rc, sync::atomic::Ordering::SeqCst};
+
+    let t0 = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_tally = Arc::clone(&tally);
+    let hold = Hold {
+        enforce: true,
+        ..measure::sizing(COUNT_ONLY)
+    };
+    let room = Rc::new(room_holding(
+        hold,
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&rule_tally),
+            )]
+        },
+        2,
+    ));
+    assert!(room.workers[0].set_overloaded(true));
+    assert!(room.workers[1].set_overloaded(true));
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], t0), t0);
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(room.pick(1, 0, tok(80)));
+    assert!(room.pick(2, 1, tok(100)));
+    assert!(room.load_limits.pools[0].lifts_vetoes());
+    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
+    assert!(!room.load_limits.fits(tok(50), FIRST));
+
+    let step_room = Rc::clone(&room);
+    at_the_scan_step(move || {
+        assert!(step_room.workers[0].set_overloaded(false));
+        step_room
+            .admitted
+            .swept(&step_room.clock, t0 + Duration::from_millis(10));
+        assert!(!step_room.load_limits.pools[0].lifts_vetoes());
+        assert_eq!(step_room.load_limits.pools[0].free_at(0), 1);
+        step_room.admitted.unbook(Key::Seed(2), FIRST);
+    });
+    let booked = room.load_limits.fits(tok(50), FIRST) && room.load_limits.book(tok(50), FIRST);
+    assert!(
+        !booked,
+        "sized ticket must not book via a stale lifted mask after an unvetoed peer clears mid-scan"
+    );
+    assert_eq!(room.load_limits.pools[0].turns_out.load(SeqCst), 0);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
+
+    assert!(room.workers[0].set_overloaded(true));
+    room.admitted
+        .swept(&room.clock, t0 + Duration::from_millis(20));
+    assert!(room.load_limits.pools[0].lifts_vetoes());
+    assert!(
+        room.load_limits.fits(tok(50), FIRST) && room.load_limits.book(tok(50), FIRST),
+        "vetoed peer with 100 free tokens must fit and book once the pool genuinely lifts vetoes"
+    );
+    room.load_limits.unbook(FIRST);
 }
 
 #[test]

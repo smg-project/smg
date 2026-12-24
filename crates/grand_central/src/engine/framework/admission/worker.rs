@@ -430,6 +430,8 @@ impl LoadLimits {
                 false
             }
         } else {
+            // Write the count the gate reads after a flip, then flip, then the count it stops
+            // reading: a reader that sees the new switch already sees this worker's change.
             let first = delta < 0;
             let first_gained = apply(first);
             let prev = room.unvetoed.fetch_add(delta, SeqCst);
