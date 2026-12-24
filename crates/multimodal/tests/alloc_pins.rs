@@ -1023,6 +1023,153 @@ fn gemma4_refused_clip_returns_pooled_output_buffer_for_next_valid_clip() {
     });
 }
 
+#[test]
+fn gemma4_refused_positions_returns_warm_f32_and_wire_buffers() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let good: Vec<u8> = (0..48 * 48 * 3)
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let video = Gemma4Processor::from_config_for(
+                    &PreProcessorConfig::default(),
+                    Modality::Video,
+                )
+                .expect("video processor");
+                let clip = VideoClipOptions::sampled_at(2.0);
+                let ok_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &good,
+                };
+                let warm = video
+                    .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                    .expect("warm clip");
+                drop(
+                    warm.encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return warm"),
+                );
+                let (ok_out, ok_count) = counted(|| {
+                    video
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("valid after valid")
+                });
+                let ok_ptr = match &ok_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                drop(
+                    ok_out
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return ok"),
+                );
+                {
+                    let _refuse = common::counting_alloc::refuse(2 * 630 * 2 * size_of::<i64>());
+                    let err = video.preprocess_video_rgb(&[ok_frame, ok_frame], &clip);
+                    assert!(
+                        matches!(err, Err(TransformError::ReserveRefused(_))),
+                        "positions refusal in stack: {err:?}"
+                    );
+                }
+                let (after_out, after_count) = counted(|| {
+                    video
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("valid after positions refusal")
+                });
+                let after_ptr = match &after_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                drop(
+                    after_out
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return after"),
+                );
+                assert_eq!(
+                    after_count.large, ok_count.large,
+                    "stack dropped warm f32 buffer on positions refusal: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(after_ptr, ok_ptr, "must reuse the same warm f32 buffer");
+
+                let img_cfg = PreProcessorConfig {
+                    do_resize: Some(false),
+                    ..Default::default()
+                };
+                let img_proc = Gemma4Processor::from_config_for(&img_cfg, Modality::Image)
+                    .expect("image processor");
+                let img = DynamicImage::ImageRgb8(RgbImage::from_raw(48, 48, good.clone()).unwrap());
+                let warm_wire = img_proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .expect("bf16 wire")
+                    .expect("warm wire");
+                let wire_ptr = match &warm_wire.encoder_input {
+                    EncoderInput::Wire { bytes, .. } => bytes.as_ptr() as usize,
+                    _ => panic!("expected Wire"),
+                };
+                buffer_pool::recycle(
+                    warm_wire
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .expect("wire bytes"),
+                );
+                {
+                    let _refuse = common::counting_alloc::refuse(2520 * 2 * size_of::<i64>());
+                    let res = img_proc.preprocess_wire(&[&img], EncoderDtype::BFloat16);
+                    assert!(
+                        matches!(res, Some(Err(TransformError::ReserveRefused(_)))),
+                        "positions refusal in preprocess_into_wire: {res:?}"
+                    );
+                }
+                let bad = DynamicImage::ImageRgb8(
+                    RgbImage::from_raw(47, 48, vec![7_u8; 47 * 48 * 3]).unwrap(),
+                );
+                let (bad_res, bad_count) =
+                    counted(|| img_proc.preprocess_wire(&[&bad], EncoderDtype::BFloat16));
+                assert!(
+                    matches!(bad_res, Some(Err(TransformError::ShapeError(_)))),
+                    "encode_wire refusal must return ShapeError: {bad_res:?}"
+                );
+                assert_eq!(
+                    bad_count.large, 0,
+                    "positions refusal dropped the warm wire buffer: {bad_count:?}"
+                );
+                let (next_wire, wire_count) = counted(|| {
+                    img_proc
+                        .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                        .expect("bf16 wire")
+                        .expect("valid wire after encode_wire refusal")
+                });
+                let next_ptr = match &next_wire.encoder_input {
+                    EncoderInput::Wire { bytes, .. } => bytes.as_ptr() as usize,
+                    _ => panic!("expected Wire"),
+                };
+                buffer_pool::recycle(
+                    next_wire
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .expect("next wire bytes"),
+                );
+                assert_eq!(
+                    wire_count.large, 0,
+                    "encode_wire refusal dropped warm wire buffer: {wire_count:?}"
+                );
+                assert_eq!(next_ptr, wire_ptr, "must reuse the same warm wire buffer");
+            })
+            .join()
+            .expect("positions refusal thread");
+    });
+}
+
 /// Larger refused clips with fresh len-0 reservations must not evict a warm pooled output buffer.
 #[test]
 fn gemma4_larger_refused_clips_do_not_evict_warm_pooled_output_buffer() {
