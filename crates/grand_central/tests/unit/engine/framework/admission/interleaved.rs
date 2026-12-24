@@ -794,24 +794,6 @@ fn a_pick_waits_while_a_restate_publishes_stated_load_and_ceiling() {
     );
 }
 
-fn sweep_order(room: &Room, at: Instant) -> (usize, usize) {
-    let worker_zero = room
-        .admitted
-        .member_of(&room.load_limits, 0, (room.ids[0], 0))
-        .expect("worker 0 is counted");
-    let first_is_zero = Rc::new(Cell::new(None));
-    let seen = Rc::clone(&first_is_zero);
-    at_the_stated(move || {
-        seen.set(Some(worker_zero.load.judging.is_owned_by_current_thread()));
-    });
-    room.admitted.swept(&room.clock, at);
-    if first_is_zero.get().expect("the sweep restated a worker") {
-        (0, 1)
-    } else {
-        (1, 0)
-    }
-}
-
 #[test]
 fn a_restate_that_marks_the_last_free_worker_closes_the_latch_before_a_waiting_pick_returns() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -823,15 +805,18 @@ fn a_restate_that_marks_the_last_free_worker_closes_the_latch_before_a_waiting_p
     let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
-    let (first, second) = sweep_order(room, start);
-
-    assert!(room.pick(1, second, Part::default()));
-    assert!(room.load_limits.open(), "one worker still has room");
+    let worker_zero = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 is counted");
 
     let waited = Rc::new(Cell::new(None));
     let observed = Rc::new(Cell::new(None));
     let (inside, seen) = (Rc::clone(&waited), Rc::clone(&observed));
     at_the_stated(move || {
+        let first = usize::from(!worker_zero.load.judging.is_owned_by_current_thread());
+        assert!(room.pick(1, 1 - first, Part::default()));
+        assert!(room.load_limits.open(), "one worker still has room");
         inside.set(Some(beside(move || {
             assert!(room.pick(2, first, Part::default()));
         })));

@@ -390,7 +390,8 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    /// Returns whether an enforced queue pool gained free room past its turns out.
+    /// Closes the latch where an enforced queue level lost room (which [`Since::crossed_in`]
+    /// relies on), and returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
         let mut lost = false;
