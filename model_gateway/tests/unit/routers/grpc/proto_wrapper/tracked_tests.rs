@@ -495,6 +495,71 @@ async fn aborted_prefill_complete_does_not_warm_encoded_clocks() {
     assert!(e_act.encoded_cold_start_answered());
 }
 
+#[tokio::test]
+async fn late_sglang_control_frame_leaves_prefill_ticket_open_for_real_output() {
+    let prefill: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p-ctrl:8000").build());
+    let encoder: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e-ctrl:8001").build());
+
+    let control_item = || {
+        Ok(ProtoGenerateResponse::Sglang(Box::new(
+            sglang::GenerateResponse {
+                response: None,
+                ..Default::default()
+            },
+        )))
+    };
+    let output_item = Ok(ProtoGenerateResponse::Sglang(Box::new(
+        sglang::GenerateResponse {
+            response: Some(sglang::generate_response::Response::Complete(
+                sglang::GenerateComplete {
+                    finish_reason: "stop".to_string(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+    )));
+
+    // Read-ahead control frame must not settle or release the ticket.
+    let ahead_control = ProtoStream::Ahead(Box::new(super::AheadStream {
+        inner: ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new())),
+        first: Some(control_item()),
+        read_at: std::time::Instant::now(),
+    }));
+    assert!(
+        ahead_control.ahead_response().is_none(),
+        "control-only frame must be skipped by ahead_response()"
+    );
+
+    // TrackedStream::book skips the control frame and settles on the subsequent real output.
+    let ticket = PrefillTicket::book_behind_encode_at(&prefill, [&encoder], 10_000, 1_000);
+    let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
+        .tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+    let control = control_item();
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&control));
+        assert!(
+            tracked.prefill.is_some(),
+            "control frame must leave the prefill ticket open"
+        );
+    }
+    let p_act = prefill.engine_activity().unwrap();
+    let e_act = encoder.engine_activity().unwrap();
+    assert!(prefill.prefill_answered_ago().is_none());
+    assert!(!p_act.encoded_cold_start_answered());
+    assert!(!e_act.encoded_cold_start_answered());
+    assert!(p_act.prefill_backlog() > std::time::Duration::ZERO);
+
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&output_item));
+        assert!(tracked.prefill.is_none(), "real output settles the ticket");
+    }
+    assert!(prefill.prefill_answered_ago().is_some());
+    assert!(p_act.encoded_cold_start_answered());
+    assert!(e_act.encoded_cold_start_answered());
+    assert_eq!(p_act.prefill_backlog(), std::time::Duration::ZERO);
+}
+
 #[test]
 fn in_flight_behind_encode_ticket_does_not_warm_replacement_engine() {
     use smg_worker::worker::{ConnectionMode, RuntimeType, WorkerSpec};
@@ -512,8 +577,22 @@ fn in_flight_behind_encode_ticket_does_not_warm_replacement_engine() {
     let new_e = build("grpc://e1:30020", "grpc://eng-e-new:30020");
 
     let mut ticket = PrefillTicket::book_behind_encode_at(&old_p, [&old_e], 35, 1_000).unwrap();
+    let cancelled_old = PrefillTicket::book_at(&old_p, 10_000, 1_000).unwrap();
     assert!(new_p.inherit_shared_state_from(old_p.as_ref()));
     assert!(new_e.inherit_shared_state_from(old_e.as_ref()));
+
+    // Booking on the replacement and cancelling an old-generation ticket must not subtract
+    // the replacement's pending tokens.
+    let active_new = PrefillTicket::book_at(&new_p, 10_000, 2_000).unwrap();
+    let expected_backlog = new_p.engine_activity().unwrap().prefill_backlog();
+    assert!(expected_backlog > std::time::Duration::ZERO);
+    drop(cancelled_old);
+    assert_eq!(
+        new_p.engine_activity().unwrap().prefill_backlog(),
+        expected_backlog,
+        "dropping a predecessor-generation ticket must not disturb replacement pending tokens"
+    );
+    drop(active_new);
 
     ticket.first_response_at(0, true, 5_000);
     assert!(old_p

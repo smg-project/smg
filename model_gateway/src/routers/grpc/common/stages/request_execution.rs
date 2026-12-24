@@ -2555,8 +2555,8 @@ impl PrefillBound {
     /// [`Self::at`] for a side awaiting encode workers (see
     /// [`liveness::prefill_side_bound_behind_encoders`]). A stalled decode partner is read only
     /// once the side's bound has passed; past that initial bound,
-    /// [`liveness::prefill_side_reprieve`] uses the worker's ordinary reprieve window so unrelated
-    /// plain answers cannot renew the behind-encode grace.
+    /// [`liveness::prefill_side_reprieve_within`] grants only the worker's ordinary reprieve
+    /// window, so unrelated plain answers cannot renew the behind-encode grace.
     pub(crate) fn behind_encoders<'a>(
         worker: &Arc<dyn Worker>,
         encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,

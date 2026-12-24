@@ -258,6 +258,18 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// Whether this frame carries neither a chunk nor a terminal completion (for example, a late
+    /// SGLang preprocessing `media_identity` control frame).
+    pub(crate) fn is_control_frame(&self) -> bool {
+        match self {
+            Self::Sglang(resp) => resp.response.is_none(),
+            Self::Vllm(resp) => resp.response.is_none(),
+            Self::Trtllm(resp) => resp.response.is_none(),
+            Self::Mlx(resp) => resp.response.is_none(),
+            Self::TokenSpeed(resp) => resp.response.is_none(),
+        }
+    }
+
     pub(crate) fn carries_output_tokens(&self) -> bool {
         macro_rules! carries {
             ($wire:ident, $response:expr) => {
@@ -1163,12 +1175,14 @@ impl TrackedStream {
                 if self.output.is_none() {
                     self.output = Some(OutputTicket::open(self.activity.clone()));
                 }
-                if let Some(mut ticket) = self.prefill.take() {
-                    ticket.first_response_at(
-                        u64::from(response.cached_tokens()),
-                        response.is_output(),
-                        now_ms,
-                    );
+                if !response.is_control_frame() {
+                    if let Some(mut ticket) = self.prefill.take() {
+                        ticket.first_response_at(
+                            u64::from(response.cached_tokens()),
+                            response.is_output(),
+                            now_ms,
+                        );
+                    }
                 }
             }
             _ => self.output = None,
@@ -1621,7 +1635,9 @@ impl ProtoStream {
             return None;
         };
         match ahead.first.as_ref() {
-            Some(Ok(response)) if !response.engine_error() => Some(response),
+            Some(Ok(response)) if !response.engine_error() && !response.is_control_frame() => {
+                Some(response)
+            }
             _ => None,
         }
     }
