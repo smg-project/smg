@@ -252,20 +252,38 @@ pub fn parse_reasoning_effort(value: &Value) -> Result<Option<ReasoningEffort>, 
     }
 }
 
-/// Mirrors `render_reasoning_effort`: the prefix exists in thinking mode, at
-/// index 0, only; the budget is `table`'s for the effort, `high`'s when none
-/// was given.
-fn render_reasoning_effort(
-    index: usize,
-    thinking_mode: ThinkingMode,
-    effort: Option<ReasoningEffort>,
-    table: EffortTable,
-) -> String {
-    if index != 0 || thinking_mode != ThinkingMode::Thinking {
-        return String::new();
+const REASONING_EFFORT_PREFIX: &str = "Reasoning Effort: ";
+const REASONING_EFFORT_SUFFIX: &str =
+    " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+const REASONING_EFFORT_25: &str =
+    "Reasoning Effort: 25 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+const REASONING_EFFORT_50: &str =
+    "Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+const REASONING_EFFORT_75: &str =
+    "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+const REASONING_EFFORT_100: &str =
+    "Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+const DECIMAL_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// Writes `REASONING_EFFORT_TEMPLATE` with `{budget}` filled in without heap allocation.
+fn push_reasoning_effort<S: PromptSink>(prompt: &mut S, budget: u8) {
+    match budget {
+        25 => prompt.push_str(REASONING_EFFORT_25),
+        50 => prompt.push_str(REASONING_EFFORT_50),
+        75 => prompt.push_str(REASONING_EFFORT_75),
+        100 => prompt.push_str(REASONING_EFFORT_100),
+        _ => {
+            prompt.push_str(REASONING_EFFORT_PREFIX);
+            if budget >= 100 {
+                prompt.push_str(DECIMAL_DIGITS[(budget / 100) as usize]);
+            }
+            if budget >= 10 {
+                prompt.push_str(DECIMAL_DIGITS[((budget / 10) % 10) as usize]);
+            }
+            prompt.push_str(DECIMAL_DIGITS[(budget % 10) as usize]);
+            prompt.push_str(REASONING_EFFORT_SUFFIX);
+        }
     }
-    let budget = table.budget(effort.unwrap_or(DEFAULT_REASONING_EFFORT));
-    REASONING_EFFORT_TEMPLATE.replace("{budget}", &budget.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -437,35 +455,71 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
 fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool), DsEncodingError> {
     let mut needs_marked = false;
     for msg in &mut messages {
-        let content = field(msg, "content");
-        validate_no_image_sp_tokens(content, field(msg, "reasoning_content"))?;
-        let content_is_text = matches!(content, Some(Value::String(_)));
-        let flattened = match msg.get_mut("content") {
-            Some(Value::Array(parts)) => {
-                Some(flatten_content_parts_owned(parts, &mut needs_marked)?)
-            }
-            _ => None,
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
         };
-        let blocks = match field(msg, "content_blocks") {
-            Some(Value::Array(blocks)) => {
-                needs_marked = true;
-                Some(process_content_blocks(
-                    text(msg, "role"),
-                    blocks,
-                    &mut needs_marked,
-                )?)
-            }
-            _ => None,
-        };
-        if let Some(obj) = msg.as_object_mut() {
-            if let Some(text) = flattened {
-                obj.insert("content".to_string(), text);
-            }
-            if let Some(blocks) = blocks {
-                if !content_is_text && !blocks.is_empty() {
-                    obj.insert("content".to_string(), Value::String(blocks_text(&blocks)));
+        let (content_is_text, has_content_array, has_content_blocks) = {
+            let (content, reasoning, blocks) = if obj.len() <= SMALL_OBJECT_MAX {
+                #[cfg(test)]
+                super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                let (mut content, mut reasoning, mut blocks) = (None, None, None);
+                for (k, v) in obj.iter() {
+                    match k.as_str() {
+                        "content" => content = Some(v),
+                        "reasoning_content" => reasoning = Some(v),
+                        "content_blocks" => blocks = Some(v),
+                        _ => {}
+                    }
                 }
-                obj.insert("content_blocks".to_string(), Value::Array(blocks));
+                (content, reasoning, blocks)
+            } else {
+                (
+                    obj.get("content"),
+                    obj.get("reasoning_content"),
+                    obj.get("content_blocks"),
+                )
+            };
+            validate_no_image_sp_tokens(content, reasoning)?;
+            (
+                matches!(content, Some(Value::String(_))),
+                matches!(content, Some(Value::Array(_))),
+                matches!(blocks, Some(Value::Array(_))),
+            )
+        };
+        if has_content_array {
+            if let Some(slot) = crate::small_map::get_mut(obj, "content", SMALL_OBJECT_MAX) {
+                if let Value::Array(parts) = slot {
+                    let text = flatten_content_parts_owned(parts, &mut needs_marked)?;
+                    *slot = text;
+                }
+            }
+        }
+        if has_content_blocks {
+            let role = crate::small_map::get(obj, "role", SMALL_OBJECT_MAX)
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let processed = match crate::small_map::get(obj, "content_blocks", SMALL_OBJECT_MAX) {
+                Some(Value::Array(blocks)) => {
+                    needs_marked = true;
+                    Some(process_content_blocks(role, blocks, &mut needs_marked)?)
+                }
+                _ => None,
+            };
+            if let Some(blocks) = processed {
+                if !content_is_text && !blocks.is_empty() {
+                    let replacement = Value::String(blocks_text(&blocks));
+                    if let Some(slot) = crate::small_map::get_mut(obj, "content", SMALL_OBJECT_MAX)
+                    {
+                        *slot = replacement;
+                    } else {
+                        obj.insert("content".to_string(), replacement);
+                    }
+                }
+                if let Some(slot) =
+                    crate::small_map::get_mut(obj, "content_blocks", SMALL_OBJECT_MAX)
+                {
+                    *slot = Value::Array(blocks);
+                }
             }
         }
     }
@@ -480,19 +534,23 @@ fn flatten_content_parts_owned(
     if parts.is_empty() {
         return Ok(Value::String(String::new()));
     }
-    if parts.len() == 1
-        && matches!(
-            text(&parts[0], "type"),
-            "text" | "input_text" | "output_text"
-        )
-    {
-        if contains_image_placeholder(text(&parts[0], "text")) {
-            return Err(DsEncodingError::PlaceholderInText);
+    if parts.len() == 1 {
+        if let Some(obj) = parts[0].as_object_mut() {
+            let is_text_part = crate::small_map::get(obj, "type", SMALL_OBJECT_MAX)
+                .and_then(Value::as_str)
+                .is_some_and(|ty| matches!(ty, "text" | "input_text" | "output_text"));
+            if is_text_part {
+                if let Some(slot) = crate::small_map::get_mut(obj, "text", SMALL_OBJECT_MAX) {
+                    if let Value::String(s) = slot {
+                        if contains_image_placeholder(s) {
+                            return Err(DsEncodingError::PlaceholderInText);
+                        }
+                        return Ok(slot.take());
+                    }
+                }
+                return Ok(Value::String(String::new()));
+            }
         }
-        return Ok(match parts[0].get_mut("text") {
-            Some(v @ Value::String(_)) => v.take(),
-            _ => Value::String(String::new()),
-        });
     }
     Ok(Value::String(flatten_content_parts(parts, wrote_image)?))
 }
@@ -740,12 +798,16 @@ fn push_prefix<S: PromptSink>(
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
 ) {
-    let reasoning_effort_prompt =
-        render_reasoning_effort(turn.index, thinking_mode, reasoning_effort, effort_table);
-    if turn.index == 0 && (!reasoning_effort_prompt.is_empty() || turn.role == "system") {
+    if turn.index != 0 {
+        return;
+    }
+    if thinking_mode == ThinkingMode::Thinking {
+        prompt.push_control(SYSTEM);
+        let budget = effort_table.budget(reasoning_effort.unwrap_or(DEFAULT_REASONING_EFFORT));
+        push_reasoning_effort(prompt, budget);
+    } else if turn.role == "system" {
         prompt.push_control(SYSTEM);
     }
-    prompt.push_str(&reasoning_effort_prompt);
 }
 
 /// A system turn: a mid-conversation one carries its own system token; the
