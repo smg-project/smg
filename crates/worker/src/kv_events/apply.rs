@@ -280,8 +280,8 @@ fn apply_stored<I: BlockIndex>(
         return;
     }
 
-    let mut next_parent = stored.parent_block_hash.map(SequenceHash::from);
-    if next_parent.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
+    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
         worker_blocks.counters.parentless_stores += 1;
         worker_blocks.counters.parentless_blocks += stored.blocks.len() as u64;
         let hashes = stored
@@ -294,94 +294,79 @@ fn apply_stored<I: BlockIndex>(
 
     let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
     let mut blocks = std::mem::take(&mut worker_blocks.scratch_stored);
+    blocks.clear();
+    blocks.extend(
+        stored
+            .blocks
+            .iter()
+            .map(|block| convert_kv_block(block, seed)),
+    );
+    let had_blocks = worker_blocks.blocks.len() > 0;
     let mut indexed = std::mem::take(&mut worker_blocks.scratch_indexed);
-    let mut view_missing_parent: Option<SequenceHash> = None;
-    let mut rest = stored.blocks.as_slice();
+    indexed.clear();
+    indexed.extend(
+        blocks
+            .iter()
+            .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
+    );
 
-    while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at(rest.len().min(SCRATCH_CAP));
-        blocks.clear();
-        reserve_bounded(&mut blocks, chunk.len());
-        blocks.extend(chunk.iter().map(|block| convert_kv_block(block, seed)));
-        let had_blocks = worker_blocks.blocks.len() != 0;
-        indexed.clear();
-        reserve_bounded(&mut indexed, blocks.len());
-        indexed.extend(
-            blocks
-                .iter()
-                .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
-        );
-
-        let parent_seq_hash = next_parent;
-        let mut stop = false;
-        let placed_after = match indexer.apply_stored(
-            worker_id,
-            &blocks,
-            parent_seq_hash,
-            &mut worker_blocks.blocks,
-        ) {
-            Ok(()) => {
+    let placed_after = match indexer.apply_stored(
+        worker_id,
+        &blocks,
+        parent_seq_hash,
+        &mut worker_blocks.blocks,
+    ) {
+        Ok(()) => {
+            worker_blocks.note_stored(
+                blocks.iter().map(|b| b.seq_hash),
+                &indexed,
+                blocks.len(),
+                tier,
+            );
+            Some((parent_seq_hash, blocks.len()))
+        }
+        Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
+            worker_blocks.counters.parentless_stores += 1;
+            worker_blocks.counters.parentless_blocks += blocks.len() as u64;
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
+            None
+        }
+        Err(ApplyError::ArenaCapReached { placed }) => {
+            note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
+            if had_blocks && worker_blocks.blocks.len() == 0 {
+                worker_blocks.copies.clear();
+                if let Some(view) = &worker_blocks.groups {
+                    view.restarted();
+                    worker_blocks.counters.group_dropped = view.dropped_blocks();
+                }
+                None
+            } else {
                 worker_blocks.note_stored(
                     blocks.iter().map(|b| b.seq_hash),
                     &indexed,
-                    blocks.len(),
+                    placed,
                     tier,
                 );
-                Some((parent_seq_hash, blocks.len()))
+                (placed > 0).then_some((parent_seq_hash, placed))
             }
-            Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
-                stop = true;
-                worker_blocks.counters.parentless_stores += 1;
-                worker_blocks.counters.parentless_blocks += rest.len() as u64;
-                let hashes = rest.iter().map(|b| SequenceHash::from(b.block_hash));
-                worker_blocks.note_held_copies(hashes, tier);
-                None
-            }
-            Err(ApplyError::ArenaCapReached { placed }) => {
-                stop = true;
-                if had_blocks && worker_blocks.blocks.len() == 0 {
-                    note_cap_refusal(worker_blocks, worker_id, stored.blocks.len());
-                    worker_blocks.copies.clear();
-                    if let Some(view) = &worker_blocks.groups {
-                        view.restarted();
-                        worker_blocks.counters.group_dropped = view.dropped_blocks();
-                    }
-                    None
-                } else {
-                    note_cap_refusal(worker_blocks, worker_id, rest.len() - placed);
-                    worker_blocks.note_stored(
-                        blocks.iter().map(|b| b.seq_hash),
-                        &indexed,
-                        placed,
-                        tier,
-                    );
-                    let after = tail.iter().map(|b| SequenceHash::from(b.block_hash));
-                    worker_blocks.note_held_copies(after, tier);
-                    (placed != 0).then_some((parent_seq_hash, placed))
-                }
-            }
-        };
-        if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
-            let view_parent = view_missing_parent.or(parent);
-            let unnamed_before = view.unnamed_blocks();
-            let named: Vec<(SequenceHash, ContentHash)> = blocks
-                .iter()
-                .take(placed)
-                .map(|block| (block.seq_hash, block.content_hash))
-                .collect();
-            worker_blocks.counters.group_blocks += view.main_stored(view_parent, &named) as u64;
-            let unnamed_after = view.unnamed_blocks();
-            // main_stored only bumps unnamed when view_parent is missing from the view.
-            if unnamed_after != unnamed_before {
-                view_missing_parent = view_parent;
-            }
-            worker_blocks.counters.group_unnamed = unnamed_after;
         }
-        if stop {
-            break;
-        }
-        next_parent = blocks.last().map(|block| block.seq_hash);
-        rest = tail;
+    };
+    if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
+        let named: Vec<(SequenceHash, ContentHash)> = blocks
+            .iter()
+            .take(placed)
+            .map(|block| (block.seq_hash, block.content_hash))
+            .collect();
+        worker_blocks.counters.group_blocks += view.main_stored(parent, &named) as u64;
+        worker_blocks.counters.group_unnamed = view.unnamed_blocks();
+    }
+    if blocks.capacity() > SCRATCH_CAP {
+        blocks.clear();
+        blocks.shrink_to(SCRATCH_CAP);
+    }
+    if indexed.capacity() > SCRATCH_CAP {
+        indexed.clear();
+        indexed.shrink_to(SCRATCH_CAP);
     }
     worker_blocks.scratch_stored = blocks;
     worker_blocks.scratch_indexed = indexed;
@@ -1234,15 +1219,38 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         let mut seq_hashes = std::mem::take(&mut self.scratch_hashes);
         seq_hashes.clear();
         let over_cap = block_hashes.len() > SCRATCH_CAP;
+        // A single indexer call: removing a run across calls can split it at a chunk edge, and a
+        // split at the slab cap clears the worker.
         if over_cap {
-            for &h in block_hashes {
-                let seq_hash = SequenceHash::from(h);
-                if (device_fast || self.release(seq_hash, tier))
-                    && self.blocks.contains_key(seq_hash)
-                {
-                    push_bounded(&mut seq_hashes, seq_hash);
+            let mut view_chunk = Vec::new();
+            let mut seen = FxHashSet::default();
+            for chunk in block_hashes.chunks(SCRATCH_CAP) {
+                view_chunk.clear();
+                for &h in chunk {
+                    let seq_hash = SequenceHash::from(h);
+                    if !(device_fast || self.release(seq_hash, tier)) {
+                        continue;
+                    }
+                    if self.groups.is_some() {
+                        push_bounded(&mut view_chunk, seq_hash);
+                    }
+                    if self.blocks.contains_key(seq_hash) && seen.insert(seq_hash) {
+                        push_bounded(&mut seq_hashes, seq_hash);
+                    }
+                }
+                if !view_chunk.is_empty() {
+                    if let Some(view) = &self.groups {
+                        view.main_removed(&view_chunk);
+                    }
                 }
             }
+            drop(view_chunk);
+            drop(seen);
+            if !seq_hashes.is_empty() {
+                indexer.apply_removed(worker_id, &seq_hashes, &mut self.blocks);
+            }
+            seq_hashes.clear();
+            seq_hashes.shrink_to(SCRATCH_CAP);
         } else {
             let hashes = block_hashes.iter().map(|&h| SequenceHash::from(h));
             if device_fast {
@@ -1255,16 +1263,14 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                     }
                 }
             }
-        }
-        if !seq_hashes.is_empty() {
-            indexer.apply_removed(worker_id, &seq_hashes, &mut self.blocks);
-            if let Some(view) = &self.groups {
-                view.main_removed(&seq_hashes);
+            if !seq_hashes.is_empty() {
+                if self.blocks.len() != 0 {
+                    indexer.apply_removed(worker_id, &seq_hashes, &mut self.blocks);
+                }
+                if let Some(view) = &self.groups {
+                    view.main_removed(&seq_hashes);
+                }
             }
-        }
-        if over_cap {
-            seq_hashes.clear();
-            seq_hashes.shrink_to(SCRATCH_CAP);
         }
         self.scratch_hashes = seq_hashes;
     }

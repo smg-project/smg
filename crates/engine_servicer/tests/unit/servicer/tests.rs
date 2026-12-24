@@ -238,6 +238,89 @@ fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
         .expect("the server stops");
 }
 
+#[tokio::test]
+async fn health_reporter_emits_stable_per_instance_id_metadata() {
+    use smg_grpc_client::INSTANCE_ID_METADATA_KEY;
+    use tonic::Request;
+    use tonic_health::pb::{health_server::Health, HealthCheckRequest};
+
+    let a = HealthReporter::new(&[""], Arc::new(|| true));
+    let b = HealthReporter::new(&[""], Arc::new(|| true));
+    let id_of = |res: tonic::Response<tonic_health::pb::HealthCheckResponse>| {
+        res.metadata()
+            .get(INSTANCE_ID_METADATA_KEY)
+            .expect("smg-instance-id metadata present")
+            .to_str()
+            .expect("ascii instance id")
+            .to_owned()
+    };
+    let a1 = id_of(
+        a.check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("health check a1"),
+    );
+    let a2 = id_of(
+        a.check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("health check a2"),
+    );
+    let b1 = id_of(
+        b.check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("health check b1"),
+    );
+    assert!(!a1.is_empty());
+    assert_eq!(a1, a2, "same HealthReporter must emit a stable id");
+    assert_ne!(a1, b1, "distinct HealthReporters must emit distinct ids");
+}
+
+#[tokio::test]
+async fn a_channel_probe_reads_the_id_the_served_health_check_sends() {
+    use tonic::Request;
+    use tonic_health::pb::{health_server::Health, HealthCheckRequest};
+
+    let reporter = HealthReporter::new(&[""], Arc::new(|| true));
+    let sent = reporter
+        .check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("a health answer")
+        .metadata()
+        .get(smg_grpc_client::INSTANCE_ID_METADATA_KEY)
+        .expect("the instance id")
+        .to_str()
+        .expect("an ASCII id")
+        .to_owned();
+    assert_eq!(sent.len(), 32, "{sent}");
+    assert!(
+        sent.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{sent}"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+    let addr = listener.local_addr().expect("its address");
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let server = tokio::spawn(
+        transport::Server::builder()
+            .add_service(HealthServer::new(reporter))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let channel = smg_grpc_client::connect_channel(&format!("grpc://{addr}"))
+        .await
+        .expect("a channel");
+    let probed = channel.probe_instance_id().await.expect("a probe");
+    assert_eq!(probed.as_deref(), Some(sent.as_str()));
+    server.abort();
+}
+
 fn shared_with_relay(relay: Option<Arc<KvEventRelay>>) -> Shared {
     let metrics = ServicerMetrics::new(
         &Identity {
