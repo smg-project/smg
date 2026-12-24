@@ -120,6 +120,8 @@ pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
 
 #[cfg(feature = "controller")]
 type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
+/// The `bool` is `true` on a leader's apply and `false` on a follower's replay, whose rows
+/// come from the leader's journal: a hook writes rows of its own only when it is `true`.
 #[cfg(feature = "controller")]
 pub(crate) type Preparing =
     Box<dyn Fn(Needs, bool, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;

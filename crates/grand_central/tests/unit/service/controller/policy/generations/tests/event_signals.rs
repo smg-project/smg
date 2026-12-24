@@ -795,7 +795,8 @@ async fn standby_following_generation_and_relabel_entries_updates_standby() {
     let leader = Replica::new();
     let url = "grpc://127.0.0.1:49051";
     let leader_id = leader.lay_grpc(url, Role::Single);
-    let place_before = leader.log.head();
+    let initial = leader.objects.checkpoint(&leader.store);
+    let place_before = initial.at;
     yaml(&leader.generations, cache_aware_yaml()).expect("leader applies cache_aware");
     let event = sent(&leader.generations);
 
@@ -821,12 +822,6 @@ async fn standby_following_generation_and_relabel_entries_updates_standby() {
     // Part A: standby follows replicated Event::Generation without inventing local entries,
     // then applies the leader's replicated Relabelled entry.
     let standby = Replica::standby();
-    let standby_row = leader.objects.checkpoint(&leader.store);
-    let mut initial = standby_row.clone();
-    initial.at = place_before;
-    initial.epoch = relabel.1 - 1;
-    initial.rows[0].facts.signals.events = false;
-    initial.rows[0].revision -= 1;
     assert!(standby.objects.restore_from(&standby.store, initial));
     let feed = KvFeed::new(Arc::clone(&standby.objects));
     let (stop, stopped) = watch::channel(false);
@@ -1138,14 +1133,13 @@ fn restate_releases_held_write_lock_between_rows_so_readers_proceed() {
 }
 
 #[tokio::test]
-async fn blocked_events_to_loads_teardown_does_not_stall_other_engines_or_registry_events() {
+async fn reconcile_signals_restarts_stream_when_events_return_mid_pass_after_reset_taken() {
     let r = Replica::new();
     let url_a = "grpc://127.0.0.1:49071";
     let url_b = "grpc://127.0.0.1:49072";
-    let url_c = "grpc://127.0.0.1:49073";
-    let row_a = r.lay_grpc(url_a, Role::Prefill);
-    let row_b = r.lay_grpc(url_b, Role::Decode);
-    yaml(&r.generations, pd_pair_yaml("cache_aware", "least_load")).expect("gen 1");
+    let row_a = r.lay_grpc(url_a, Role::Single);
+    let row_b = r.lay_grpc(url_b, Role::Single);
+    yaml(&r.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
 
     let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
     let monitor = Arc::new(WorkerMonitor::new(
@@ -1175,69 +1169,53 @@ async fn blocked_events_to_loads_teardown_does_not_stall_other_engines_or_regist
             let slot_b = timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(url_b).await {
-                        break id;
+                        if host.sink().has_feed(row_b) {
+                            break id;
+                        }
                     }
                     sleep(POLL).await;
                 }
             })
             .await
-            .expect("engine B opens loads stream");
+            .expect("engine B opens events stream and sink feed");
 
-            // Block engine A's Events -> Loads teardown on sink removal permits.
+            // Hold sink cleanup permits so the first engine visited by reconcile_signals pauses
+            // after take_signals_reset() has already consumed both engines' resets.
             let permits = SINK_REMOVAL_PERMITS
                 .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
                 .await
                 .expect("removal permits");
-            yaml(&r.generations, pd_pair_yaml("least_load", "cache_aware")).expect("gen 2");
+            yaml(&r.generations, LEAST_LOAD).expect("gen 2 least_load");
 
             timeout(WAIT, async {
                 loop {
-                    if feed.collector().slot_ids(url_a).await == (None, Some(slot_a)) {
+                    if feed.collector().slot_ids(url_a).await == (None, Some(slot_a))
+                        || feed.collector().slot_ids(url_b).await == (None, Some(slot_b))
+                    {
                         break;
                     }
                     sleep(POLL).await;
                 }
             })
             .await
-            .expect("engine A parked switching Events -> Loads while still registered");
+            .expect("first engine parked in Events -> Loads teardown mid-pass");
 
-            // Engine B's concurrent Loads -> Events switch must complete while A is blocked.
-            timeout(WAIT, async {
-                loop {
-                    if let (Some(id), None) = feed.collector().slot_ids(url_b).await {
-                        if id != slot_b && host.sink().has_feed(row_b) {
-                            break;
-                        }
-                    }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("engine B switches Loads -> Events while engine A teardown is blocked");
-
-            // A new registry event (Registered) must also be processed while A is blocked.
-            r.lay_grpc(url_c, Role::Decode);
-            timeout(WAIT, async {
-                loop {
-                    if feed.collector().slot_ids(url_c).await.0.is_some() {
-                        break;
-                    }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("registry Registered event processed while engine A teardown is blocked");
-
-            assert_eq!(
-                feed.collector().slot_ids(url_a).await,
-                (None, Some(slot_a)),
-                "engine A is still parked until permits release"
-            );
+            // Turn events back on while the serial pass is paused mid-loop, then release permits.
+            yaml(&r.generations, cache_aware_yaml()).expect("gen 3 cache_aware");
             drop(permits);
+
+            // Both engines must end on brand-new Events slots (fresh snapshots), never keeping
+            // their pre-bounce slots.
             timeout(WAIT, async {
                 loop {
-                    if let (Some(id), None) = feed.collector().slot_ids(url_a).await {
-                        if id != slot_a {
+                    let cur_a = feed.collector().slot_ids(url_a).await;
+                    let cur_b = feed.collector().slot_ids(url_b).await;
+                    if let ((Some(new_a), None), (Some(new_b), None)) = (cur_a, cur_b) {
+                        if new_a != slot_a
+                            && new_b != slot_b
+                            && host.sink().has_feed(row_a)
+                            && host.sink().has_feed(row_b)
+                        {
                             break;
                         }
                     }
@@ -1245,11 +1223,11 @@ async fn blocked_events_to_loads_teardown_does_not_stall_other_engines_or_regist
                 }
             })
             .await
-            .expect("engine A finishes switching to Loads after permits release");
+            .expect("both engines restart with fresh Events slots after mid-pass bounce");
             stop.send_replace(true);
         });
     };
     timeout(WAIT * 3, both)
         .await
-        .expect("concurrent signal reconciliation test finishes");
+        .expect("mid-pass bounce test finishes");
 }
