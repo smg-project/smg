@@ -1121,10 +1121,10 @@ pub struct PreparedTools {
     key_sorted: OnceLock<Box<PreparedTools>>,
     /// Lazily cached DeepSeek tool-schema text, capped at
     /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
-    deepseek_schemas: OnceLock<Option<String>>,
+    deepseek_schemas: OnceLock<Option<Box<str>>>,
     /// Lazily cached compact sorted-key Kimi K3 tool-declaration JSON, capped
     /// at [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
-    kimi_k3_declare: OnceLock<Option<String>>,
+    kimi_k3_declare: OnceLock<Option<Box<str>>>,
 }
 
 impl PreparedTools {
@@ -1205,15 +1205,15 @@ impl PreparedTools {
     fn native_slot_and_builder(
         &self,
         format: NativeToolsFormat,
-    ) -> (&OnceLock<Option<String>>, NativeToolsBuilder) {
-        use crate::encoders::{
-            kimi_k3_xtml::render_tool_declare_json, render_request_tools_schemas,
-        };
+    ) -> (&OnceLock<Option<Box<str>>>, NativeToolsBuilder) {
         match format {
             NativeToolsFormat::DeepseekSchemas => (&self.deepseek_schemas, |slice| {
-                Ok(render_request_tools_schemas(slice))
+                Ok(crate::encoders::render_request_tools_schemas(slice))
             }),
-            NativeToolsFormat::KimiK3Declare => (&self.kimi_k3_declare, render_tool_declare_json),
+            NativeToolsFormat::KimiK3Declare => (
+                &self.kimi_k3_declare,
+                crate::encoders::kimi_k3_xtml::render_tool_declare_json,
+            ),
         }
     }
 
@@ -1247,7 +1247,7 @@ impl PreparedTools {
     fn native_tools_text_in<'a>(
         &self,
         tools: &[JsonValue],
-        slot: &'a OnceLock<Option<String>>,
+        slot: &'a OnceLock<Option<Box<str>>>,
         build: NativeToolsBuilder,
     ) -> Result<Cow<'a, str>> {
         if tools.is_empty() {
@@ -1258,7 +1258,7 @@ impl PreparedTools {
         }
         if let Some(cached) = slot.get() {
             return match cached {
-                Some(text) => Ok(Cow::Borrowed(text.as_str())),
+                Some(text) => Ok(Cow::Borrowed(text)),
                 None => build(tools).map(Cow::Owned),
             };
         }
@@ -1271,7 +1271,7 @@ impl PreparedTools {
     fn fill_native_tools_text<'a>(
         &self,
         tools: &[JsonValue],
-        slot: &'a OnceLock<Option<String>>,
+        slot: &'a OnceLock<Option<Box<str>>>,
         build: NativeToolsBuilder,
     ) -> Result<Cow<'a, str>> {
         debug_assert!(!tools.is_empty() && self.is_of(tools));
@@ -1303,7 +1303,7 @@ impl PreparedTools {
                         Some(&guard),
                     )
                 {
-                    let stored = slot.get_or_init(|| Some(text));
+                    let stored = slot.get_or_init(|| Some(text.into_boxed_str()));
                     stored.as_deref().map(Cow::Borrowed)
                 } else {
                     let _ = slot.set(None);
@@ -1323,6 +1323,15 @@ impl PreparedTools {
             .0
             .get()
             .is_some_and(Option::is_some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_slot_retained_bytes(&self, format: NativeToolsFormat) -> Option<usize> {
+        self.native_slot_and_builder(format)
+            .0
+            .get()
+            .and_then(Option::as_deref)
+            .map(str::len)
     }
 
     #[cfg(test)]
