@@ -2491,7 +2491,38 @@ pub(crate) mod tests {
         .unwrap() else {
             panic!("expected Direct");
         };
+        let V41Render::Direct {
+            spans: want_toolless,
+            ..
+        } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            None,
+            None,
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap()
+        else {
+            panic!("expected Direct toolless");
+        };
+        assert_eq!(
+            wiped.text(),
+            want_toolless.text(),
+            "non-function request tools must match tool-less render text"
+        );
+        assert_eq!(
+            wiped.controls(),
+            want_toolless.controls(),
+            "non-function request tools must match tool-less control spans"
+        );
         assert!(!wiped.text().contains("old_fn"));
+        assert!(
+            !wiped.text().contains("## Tools"),
+            "non-function request tools must render no tools section"
+        );
 
         let dev_before = [
             json!({"role": "developer", "content": ""}),

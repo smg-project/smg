@@ -270,6 +270,20 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
                 ]
             }),
         ];
+        drop(
+            tok41
+                .apply_chat_template_with_encoding(
+                    &img_msgs,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        thinking: Some(false),
+                        tools: Some(prep.tools()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("warm image scratch"),
+        );
         let ci0 = calls();
         let want_img_clean = tok41
             .apply_chat_template_with_encoding(
@@ -306,9 +320,10 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
             resolve_prompt_ids(&tok41, got_img_clean),
             want_img_clean_ids
         );
-        assert!(
-            img_warm_calls + 7 <= img_uncached_calls,
-            "warm image fallback must reuse cached schemas ({img_warm_calls} vs {img_uncached_calls})"
+        assert_eq!(
+            (img_uncached_calls, img_warm_calls),
+            (40, 33),
+            "exact per-thread alloc calls for uncached vs warm image-fallback V4.1 render"
         );
 
         let want_img_hostile = tok41
