@@ -37,10 +37,11 @@ pub use super::deepseek_v32::ThinkingMode;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
-        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
-        render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
-        task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
-        IncomingBlocks, Turn, KEPT_ROLES,
+        merge_tool_messages, push_arguments_dsml, push_response_format,
+        push_tools_and_response_format, render_system_message, render_v4_tools_head,
+        render_v4_tools_template, resolve_request_tools_schemas, sort_tool_results_by_call_order,
+        task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        V4_TOOLS_TAIL,
     },
     truthy, RendererProfile,
 };
@@ -55,7 +56,7 @@ use super::{
     marks::{self, control, PromptSink, SpanPrompt},
 };
 use crate::{
-    chat_template::{ChatTemplateContentFormat, ThinkingKeyName, ThinkingToggle},
+    chat_template::{ChatTemplateContentFormat, PreparedTools, ThinkingKeyName, ThinkingToggle},
     traits::RendererCapabilities,
 };
 
@@ -276,43 +277,26 @@ fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 
+/// Emits V4.1's tools section around pre-rendered mark-free `schemas` without
+/// formatting a temporary template copy.
+fn push_tools_schemas<S: PromptSink>(prompt: &mut S, schemas: &str) {
+    if schemas.is_empty() {
+        return;
+    }
+    static TOOLS_HEAD: OnceLock<String> = OnceLock::new();
+    let head = TOOLS_HEAD.get_or_init(|| render_v4_tools_head(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS));
+    prompt.push_str("\n\n");
+    prompt.push_marked(head);
+    prompt.push_str(schemas);
+    prompt.push_str(V4_TOOLS_TAIL);
+}
+
 #[inline]
 fn push_grounding_text<S: PromptSink>(prompt: &mut S, text: &str) {
     match mark_grounding_tokens(text) {
         Cow::Owned(marked) => prompt.push_marked(&marked),
         Cow::Borrowed(plain) => prompt.push_str(plain),
     }
-}
-
-/// Conservative pre-render guard: true for any message carrying `content_blocks`,
-/// a non-text `content` array part, or a marked array key/part key that could
-/// yield an `IMAGE` token after mark-stripping and `process_image_messages`.
-fn may_carry_image(messages: &[Value]) -> bool {
-    messages.iter().any(|msg| {
-        msg.as_object().is_some_and(|obj| {
-            obj.iter().any(|(k, v)| match (k.as_str(), v) {
-                ("content", Value::Array(parts)) => parts.iter().any(|part| {
-                    let Some(p) = part.as_object() else {
-                        return true;
-                    };
-                    let mut is_text = false;
-                    for (pk, pv) in p {
-                        if !pk.is_ascii() && marks::has_marks(pk) {
-                            return true;
-                        }
-                        if pk == "type" {
-                            is_text =
-                                matches!(pv.as_str(), Some("text" | "input_text" | "output_text"));
-                        }
-                    }
-                    !is_text
-                }),
-                ("content_blocks", Value::Array(_)) => true,
-                (key, Value::Array(_)) => !key.is_ascii() && marks::has_marks(key),
-                _ => false,
-            })
-        })
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -327,13 +311,36 @@ fn may_carry_image(messages: &[Value]) -> bool {
 static IMAGE_PLACEHOLDER_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 static IMAGE_TOKEN_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 
+const _: () = assert!(!IMAGE_PLACEHOLDER.is_empty() && !IMAGE.is_empty());
+
+#[cfg(test)]
+thread_local! {
+    static IMAGE_PLACEHOLDER_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IMAGE_TOKEN_FINDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn contains_lit(lock: &OnceLock<memmem::Finder<'static>>, needle: &'static str, s: &str) -> bool {
-    s.len() >= needle.len()
-        && lock
-            .get_or_init(|| memmem::Finder::new(needle.as_bytes()))
-            .find(s.as_bytes())
-            .is_some()
+    let nb = needle.as_bytes();
+    let Some(&lead) = nb.first() else {
+        return true;
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() < nb.len() {
+        return false;
+    }
+    let Some(pos) = memchr::memchr(lead, &bytes[..bytes.len() - nb.len() + 1]) else {
+        return false;
+    };
+    #[cfg(test)]
+    if std::ptr::eq(lock, &IMAGE_PLACEHOLDER_FINDER) {
+        IMAGE_PLACEHOLDER_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    } else if std::ptr::eq(lock, &IMAGE_TOKEN_FINDER) {
+        IMAGE_TOKEN_FINDER_CALLS.with(|c| c.set(c.get() + 1));
+    }
+    lock.get_or_init(|| memmem::Finder::new(nb))
+        .find(&bytes[pos..])
+        .is_some()
 }
 
 #[inline]
@@ -346,9 +353,11 @@ fn contains_image_token(s: &str) -> bool {
     contains_lit(&IMAGE_TOKEN_FINDER, IMAGE, s)
 }
 
-/// Validates `messages` against image-placeholder rules and reports whether
-/// [`process_image_messages`] needs to mutate any message.
-fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingError> {
+/// Validates `messages` against image-placeholder rules and reports
+/// `(needs_rewrite, has_content_blocks)`. `has_content_blocks` is complete when
+/// `needs_rewrite` is `false`; otherwise `process_image_messages` scans all messages.
+fn image_messages_need_rewrite(messages: &[Value]) -> Result<(bool, bool), DsEncodingError> {
+    let mut has_blocks = false;
     for msg in messages {
         let (role, content, reasoning, blocks) = match msg.as_object() {
             None => ("", None, None, None),
@@ -377,18 +386,19 @@ fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingErr
         // Validate in fixed order so object key order never chooses the error.
         validate_no_image_sp_tokens(content, reasoning)?;
         if matches!(content, Some(Value::Array(_))) {
-            return Ok(true);
+            return Ok((true, has_blocks));
         }
         if let Some(blocks) = blocks.and_then(Value::as_array) {
+            has_blocks = true;
             let content_is_text = matches!(content, Some(Value::String(_)));
             if (!content_is_text && !blocks.is_empty())
                 || content_blocks_need_rewrite(role, blocks)?
             {
-                return Ok(true);
+                return Ok((true, true));
             }
         }
     }
-    Ok(false)
+    Ok((false, has_blocks))
 }
 
 /// Validates `blocks` in place and returns whether [`process_content_blocks`] would rewrite any.
@@ -419,24 +429,32 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
     Ok(rewrite)
 }
 
-/// Mirrors the engine's `_normalize_messages` flattening plus the HF
-/// `_validate_no_image_sp_tokens` check (see the header comment above): list
-/// content collapses to the text V4.1 encodes, and no text may carry the image
-/// placeholder. A message's own content blocks go through the reference's
-/// image pass, and when they are its only content (no string content), their
-/// text blocks joined by a blank line become its content, as the reference
-/// fills it for every role.
-fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEncodingError> {
+/// Mirrors `_normalize_messages` / `_validate_no_image_sp_tokens`: flattens
+/// list content, rejects placeholder text, runs the `content_blocks` image
+/// pass, and fills missing string content from text blocks. The returned flag
+/// is set when any message carries `content_blocks` or an image became `IMAGE`;
+/// `render_v41_with_prepared` takes direct spans only when `false`, so every `IMAGE` write must set it.
+fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool), DsEncodingError> {
+    let mut needs_marked = false;
     for msg in &mut messages {
         let content = field(msg, "content");
         validate_no_image_sp_tokens(content, field(msg, "reasoning_content"))?;
         let content_is_text = matches!(content, Some(Value::String(_)));
         let flattened = match msg.get_mut("content") {
-            Some(Value::Array(parts)) => Some(flatten_content_parts_owned(parts)?),
+            Some(Value::Array(parts)) => {
+                Some(flatten_content_parts_owned(parts, &mut needs_marked)?)
+            }
             _ => None,
         };
         let blocks = match field(msg, "content_blocks") {
-            Some(Value::Array(blocks)) => Some(process_content_blocks(text(msg, "role"), blocks)?),
+            Some(Value::Array(blocks)) => {
+                needs_marked = true;
+                Some(process_content_blocks(
+                    text(msg, "role"),
+                    blocks,
+                    &mut needs_marked,
+                )?)
+            }
             _ => None,
         };
         if let Some(obj) = msg.as_object_mut() {
@@ -451,11 +469,14 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEnco
             }
         }
     }
-    Ok(messages)
+    Ok((messages, needs_marked))
 }
 
 /// Flattens owned content parts, moving a sole text part out without copying its string.
-fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingError> {
+fn flatten_content_parts_owned(
+    parts: &mut [Value],
+    wrote_image: &mut bool,
+) -> Result<Value, DsEncodingError> {
     if parts.is_empty() {
         return Ok(Value::String(String::new()));
     }
@@ -473,7 +494,7 @@ fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingE
             _ => Value::String(String::new()),
         });
     }
-    Ok(Value::String(flatten_content_parts(parts)?))
+    Ok(Value::String(flatten_content_parts(parts, wrote_image)?))
 }
 
 /// The text of processed content blocks as the reference writes it into a
@@ -494,11 +515,16 @@ fn blocks_text(blocks: &[Value]) -> String {
 /// a tool result's list content is walked the same way, and a text block may
 /// not carry the placeholder; any other block stays as it is, for
 /// `push_content_block` to mark.
-fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
+fn process_content_blocks(
+    role: &str,
+    blocks: &[Value],
+    wrote_image: &mut bool,
+) -> Result<Vec<Value>, DsEncodingError> {
     blocks
         .iter()
         .map(|block| match text(block, "type") {
             "image" | "image_url" if image_has_source(block) => {
+                *wrote_image = true;
                 Ok(json!({ "type": "text", "text": IMAGE }))
             }
             "image" | "image_url" => Err(DsEncodingError::InvalidMessage {
@@ -507,7 +533,7 @@ fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, Ds
             }),
             "tool_result" => match field(block, "content") {
                 Some(Value::Array(items)) => {
-                    let content = Value::Array(process_content_blocks(role, items)?);
+                    let content = Value::Array(process_content_blocks(role, items, wrote_image)?);
                     let mut block = block.clone();
                     if let Some(obj) = block.as_object_mut() {
                         obj.insert("content".to_string(), content);
@@ -564,7 +590,10 @@ fn validate_no_image_sp_tokens(
 /// `output_text`, `input_image`) and Anthropic-style (`image`) spellings.
 /// Image parts need no URL: SMG's `chat_utils::transform_content_field` strips
 /// the payload before the renderer runs, leaving a bare `{"type": "image"}`.
-fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
+fn flatten_content_parts(
+    parts: &[Value],
+    wrote_image: &mut bool,
+) -> Result<String, DsEncodingError> {
     let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
     for part in parts {
         match text(part, "type") {
@@ -575,7 +604,10 @@ fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
                 }
                 texts.push(s);
             }
-            "image" | "image_url" | "input_image" | "image_pil" => texts.push(IMAGE),
+            "image" | "image_url" | "input_image" | "image_pil" => {
+                *wrote_image = true;
+                texts.push(IMAGE);
+            }
             other => return Err(DsEncodingError::UnsupportedContentPart(other.to_string())),
         }
     }
@@ -629,11 +661,11 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
 /// reference's order, then the transition to the next turn.
 #[expect(clippy::too_many_arguments)]
-fn render_message<'m, S: PromptSink>(
+fn render_message<S: PromptSink>(
     prompt: &mut S,
     index: usize,
-    messages: &'m [Value],
-    carried_tools: Option<&Option<Vec<&'m Value>>>,
+    messages: &[Value],
+    carried_tools: Option<&(&[Value], Option<&PreparedTools>)>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     last_user_idx: Option<usize>,
@@ -641,13 +673,15 @@ fn render_message<'m, S: PromptSink>(
     effort_table: EffortTable,
     suppress_eos: bool,
 ) -> Result<(), DsEncodingError> {
-    let mut turn = Turn::read(index, messages)?;
-    if let Some(tools) = carried_tools {
-        turn.tools.clone_from(tools);
-    }
+    let turn = Turn::read(index, messages)?;
     push_prefix(prompt, &turn, thinking_mode, reasoning_effort, effort_table);
     match turn.role {
-        "system" => render_system(&turn, prompt),
+        "system" => match carried_tools {
+            Some(&(req_tools, prep)) => {
+                render_system_with_request_tools(&turn, req_tools, prep, prompt);
+            }
+            None => render_system(&turn, prompt),
+        },
         "developer" => render_developer(&turn, prompt)?,
         "user" => render_user(&turn, prompt),
         "latest_reminder" => {
@@ -674,6 +708,26 @@ fn render_message<'m, S: PromptSink>(
         last_user_idx,
         prompt,
     )
+}
+
+/// System turn carrying request-level tools (overriding any embedded turn
+/// tools, including wiping them when resolved schemas are empty). Kept out of
+/// line so `OnceLock` and `PreparedTools` lookup stay off tool-less turns.
+#[inline(never)]
+fn render_system_with_request_tools<S: PromptSink>(
+    turn: &Turn<'_>,
+    request_tools: &[Value],
+    prepared_tools: Option<&PreparedTools>,
+    prompt: &mut S,
+) {
+    let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
+    debug_assert!(!marks::has_marks(&schemas));
+    if turn.index > 0 {
+        prompt.push_control(SYSTEM);
+    }
+    prompt.push_str(turn.content);
+    push_tools_schemas(prompt, &schemas);
+    push_response_format(prompt, turn.response_format);
 }
 
 /// Writes the system token when the conversation opens with a
@@ -924,17 +978,26 @@ pub fn encode_messages(
         .map(|(marked, _)| marks::strip(&marked).into_owned())
 }
 
-/// Shared V4.1 renderer for both marked-string and direct-span sinks; request
-/// strings lose client marks before rendering.
-fn render_into<S: PromptSink>(
-    mut messages: Cow<'_, [Value]>,
-    request_tools: Option<&[Value]>,
+struct PreparedMessages<'a> {
+    full_messages: Cow<'a, [Value]>,
+    /// Caller's raw unstripped tools; only rendered via `resolve_request_tools_schemas`.
+    request_tools: Option<&'a [Value]>,
+    carrier_rank: usize,
+    last_user_idx: Option<usize>,
+    continued_final_message: bool,
+    effective_drop_thinking: bool,
+    needs_marked: bool,
+}
+
+/// Non-generic V4.1 preprocessing shared by marked-string and direct-span sinks.
+fn prepare_messages<'a>(
+    mut messages: Cow<'a, [Value]>,
+    request_tools: Option<&'a [Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
-    make_sink: impl FnOnce(&[Value]) -> S,
-) -> Result<(S, bool), DsEncodingError> {
+) -> Result<PreparedMessages<'a>, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -983,7 +1046,6 @@ fn render_into<S: PromptSink>(
             carrier.insert("response_format".into(), format);
         }
     }
-    let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
@@ -998,8 +1060,11 @@ fn render_into<S: PromptSink>(
         && full_messages
             .last()
             .is_some_and(|m| text(m, "role") == "assistant");
-    if image_messages_need_rewrite(&full_messages)? {
-        full_messages = Cow::Owned(process_image_messages(full_messages.into_owned())?);
+    let (need_rewrite, mut needs_marked) = image_messages_need_rewrite(&full_messages)?;
+    if need_rewrite {
+        let (rewritten, needs_marked_after) = process_image_messages(full_messages.into_owned())?;
+        full_messages = Cow::Owned(rewritten);
+        needs_marked |= needs_marked_after;
     }
     if merge_tool_messages_would_change(&full_messages, IncomingBlocks::Kept) {
         full_messages = Cow::Owned(merge_tool_messages(
@@ -1015,27 +1080,55 @@ fn render_into<S: PromptSink>(
     if request_tools.is_some() || full_messages.iter().any(has_tools) {
         effective_drop_thinking = false;
     }
-    if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
-        let last_user_idx = find_last_turn_index(&full_messages);
-        if drop_thinking_would_change_keeping(
+    let mut last_user_idx = find_last_turn_index(&full_messages);
+    if thinking_mode == ThinkingMode::Thinking
+        && effective_drop_thinking
+        && drop_thinking_would_change_keeping(
             &full_messages,
             last_user_idx,
             KEPT_ROLES,
             holds_image,
-        ) {
-            full_messages = Cow::Owned(drop_thinking_messages_keeping(
-                full_messages.into_owned(),
-                last_user_idx,
-                KEPT_ROLES,
-                holds_image,
-            ));
-        }
+        )
+    {
+        full_messages = Cow::Owned(drop_thinking_messages_keeping(
+            full_messages.into_owned(),
+            last_user_idx,
+            KEPT_ROLES,
+            holds_image,
+        ));
+        last_user_idx = find_last_turn_index(&full_messages);
     }
-    let mut sink = make_sink(&full_messages);
+    Ok(PreparedMessages {
+        full_messages,
+        request_tools,
+        carrier_rank,
+        last_user_idx,
+        continued_final_message,
+        effective_drop_thinking,
+        needs_marked,
+    })
+}
+
+fn render_prepared<S: PromptSink>(
+    prepared: PreparedMessages<'_>,
+    prepared_tools: Option<&PreparedTools>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    sink: &mut S,
+) -> Result<(), DsEncodingError> {
+    let PreparedMessages {
+        full_messages,
+        request_tools,
+        carrier_rank,
+        last_user_idx,
+        continued_final_message,
+        effective_drop_thinking,
+        needs_marked: _,
+    } = prepared;
     if params.add_default_bos_token {
         sink.push_control(BOS);
     }
-    let carrier = request_tools.as_ref().and_then(|_| {
+    let carrier = request_tools.and_then(|_| {
         full_messages
             .iter()
             .enumerate()
@@ -1043,18 +1136,14 @@ fn render_into<S: PromptSink>(
             .nth(carrier_rank)
             .map(|(index, _)| index)
     });
-    let carried_tools: Option<Vec<&Value>> = request_tools
-        .as_deref()
-        .map(tools_from_openai_format)
-        .filter(|tools| !tools.is_empty());
-    let last_user_idx = find_last_turn_index(&full_messages);
+    let carried = request_tools.map(|tools| (tools, prepared_tools));
     let last_idx = full_messages.len().saturating_sub(1);
     for idx in 0..full_messages.len() {
         render_message(
-            &mut sink,
+            sink,
             idx,
             &full_messages,
-            (carrier == Some(idx)).then_some(&carried_tools),
+            carried.as_ref().filter(|_| carrier == Some(idx)),
             thinking_mode,
             effective_drop_thinking,
             last_user_idx,
@@ -1063,7 +1152,7 @@ fn render_into<S: PromptSink>(
             continued_final_message && idx == last_idx,
         )?;
     }
-    Ok((sink, continued_final_message))
+    Ok(())
 }
 
 /// Charges user-turn overhead per message plus thinking-prefix bounds to cover
@@ -1108,64 +1197,110 @@ pub(crate) fn render_messages(
     params: EncodeParams,
     continue_final_message: bool,
 ) -> Result<(PromptScratchHold, bool), DsEncodingError> {
-    let mut scratch = PromptScratchHold::take();
-    let (_, continued) = render_into(
+    let prepared = prepare_messages(
         messages,
         request_tools,
         request_response_format,
         thinking_mode,
         params,
         continue_final_message,
-        |_| scratch.buf(),
     )?;
+    let continued = prepared.continued_final_message;
+    let mut scratch = PromptScratchHold::take();
+    render_prepared(prepared, None, thinking_mode, params, scratch.buf())?;
     Ok((scratch, continued))
 }
 
-/// Outcome of [`render_spans`]: direct spans with `continued_final_message`,
-/// or the unconsumed `messages` handed back for the marked fallback.
-pub(crate) enum SpanRender<'a> {
+/// Outcome of [`render_v41_with_prepared`]: direct spans for non-image prompts,
+/// or a marked scratch buffer for image / `content_blocks` prompts, from one
+/// preprocessing pass.
+pub(crate) enum V41Render {
     Direct {
         spans: SpanPrompt,
         continued_final_message: bool,
     },
-    Fallback(Cow<'a, [Value]>),
+    Marked {
+        marked: PromptScratchHold,
+        continued_final_message: bool,
+    },
 }
 
-/// Direct-span counterpart of [`render_messages`]: returns [`SpanRender::Fallback`]
-/// when `may_carry_image` requires the marked fallback (without invoking
-/// `request_response_format`), otherwise emits plain prompt text, control-token
-/// byte ranges, and `continued_final_message` in one pass without `marks::flatten`.
-pub(crate) fn render_spans<'a>(
-    messages: Cow<'a, [Value]>,
+/// Single-pass V4.1 renderer: runs preprocessing once and emits [`SpanPrompt`]
+/// directly unless an image token or `content_blocks` requires the marked path,
+/// consulting `prepared_tools`'s shared DeepSeek tool-schema cache on both roads.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn render_v41_with_prepared(
+    messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
-    request_response_format: impl FnOnce() -> Option<Value>,
+    prepared_tools: Option<&PreparedTools>,
+    request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
     prefix_reserve: usize,
-) -> Result<SpanRender<'a>, DsEncodingError> {
-    if may_carry_image(&messages) {
-        return Ok(SpanRender::Fallback(messages));
-    }
-    #[cfg(test)]
-    tests::V41_SPAN_CALLS.with(|c| c.set(c.get() + 1));
-    let (spans, continued_final_message) = render_into(
+) -> Result<V41Render, DsEncodingError> {
+    let prepared = prepare_messages(
         messages,
         request_tools,
-        request_response_format(),
+        request_response_format,
         thinking_mode,
         params,
         continue_final_message,
-        |full| {
-            let (bytes, controls) = base_span_capacity(full, thinking_mode, params, prefix_reserve);
-            SpanPrompt::with_capacity(bytes, controls)
-        },
     )?;
+    let continued_final_message = prepared.continued_final_message;
+    if prepared.needs_marked {
+        #[cfg(test)]
+        tests::V41_MARKED_CALLS.with(|c| c.set(c.get() + 1));
+        let mut scratch = PromptScratchHold::take();
+        render_prepared(
+            prepared,
+            prepared_tools,
+            thinking_mode,
+            params,
+            scratch.buf(),
+        )?;
+        return Ok(V41Render::Marked {
+            marked: scratch,
+            continued_final_message,
+        });
+    }
+    #[cfg(test)]
+    tests::V41_SPAN_CALLS.with(|c| c.set(c.get() + 1));
+    let (bytes, controls) = base_span_capacity(
+        &prepared.full_messages,
+        thinking_mode,
+        params,
+        prefix_reserve,
+    );
+    let mut spans = SpanPrompt::with_capacity(bytes, controls);
+    render_prepared(prepared, prepared_tools, thinking_mode, params, &mut spans)?;
     debug_assert!(!marks::has_marks(spans.text()));
-    Ok(SpanRender::Direct {
+    Ok(V41Render::Direct {
         spans,
         continued_final_message,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn render_v41(
+    messages: Cow<'_, [Value]>,
+    request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    continue_final_message: bool,
+    prefix_reserve: usize,
+) -> Result<V41Render, DsEncodingError> {
+    render_v41_with_prepared(
+        messages,
+        request_tools,
+        None,
+        request_response_format,
+        thinking_mode,
+        params,
+        continue_final_message,
+        prefix_reserve,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,13 +1312,25 @@ pub(crate) mod tests {
 
     thread_local! {
         pub(crate) static V41_SPAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static V41_MARKED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    use super::{super::deepseek_common::object_arguments_render_one_parameter_per_key_through, *};
-    use crate::chat_template::developer_messages_as_system;
+    use super::{
+        super::deepseek_common::{
+            object_arguments_render_one_parameter_per_key_through, USER_SP_TOKEN,
+        },
+        *,
+    };
+    use crate::chat_template::{
+        developer_messages_as_system, NativeToolsFormat, MAX_NATIVE_TOOLS_TEXT_BYTES,
+    };
 
     pub(crate) fn v41_span_calls() -> usize {
         V41_SPAN_CALLS.with(std::cell::Cell::get)
+    }
+
+    pub(crate) fn v41_marked_calls() -> usize {
+        V41_MARKED_CALLS.with(std::cell::Cell::get)
     }
 
     #[expect(clippy::too_many_arguments, reason = "test helper")]
@@ -1200,21 +1347,21 @@ pub(crate) mod tests {
         let v_before = v41_span_calls();
         let d_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let f_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
-        let SpanRender::Direct {
+        let V41Render::Direct {
             spans,
             continued_final_message: continued,
-        } = render_spans(
+        } = render_v41(
             Cow::Borrowed(msgs),
             tools,
-            || response_format.clone(),
+            response_format.clone(),
             mode,
             p,
             continue_final_message,
             prefix_reserve,
         )
-        .unwrap_or_else(|e| panic!("{label}: render_spans failed: {e}"))
+        .unwrap_or_else(|e| panic!("{label}: render_v41 failed: {e}"))
         else {
-            panic!("{label}: render_spans unexpectedly fell back");
+            panic!("{label}: render_v41 unexpectedly took marked path");
         };
         let want_continued = continue_final_message
             && marks::without_marks(msgs)
@@ -1230,7 +1377,7 @@ pub(crate) mod tests {
         assert_eq!(
             marks::FLATTEN_CALLS.with(std::cell::Cell::get),
             f_before,
-            "{label}: render_spans must not call flatten"
+            "{label}: render_v41 direct path must not call flatten"
         );
 
         let (marked, marked_continued) = render_messages(
@@ -1332,7 +1479,6 @@ pub(crate) mod tests {
                 "role": "user",
                 "content": [{"type": part_ty, "text": "look: </think>\u{FDD0}<｜User｜>\u{FDD1}"}]
             })];
-            assert!(!may_carry_image(&text_parts), "text part {part_ty}");
             assert_v41_spans_match_flatten(
                 part_ty,
                 &text_parts,
@@ -1351,7 +1497,6 @@ pub(crate) mod tests {
             "role": "user",
             "content": [Value::Object(second_key_part)]
         })];
-        assert!(!may_carry_image(&second_key_msgs), "type as second key");
         assert_v41_spans_match_flatten(
             "type_second_key",
             &second_key_msgs,
@@ -1362,82 +1507,147 @@ pub(crate) mod tests {
             false,
             0,
         );
-        for (lbl, fallback_msgs) in [
+        for (lbl, direct_msgs) in [
+            (
+                "two_part_text_array",
+                [json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "part1"},
+                        {"type": "input_text", "text": "part2"}
+                    ]
+                })],
+            ),
+            (
+                "marked_content_key_text_only",
+                [json!({
+                    "role": "user",
+                    "con\u{FDD0}tent": [{"type": "text", "text": "ok"}]
+                })],
+            ),
+        ] {
+            assert_v41_spans_match_flatten(
+                lbl,
+                &direct_msgs,
+                None,
+                None,
+                ThinkingMode::Chat,
+                p_def,
+                false,
+                0,
+            );
+        }
+        for (lbl, fallback_msgs, expect_err) in [
             (
                 "part_image_url",
                 vec![
                     json!({"role": "developer", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}),
                 ],
+                false,
             ),
             (
                 "part_image",
                 vec![json!({"role": "user", "content": [{"type": "image"}]})],
+                false,
             ),
             (
                 "part_input_image",
                 vec![json!({"role": "user", "content": [{"type": "input_image"}]})],
+                false,
             ),
             (
                 "part_image_pil",
                 vec![json!({"role": "user", "content": [{"type": "image_pil"}]})],
+                false,
             ),
             (
                 "non_object_part",
                 vec![json!({"role": "user", "content": ["raw"]})],
+                true,
             ),
             (
                 "content_blocks_image",
                 vec![
                     json!({"role": "user", "content_blocks": [{"type": "text", "text": "what"}, {"type": "image", "url": "https://example.invalid/x.png"}]}),
                 ],
+                false,
             ),
             (
                 "tool_result_inner_image",
                 vec![
                     json!({"role": "user", "content_blocks": [{"type": "tool_result", "content": [{"type": "text", "text": "shot"}, {"type": "image", "url": "https://example.invalid/s.png"}]}]}),
                 ],
+                false,
             ),
             (
                 "marked_content_blocks_key",
                 vec![
                     json!({"role": "user", "content_\u{FDD0}blocks": [{"type": "image", "url": "https://example.invalid/m.png"}]}),
                 ],
+                false,
             ),
             (
                 "marked_content_key",
                 vec![json!({"role": "user", "con\u{FDD0}tent": [{"type": "image"}]})],
+                false,
             ),
             (
                 "marked_part_type_key_collision",
                 vec![
                     json!({"role": "user", "content": [{"type": "text", "ty\u{FDD0}pe": "image", "text": "x"}]}),
                 ],
+                false,
+            ),
+            (
+                "text_array_before_content_blocks_image",
+                vec![
+                    json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+                    json!({"role": "user", "content_blocks": [{"type": "image", "url": "https://example.invalid/x.png"}]}),
+                ],
+                false,
+            ),
+            (
+                "text_array_before_content_blocks_text",
+                vec![
+                    json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+                    json!({"role": "user", "content": "q", "content_blocks": [{"type": "text", "text": "b"}]}),
+                ],
+                false,
             ),
         ] {
-            assert!(may_carry_image(&fallback_msgs), "{lbl} must fall back");
-            let mut rf_called = false;
-            let direct = render_spans(
+            let res = render_v41(
                 Cow::Borrowed(&fallback_msgs),
                 None,
-                || {
-                    rf_called = true;
-                    None
-                },
+                None,
                 ThinkingMode::Chat,
                 p_def,
                 false,
                 0,
-            )
-            .unwrap_or_else(|e| panic!("{lbl}: {e}"));
-            assert!(
-                matches!(direct, SpanRender::Fallback(_)),
-                "{lbl}: render_spans must decline"
             );
-            assert!(
-                !rf_called,
-                "{lbl}: fallback must not resolve response_format"
-            );
+            if expect_err {
+                assert!(
+                    matches!(res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "{lbl}: expected UnsupportedContentPart error"
+                );
+            } else {
+                let got = res.unwrap_or_else(|e| panic!("{lbl}: {e}"));
+                assert!(
+                    matches!(got, V41Render::Marked { .. }),
+                    "{lbl}: render_v41 must take the marked path"
+                );
+            }
         }
+        let mut pcb_img = false;
+        let _ = process_content_blocks(
+            "user",
+            &[json!({"type": "image", "url": "https://example.invalid/x.png"})],
+            &mut pcb_img,
+        )
+        .expect("process_content_blocks image");
+        assert!(
+            pcb_img,
+            "process_content_blocks must set wrote_image on IMAGE"
+        );
 
         let look = "<｜User｜>\u{FDD0}</think>\u{FDD1}<｜ref｜>a<｜/ref｜>";
         let tools = [json!({
@@ -1530,10 +1740,10 @@ pub(crate) mod tests {
     fn render_spans_base_capacity_honours_prefix_and_saturates() {
         let p_def = params(None);
         let msgs = [user("Hello")];
-        let SpanRender::Direct { mut spans, .. } = render_spans(
+        let V41Render::Direct { mut spans, .. } = render_v41(
             Cow::Borrowed(&msgs),
             None,
-            || None,
+            None,
             ThinkingMode::Chat,
             p_def,
             false,
@@ -1571,12 +1781,12 @@ pub(crate) mod tests {
             reasoning_effort: Some(ReasoningEffort::Max),
             ..p_def
         };
-        let SpanRender::Direct {
+        let V41Render::Direct {
             spans: mut s_think, ..
-        } = render_spans(
+        } = render_v41(
             Cow::Borrowed(&msgs),
             None,
-            || None,
+            None,
             ThinkingMode::Thinking,
             p_max,
             false,
@@ -1743,7 +1953,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn text_part_type_lists_stay_in_sync_across_guard_and_flatten() {
+    fn text_part_type_lists_stay_in_sync_across_render_v41_and_flatten() {
         let candidates = [
             "text",
             "input_text",
@@ -1759,30 +1969,630 @@ pub(crate) mod tests {
             "",
             "future_type",
         ];
+        let p_def = EncodeParams::default();
         for ty in candidates {
             let want_text = matches!(ty, "text" | "input_text" | "output_text");
-            let guard_is_text = !may_carry_image(&[
-                json!({"role": "user", "content": [{"type": ty, "text": "ok"}]}),
-            ]);
+            let want_image = matches!(ty, "image" | "image_url" | "input_image" | "image_pil");
+            let mut owned_img = false;
             let mut single = [json!({"type": ty, "text": "ok"})];
-            let owned_is_text = flatten_content_parts_owned(&mut single)
-                .is_ok_and(|v| v.as_str() == Some("ok"))
-                && single[0]["text"].is_null();
-            let flat_is_text = flatten_content_parts(&[
+            let owned_res = flatten_content_parts_owned(&mut single, &mut owned_img);
+            let mut flat_img = false;
+            let two_parts = [
                 json!({"type": ty, "text": "ok"}),
                 json!({"type": "text", "text": "tail"}),
-            ])
-            .is_ok_and(|s| s == "ok\n\ntail");
-            assert_eq!(guard_is_text, want_text, "may_carry_image on type={ty:?}");
-            assert_eq!(
-                owned_is_text, guard_is_text,
-                "flatten_content_parts_owned disagreed with may_carry_image on type={ty:?}"
+            ];
+            let flat_res = flatten_content_parts(&two_parts, &mut flat_img);
+            let v41_res = render_v41(
+                Cow::Owned(vec![json!({"role": "user", "content": two_parts})]),
+                None,
+                None,
+                ThinkingMode::Chat,
+                p_def,
+                false,
+                0,
             );
-            assert_eq!(
-                flat_is_text, guard_is_text,
-                "flatten_content_parts disagreed with may_carry_image on type={ty:?}"
+            if want_text {
+                assert!(
+                    owned_res.as_ref().is_ok_and(|v| v.as_str() == Some("ok"))
+                        && !owned_img
+                        && single[0]["text"].is_null(),
+                    "flatten_content_parts_owned must take text path on type={ty:?}"
+                );
+                assert!(
+                    flat_res.as_deref().is_ok_and(|s| s == "ok\n\ntail") && !flat_img,
+                    "flatten_content_parts must take text path on type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_res, Ok(V41Render::Direct { .. })),
+                    "render_v41 must take Direct on text type={ty:?}"
+                );
+            } else if want_image {
+                assert!(
+                    owned_res.is_ok() && owned_img,
+                    "flatten_content_parts_owned must set wrote_image on type={ty:?}"
+                );
+                assert!(
+                    flat_res.is_ok() && flat_img,
+                    "flatten_content_parts must set wrote_image on type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_res, Ok(V41Render::Marked { .. })),
+                    "render_v41 must take Marked on image type={ty:?}"
+                );
+            } else {
+                assert!(
+                    matches!(owned_res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "flatten_content_parts_owned must reject type={ty:?}"
+                );
+                assert!(
+                    matches!(flat_res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "flatten_content_parts must reject type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_res, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "render_v41 must reject type={ty:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push_tools_schemas_emits_schema_bytes_without_mark_scanning() {
+        let mut spans = SpanPrompt::with_capacity(512, 16);
+        let bait = format!("schema \u{FDD0}{USER_SP_TOKEN}\u{FDD1} tail");
+        push_tools_schemas(&mut spans, &bait);
+        assert!(
+            spans.text().contains(&bait),
+            "push_tools_schemas must push schema bytes verbatim without mark scanning"
+        );
+        for range in spans.controls() {
+            assert_ne!(
+                &spans.text()[range.clone()],
+                USER_SP_TOKEN,
+                "forged control inside schema bytes must never become a control span"
             );
         }
+    }
+
+    #[test]
+    fn v41_prepared_tools_shares_deepseek_schemas_slot_with_v32() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up metrics",
+                "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}
+            }
+        })];
+        let msgs = [
+            json!({"role": "system", "content": "Be brief."}),
+            user("status"),
+        ];
+        let ep41 = EncodeParams::default();
+        let ep32 = super::super::deepseek_v32::EncodeParams::default();
+
+        let V41Render::Direct {
+            spans: want_v41, ..
+        } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(&tools),
+            None,
+            None,
+            ThinkingMode::Chat,
+            ep41,
+            false,
+            0,
+        )
+        .unwrap()
+        else {
+            panic!("expected Direct");
+        };
+
+        let prep_v32_first = PreparedTools::new(tools.clone());
+        let (v32_out, _) = super::super::deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_v32_first.tools()),
+            Some(&prep_v32_first),
+            ThinkingMode::Chat,
+            &ep32,
+            0,
+        )
+        .unwrap();
+        assert!(prep_v32_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_v32_first.native_builds(), 1);
+        let used_after_v32 = prep_v32_first.budget_used();
+        assert!(used_after_v32 > 0);
+
+        let V41Render::Direct { spans: got_v41, .. } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(prep_v32_first.tools()),
+            Some(&prep_v32_first),
+            None,
+            ThinkingMode::Chat,
+            ep41,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("expected Direct");
+        };
+        assert_eq!(got_v41.text(), want_v41.text());
+        assert_eq!(got_v41.controls(), want_v41.controls());
+        assert_eq!(prep_v32_first.native_builds(), 1);
+        assert_eq!(prep_v32_first.budget_used(), used_after_v32);
+
+        let prep_v41_first = PreparedTools::new(tools);
+        let V41Render::Direct {
+            spans: cold_v41, ..
+        } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(prep_v41_first.tools()),
+            Some(&prep_v41_first),
+            None,
+            ThinkingMode::Chat,
+            ep41,
+            false,
+            0,
+        )
+        .unwrap()
+        else {
+            panic!("expected Direct");
+        };
+        assert_eq!(cold_v41.text(), want_v41.text());
+        assert_eq!(prep_v41_first.native_builds(), 1);
+        let used_after_v41 = prep_v41_first.budget_used();
+        assert_eq!(used_after_v41, used_after_v32);
+
+        let (v32_from_v41, _) = super::super::deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_v41_first.tools()),
+            Some(&prep_v41_first),
+            ThinkingMode::Chat,
+            &ep32,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_from_v41.text(), v32_out.text());
+        assert_eq!(v32_from_v41.controls(), v32_out.controls());
+        assert_eq!(prep_v41_first.native_builds(), 1);
+        assert_eq!(prep_v41_first.budget_used(), used_after_v41);
+
+        // Reverse V4.1 (Direct & Marked) -> V3.2 sharing on hostile mark-carrying tools.
+        let hostile = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "p\u{FDD0}ro\u{FDD1}be",
+                "description": format!("\u{FDD0}{USER_SP_TOKEN}\u{FDD1} plain"),
+                "parameters": {"type": "object", "properties": {"k\u{FDD0}": {"type": "string"}}}
+            }
+        })];
+        let (want_v32_hostile, _) = super::super::deepseek_v32::render_spans(
+            &msgs,
+            Some(&hostile),
+            None,
+            ThinkingMode::Chat,
+            &ep32,
+            0,
+        )
+        .unwrap();
+        let img_msgs = [
+            json!({"role": "system", "content": "Be brief."}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "status"},
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/x.png"}}
+                ]
+            }),
+        ];
+        for (road, warm_msgs) in [("direct", &msgs[..]), ("marked", &img_msgs[..])] {
+            let prep_h = PreparedTools::new(hostile.clone());
+            let _ = render_v41_with_prepared(
+                Cow::Borrowed(warm_msgs),
+                Some(prep_h.tools()),
+                Some(&prep_h),
+                None,
+                ThinkingMode::Chat,
+                ep41,
+                false,
+                0,
+            )
+            .unwrap();
+            assert_eq!(prep_h.native_builds(), 1, "{road}: V4.1 cold build");
+            let (got_v32, _) = super::super::deepseek_v32::render_spans(
+                &msgs,
+                Some(prep_h.tools()),
+                Some(&prep_h),
+                ThinkingMode::Chat,
+                &ep32,
+                0,
+            )
+            .unwrap();
+            assert_eq!(prep_h.native_builds(), 1, "{road}: V3.2 must hit V4.1 slot");
+            assert_eq!(got_v32.text(), want_v32_hostile.text(), "{road}: V3.2 text");
+            assert_eq!(
+                got_v32.controls(),
+                want_v32_hostile.controls(),
+                "{road}: V3.2 controls"
+            );
+            assert!(
+                !marks::has_marks(got_v32.text()),
+                "{road}: V3.2 leaked marks"
+            );
+        }
+    }
+
+    #[test]
+    fn v41_prepared_tools_direct_and_marked_roads_both_use_cache() {
+        let marked_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "m\u{FDD0}ar\u{FDD1}ked",
+                "description": format!("desc \u{FDD0}{USER_SP_TOKEN}\u{FDD1}"),
+                "parameters": {"type": "object", "properties": {"k\u{FDD0}": {"type": "string"}}}
+            }
+        })];
+        let want_schemas =
+            super::super::deepseek_common::render_request_tools_schemas(&marked_tools);
+        let ep = EncodeParams::default();
+
+        let plain_msgs = [json!({"role": "system", "content": "sys"}), user("hi")];
+        let prep_direct = PreparedTools::new(marked_tools.clone());
+        let d0 = v41_span_calls();
+        let m0 = v41_marked_calls();
+        for pass in ["cold", "warm"] {
+            let V41Render::Direct { spans, .. } = render_v41_with_prepared(
+                Cow::Borrowed(&plain_msgs),
+                Some(prep_direct.tools()),
+                Some(&prep_direct),
+                None,
+                ThinkingMode::Chat,
+                ep,
+                false,
+                0,
+            )
+            .unwrap() else {
+                panic!("{pass}: expected Direct");
+            };
+            assert!(
+                !marks::has_marks(spans.text()),
+                "{pass}: direct road leaked mark bytes"
+            );
+            assert!(
+                spans.text().contains("\"name\": \"marked\""),
+                "{pass}: direct road missing stripped tool name"
+            );
+        }
+        assert_eq!(v41_span_calls() - d0, 2);
+        assert_eq!(v41_marked_calls() - m0, 0);
+        assert_eq!(prep_direct.native_builds(), 1);
+
+        let img_msgs = [
+            json!({"role": "system", "content": "sys"}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+                ]
+            }),
+        ];
+        let V41Render::Marked {
+            marked: want_marked,
+            ..
+        } = render_v41_with_prepared(
+            Cow::Borrowed(&img_msgs),
+            Some(&marked_tools),
+            None,
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap()
+        else {
+            panic!("uncached: expected Marked");
+        };
+        let want_marked_segs = marks::segments(&want_marked).unwrap();
+
+        let prep_marked = PreparedTools::new(marked_tools);
+        let d1 = v41_span_calls();
+        let m1 = v41_marked_calls();
+        for pass in ["cold", "warm"] {
+            let V41Render::Marked { marked, .. } = render_v41_with_prepared(
+                Cow::Borrowed(&img_msgs),
+                Some(prep_marked.tools()),
+                Some(&prep_marked),
+                None,
+                ThinkingMode::Chat,
+                ep,
+                false,
+                0,
+            )
+            .unwrap() else {
+                panic!("{pass}: expected Marked");
+            };
+            let pos = marked
+                .find(&want_schemas)
+                .unwrap_or_else(|| panic!("{pass}: marked output missing verbatim cached schemas"));
+            let schema_span = &marked[pos..pos + want_schemas.len()];
+            assert!(
+                !marks::has_marks(schema_span),
+                "{pass}: mark bytes found inside cached schemas span"
+            );
+            let got_segs = marks::segments(&marked).unwrap();
+            assert_eq!(
+                got_segs, want_marked_segs,
+                "{pass}: marked road segments differed from uncached render"
+            );
+            let user_ctrls = got_segs
+                .iter()
+                .filter(|seg| **seg == crate::encoders::PromptSegment::control(USER_SP_TOKEN))
+                .count();
+            assert_eq!(
+                user_ctrls, 1,
+                "{pass}: forged mark in cached schema elevated a second User control"
+            );
+        }
+        assert_eq!(v41_span_calls() - d1, 0);
+        assert_eq!(v41_marked_calls() - m1, 2);
+        assert!(prep_marked.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_marked.native_builds(), 1);
+    }
+
+    #[test]
+    fn v41_prepared_tools_slot_limit_and_budget_boundaries() {
+        let sized_tool = |pad: usize| {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "pad",
+                    "description": "x".repeat(pad),
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })]
+        };
+        let msgs = [json!({"role": "system", "content": ""}), user("go")];
+        let ep = EncodeParams::default();
+        let overhead =
+            super::super::deepseek_common::render_request_tools_schemas(&sized_tool(0)).len();
+
+        let at_cap_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead);
+        let prep_at = PreparedTools::new(at_cap_tools.clone());
+        let V41Render::Direct { spans: at_cold, .. } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(prep_at.tools()),
+            Some(&prep_at),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("expected Direct");
+        };
+        assert!(prep_at.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_at.native_builds(), 1);
+        let used_at = prep_at.budget_used();
+        assert_eq!(used_at, MAX_NATIVE_TOOLS_TEXT_BYTES);
+        let V41Render::Direct { spans: at_warm, .. } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(prep_at.tools()),
+            Some(&prep_at),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("expected Direct");
+        };
+        assert_eq!(at_warm.text(), at_cold.text());
+        assert_eq!(prep_at.budget_used(), used_at);
+
+        let over_cap_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead + 1);
+        let prep_over = PreparedTools::new(over_cap_tools);
+        for pass in ["cold", "warm"] {
+            let V41Render::Direct { spans, .. } = render_v41_with_prepared(
+                Cow::Borrowed(&msgs),
+                Some(prep_over.tools()),
+                Some(&prep_over),
+                None,
+                ThinkingMode::Chat,
+                ep,
+                false,
+                0,
+            )
+            .unwrap() else {
+                panic!("{pass}: expected Direct");
+            };
+            assert!(
+                spans.text().contains("\"name\": \"pad\""),
+                "{pass}: over-cap tool missing from output"
+            );
+            assert!(
+                !prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{pass}: over-cap tool must not populate slot"
+            );
+        }
+        assert_eq!(prep_over.native_builds(), 1);
+
+        let prep_evicted = PreparedTools::new(sized_tool(64));
+        let cap = prep_evicted.budget_cap_for_native();
+        assert!(prep_evicted.precharge_budget_for_test(cap));
+        for pass in ["cold", "warm"] {
+            let V41Render::Direct { spans, .. } = render_v41_with_prepared(
+                Cow::Borrowed(&msgs),
+                Some(prep_evicted.tools()),
+                Some(&prep_evicted),
+                None,
+                ThinkingMode::Chat,
+                ep,
+                false,
+                0,
+            )
+            .unwrap() else {
+                panic!("{pass}: expected Direct");
+            };
+            assert!(
+                spans.text().contains(&"x".repeat(64)),
+                "{pass}: evicted over-budget tool missing from output"
+            );
+            assert!(
+                !prep_evicted.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{pass}: evicted over-budget tool must not populate slot"
+            );
+        }
+        assert_eq!(prep_evicted.native_builds(), 1);
+    }
+
+    #[test]
+    fn v41_prepared_tools_guards_foreign_slice_empty_wipe_and_failing_turns() {
+        let ep = EncodeParams::default();
+        let tools_a = vec![json!({
+            "type": "function",
+            "function": {"name": "alpha", "description": "desc_A", "parameters": {}}
+        })];
+        let tools_b = vec![json!({
+            "type": "function",
+            "function": {"name": "alpha", "description": "desc_B", "parameters": {}}
+        })];
+        let prep_a = PreparedTools::new(tools_a);
+        let msgs = [json!({"role": "system", "content": "sys"}), user("hi")];
+
+        let _ = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(prep_a.tools()),
+            Some(&prep_a),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(prep_a.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+
+        let V41Render::Direct { spans: foreign, .. } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            Some(&tools_b),
+            Some(&prep_a),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("expected Direct");
+        };
+        assert!(foreign.text().contains("desc_B"));
+        assert!(!foreign.text().contains("desc_A"));
+
+        let prep_non_fn = PreparedTools::new(vec![json!({"type": "other", "name": "x"})]);
+        let embedded_sys = [
+            json!({
+                "role": "system",
+                "content": "sys",
+                "tools": [{"type": "function", "function": {"name": "old_fn", "parameters": {}}}]
+            }),
+            user("hi"),
+        ];
+        let V41Render::Direct { spans: wiped, .. } = render_v41_with_prepared(
+            Cow::Borrowed(&embedded_sys),
+            Some(prep_non_fn.tools()),
+            Some(&prep_non_fn),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("expected Direct");
+        };
+        let V41Render::Direct {
+            spans: want_toolless,
+            ..
+        } = render_v41_with_prepared(
+            Cow::Borrowed(&msgs),
+            None,
+            None,
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .unwrap()
+        else {
+            panic!("expected Direct toolless");
+        };
+        assert_eq!(
+            wiped.text(),
+            want_toolless.text(),
+            "non-function request tools must match tool-less render text"
+        );
+        assert_eq!(
+            wiped.controls(),
+            want_toolless.controls(),
+            "non-function request tools must match tool-less control spans"
+        );
+        assert!(!wiped.text().contains("old_fn"));
+        assert!(
+            !wiped.text().contains("## Tools"),
+            "non-function request tools must render no tools section"
+        );
+
+        let dev_before = [
+            json!({"role": "developer", "content": ""}),
+            json!({"role": "system", "content": "sys"}),
+            user("hi"),
+        ];
+        let prep_cold = PreparedTools::new(tools_b.clone());
+        assert!(render_v41_with_prepared(
+            Cow::Borrowed(&dev_before),
+            Some(prep_cold.tools()),
+            Some(&prep_cold),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .is_err());
+        assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(render_v41_with_prepared(
+            Cow::Borrowed(&dev_before),
+            Some(prep_a.tools()),
+            Some(&prep_a),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .is_err());
+
+        let dev_after = [
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "developer", "content": ""}),
+            user("hi"),
+        ];
+        assert!(render_v41_with_prepared(
+            Cow::Borrowed(&dev_after),
+            Some(prep_a.tools()),
+            Some(&prep_a),
+            None,
+            ThinkingMode::Chat,
+            ep,
+            false,
+            0,
+        )
+        .is_err());
     }
 
     fn user(q: &str) -> Value {
@@ -2137,32 +2947,213 @@ pub(crate) mod tests {
 
     #[test]
     fn image_placeholder_and_token_memmem_match_str_contains() {
-        for (needle, check) in [
+        for (needle, check, lead_decoy) in [
             (
                 IMAGE_PLACEHOLDER,
                 contains_image_placeholder as fn(&str) -> bool,
+                "<",
             ),
-            (IMAGE, contains_image_token as fn(&str) -> bool),
+            (IMAGE, contains_image_token as fn(&str) -> bool, "\u{FFFD}"),
         ] {
+            let finder = memmem::Finder::new(needle.as_bytes());
             let cut_end = &needle[..needle.len() - needle.chars().next_back().unwrap().len_utf8()];
             let cut_start = &needle[needle.chars().next().unwrap().len_utf8()..];
             let cases = [
                 String::new(),
                 "hi".to_string(),
                 "Hello, how are you today?".to_string(),
+                lead_decoy.to_string(),
+                format!("{}{lead_decoy}", "a".repeat(needle.len() + 4)),
                 needle.to_string(),
                 format!("{needle}tail"),
                 format!("head{needle}"),
+                format!("{lead_decoy}{needle}"),
+                format!("{lead_decoy}mid{needle}"),
                 format!("日本語{needle}😀"),
                 format!("{needle}mid{needle}"),
                 cut_end.to_string(),
                 format!("pre{cut_end}post"),
                 cut_start.to_string(),
                 format!("pre{cut_start}post"),
+                format!("\u{FDCF}{IMAGE_PLACEHOLDER}\u{FDD2}"),
+                format!("\u{FDD1}{IMAGE_PLACEHOLDER}\u{FDD0}"),
+                format!("\u{F000}｜\u{FFFD}{needle}"),
             ];
             for s in &cases {
-                assert_eq!(check(s), s.contains(needle), "needle={needle:?} s={s:?}");
+                let want = finder.find(s.as_bytes()).is_some();
+                assert_eq!(want, s.contains(needle), "needle={needle:?} s={s:?}");
+                assert_eq!(check(s), want, "needle={needle:?} s={s:?}");
             }
+        }
+    }
+
+    #[test]
+    fn image_placeholder_and_token_prefilter_100k_generated_and_tail_bounds() {
+        for (name, needle, check, counter, other_counter, lead_decoy) in [
+            (
+                "image_placeholder",
+                IMAGE_PLACEHOLDER,
+                contains_image_placeholder as fn(&str) -> bool,
+                &IMAGE_PLACEHOLDER_FINDER_CALLS,
+                &IMAGE_TOKEN_FINDER_CALLS,
+                "<",
+            ),
+            (
+                "image_token",
+                IMAGE,
+                contains_image_token as fn(&str) -> bool,
+                &IMAGE_TOKEN_FINDER_CALLS,
+                &IMAGE_PLACEHOLDER_FINDER_CALLS,
+                "\u{FFFD}",
+            ),
+        ] {
+            let finder = memmem::Finder::new(needle.as_bytes());
+
+            let plain = "a".repeat(256);
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            assert!(
+                !check(&plain),
+                "plain text matched {name} len={}",
+                plain.len()
+            );
+            assert_eq!(
+                counter.with(std::cell::Cell::get),
+                0,
+                "plain text without lead byte must skip {name} memmem finder"
+            );
+            assert_eq!(
+                other_counter.with(std::cell::Cell::get),
+                0,
+                "{name} scan must not increment the other finder counter"
+            );
+
+            // Lead byte only in trailing `needle.len() - 1` bytes (including last byte): skip finder.
+            let tail_pad = "a".repeat(needle.len() - lead_decoy.len());
+            let tail_start = format!(
+                "{}{lead_decoy}{}",
+                "b".repeat(32),
+                "c".repeat(needle.len() - lead_decoy.len() - 1)
+            );
+            let tail_last = format!("{tail_pad}{lead_decoy}");
+            for s in [&tail_start, &tail_last] {
+                counter.with(|c| c.set(0));
+                other_counter.with(|c| c.set(0));
+                assert!(!check(s), "tail-only lead must not match {name} s={s:?}");
+                assert_eq!(
+                    counter.with(std::cell::Cell::get),
+                    0,
+                    "tail-only lead must skip {name} memmem finder s={s:?}"
+                );
+                assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+            }
+
+            let at_end = format!("{}{needle}", "z".repeat(37));
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            assert!(check(&at_end), "{name} at very end must match s={at_end:?}");
+            assert_eq!(
+                counter.with(std::cell::Cell::get),
+                1,
+                "{name} at very end must invoke its memmem finder once s={at_end:?}"
+            );
+            assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+
+            let mut rng = 0x517c_c1b7_2722_0a95u64 ^ (needle.len() as u64);
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let atoms = [
+                "a",
+                "bcde",
+                lead_decoy,
+                "<",
+                "\u{FDD0}",
+                "\u{FDD1}",
+                "｜",
+                "\u{FFFD}",
+                &needle[..needle.len() / 2],
+                &needle[needle.len() / 2..],
+                needle,
+            ];
+            let (
+                mut short_cases,
+                mut memchr_miss_cases,
+                mut finder_no_match_cases,
+                mut match_cases,
+            ) = (0usize, 0usize, 0usize, 0usize);
+            counter.with(|c| c.set(0));
+            other_counter.with(|c| c.set(0));
+            for case in 0..50_000usize {
+                let mut s = String::new();
+                let parts = match case % 4 {
+                    0 => 8 + (next() % 8) as usize,
+                    1 => 12 + (next() % 12) as usize,
+                    2 => 16 + (next() % 16) as usize,
+                    _ => 24 + (next() % 24) as usize,
+                };
+                for _ in 0..parts {
+                    let idx = match case % 5 {
+                        0 => (next() % 2) as usize,           // lead absent
+                        1 => (next() % 8) as usize,           // dense lead decoys
+                        _ => (next() as usize) % atoms.len(), // mixed + split/full needles
+                    };
+                    s.push_str(atoms[idx]);
+                }
+                let want = finder.find(s.as_bytes()).is_some();
+                let before = counter.with(std::cell::Cell::get);
+                let got = check(&s);
+                let called = counter.with(std::cell::Cell::get) - before;
+                assert_eq!(got, want, "case={case} {name} s={s:?}");
+                let lead = needle.as_bytes()[0];
+                if s.len() < needle.len() {
+                    assert_eq!(called, 0, "short input must not invoke {name} finder");
+                    short_cases += 1;
+                } else if !s.as_bytes()[..=s.len() - needle.len()].contains(&lead) {
+                    assert_eq!(
+                        called, 0,
+                        "case={case} {name}: absent lead byte in valid starts must skip finder"
+                    );
+                    assert!(!got, "skipped {name} finder cannot return true");
+                    memchr_miss_cases += 1;
+                } else if !got {
+                    assert_eq!(
+                        called, 1,
+                        "case={case} {name}: lead byte in valid starts must invoke finder once"
+                    );
+                    finder_no_match_cases += 1;
+                } else {
+                    assert_eq!(
+                        called, 1,
+                        "case={case} {name}: matching input must invoke finder once"
+                    );
+                    match_cases += 1;
+                }
+            }
+            assert_eq!(other_counter.with(std::cell::Cell::get), 0);
+            assert_eq!(
+                short_cases + memchr_miss_cases + finder_no_match_cases + match_cases,
+                50_000
+            );
+            assert!(
+                short_cases >= 1_000,
+                "{name}: expected >=1000 short cases, got {short_cases}"
+            );
+            assert!(
+                memchr_miss_cases >= 8_000,
+                "{name}: expected >=8000 memchr-miss cases, got {memchr_miss_cases}"
+            );
+            assert!(
+                finder_no_match_cases >= 11_000,
+                "{name}: expected >=11000 finder-no-match cases, got {finder_no_match_cases}"
+            );
+            assert!(
+                match_cases >= 25_000,
+                "{name}: expected >=25000 match cases, got {match_cases}"
+            );
         }
     }
 
@@ -2774,7 +3765,7 @@ pub(crate) mod tests {
             }
             let msgs = [Value::Object(m)];
             super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
-            assert!(!image_messages_need_rewrite(&msgs).unwrap());
+            assert!(!image_messages_need_rewrite(&msgs).unwrap().0);
             assert_eq!(
                 super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.get()),
                 usize::from(len <= SMALL_OBJECT_MAX),
@@ -2792,7 +3783,7 @@ pub(crate) mod tests {
         {
             let msgs = [leading_array.clone(), after_rewrite];
             assert!(
-                image_messages_need_rewrite(&msgs).unwrap(),
+                image_messages_need_rewrite(&msgs).unwrap().0,
                 "after_rewrite case {i}"
             );
             let err = encode_messages(&msgs, ThinkingMode::Chat, &params(None)).unwrap_err();
@@ -2805,7 +3796,11 @@ pub(crate) mod tests {
             leading_array,
             json!({ "role": "user", "content": "ok", "content_blocks": [{ "type": "image" }] }),
         ];
-        assert!(image_messages_need_rewrite(&rewrite_then_no_source).unwrap());
+        assert!(
+            image_messages_need_rewrite(&rewrite_then_no_source)
+                .unwrap()
+                .0
+        );
         let err = encode_messages(&rewrite_then_no_source, ThinkingMode::Chat, &params(None))
             .unwrap_err();
         assert!(
@@ -2824,7 +3819,8 @@ pub(crate) mod tests {
     fn the_image_step_keeps_a_plain_message_as_it_came() {
         let conversation = vec![json!({ "role": "user", "content": "plain text" })];
         let text = conversation[0]["content"].as_str().map(str::as_ptr);
-        let processed = process_image_messages(conversation).expect("no image token in the text");
+        let (processed, _) =
+            process_image_messages(conversation).expect("no image token in the text");
         assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
     }
 
@@ -3071,7 +4067,7 @@ pub(crate) mod tests {
                 }
                 msgs.push(Value::Object(m));
             }
-            let normalized = process_image_messages(marks::into_without_marks(msgs))
+            let (normalized, _) = process_image_messages(marks::into_without_marks(msgs))
                 .expect("generated shapes are valid");
             let mode = if next() % 2 == 0 {
                 ThinkingMode::Thinking

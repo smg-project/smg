@@ -925,9 +925,10 @@ async fn execute_fanout_pd(
             build_fanout_prepared_encodes(&mut subs, input, workers)?
                 .into_iter()
                 .map(|job| {
+                    let encoders = job.encoders();
                     let deadline = job.deadline();
                     let send = job.dispatch(count.share());
-                    (Some(launch_prepared_encode(send)), Some(deadline))
+                    (Some(launch_prepared_encode(encoders, send)), Some(deadline))
                 })
                 .collect()
         } else {
@@ -1099,9 +1100,10 @@ async fn prepare_epd_attempt(
             let job = input
                 .job(request, workers)
                 .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
+            let encoders = job.encoders();
             let deadline = job.deadline();
             let send = job.dispatch(prefill.share_count());
-            *carried = Some(launch_prepared_encode(send));
+            *carried = Some(launch_prepared_encode(encoders, send));
             Ok((None, Some(deadline)))
         }
         Some(EncodeOutputs::Push(plan)) => {
@@ -1120,7 +1122,42 @@ async fn prepare_epd_attempt(
     }
 }
 
-pub(crate) type EncodeWatch = watch::Receiver<Option<EncodeDispatchFailure>>;
+/// Failure watch and dispatched encoder handles carried across PD attempts so retries retain the
+/// encoders that actually received encode work.
+#[derive(Clone, Debug)]
+pub(crate) struct EncodeWatch {
+    watch: watch::Receiver<Option<EncodeDispatchFailure>>,
+    encoders: Arc<[Arc<dyn Worker>]>,
+}
+
+impl EncodeWatch {
+    pub(crate) fn new(
+        watch: watch::Receiver<Option<EncodeDispatchFailure>>,
+        encoders: Arc<[Arc<dyn Worker>]>,
+    ) -> Self {
+        Self { watch, encoders }
+    }
+
+    pub(crate) fn encoders(&self) -> &[Arc<dyn Worker>] {
+        &self.encoders
+    }
+}
+
+fn behind_encode_workers<'a>(
+    encode: Option<&'a EncodeWatch>,
+    workers: &'a WorkerSelection,
+) -> impl Iterator<Item = &'a Arc<dyn Worker>> {
+    let from_watch = encode.map(EncodeWatch::encoders);
+    let from_selection = from_watch
+        .is_none()
+        .then(|| workers.encode_assignments())
+        .flatten()
+        .unwrap_or(&[]);
+    from_watch
+        .unwrap_or(&[])
+        .iter()
+        .chain(from_selection.iter().map(|assignment| &assignment.worker))
+}
 
 const ENCODE_FAILURE_GRACE: Duration = Duration::from_millis(150);
 
@@ -1159,6 +1196,13 @@ pub(super) fn launch_encode_dispatch(
 
     let num_encode_items = encode_dispatch.len();
     let jobs = encode_dispatch.into_jobs();
+    let mut encoders: Vec<Arc<dyn Worker>> = Vec::new();
+    for job in &jobs {
+        if !encoders.iter().any(|seen| Arc::ptr_eq(seen, job.worker())) {
+            encoders.push(Arc::clone(job.worker()));
+        }
+    }
+    let encoders: Arc<[Arc<dyn Worker>]> = encoders.into();
     let counts = count.legs(jobs.len());
     let sends: FuturesUnordered<_> = jobs
         .into_iter()
@@ -1186,7 +1230,7 @@ pub(super) fn launch_encode_dispatch(
     });
     let (failed_tx, failed_rx) = watch::channel(None);
     tokio::spawn(supervise_encode_sends(outcomes, failed_tx));
-    Some(failed_rx)
+    Some(EncodeWatch::new(failed_rx, encoders))
 }
 
 #[expect(
@@ -1194,6 +1238,7 @@ pub(super) fn launch_encode_dispatch(
     reason = "the request watches own the encoder RPC"
 )]
 fn launch_prepared_encode(
+    encoders: Arc<[Arc<dyn Worker>]>,
     send: impl Future<Output = Result<(), EncodeDispatchFailure>> + Send + 'static,
 ) -> EncodeWatch {
     let (failed, watch) = watch::channel(None);
@@ -1203,7 +1248,7 @@ fn launch_prepared_encode(
             () = supervise_encode_sends(Box::pin(futures::stream::once(send)), failed.clone()) => {},
         }
     });
-    watch
+    EncodeWatch::new(watch, encoders)
 }
 
 async fn supervise_encode_sends(
@@ -1235,10 +1280,10 @@ async fn supervise_encode_sends(
 
 async fn next_encode_failure(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
     loop {
-        if let Some(failure) = watch.borrow_and_update().clone() {
+        if let Some(failure) = watch.watch.borrow_and_update().clone() {
             return Some(failure);
         }
-        if watch.changed().await.is_err() {
+        if watch.watch.changed().await.is_err() {
             return None;
         }
     }
@@ -1784,7 +1829,12 @@ async fn execute_parallel_pd(
     let prefill_worker = workers.prefill_worker();
     let bound = prefill_worker.and_then(|worker| {
         if prefill_request.awaits_encode() {
-            PrefillBound::behind_encode(worker, sides.prompt_tokens, prefill_start)
+            PrefillBound::behind_encoders(
+                worker,
+                behind_encode_workers(encode.as_ref(), workers),
+                sides.prompt_tokens,
+                prefill_start,
+            )
         } else {
             PrefillBound::at(worker, sides.prompt_tokens, prefill_start)
         }
@@ -1802,8 +1852,17 @@ async fn execute_parallel_pd(
     }
     // Booked before its call is polled: a servicer that sends headers with the first message
     // answers only once prefill is done. The bound above was read before booking.
-    let prefill_ticket =
-        prefill_worker.and_then(|worker| PrefillTicket::book(worker, sides.prompt_tokens));
+    let mut prefill_ticket = prefill_worker.and_then(|worker| {
+        if prefill_request.awaits_encode() {
+            PrefillTicket::book_behind_encode(
+                worker,
+                behind_encode_workers(encode.as_ref(), workers),
+                sides.prompt_tokens,
+            )
+        } else {
+            PrefillTicket::book(worker, sides.prompt_tokens)
+        }
+    });
     let mut counts = count.legs(2);
     let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
@@ -1878,7 +1937,15 @@ async fn execute_parallel_pd(
             connection: sides.prefill_label,
             request_id: sides.request_id.clone(),
         });
-    match dispatch_pd_sides(prefill_dispatch, decode_dispatch, handoff_to, encode_race).await {
+    match dispatch_pd_sides(
+        prefill_dispatch,
+        decode_dispatch,
+        handoff_to,
+        encode_race,
+        prefill_ticket.as_mut(),
+    )
+    .await
+    {
         PdDispatchOutcome::Both(prefill_result, decode_result) => {
             parallel_sides_answered(
                 &sides,
@@ -1975,10 +2042,19 @@ async fn parallel_sides_answered(
     prefill_result: StreamResult,
     decode_result: StreamResult,
     wait: PrefillWait,
-    prefill_ticket: Option<PrefillTicket>,
+    mut prefill_ticket: Option<PrefillTicket>,
     prefill_guard: PrefillLoadGuard,
     pd_timing: PdTiming,
 ) -> Result<ExecutionResult, Response> {
+    if let (Ok(stream), Some(ticket)) = (&prefill_result, prefill_ticket.as_mut()) {
+        if let Some(response) = stream.ahead_response() {
+            ticket.first_response_at(
+                u64::from(response.cached_tokens()),
+                response.is_output(),
+                liveness::now_ms(),
+            );
+        }
+    }
     let workers = sides.workers;
     record_pd_dispatch_outcomes(workers, sides.ledger, &prefill_result, &decode_result);
     let plain_decode_bound = wait
@@ -2130,6 +2206,7 @@ async fn dispatch_pd_sides(
     mut decode: SideDispatch,
     handoff_to: Option<&Arc<dyn Worker>>,
     mut encode: Option<EncodeRace>,
+    mut prefill_ticket: Option<&mut PrefillTicket>,
 ) -> PdDispatchOutcome {
     /// The `select!` handlers may only classify; moving a still-pending side out happens after the
     /// macro's borrows end.
@@ -2165,7 +2242,10 @@ async fn dispatch_pd_sides(
                 Err(error) if decode_result.is_none() => DispatchStep::Alone(PdSide::Prefill, error),
                 result => DispatchStep::Prefill(result),
             },
-            error = prefill_failed_ahead(prefill_result.as_mut().and_then(|r| r.as_mut().ok())),
+            error = prefill_failed_ahead(
+                prefill_result.as_mut().and_then(|r| r.as_mut().ok()),
+                prefill_ticket.as_deref_mut(),
+            ),
                 if matches!(prefill_result, Some(Ok(_))) =>
                     DispatchStep::Alone(PdSide::Prefill, error),
         };
@@ -2282,10 +2362,20 @@ async fn dispatch_pd_sides(
     }
 }
 
-async fn prefill_failed_ahead(prefill: Option<&mut ProtoStream>) -> tonic::Status {
+async fn prefill_failed_ahead(
+    prefill: Option<&mut ProtoStream>,
+    ticket: Option<&mut PrefillTicket>,
+) -> tonic::Status {
     if let Some(prefill) = prefill {
         if let Some(status) = prefill.first_failure_ahead().await {
             return status;
+        }
+        if let (Some(response), Some(ticket)) = (prefill.ahead_response(), ticket) {
+            ticket.first_response_at(
+                u64::from(response.cached_tokens()),
+                response.is_output(),
+                liveness::now_ms(),
+            );
         }
     }
     std::future::pending().await
@@ -2454,6 +2544,10 @@ pub(crate) struct PrefillBound {
     dispatched: Instant,
     deadline: Instant,
     bound: Duration,
+    /// Reprieve window once `deadline` has passed: equal to `bound` for a plain side, and to the
+    /// worker's ordinary prefill reprieve window ([`liveness::prefill_side_reprieve_bound`]) for a
+    /// side behind encode workers so unrelated plain answers do not renew behind-encode grace.
+    reprieve_bound: Duration,
     /// Silence a stalled decode partner is judged by ([`stalled_decode_partner`]): a decode side's
     /// bound for the prompt, counting prefill time once where `bound` counts it twice.
     partner_bound: Duration,
@@ -2467,32 +2561,44 @@ impl PrefillBound {
         dispatched: Instant,
     ) -> Option<Self> {
         let bound = liveness::prefill_side_bound(worker, prompt_tokens)?;
-        Self::on(worker, prompt_tokens, bound, dispatched)
+        Self::on(worker, prompt_tokens, bound, bound, dispatched)
     }
 
-    /// [`Self::at`] for a side whose embeddings come from an encode worker:
-    /// a worker that has answered nothing gets what is left of the
-    /// cold-shape grace, its first prompt being the encoder's first as well
-    /// (see [`liveness::prefill_side_bound_behind_encode`]). A stalled
-    /// decode partner is read once the side's bound has passed, as under
-    /// the cold-shape grace: at the grace while it is in force.
+    #[cfg(test)]
     pub(crate) fn behind_encode(
         worker: &Arc<dyn Worker>,
         prompt_tokens: u64,
         dispatched: Instant,
     ) -> Option<Self> {
-        let bound = liveness::prefill_side_bound_behind_encode(worker, prompt_tokens)?;
-        Self::on(worker, prompt_tokens, bound, dispatched)
+        Self::behind_encoders(worker, std::iter::empty(), prompt_tokens, dispatched)
+    }
+
+    /// [`Self::at`] for a side awaiting encode workers (see
+    /// [`liveness::prefill_side_bound_behind_encoders`]). A stalled decode partner is read only
+    /// once the side's bound has passed; past that initial bound,
+    /// [`liveness::prefill_side_reprieve_within`] grants only the worker's ordinary reprieve
+    /// window, so unrelated plain answers cannot renew the behind-encode grace.
+    pub(crate) fn behind_encoders<'a>(
+        worker: &Arc<dyn Worker>,
+        encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        prompt_tokens: u64,
+        dispatched: Instant,
+    ) -> Option<Self> {
+        let bound = liveness::prefill_side_bound_behind_encoders(worker, encoders, prompt_tokens)?;
+        let reprieve_bound = liveness::prefill_side_reprieve_bound(worker, prompt_tokens)?;
+        Self::on(worker, prompt_tokens, bound, reprieve_bound, dispatched)
     }
 
     fn on(
         worker: &Arc<dyn Worker>,
         prompt_tokens: u64,
         bound: Duration,
+        reprieve_bound: Duration,
         dispatched: Instant,
     ) -> Option<Self> {
         let partner_bound = liveness::decode_side_bound(worker, prompt_tokens)?;
         Self::of(bound, dispatched).map(|bound| Self {
+            reprieve_bound,
             partner_bound,
             ..bound
         })
@@ -2505,6 +2611,7 @@ impl PrefillBound {
             dispatched,
             deadline,
             bound,
+            reprieve_bound: bound,
             partner_bound: bound,
             backlog: Arc::default(),
         })
@@ -2803,7 +2910,13 @@ fn judge_prefill_side(
     phase: &'static str,
 ) -> Result<Duration, tonic::Status> {
     let waited = bound.dispatched.elapsed();
-    let standing = liveness::prefill_side_reprieve(worker, bound.bound, waited, &bound.backlog);
+    let standing = liveness::prefill_side_reprieve_within(
+        worker,
+        bound.bound,
+        bound.reprieve_bound,
+        waited,
+        &bound.backlog,
+    );
     if standing.past_bound() {
         if let Some((decode, silence)) = stalled_decode_partner(partner, bound.partner_bound) {
             return Err(decode_partner_silent(
@@ -3765,8 +3878,14 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_prefill_answers_without_waiting_for_the_decode_side() {
         let started = tokio::time::Instant::now();
-        let outcome =
-            dispatch_pd_sides(fails_now("bootstrap timeout"), never_answers(), None, None).await;
+        let outcome = dispatch_pd_sides(
+            fails_now("bootstrap timeout"),
+            never_answers(),
+            None,
+            None,
+            None,
+        )
+        .await;
 
         assert_eq!(
             started.elapsed(),
@@ -3789,7 +3908,7 @@ pub(crate) mod tests {
             let prefill: SideDispatch = Box::pin(async { Ok(stream) });
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),
-                dispatch_pd_sides(prefill, never_answers(), None, None),
+                dispatch_pd_sides(prefill, never_answers(), None, None, None),
             )
             .await
             .expect("the prefill's failure must not wait on the decode call");
@@ -3806,7 +3925,7 @@ pub(crate) mod tests {
         let (stream, _server) = scripted_stream(vec![complete(0, "stop")], "0").await;
         let prefill: SideDispatch = Box::pin(async { Ok(stream) });
         let decode = answers_after(Duration::from_millis(200));
-        match dispatch_pd_sides(prefill, decode, None, None).await {
+        match dispatch_pd_sides(prefill, decode, None, None, None).await {
             PdDispatchOutcome::Both(Ok(mut prefill), _) => {
                 assert!(prefill.holds_item_ahead(), "the response stays held");
                 assert!(matches!(prefill.next().await, Some(Ok(_))));
@@ -3820,6 +3939,7 @@ pub(crate) mod tests {
         let outcome = dispatch_pd_sides(
             answers_after(Duration::from_secs(120)),
             fails_now("decode refused"),
+            None,
             None,
             None,
         )
@@ -3841,7 +3961,7 @@ pub(crate) mod tests {
         let ends: SideDispatch =
             Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) });
         let prefill_dispatch = answers_after(Duration::from_secs(1));
-        match dispatch_pd_sides(prefill_dispatch, ends, Some(&prefill), None).await {
+        match dispatch_pd_sides(prefill_dispatch, ends, Some(&prefill), None, None).await {
             PdDispatchOutcome::Both(_, Ok(decode)) => assert!(decode.holds_item_ahead()),
             _ => panic!("both sides answered"),
         }
@@ -3877,8 +3997,14 @@ pub(crate) mod tests {
     }
 
     fn encode_watch() -> (EncodeWatch, watch::Sender<Option<EncodeDispatchFailure>>) {
+        encode_watch_for(Arc::from([]))
+    }
+
+    fn encode_watch_for(
+        encoders: Arc<[Arc<dyn Worker>]>,
+    ) -> (EncodeWatch, watch::Sender<Option<EncodeDispatchFailure>>) {
         let (failed_tx, failed_rx) = watch::channel(None);
-        (failed_rx, failed_tx)
+        (EncodeWatch::new(failed_rx, encoders), failed_tx)
     }
 
     async fn encode_fails_after(
@@ -3895,14 +4021,15 @@ pub(crate) mod tests {
     async fn a_pd_dispatch_whose_encode_dispatch_failed_is_given_up_on_at_once() {
         let workers = tokenspeed_pair();
         let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
-        let (failed_tx, failed_rx) = watch::channel(None);
+        let (watch, failed_tx) = encode_watch();
         let started = tokio::time::Instant::now();
         let (outcome, ()) = tokio::join!(
             dispatch_pd_sides(
                 never_answers(),
                 never_answers(),
                 None,
-                Some(encode_race(&prefill, failed_rx)),
+                Some(encode_race(&prefill, watch)),
+                None,
             ),
             encode_fails_after(Duration::from_millis(200), failed_tx),
         );
@@ -3964,7 +4091,7 @@ pub(crate) mod tests {
     async fn an_encode_dispatch_failure_after_the_prefill_answered_still_ends_the_dispatch() {
         let workers = tokenspeed_pair();
         let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
-        let (failed_tx, failed_rx) = watch::channel(None);
+        let (watch, failed_tx) = encode_watch();
         let answered: SideDispatch =
             Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) });
         let started = tokio::time::Instant::now();
@@ -3973,7 +4100,8 @@ pub(crate) mod tests {
                 answered,
                 never_answers(),
                 Some(&prefill),
-                Some(encode_race(&prefill, failed_rx)),
+                Some(encode_race(&prefill, watch)),
+                None,
             ),
             encode_fails_after(Duration::from_millis(200), failed_tx),
         );
@@ -3991,7 +4119,7 @@ pub(crate) mod tests {
     async fn an_encode_dispatch_failure_after_the_decode_answered_ends_the_dispatch_with_both_in() {
         let workers = tokenspeed_pair();
         let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
-        let (failed_tx, failed_rx) = watch::channel(None);
+        let (watch, failed_tx) = encode_watch();
         let answered: SideDispatch =
             Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) });
         let (outcome, ()) = tokio::join!(
@@ -3999,7 +4127,8 @@ pub(crate) mod tests {
                 never_answers(),
                 answered,
                 None,
-                Some(encode_race(&prefill, failed_rx)),
+                Some(encode_race(&prefill, watch)),
+                None,
             ),
             encode_fails_after(Duration::from_millis(200), failed_tx),
         );
@@ -4013,7 +4142,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_first_failed_encode_send_is_published_while_a_sibling_is_still_pending() {
-        let (failed_tx, mut failed_rx) = watch::channel(None);
+        let (mut watch, failed_tx) = encode_watch();
         let outcomes: FuturesUnordered<EncodeSend> = FuturesUnordered::new();
         outcomes.push(Box::pin(async {
             Err(EncodeDispatchFailure::Transport(
@@ -4025,7 +4154,7 @@ pub(crate) mod tests {
         let (first, ()) = tokio::join!(
             tokio::time::timeout(
                 Duration::from_secs(1),
-                encode_dispatch_failed(Some(&mut failed_rx))
+                encode_dispatch_failed(Some(&mut watch))
             ),
             async {
                 let _ = tokio::time::timeout(
@@ -4109,7 +4238,7 @@ pub(crate) mod tests {
         let mut unbound = Box::pin(dispatch_prefill_within(
             PrefillWait {
                 bound: None,
-                encode: Some(supervisor.subscribe()),
+                encode: Some(EncodeWatch::new(supervisor.subscribe(), Arc::from([]))),
             },
             never_answers(),
             None,
@@ -4185,6 +4314,7 @@ pub(crate) mod tests {
                     }),
                     None,
                     Some(encode_race(&prefill, watch.clone())),
+                    None,
                 )
                 .await;
                 let PdDispatchOutcome::FailedFirst {
@@ -4513,6 +4643,7 @@ pub(crate) mod tests {
                 never_answers(),
                 None,
                 Some(encode_race(&prefill, watch)),
+                None,
             ),
             async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -4568,6 +4699,7 @@ pub(crate) mod tests {
                     decode_cancel,
                     None,
                     Some(encode_race(&prefill, watch)),
+                    None,
                 ),
                 async move {
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -4614,6 +4746,7 @@ pub(crate) mod tests {
             never_answers(),
             None,
             Some(encode_race(&prefill, watch)),
+            None,
         )
         .await;
         assert!(started.elapsed() < Duration::from_millis(10));
@@ -4770,7 +4903,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn prepared_encode_observers_end_when_the_last_request_watch_leaves() {
         let (owner, mut released) = oneshot::channel::<()>();
-        let watch = launch_prepared_encode(async move {
+        let watch = launch_prepared_encode(Arc::from([]), async move {
             let _owner = owner;
             std::future::pending().await
         });
@@ -4971,38 +5104,342 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
         let behind =
             PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
+        let ticket = PrefillTicket::book_behind_encode(&prefill, std::iter::empty(), 95);
         let status = failure(first_media_prompt(&prefill, behind, never_answers()).await);
+        drop(ticket);
         assert!(is_prefill_silence(&status), "{status:?}");
         assert!(
-            status
-                .message()
-                .contains("never answered (a 120.0s window)"),
-            "the verdict names the grace it was judged against: {status:?}"
+            status.message().contains("bound 120.0s")
+                && status.message().contains("answered nothing for 120.0s"),
+            "the verdict names the 120 s initial bound and elapsed silence: {status:?}"
         );
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_secs(120) && elapsed < Duration::from_secs(121),
             "given up on at the grace, not later: {elapsed:?}"
         );
-        prefill
-            .runtime_state()
-            .unwrap()
-            .note_prefill_ended(95, true, None);
-        let t0 = liveness::now_ms().max(1);
-        prefill
-            .runtime_state()
-            .unwrap()
-            .note_prefill_started_at(95, true, t0);
-        prefill
-            .runtime_state()
-            .unwrap()
-            .note_prefill_ended_at(95, true, None, t0 + 120_000);
         let spent =
             PrefillBound::behind_encode(&prefill, 95, Instant::now()).expect("the rule is on");
         assert_eq!(
             spent.bound,
             Duration::from_secs(3),
             "the grace spent: the threshold until the worker answers"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_media_after_text_and_cold_peer_encoder_wait_out_cold_forward() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let encode_worker = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .build(),
+            )
+        };
+        let e1 = encode_worker("grpc://encode-1:30020");
+        let e2 = encode_worker("grpc://encode-2:30022");
+
+        // Plain text answers first with a longer prompt than the unexpanded media prompt.
+        let text_rt = prefill.runtime_state().unwrap();
+        text_rt.note_prefill_started(42, true);
+        text_rt.note_prefill_ended(42, true, Some(0));
+
+        // First media request (unexpanded 35 <= 42) gets cold grace and waits out cold e1.
+        let first_media =
+            PrefillBound::behind_encoders(&prefill, [&e1, &e1], 35, Instant::now()).unwrap();
+        assert_eq!(
+            first_media.bound,
+            Duration::from_secs(120),
+            "first media behind cold e1 after plain text gets cold grace"
+        );
+        let started = tokio::time::Instant::now();
+        let status = failure(
+            first_media_prompt(
+                &prefill,
+                first_media,
+                answers_after(Duration::from_millis(3_500)),
+            )
+            .await,
+        );
+        assert!(
+            !is_prefill_silence(&status),
+            "first media after text waited out cold encoder: {status:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(3_500));
+
+        // First encoded answer warms both prefill and e1; second media on e1 uses threshold.
+        prefill
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        prefill
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+        e1.engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        e1.engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+        let warm_e1 = PrefillBound::behind_encoders(&prefill, [&e1], 35, Instant::now()).unwrap();
+        assert_eq!(
+            warm_e1.bound,
+            Duration::from_secs(3),
+            "second media on warm e1 returns to threshold"
+        );
+
+        // Cold e2 gets its own spend-once grace even after e1 warmed prefill.
+        let cold_e2 = PrefillBound::behind_encoders(&prefill, [&e2], 35, Instant::now()).unwrap();
+        assert_eq!(
+            cold_e2.bound,
+            Duration::from_secs(120),
+            "cold e2 gets grace after e1 warmed prefill"
+        );
+        let started = tokio::time::Instant::now();
+        let status = failure(
+            first_media_prompt(
+                &prefill,
+                cold_e2,
+                answers_after(Duration::from_millis(3_500)),
+            )
+            .await,
+        );
+        assert!(!is_prefill_silence(&status), "cold e2 waited out forward");
+        assert!(started.elapsed() >= Duration::from_millis(3_500));
+
+        // Dropping an unanswered behind-encode ticket banks time on e2 so dead e2 spends grace once.
+        let t0 = liveness::now_ms().max(1);
+        let dead_ticket = PrefillTicket::book_behind_encode_at(&prefill, [&e2], 35, t0);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        drop(dead_ticket);
+        let spent_e2 = PrefillBound::behind_encoders(&prefill, [&e2], 35, Instant::now()).unwrap();
+        assert_eq!(
+            spent_e2.bound,
+            Duration::from_secs(3),
+            "dead e2 falls back to threshold after spending grace once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_text_answers_do_not_renew_stalled_behind_encode_grace() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let e1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://encode-stalled:30020")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let rt = prefill.runtime_state().unwrap();
+        rt.note_prefill_started(64, true);
+        rt.note_prefill_ended(64, true, Some(0));
+
+        // Both a shorter prompt and a longer prompt keep the ordinary 3 s reprieve window.
+        let longer = PrefillBound::behind_encoders(&prefill, [&e1], 128, Instant::now()).unwrap();
+        assert_eq!(longer.bound, Duration::from_secs(120));
+        assert_eq!(longer.reprieve_bound, Duration::from_secs(3));
+
+        let bound = PrefillBound::behind_encoders(&prefill, [&e1], 35, Instant::now()).unwrap();
+        assert_eq!(bound.bound, Duration::from_secs(120));
+        assert_eq!(bound.reprieve_bound, Duration::from_secs(3));
+
+        let started = tokio::time::Instant::now();
+        let text_worker = Arc::clone(&prefill);
+        let text_pings = async move {
+            // Answer plain text at 50 s and 100 s (within 120 s of the 120 s deadline, but past
+            // the 3 s ordinary reprieve window) and again at 150 s if the grace were renewed.
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                let rt = text_worker.runtime_state().unwrap();
+                rt.note_prefill_started(64, true);
+                rt.note_prefill_ended(64, true, Some(0));
+            }
+        };
+        let status = tokio::select! {
+            result = first_media_prompt(&prefill, bound, never_answers()) => failure(result),
+            () = text_pings => panic!("behind-encode grace was renewed past 120 s by text pings"),
+        };
+        assert!(is_prefill_silence(&status), "{status:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(120) && elapsed < Duration::from_secs(121),
+            "stalled encoder times out at 120 s despite periodic text answers: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn carried_encode_watch_preserves_dispatched_encoders_on_retry_without_assignments() {
+        let retry_workers = tokenspeed_pair();
+        let prefill = Arc::clone(retry_workers.prefill_worker().expect("a pair"));
+        let e1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://encode-retry:30020")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        // Warm prefill on encoded traffic; e1 is still cold.
+        let p_rt = prefill.runtime_state().unwrap();
+        p_rt.note_prefill_started(64, true);
+        p_rt.note_prefill_ended(64, true, Some(0));
+        prefill
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        prefill
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+
+        let (first_watch, _tx) = encode_watch_for(Arc::from([Arc::clone(&e1)]));
+        let mut carried = Some(first_watch);
+        let mut request = tokenspeed_request(1, None);
+        prepare_epd_attempt(
+            &mut request,
+            &retry_workers,
+            None,
+            &mut carried,
+            &mut classic_ahead(&retry_workers),
+        )
+        .await
+        .expect("retry carries first attempt's encode watch");
+
+        assert!(retry_workers.encode_assignments().is_none());
+        let retry_bound = PrefillBound::behind_encoders(
+            &prefill,
+            behind_encode_workers(carried.as_ref(), &retry_workers),
+            35,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            retry_bound.bound,
+            Duration::from_secs(120),
+            "retry retains cold encoder grace from carried EncodeWatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn ahead_prefill_response_settles_encoded_ticket_on_decode_failure_without_replay_double_count(
+    ) {
+        let encode_worker = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .build(),
+            )
+        };
+
+        // Case 1: successful prefill read ahead of a failing decode still warms prefill & encoder.
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let e1 = encode_worker("grpc://encode-ahead-ok:30020");
+        let mut ticket = PrefillTicket::book_behind_encode(&prefill, [&e1], 35);
+        let (stream, _server) = scripted_stream(vec![complete(0, "stop")], "0").await;
+        let outcome = dispatch_pd_sides(
+            Box::pin(async { Ok(stream) }),
+            answers_after(Duration::from_millis(50)),
+            None,
+            None,
+            ticket.as_mut(),
+        )
+        .await;
+        let PdDispatchOutcome::Both(prefill_res, decode_res) = outcome else {
+            panic!("expected Both(Ok(prefill), Err(decode))");
+        };
+        assert!(prefill_res.is_ok() && decode_res.is_err());
+        // Simulates parallel_sides_answered returning early on decode error and dropping ticket.
+        drop(ticket);
+        assert!(
+            prefill
+                .engine_activity()
+                .unwrap()
+                .encoded_cold_start_answered(),
+            "ahead prefill response warmed prefill despite decode failure"
+        );
+        assert!(
+            e1.engine_activity().unwrap().encoded_cold_start_answered(),
+            "ahead prefill response warmed encoder despite decode failure"
+        );
+        assert_eq!(
+            prefill.runtime_state().unwrap().prefill_backlog(),
+            Duration::ZERO
+        );
+
+        // Case 2: aborted prefill read ahead of a failing decode must NOT warm prefill or encoder.
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let e2 = encode_worker("grpc://encode-ahead-abort:30020");
+        let mut ticket = PrefillTicket::book_behind_encode(&prefill, [&e2], 35);
+        let (stream, _server) = scripted_stream(vec![complete(0, "abort")], "0").await;
+        let outcome = dispatch_pd_sides(
+            Box::pin(async { Ok(stream) }),
+            answers_after(Duration::from_millis(50)),
+            None,
+            None,
+            ticket.as_mut(),
+        )
+        .await;
+        assert!(matches!(outcome, PdDispatchOutcome::Both(Ok(_), Err(_))));
+        drop(ticket);
+        assert!(
+            !prefill
+                .engine_activity()
+                .unwrap()
+                .encoded_cold_start_answered(),
+            "ahead abort Complete must not warm prefill"
+        );
+        assert!(
+            prefill.prefill_answered_ago().is_none(),
+            "ahead abort Complete must not count as a successful plain prefill answer"
+        );
+        assert!(
+            !e2.engine_activity().unwrap().encoded_cold_start_answered(),
+            "ahead abort Complete must not warm encoder"
+        );
+
+        // Case 3: ahead-settled ticket attached to TrackedStream does not double-count on replay.
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let e3 = encode_worker("grpc://encode-ahead-replay:30020");
+        let mut ticket = PrefillTicket::book_behind_encode(&prefill, [&e3], 35);
+        // Book a second unrelated prompt so a double-release of 35 tokens would drain it to 0.
+        prefill
+            .runtime_state()
+            .unwrap()
+            .note_prefill_started(35, true);
+        let (stream, _server) = scripted_stream(vec![complete(0, "stop")], "0").await;
+        let outcome = dispatch_pd_sides(
+            Box::pin(async { Ok(stream) }),
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new())))
+            }),
+            None,
+            None,
+            ticket.as_mut(),
+        )
+        .await;
+        let PdDispatchOutcome::Both(Ok(stream), Ok(_)) = outcome else {
+            panic!("expected Both(Ok, Ok)");
+        };
+        let mut tracked = stream.tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+        assert_eq!(tracked.first_response().await, FirstItem::Response);
+        assert!(
+            prefill.runtime_state().unwrap().prefill_backlog() > Duration::ZERO,
+            "replaying an ahead-settled item must not release the ticket's tokens a second time"
+        );
+        prefill
+            .runtime_state()
+            .unwrap()
+            .note_prefill_ended(35, true, Some(0));
+        assert_eq!(
+            prefill.runtime_state().unwrap().prefill_backlog(),
+            Duration::ZERO
         );
     }
 
