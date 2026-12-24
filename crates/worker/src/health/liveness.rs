@@ -729,6 +729,14 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+/// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
+pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
+    worker.stall_reason() == Some(StallReason::Unreachable)
+        || worker
+            .runtime_state()
+            .is_some_and(|state| state.transport_failure_pending())
+}
+
 fn with_live_worker(
     runtime: &WorkerRuntime,
     worker: &Arc<dyn Worker>,
