@@ -22,11 +22,14 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic `/generate` answers
-  in the native shape (`text`, `output_ids`, `meta_info` — streamed: one frame
-  per token with the cumulative `text` so far and `finish_reason: null`, a final
-  frame with `output_ids: []`, `finish_reason`, counts and `e2e_latency`, then
-  `[DONE]`, with no separate usage chunk); with
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic `/generate` takes
+  a flat `input_ids` list of 32-bit IDs as its prompt ahead of `text` (refusing
+  a batch of ID lists with 412, and falling back to `text` for any other
+  `input_ids`) and answers in the native shape (`text`, `output_ids`,
+  `meta_info` — streamed: one frame per token with the cumulative `text` so far
+  and `finish_reason: null`, a final frame with `output_ids: []`,
+  `finish_reason`, counts and `e2e_latency`, then `[DONE]`, with no separate
+  usage chunk); with
   `stream_options.include_usage: true`, chat and text completion streams (and
   scripted `/generate`, but not realistic `/generate`, canned `/generate`'s
   native `meta_info` frame, or a prefill worker's prompt-side answer) append a

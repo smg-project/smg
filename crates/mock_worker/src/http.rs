@@ -705,7 +705,14 @@ async fn completion_response(
     let include_usage = wants_usage(&parsed);
     if let Some(engine) = &state.engine {
         let prompt_ids = if matches!(route, Route::Generate) {
-            extract_input_ids(&parsed).unwrap_or(prompt_ids)
+            match extract_input_ids(&parsed) {
+                Ok(Some(ids)) => ids,
+                Ok(None) => prompt_ids,
+                Err(why) => {
+                    tracing::error!("{}: {why}", state.ops.name());
+                    return (StatusCode::PRECONDITION_FAILED, why).into_response();
+                }
+            }
         } else {
             prompt_ids
         };
@@ -1963,14 +1970,23 @@ fn extract_n(route: Route, v: &Value) -> usize {
         .max(1)
 }
 
-fn extract_input_ids(v: &Value) -> Option<Vec<u32>> {
-    let ids = v.get("input_ids")?.as_array()?;
+fn extract_input_ids(v: &Value) -> Result<Option<Vec<u32>>, String> {
+    let Some(ids) = v.get("input_ids").and_then(Value::as_array) else {
+        return Ok(None);
+    };
     if ids.is_empty() {
-        return None;
+        return Ok(None);
     }
-    ids.iter()
+    if ids.iter().any(Value::is_array) {
+        return Err(format!(
+            "input_ids is a batch of {} list(s); a realistic /generate answers one sample: send one flat list",
+            ids.len()
+        ));
+    }
+    Ok(ids
+        .iter()
         .map(|el| el.as_u64().and_then(|n| u32::try_from(n).ok()))
-        .collect()
+        .collect())
 }
 
 fn extract_max_tokens(v: &Value) -> Option<u32> {
@@ -3081,7 +3097,6 @@ mod tests {
         for bad in [
             json!([]),
             json!([1, -2, 3]),
-            json!([[1, 2], [3, 4]]),
             json!([1, "2"]),
             json!([1, 2.5]),
             json!([1, u64::from(u32::MAX) + 1]),
@@ -3092,6 +3107,30 @@ mod tests {
             assert_eq!(with_text["meta_info"]["prompt_tokens"], 2, "bad={bad}");
             assert_eq!(bare["meta_info"]["prompt_tokens"], 0, "bad={bad}");
         }
+
+        let before = engine::records_since(0, 100_000)
+            .into_iter()
+            .filter(|r| r.worker == "http:realistic-generate-input-ids")
+            .count();
+        for batch in [json!([[1, 2], [3, 4]]), json!([[1, 2, 3]])] {
+            for with_text in [false, true] {
+                for stream in [false, true] {
+                    let mut body = json!({"input_ids": batch, "stream": stream});
+                    if with_text {
+                        body["text"] = json!("alpha beta");
+                    }
+                    let resp = post(body).await;
+                    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+                    let why = text_of(resp).await;
+                    assert!(why.contains("batch") && why.contains("flat list"), "{why}");
+                }
+            }
+        }
+        let after = engine::records_since(0, 100_000)
+            .into_iter()
+            .filter(|r| r.worker == "http:realistic-generate-input-ids")
+            .count();
+        assert_eq!(after, before, "refused batches leave no engine record");
 
         let ids: Vec<u32> = (10..42).collect();
         let cold = json_of(post(json!({"input_ids": ids})).await).await;

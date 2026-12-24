@@ -1323,24 +1323,48 @@ fn load_tokenizer(cfg: &Config) -> LoadedTokenizer {
 
 type OutputTable = Option<Arc<[u32]>>;
 
-pub(crate) fn output_table(cfg: &Config) -> OutputTable {
-    static TABLES: OnceLock<Mutex<HashMap<String, OutputTable>>> = OnceLock::new();
-    TABLES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(cfg.tokenizer_path.clone())
-        .or_insert_with(|| {
-            let (table, warning) = build_output_table(cfg);
-            if let Some(warning) = warning {
-                tracing::warn!("{warning}");
-            }
-            table
-        })
-        .clone()
+#[derive(Default)]
+struct OutputTableCache {
+    tables: HashMap<String, OutputTable>,
+    warned: HashSet<String>,
 }
 
+impl OutputTableCache {
+    fn resolve(&mut self, cfg: &Config) -> (OutputTable, Option<String>) {
+        if let Some(cached) = self.tables.get(&cfg.tokenizer_path) {
+            return (cached.clone(), None);
+        }
+        let (table, loaded, warning) = load_output_table(cfg);
+        if loaded {
+            self.tables
+                .insert(cfg.tokenizer_path.clone(), table.clone());
+            return (table, warning);
+        }
+        let warning = warning.filter(|_| self.warned.insert(cfg.tokenizer_path.clone()));
+        (None, warning)
+    }
+}
+
+pub(crate) fn output_table(cfg: &Config) -> OutputTable {
+    static CACHE: OnceLock<Mutex<OutputTableCache>> = OnceLock::new();
+    let (table, warning) = CACHE
+        .get_or_init(|| Mutex::new(OutputTableCache::default()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .resolve(cfg);
+    if let Some(warning) = warning {
+        tracing::warn!("{warning}");
+    }
+    table
+}
+
+#[cfg(test)]
 fn build_output_table(cfg: &Config) -> (OutputTable, Option<String>) {
+    let (table, _, warning) = load_output_table(cfg);
+    (table, warning)
+}
+
+fn load_output_table(cfg: &Config) -> (OutputTable, bool, Option<String>) {
     let mut loaded = TOKENIZERS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -1361,7 +1385,7 @@ fn build_output_table(cfg: &Config) -> (OutputTable, Option<String>) {
         Err(e) => {
             let local = Path::new(&cfg.tokenizer_path).exists();
             let warning = local.then(|| format!("{e}: synthetic output keeps the IDs drawn"));
-            return (None, warning);
+            return (None, false, warning);
         }
     };
     let (table, any_decodes) = output_table_of(tokenizer.as_ref());
@@ -1372,7 +1396,7 @@ fn build_output_table(cfg: &Config) -> (OutputTable, Option<String>) {
             cfg.tokenizer_path
         )
     });
-    (table, warning)
+    (table, true, warning)
 }
 
 fn output_table_of(tokenizer: &dyn Tokenizer) -> (OutputTable, bool) {
@@ -2246,15 +2270,16 @@ mod tests {
             tokenizer_path: dir.path().display().to_string(),
             ..Config::default()
         };
+        assert!(cfg.engine_for("http:18000").output_table.is_none());
         write_word_tokenizer(&cfg.tokenizer_path, 300);
-        let http = cfg
-            .engine_for("http:18000")
-            .output_table
-            .expect("the HTTP worker takes the table");
         let grpc = cfg
             .engine_for("grpc:19000")
             .output_table
-            .expect("the gRPC worker takes the table");
+            .expect("late-arriving tokenizer loads for gRPC");
+        let http = cfg
+            .engine_for("http:18001")
+            .output_table
+            .expect("and for a later HTTP worker");
         assert_eq!(http, grpc);
 
         let unnamed = Config {
@@ -2262,6 +2287,58 @@ mod tests {
             ..Config::default()
         };
         assert!(unnamed.engine_for("http:18000").output_table.is_none());
+        assert!(unnamed.engine_for("http:18001").output_table.is_none());
+    }
+
+    #[test]
+    fn output_table_cache_retries_failed_loads_and_warns_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let late = Config {
+            tokenizer_path: dir.path().join("late").display().to_string(),
+            ..Config::default()
+        };
+        std::fs::create_dir(&late.tokenizer_path).expect("late dir");
+        let mut cache = OutputTableCache::default();
+
+        let (first, warn1) = cache.resolve(&late);
+        assert!(
+            first.is_none() && warn1.is_some(),
+            "first failed local load warns"
+        );
+        let (second, warn2) = cache.resolve(&late);
+        assert!(
+            second.is_none() && warn2.is_none(),
+            "second failed load does not re-warn"
+        );
+        assert!(!cache.tables.contains_key(&late.tokenizer_path));
+
+        write_word_tokenizer(&late.tokenizer_path, 300);
+        let (table, warn3) = cache.resolve(&late);
+        assert!(table.is_some() && warn3.is_none());
+        assert!(cache.tables.contains_key(&late.tokenizer_path));
+
+        let small = Config {
+            tokenizer_path: dir.path().join("small").display().to_string(),
+            ..Config::default()
+        };
+        std::fs::create_dir(&small.tokenizer_path).expect("small dir");
+        write_word_tokenizer(&small.tokenizer_path, 50);
+        let (none1, warn_small) = cache.resolve(&small);
+        assert!(none1.is_none() && warn_small.is_some());
+        assert!(
+            cache.tables.get(&small.tokenizer_path) == Some(&None),
+            "definitive None from a loaded tokenizer is cached"
+        );
+        let (none2, warn_small2) = cache.resolve(&small);
+        assert!(none2.is_none() && warn_small2.is_none());
+
+        let non_local = Config {
+            tokenizer_path: "no-such-org/no-such-model".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(cache.resolve(&non_local), (None, None));
+        assert_eq!(cache.resolve(&non_local), (None, None));
+        assert!(!cache.tables.contains_key(&non_local.tokenizer_path));
     }
 
     #[test]
