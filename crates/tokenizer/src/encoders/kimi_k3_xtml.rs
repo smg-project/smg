@@ -743,6 +743,8 @@ fn emit_messages_owned(
                     _ => {}
                 }
             }
+            // Role rules intentionally stay separate from `MessageFields::build` and `read_wide` for codegen;
+            // `owned_and_borrowed_role_rules_stay_equal` and `cow_owned_render_matches_borrowed_over_generated_turns` pin parity.
             match role {
                 "user" => OwnedFields::Role(static_attr!("user"), name, content),
                 "system" => match tools.filter(|t| !t.is_empty()) {
@@ -1954,9 +1956,11 @@ mod tests {
             (0, 1, 2),
             "borrowed developer normalized to owned"
         );
+        reset();
         let sys_out =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&sys_equiv), &p, None)
                 .unwrap();
+        assert_eq!(counts(), (1, 0, 0), "borrowed system baseline");
         assert_eq!(dev_out.segments, sys_out.segments);
         assert_eq!(dev_out.pending, sys_out.pending);
 
@@ -2034,11 +2038,23 @@ mod tests {
                     .collect(),
             ),
         ] {
+            BORROWED_EMIT_CALLS.with(|c| c.set(0));
             let borrowed =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p, None)
                     .unwrap();
+            assert_eq!(
+                BORROWED_EMIT_CALLS.with(Cell::get),
+                1,
+                "{label}: baseline did not run on Cow::Borrowed"
+            );
+            OWNED_EMIT_CALLS.with(|c| c.set(0));
             let owned =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None).unwrap();
+            assert_eq!(
+                OWNED_EMIT_CALLS.with(Cell::get),
+                1,
+                "{label}: owned render did not run on Cow::Owned"
+            );
             assert_eq!(owned.segments, borrowed.segments, "{label}: segments");
             assert_eq!(owned.pending, borrowed.pending, "{label}: pending");
             let joined = join_segments(&owned.segments);
@@ -2055,22 +2071,106 @@ mod tests {
             );
         }
 
-        let malformed = vec![
-            json!({"role": "user", "content": "moved-before-err"}),
+        // A plain assistant turn clears the prior cursor so a later nameless tool fails on both roads.
+        let cleared_cursor = vec![
             json!({
                 "role": "assistant",
-                "content": "bad",
-                "tool_calls": [{"id": "c1", "function": {"arguments": "{}"}}]
+                "content": "calling",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}]
             }),
+            json!({"role": "assistant", "content": "plain reply"}),
+            json!({"role": "tool", "content": "orphan"}),
         ];
+        BORROWED_EMIT_CALLS.with(|c| c.set(0));
         let b_err =
-            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&malformed), &p, None)
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&cleared_cursor), &p, None)
                 .unwrap_err()
                 .to_string();
-        let o_err = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(malformed), &p, None)
-            .unwrap_err()
-            .to_string();
+        assert_eq!(
+            BORROWED_EMIT_CALLS.with(Cell::get),
+            1,
+            "cleared_cursor: baseline did not run on Cow::Borrowed"
+        );
+        OWNED_EMIT_CALLS.with(|c| c.set(0));
+        let o_err =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(cleared_cursor), &p, None)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(
+            OWNED_EMIT_CALLS.with(Cell::get),
+            1,
+            "cleared_cursor: owned render did not run on Cow::Owned"
+        );
         assert_eq!(o_err, b_err);
+    }
+
+    #[test]
+    fn owned_and_borrowed_role_rules_stay_equal() {
+        let p = params(Some(true), None);
+        let decl = json!({"type": "function", "function": {"name": "ping", "parameters": {}}});
+        let base_cases: &[(&str, Vec<Value>)] = &[
+            (
+                "system_tools_non_empty",
+                vec![
+                    json!({"role": "system", "tools": [decl.clone()], "content": "ignored"}),
+                    json!({"role": "system", "tools": [], "content": "plain-sys"}),
+                ],
+            ),
+            (
+                "tool_or_name_fallback",
+                vec![
+                    json!({"role": "tool", "tool": "explicit_tool", "name": "fallback_name", "content": "r1"}),
+                    json!({"role": "tool", "name": "fallback_only", "content": "r2"}),
+                ],
+            ),
+            (
+                "reasoning_content_or_reasoning",
+                vec![
+                    json!({"role": "assistant", "reasoning_content": "primary", "reasoning": "backup", "content": "a1"}),
+                    json!({"role": "assistant", "reasoning_content": "", "reasoning": "backup", "content": "a2"}),
+                ],
+            ),
+        ];
+
+        for (case_name, base_msgs) in base_cases {
+            for (width, msgs) in [
+                ("narrow", base_msgs.clone()),
+                (
+                    "wide",
+                    base_msgs
+                        .iter()
+                        .map(|m| pad_object(m.clone(), SMALL_OBJECT_MAX + 1, false))
+                        .collect(),
+                ),
+            ] {
+                BORROWED_EMIT_CALLS.with(|c| c.set(0));
+                let borrowed =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p, None)
+                        .unwrap();
+                assert_eq!(
+                    BORROWED_EMIT_CALLS.with(Cell::get),
+                    1,
+                    "{case_name}/{width}: baseline did not run on Cow::Borrowed"
+                );
+                OWNED_EMIT_CALLS.with(|c| c.set(0));
+                let owned =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None)
+                        .unwrap();
+                assert_eq!(
+                    OWNED_EMIT_CALLS.with(Cell::get),
+                    1,
+                    "{case_name}/{width}: owned render did not run on Cow::Owned"
+                );
+                assert_eq!(
+                    owned.segments, borrowed.segments,
+                    "{case_name}/{width}: segments"
+                );
+                assert_eq!(
+                    owned.pending, borrowed.pending,
+                    "{case_name}/{width}: pending"
+                );
+            }
+        }
     }
 
     use super::*;
