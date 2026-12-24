@@ -1896,12 +1896,20 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.whole {
-            if C != 1 && (split.pairs / 2 == 1 || split.pairs / 2 > super::SPLIT_FOURS_MAX_GROUPS) {
-                return h_whole_band_special::<C>(
-                    src, kernel, split, in_w, out_w, y0, band, scratch,
-                );
+            if C != 1 {
+                let groups = split.pairs / 2;
+                if groups == 1 || groups > super::SPLIT_FOURS_MAX_GROUPS {
+                    return h_whole_band_special::<C>(
+                        src, kernel, split, in_w, out_w, y0, band, scratch,
+                    );
+                }
+                if (2..=4).contains(&groups) {
+                    return h_whole_band_g24::<C>(
+                        src, kernel, split, in_w, out_w, y0, band, scratch,
+                    );
+                }
             }
-            return h_whole_band::<C, false>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            return h_whole_band::<C, 0>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
         if C != 1 {
             return h_split_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
@@ -2340,7 +2348,7 @@ mod avx2 {
         clippy::too_many_arguments,
         reason = "the pass's scratch rides along so every band of a pass reuses it"
     )]
-    fn h_whole_band<const C: usize, const PAIR_G1: bool>(
+    fn h_whole_band<const C: usize, const PAIR_MODE: u8>(
         src: &[u8],
         kernel: &FixedKernel,
         split: &SplitTaps,
@@ -2354,7 +2362,7 @@ mod avx2 {
         let row_out = out_w * C;
         let reach = if C == 1 {
             2 * split.pairs
-        } else if PAIR_G1 {
+        } else if PAIR_MODE == 1 {
             16
         } else {
             4 * C * (split.pairs / 2 - 1) + 16
@@ -2398,7 +2406,7 @@ mod avx2 {
                 let row_b = &src[(y + 1) * row_in..(y + 2) * row_in];
                 tail_b[..kept].copy_from_slice(&row_b[tail_from * C..]);
                 let (out_a, out_b) = step.split_at_mut(row_out);
-                if PAIR_G1 {
+                if PAIR_MODE == 1 {
                     h_whole_fours_pair_g1::<C>(
                         (row_a, row_b),
                         fours,
@@ -2407,6 +2415,38 @@ mod avx2 {
                         split,
                         (out_a, out_b),
                     );
+                } else if PAIR_MODE == 2 {
+                    match split.pairs / 2 {
+                        2 => h_whole_fours_pair_g::<C, 2>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        ),
+                        3 => h_whole_fours_pair_g::<C, 3>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        ),
+                        4 => h_whole_fours_pair_g::<C, 4>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        ),
+                        _ => {
+                            debug_assert!(false, "PAIR_MODE == 2 expects 2..=4 groups");
+                            h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
+                            h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
+                        }
+                    }
                 } else {
                     h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
                     h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
@@ -2438,7 +2478,7 @@ mod avx2 {
         if !rest.is_empty() {
             let row_a = &src[y * row_in..(y + 1) * row_in];
             tail_a[..kept].copy_from_slice(&row_a[tail_from * C..]);
-            if PAIR_G1 {
+            if PAIR_MODE == 1 {
                 h_whole_fours_of::<C, 1>(row_a, 0..fours, near, kernel, split, rest);
             } else {
                 h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, rest);
@@ -2474,10 +2514,29 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.pairs / 2 == 1 {
-            h_whole_band::<C, true>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            h_whole_band::<C, 1>(src, kernel, split, in_w, out_w, y0, band, scratch);
         } else {
             h_whole_band_long::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's scratch rides along so every band of a pass reuses it"
+    )]
+    fn h_whole_band_g24<const C: usize>(
+        src: &[u8],
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        in_w: usize,
+        out_w: usize,
+        y0: usize,
+        band: &mut [u8],
+        scratch: &mut BandScratch,
+    ) {
+        h_whole_band::<C, 2>(src, kernel, split, in_w, out_w, y0, band, scratch);
     }
 
     #[target_feature(enable = "avx2")]
@@ -2957,6 +3016,7 @@ mod avx2 {
     thread_local! {
         static PAIRED_G1_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static PAIRED_G1_FAST_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G24_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -3103,6 +3163,121 @@ mod avx2 {
             let sums01_b = pair_sum_g1(b0, b1, t01_a, t01_b, shuffles, half);
             let sums23_b = pair_sum_g1(b2, b3, t23_a, t23_b, shuffles, half);
             place_b = put_four::<C>(place_b, four_pixels::<C>(sums01_b, sums23_b, shift));
+        }
+    }
+
+    /// Writes `0..fours` for two rows of a `G`-group (`2..=4`) whole-tap pass, sharing
+    /// window bounds and tap loads across the pair without spilling vector registers.
+    /// For `C == 3`, 16-byte stores write up to four trailing bytes past `fours * 3` inside
+    /// `out_a`/`out_b`; the caller must write `fours..out_w` afterward.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn h_whole_fours_pair_g<const C: usize, const G: usize>(
+        (row_a, row_b): (&[u8], &[u8]),
+        fours: usize,
+        near: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        (out_a, out_b): (&mut [u8], &mut [u8]),
+    ) {
+        if fours == 0 {
+            return;
+        }
+        #[cfg(test)]
+        PAIRED_G24_CALLS.with(|calls| calls.set(calls.get() + 1));
+        debug_assert_eq!(split.pairs / 2, G);
+        let (first, second) = (paired::<C>(0), paired::<C>(1));
+        let half = _mm256_set1_epi32(kernel.half());
+        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
+        let reach = 4 * C * (G - 1) + 16;
+        let near_read = NEAR_STEPS + reach;
+        let per_two = 16 * G;
+        let row_len = row_a.len().min(row_b.len());
+        let (row_a, row_b) = (&row_a[..row_len], &row_b[..row_len]);
+        let out_len = out_a.len().min(out_b.len());
+        let out_a = &mut out_a[..out_len];
+        let out_b = &mut out_b[..out_len];
+        let mut taps = split.wide[..fours / 2 * per_two]
+            .as_chunks::<8>()
+            .0
+            .as_chunks::<2>()
+            .0
+            .chunks_exact(2 * G);
+        let near = near.min(fours);
+        let fast_n = (near / 4)
+            .min(taps.len())
+            .min(out_a.len().saturating_sub(16 - 4 * C) / (4 * C));
+        let fast_bytes = if fast_n == 0 {
+            0
+        } else {
+            fast_n * (4 * C) + (16 - 4 * C)
+        };
+        let dst_a = &mut out_a[..fast_bytes];
+        let dst_b = &mut out_b[..fast_bytes];
+
+        macro_rules! sum_one_pair {
+            ($p0:expr, $p1:expr, $pair_taps:expr) => {{
+                let (mut sum01, mut sum23) = (half, _mm256_setzero_si256());
+                for (g, [t01, t23]) in $pair_taps.iter().enumerate() {
+                    let off = g * (4 * C);
+                    let pixels =
+                        _mm256_set_m128i(load16(slice16($p1, off)), load16(slice16($p0, off)));
+                    sum01 = _mm256_add_epi32(
+                        sum01,
+                        _mm256_madd_epi16(_mm256_shuffle_epi8(pixels, first), lanes(t01)),
+                    );
+                    sum23 = _mm256_add_epi32(
+                        sum23,
+                        _mm256_madd_epi16(_mm256_shuffle_epi8(pixels, second), lanes(t23)),
+                    );
+                }
+                _mm256_add_epi32(sum01, sum23)
+            }};
+        }
+
+        for (idx, (four, quad_taps)) in split.fours[..fast_n].iter().zip(taps.by_ref()).enumerate()
+        {
+            let (taps01, taps23) = quad_taps.split_at(G);
+            let base = four.base as usize;
+            let [s1, s2, s3] = four.steps;
+            let (s1, s2, s3) = (usize::from(s1), usize::from(s2), usize::from(s3));
+            let at = idx * (4 * C);
+            let read_a = &row_a[base..base + near_read];
+            let sa01 = sum_one_pair!(&read_a[..reach], &read_a[s1..s1 + reach], taps01);
+            let sa23 = sum_one_pair!(&read_a[s2..s2 + reach], &read_a[s3..s3 + reach], taps23);
+            let px_a = four_pixels::<C>(sa01, sa23, shift);
+            if let Some(da) = dst_a[at..at + 16].first_chunk_mut::<16>() {
+                store16(da, px_a);
+            }
+            let read_b = &row_b[base..base + near_read];
+            let sb01 = sum_one_pair!(&read_b[..reach], &read_b[s1..s1 + reach], taps01);
+            let sb23 = sum_one_pair!(&read_b[s2..s2 + reach], &read_b[s3..s3 + reach], taps23);
+            let px_b = four_pixels::<C>(sb01, sb23, shift);
+            if let Some(db) = dst_b[at..at + 16].first_chunk_mut::<16>() {
+                store16(db, px_b);
+            }
+        }
+        let mut place_a = &mut out_a[fast_n * (4 * C)..];
+        let mut place_b = &mut out_b[fast_n * (4 * C)..];
+        for (bounds, quad_taps) in kernel.bounds[fast_n * 4..fours]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(taps)
+        {
+            let (taps01, taps23) = quad_taps.split_at(G);
+            let (x0, x1, x2, x3) = (
+                bounds[0].0 * C,
+                bounds[1].0 * C,
+                bounds[2].0 * C,
+                bounds[3].0 * C,
+            );
+            let sa01 = sum_one_pair!(&row_a[x0..x0 + reach], &row_a[x1..x1 + reach], taps01);
+            let sa23 = sum_one_pair!(&row_a[x2..x2 + reach], &row_a[x3..x3 + reach], taps23);
+            place_a = put_four::<C>(place_a, four_pixels::<C>(sa01, sa23, shift));
+            let sb01 = sum_one_pair!(&row_b[x0..x0 + reach], &row_b[x1..x1 + reach], taps01);
+            let sb23 = sum_one_pair!(&row_b[x2..x2 + reach], &row_b[x3..x3 + reach], taps23);
+            place_b = put_four::<C>(place_b, four_pixels::<C>(sb01, sb23, shift));
         }
     }
 
