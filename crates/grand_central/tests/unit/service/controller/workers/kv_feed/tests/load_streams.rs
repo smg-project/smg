@@ -16,6 +16,7 @@ use crate::{
         },
         elector::ElectionSettings,
     },
+    tests::shutdown,
     worker_host::KvHost,
 };
 
@@ -154,9 +155,7 @@ async fn served<F: Future<Output = ()>>(
         series,
     });
     let (stop, stopped) = oneshot::channel();
-    let serve = Box::pin(controller.serve(async {
-        let _ = stopped.await;
-    }));
+    let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
     let case = async {
         case(replica).await;
         stop.send(()).expect("the controller is still serving");

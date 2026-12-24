@@ -431,6 +431,7 @@ fn startup_cleared() -> common::KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -818,6 +819,7 @@ mod tests {
             snapshot: None,
             load: None,
             publisher_incarnation: 0,
+            replayed: false,
         }
     }
 

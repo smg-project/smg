@@ -772,6 +772,11 @@ impl Controller {
             sweep.await;
             Ok(())
         });
+        let drains = Arc::clone(&shared).run_drains(stop.subscribe());
+        tasks.spawn(async move {
+            drains.await;
+            Ok(())
+        });
         // The store's engine has no task of its own to update admission load limits.
         let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
         let told =

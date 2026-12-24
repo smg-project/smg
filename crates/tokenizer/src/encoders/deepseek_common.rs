@@ -170,7 +170,7 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
 }
 
 /// Maximum field count scanned linearly before falling back to hashed lookup.
-pub(super) const SMALL_OBJECT_MAX: usize = 6;
+pub(crate) const SMALL_OBJECT_MAX: usize = 6;
 
 #[cfg(test)]
 thread_local! {
@@ -181,7 +181,7 @@ thread_local! {
 /// an `IndexMap`, whose `get` SipHashes the key; a scan is cheaper on the few-key
 /// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
 #[inline]
-pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
+pub(crate) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
     crate::small_map::get(msg.as_object()?, key, SMALL_OBJECT_MAX)
 }
 
@@ -825,8 +825,21 @@ pub(super) fn tool_schemas(tools: &[&Value]) -> String {
     schemas.join("\n")
 }
 
+/// Renders borrowed request `tools` into DeepSeek's newline-joined JSON schema
+/// lines after stripping client-supplied mark scalars.
+pub(crate) fn render_request_tools_schemas(tools: &[Value]) -> String {
+    let clean_tools = marks::without_marks(tools);
+    let converted = tools_from_openai_format(&clean_tools);
+    if converted.is_empty() {
+        String::new()
+    } else {
+        tool_schemas(&converted)
+    }
+}
+
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
-pub(super) fn has_tools(msg: &Value) -> bool {
+#[inline]
+pub(crate) fn has_tools(msg: &Value) -> bool {
     field(msg, "tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty())
@@ -886,15 +899,15 @@ pub(super) fn push_response_format<S: PromptSink>(prompt: &mut S, response_forma
 /// The tools template and the response format a system or developer turn
 /// carries, each after a blank line, when the turn has them; `render_tools`
 /// is the dialect's tools template.
-pub(super) fn push_tools_and_response_format(
-    prompt: &mut String,
+pub(super) fn push_tools_and_response_format<S: PromptSink>(
+    prompt: &mut S,
     tools: Option<&[&Value]>,
     response_format: Option<&Value>,
     render_tools: fn(&[&Value]) -> String,
 ) {
     if let Some(tools) = tools {
         prompt.push_str("\n\n");
-        prompt.push_str(&render_tools(tools));
+        prompt.push_marked(&render_tools(tools));
     }
     push_response_format(prompt, response_format);
 }
@@ -902,8 +915,8 @@ pub(super) fn push_tools_and_response_format(
 /// A system message: its content (the families' `system_msg_template` is
 /// "{content}"), then the tools and the response format it carries;
 /// `render_tools` is the dialect's tools template.
-pub(super) fn render_system_message(
-    prompt: &mut String,
+pub(super) fn render_system_message<S: PromptSink>(
+    prompt: &mut S,
     turn: &Turn<'_>,
     render_tools: fn(&[&Value]) -> String,
 ) {
@@ -1806,9 +1819,11 @@ mod tests {
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
-                &p41,
+                p41,
+                false,
             )
             .unwrap()
+            .0
             .to_owned();
             assert!(!after_panic.contains("stale-before-panic"));
 
@@ -1822,7 +1837,8 @@ mod tests {
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
-                &p41,
+                p41,
+                false,
             )
             .is_err());
             assert!(
@@ -1835,9 +1851,11 @@ mod tests {
                     None,
                     None,
                     deepseek_v41::ThinkingMode::Chat,
-                    &p41,
+                    p41,
+                    false,
                 )
                 .unwrap()
+                .0
                 .to_owned()
             })
             .join()
@@ -1847,9 +1865,11 @@ mod tests {
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
-                &p41,
+                p41,
+                false,
             )
             .unwrap()
+            .0
             .to_owned();
             assert_eq!(after_v41_err, fresh_v41);
 
@@ -2366,9 +2386,10 @@ mod tests {
                     req_tools.as_deref(),
                     req_rf.clone(),
                     mode,
-                    &params,
+                    params,
+                    false,
                 )
-                .map(|h| h.to_owned());
+                .map(|(h, _)| h.to_owned());
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
                 let fresh = deepseek_v41::render_messages(
@@ -2376,9 +2397,10 @@ mod tests {
                     req_tools.as_deref(),
                     req_rf,
                     mode,
-                    &params,
+                    params,
+                    false,
                 )
-                .map(|h| h.to_owned());
+                .map(|(h, _)| h.to_owned());
                 PROMPT_SCRATCH.with(|c| c.set(saved));
                 match (warm, fresh) {
                     (Ok(w), Ok(f)) => {
