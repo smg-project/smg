@@ -2009,14 +2009,14 @@ async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyh
 
     enqueue_specs(&worker, &specs)?;
     let whole = post_json(format!("{base}/generate"), &ask(false)).await?;
-    let prompt = whole["usage"]["prompt_tokens"].as_u64().context("prompt")?;
     assert_eq!(whole["choices"].as_array().map(Vec::len), Some(2));
     assert_eq!(whole["choices"][0]["index"], 0, "{whole}");
     assert_eq!(whole["choices"][0]["message"]["content"], "one", "{whole}");
     assert_eq!(whole["choices"][1]["index"], 1, "{whole}");
     assert_eq!(whole["choices"][1]["message"]["content"], "two more");
+    assert_eq!(whole["usage"]["prompt_tokens"], 2, "{whole}");
     assert_eq!(whole["usage"]["completion_tokens"], 3, "{whole}");
-    assert_eq!(whole["usage"]["total_tokens"], prompt + 3, "{whole}");
+    assert_eq!(whole["usage"]["total_tokens"], 5, "{whole}");
     assert_eq!(script::status(&worker).context("known")?["hits"], 2);
 
     enqueue_specs(&worker, &specs)?;
@@ -2024,9 +2024,11 @@ async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyh
         .await?
         .text()
         .await?;
-    let frames: Vec<Value> = sse_data(&body)?
+    let data = sse_data(&body)?;
+    let (last, rest) = data.split_last().context("events")?;
+    assert_eq!(last, "[DONE]", "{body}");
+    let frames: Vec<Value> = rest
         .iter()
-        .filter(|d| d.as_str() != "[DONE]")
         .map(|d| serde_json::from_str(d).context("json frame"))
         .collect::<anyhow::Result<_>>()?;
     let got: Vec<(u64, &str, Option<&str>)> = frames
@@ -2051,12 +2053,10 @@ async fn http_generate_plays_one_scripted_answer_per_sampling_params_n() -> anyh
         ],
         "{body}"
     );
-    let usage = frames
-        .iter()
-        .find(|f| !f["usage"].is_null())
-        .context("usage")?;
+    let usage = frames.last().context("usage")?;
+    assert_eq!(usage["usage"]["prompt_tokens"], 2, "{body}");
     assert_eq!(usage["usage"]["completion_tokens"], 3, "{body}");
-    assert_eq!(usage["usage"]["total_tokens"], prompt + 3, "{body}");
+    assert_eq!(usage["usage"]["total_tokens"], 5, "{body}");
     assert_eq!(usage["choices"], json!([]), "{body}");
     assert_eq!(script::status(&worker).context("known")?["hits"], 4);
     Ok(())
@@ -2082,14 +2082,14 @@ async fn http_generate_refuses_a_nested_n_the_script_does_not_cover() -> anyhow:
 }
 
 #[tokio::test]
-async fn http_prefers_top_level_n_over_sampling_params_n() -> anyhow::Result<()> {
+async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow::Result<()> {
     let (base, worker) = start_http(config(None)).await?;
     let specs = [json!({"output_text": "one"}), json!({"output_text": "two"})];
-    for (top, nested, want, left) in [(2, 1, 2, 0), (1, 2, 1, 1)] {
+    for (top, nested, want, left) in [(1, 2, 2, 0), (2, 1, 1, 1)] {
         enqueue_specs(&worker, &specs)?;
         let body = post_json(
             format!("{base}/generate"),
-            &json!({"text": "top wins", "n": top, "sampling_params": {"n": nested}}),
+            &json!({"text": "nested wins", "n": top, "sampling_params": {"n": nested}}),
         )
         .await?;
         assert_eq!(body["choices"].as_array().map(Vec::len), Some(want));
@@ -2099,7 +2099,7 @@ async fn http_prefers_top_level_n_over_sampling_params_n() -> anyhow::Result<()>
 }
 
 #[tokio::test]
-async fn http_completions_reads_sampling_params_n_without_top_level_n() -> anyhow::Result<()> {
+async fn http_completions_ignores_sampling_params_n() -> anyhow::Result<()> {
     let (base, worker) = start_http(config(None)).await?;
     enqueue_specs(
         &worker,
@@ -2110,10 +2110,11 @@ async fn http_completions_reads_sampling_params_n_without_top_level_n() -> anyho
         &json!({"model": MODEL, "prompt": "pick two", "sampling_params": {"n": 2}}),
     )
     .await?;
-    assert_eq!(body["choices"].as_array().map(Vec::len), Some(2), "{body}");
+    assert_eq!(body["choices"].as_array().map(Vec::len), Some(1), "{body}");
     assert_eq!(body["choices"][0]["text"], "one", "{body}");
-    assert_eq!(body["choices"][1]["text"], "two", "{body}");
-    assert_eq!(script::status(&worker).context("known")?["hits"], 2);
+    let status = script::status(&worker).context("known")?;
+    assert_eq!(status["hits"], 1, "{status}");
+    assert_eq!(status["queued"], 1, "{status}");
     Ok(())
 }
 

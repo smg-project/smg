@@ -672,7 +672,7 @@ async fn completion_response(
         state.ops.name(),
         &prompt_ids,
         Some(&prompt_text),
-        extract_n(&parsed),
+        extract_n(route, &parsed),
     ) {
         Ok(Some(answers)) => {
             request.admit();
@@ -1828,14 +1828,12 @@ fn fnv1a(h: u32, bytes: &[u8]) -> u32 {
         .fold(h, |h, b| (h ^ u32::from(*b)).wrapping_mul(16_777_619))
 }
 
-fn extract_n(v: &Value) -> usize {
-    v.get("n")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            v.get("sampling_params")
-                .and_then(|params| params.get("n"))
-                .and_then(Value::as_u64)
-        })
+fn extract_n(route: Route, v: &Value) -> usize {
+    let n = match route {
+        Route::Generate => v.get("sampling_params").and_then(|params| params.get("n")),
+        Route::Chat | Route::Completions => v.get("n"),
+    };
+    n.and_then(Value::as_u64)
         .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX))
         .max(1)
 }
@@ -2066,41 +2064,63 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_count_is_read_from_n_or_sampling_params_n() {
+    fn the_choice_count_is_read_from_each_routes_field() {
         let over_limit = script::CHOICES_LIMIT + 1;
-        let over_u64: Value =
+        let max_usize = usize::try_from(u64::MAX).unwrap_or(usize::MAX);
+        let over_u64_top: Value =
+            serde_json::from_str(r#"{"n":18446744073709551616}"#).expect("json");
+        let over_u64_nested: Value =
             serde_json::from_str(r#"{"sampling_params":{"n":18446744073709551616}}"#)
                 .expect("json");
-        for (body, want) in [
-            (json!({"text": "hi"}), 1),
-            (json!({"n": 3}), 3),
-            (json!({"sampling_params": {"n": 2}}), 2),
-            (json!({"n": 3, "sampling_params": {"n": 2}}), 3),
-            (json!({"n": 0, "sampling_params": {"n": 2}}), 1),
-            (json!({"sampling_params": {"n": 0}}), 1),
-            (json!({"sampling_params": {"n": over_limit}}), over_limit),
-            (
-                json!({"sampling_params": {"n": u64::MAX}}),
-                usize::try_from(u64::MAX).unwrap_or(usize::MAX),
-            ),
-            (over_u64, 1),
+        for (body, gen_want, openai_want) in [
+            (json!({"text": "hi"}), 1, 1),
+            (json!({"n": 3}), 1, 3),
+            (json!({"sampling_params": {"n": 2}}), 2, 1),
+            (json!({"n": 3, "sampling_params": {"n": 2}}), 2, 3),
+            (json!({"n": 0, "sampling_params": {"n": 2}}), 2, 1),
+            (json!({"n": 3, "sampling_params": {"n": 0}}), 1, 3),
+            (json!({"n": over_limit}), 1, over_limit),
+            (json!({"sampling_params": {"n": over_limit}}), over_limit, 1),
+            (json!({"n": u64::MAX}), 1, max_usize),
+            (json!({"sampling_params": {"n": u64::MAX}}), max_usize, 1),
+            (over_u64_top, 1, 1),
+            (over_u64_nested, 1, 1),
         ] {
-            assert_eq!(extract_n(&body), want, "{body}");
+            assert_eq!(extract_n(Route::Generate, &body), gen_want, "gen {body}");
+            for route in [Route::Chat, Route::Completions] {
+                assert_eq!(extract_n(route, &body), openai_want, "openai {body}");
+            }
         }
-        for bad in [json!(-1), json!("2"), json!(2.5), json!(2.0), json!(null)] {
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!("2"),
+            json!(2.5),
+            json!(2.0),
+            json!(null),
+        ] {
             assert_eq!(
-                extract_n(&json!({"n": bad, "sampling_params": {"n": 2}})),
-                2,
-                "top-level {bad} falls through"
-            );
-            assert_eq!(
-                extract_n(&json!({"sampling_params": {"n": bad}})),
+                extract_n(
+                    Route::Generate,
+                    &json!({"n": 3, "sampling_params": {"n": bad}})
+                ),
                 1,
-                "nested {bad}"
+                "gen {bad}"
             );
+            for route in [Route::Chat, Route::Completions] {
+                assert_eq!(
+                    extract_n(route, &json!({"n": bad, "sampling_params": {"n": 2}})),
+                    1,
+                    "openai {bad}"
+                );
+            }
         }
         for bad in [json!(null), json!(7), json!("7"), json!([2]), json!(true)] {
-            assert_eq!(extract_n(&json!({"sampling_params": bad})), 1, "{bad}");
+            assert_eq!(
+                extract_n(Route::Generate, &json!({"n": 3, "sampling_params": bad})),
+                1,
+                "sampling_params {bad}"
+            );
         }
     }
 
