@@ -126,8 +126,6 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     },
     thinking_mode: None,
 };
-pub const REASONING_EFFORT_TEMPLATE: &str =
-    "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
 const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 
 /// Which budgets the effort names stand for: the checkpoint's own encoder
@@ -268,6 +266,9 @@ macro_rules! effort_line {
     };
 }
 
+pub const REASONING_EFFORT_TEMPLATE: &str =
+    // Single source of truth shared with the static effort lines below.
+    effort_line!("{budget}");
 const REASONING_EFFORT_PREFIX: &str = effort_prefix!();
 const REASONING_EFFORT_SUFFIX: &str = effort_suffix!();
 const REASONING_EFFORT_25: &str = effort_line!("25");
@@ -4229,11 +4230,6 @@ pub(crate) mod tests {
 
     #[test]
     fn push_reasoning_effort_matches_template_replace_for_all_named_and_u8_budgets() {
-        assert_eq!(
-            format!("{REASONING_EFFORT_PREFIX}{{budget}}{REASONING_EFFORT_SUFFIX}"),
-            REASONING_EFFORT_TEMPLATE
-        );
-
         let reference =
             |budget: u8| REASONING_EFFORT_TEMPLATE.replace("{budget}", &budget.to_string());
 
