@@ -33,6 +33,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             tx,
             host: Arc::downgrade(host),
             status_map: Arc::default(),
+            active_registrations: Arc::default(),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
             outcomes: Arc::default(),
             next_waiter_id: 1.into(),
@@ -66,7 +67,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim(status_map, url, job_type)
+        let counts = Arc::default();
+        JobQueue::<H>::claim_entry(status_map, &counts, url, Some(job_type), job_type).is_some()
     }
 
     pub fn claim_unless_in_flight(
@@ -74,7 +76,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_unless_in_flight(status_map, url, job_type)
+        let counts = Arc::default();
+        JobQueue::<H>::claim_entry(status_map, &counts, url, None, job_type).is_some()
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -93,6 +96,10 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept.entry(url.to_string()).or_default().place(job, false);
     }
 
+    pub fn mark_holders(queue: &JobQueue<H>) -> &DashMap<WorkerId, usize> {
+        &queue.mark_holders
+    }
+
     pub async fn run_kept(
         url: &str,
         host: &Arc<H>,
@@ -100,7 +107,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, kept, marks).await;
+        let active_registrations = Arc::default();
+        JobQueue::<H>::run_kept(url, host, status_map, &active_registrations, kept, marks).await;
     }
 
     pub fn deliver_outcome(

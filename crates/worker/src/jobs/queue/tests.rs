@@ -304,6 +304,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     held.send(Queued {
         job: Work::Other("last"),
         waiter: None,
+        reg_guard: None,
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -859,6 +860,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         url,
         &host,
         &queue.status_map,
+        &queue.active_registrations,
         &kept,
         &queue.cancelled_before_start,
     )
@@ -879,5 +881,215 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         *host.seen.lock().unwrap(),
         vec![Some(old_id), Some(retry_id)],
         "both process_job and run_kept must forward the start mark_id to failed_with_id"
+    );
+}
+
+#[tokio::test]
+async fn retire_cancel_mark_clears_mark_and_all_holders() {
+    let script = ScriptQueue::<Work>::new(false);
+    let id = WorkerId::new();
+    let other = WorkerId::new();
+
+    script.queue.set_cancel_mark(&id);
+    script.queue.set_cancel_mark(&id);
+    script.queue.set_cancel_mark(&other);
+    assert!(script.queue.cancelled_before_start.contains(&id));
+    assert_eq!(
+        script.queue.mark_holders.get(&id).map(|v| *v),
+        Some(2),
+        "two DELETE holders share the mark"
+    );
+
+    script.queue.retire_cancel_mark(&id);
+
+    assert!(
+        !script.queue.cancelled_before_start.contains(&id),
+        "retiring an abandoned id must clear its cancel mark regardless of holder count"
+    );
+    assert!(
+        !script.queue.mark_holders.contains_key(&id),
+        "retiring an abandoned id must drop its mark_holders entry"
+    );
+    assert!(script.queue.cancelled_before_start.contains(&other));
+    assert_eq!(script.queue.mark_holders.get(&other).map(|v| *v), Some(1));
+}
+
+#[tokio::test]
+async fn dropped_unpolled_submit_guarded_frees_url_and_registration_count() {
+    let ScriptQueue { queue, host, .. } = ScriptQueue::<Work>::new(false);
+    let add = Work::Other("unpolled");
+    let url = add.key().to_string();
+    let claim = queue.claim_guard_if_idle(&add).expect("idle URL claims");
+    assert!(queue.has_registration_in_flight(&url));
+    assert!(queue.claim_guard_if_idle(&add).is_none());
+
+    let fut = queue.submit_guarded(add.clone(), claim);
+    drop(fut);
+
+    assert!(
+        !queue.has_registration_in_flight(&url),
+        "dropping an unpolled guarded submission must clear active_registrations"
+    );
+    assert!(
+        queue.get_status(&url).is_none(),
+        "dropping an unpolled guarded submission must release its URL status claim"
+    );
+    let claim2 = queue
+        .claim_guard_if_idle(&add)
+        .expect("URL is claimable again after unpolled drop");
+
+    // Host shutdown refuses submission and still clears active_registrations.
+    drop(host);
+    assert!(queue.submit_guarded(add.clone(), claim2).await.is_err());
+    assert!(
+        !queue.has_registration_in_flight(&url),
+        "queue shutdown must clear active_registrations"
+    );
+
+    // A panicking execute task still drops Queued's ActiveRegGuard on unwind.
+    struct PanicHost;
+    #[async_trait]
+    impl JobHost for PanicHost {
+        type Job = Work;
+        const NAME: &'static str = "panic";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            panic!("boom inside execute");
+        }
+    }
+    let panic_host = Arc::new(PanicHost);
+    let panic_queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&panic_host));
+    let claim3 = panic_queue
+        .claim_guard_if_idle(&add)
+        .expect("idle URL claims");
+    panic_queue
+        .submit_guarded(add, claim3)
+        .await
+        .expect("submitted");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while panic_queue.has_registration_in_flight(&url) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "active_registrations did not clear after task panic"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_counted_registration_keeps_its_url_after_another_job_takes_its_entry() {
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release: _release,
+    } = ScriptQueue::<Work>::new(false);
+    let url = Work::Other("parked").key().to_string();
+    let _parked = queue
+        .claim_guard_if_idle(&Work::Other("parked"))
+        .expect("an idle URL is claimed");
+
+    // A plain submission writes its own entry over the registration's.
+    queue.submit(Work::Removal("late")).await.unwrap();
+    assert!(matches!(next(&mut started).await, Work::Removal("late")));
+    assert_eq!(
+        queue.get_status(&url).map(|status| status.job_type),
+        Some("Removal".to_string())
+    );
+
+    assert!(
+        queue.claim_guard_if_idle(&Work::Other("second")).is_none(),
+        "a second guarded claim yields to the counted registration"
+    );
+    assert!(
+        !queue.claim_if_idle(&Work::Other("second")),
+        "a second plain claim yields to the counted registration"
+    );
+    assert_eq!(
+        queue
+            .submit_unless_registering(Work::Removal("update"))
+            .await,
+        Ok(false),
+        "a job that yields to registrations yields to the counted one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_without_a_counted_claim_counts_from_its_slot_to_its_end() {
+    for claimed in [true, false] {
+        let ScriptQueue {
+            host: _host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Work>::new(false);
+        let add = Work::Other("uncounted");
+        let url = add.key().to_string();
+        if claimed {
+            assert!(queue.claim_if_idle(&add));
+            assert!(
+                !queue.has_registration_in_flight(&url),
+                "a plain claim holds the entry and no count"
+            );
+            assert!(queue.claim_guard_if_idle(&add).is_none());
+            queue.submit_claimed(add).await.unwrap();
+        } else {
+            queue.submit(add).await.unwrap();
+        }
+        assert!(matches!(next(&mut started).await, Work::Other("uncounted")));
+        assert!(
+            queue.has_registration_in_flight(&url),
+            "the queued registration counts (claimed: {claimed})"
+        );
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue.has_registration_in_flight(&url) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the count goes with the job's end");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_registration_counts_while_its_turn_runs() {
+    let ScriptQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Work>::new(false);
+    let url = Work::Other("kept").key();
+    JobQueue::<Script<Work>>::keep(&queue.kept, url, Work::Other("kept"));
+    let turn = JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &queue.active_registrations,
+        &queue.kept,
+        &queue.cancelled_before_start,
+    );
+    tokio::pin!(turn);
+    tokio::select! {
+        biased;
+        () = &mut turn => panic!("the host holds the kept job"),
+        job = next(&mut started) => assert!(matches!(job, Work::Other("kept"))),
+    }
+    assert!(
+        queue.has_registration_in_flight(url),
+        "a kept registration counts while it runs"
+    );
+
+    release.send(()).unwrap();
+    turn.await;
+    assert!(
+        !queue.has_registration_in_flight(url),
+        "its count goes at its end"
     );
 }

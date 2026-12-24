@@ -1564,3 +1564,402 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
+
+async fn paused_service(
+    capacity: usize,
+) -> (
+    Arc<crate::app_context::AppContext>,
+    Arc<WorkerRegistry>,
+    Arc<JobQueue>,
+    WorkerService,
+) {
+    use crate::workflow::WorkflowEngines;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let router_config = RouterConfig::default();
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(context
+        .workflow_engines
+        .set(WorkflowEngines::new(&router_config))
+        .is_ok());
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: capacity,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&context),
+    );
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+
+    // Occupy the dispatcher's semaphore wait so rx stops draining and reserve_slot fills capacity.
+    queue
+        .submit(registration("http://dispatcher-blocker:8000"))
+        .await
+        .expect("blocker submits");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue.get_load_info().0 > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatcher did not pull blocker from channel"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let held = Arc::new(std::sync::OnceLock::new());
+    let _ = held.set(Arc::clone(&queue));
+    let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+    (context, registry, queue, service)
+}
+
+#[tokio::test]
+async fn cancelling_before_first_poll_of_submit_guarded_releases_reservation_and_claim() {
+    let (_context, registry, queue, _service) = paused_service(1).await;
+    let url = "grpc://10.0.0.51:8000";
+    let job = registration(url);
+
+    let claim = queue.claim_guard_if_idle(&job).expect("idle URL claims");
+    let worker_id = registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&worker_id);
+    let submission = queue.submit_guarded(job, claim);
+    let guard = ReservationGuard::new(&registry, &queue, url, &worker_id);
+
+    // Reverse declaration order: guard drops first while claim still holds the URL.
+    drop(guard);
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_none(),
+        "cancelling before the first poll must release url_to_id reservation before claim drops"
+    );
+    assert!(
+        !QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&worker_id),
+        "cancelling before the first poll must retire any cancel mark before claim drops"
+    );
+    assert!(
+        !QueueTest::mark_holders(&queue).contains_key(&worker_id),
+        "cancelling before the first poll must drop mark_holders before claim drops"
+    );
+    assert!(
+        queue.has_registration_in_flight(url),
+        "claim must still hold active_registrations until after ReservationGuard finishes"
+    );
+
+    drop(submission);
+    assert!(
+        !queue.has_registration_in_flight(url),
+        "dropping unpolled submit_guarded must clear active_registrations"
+    );
+    assert!(
+        queue.get_status(url).is_none(),
+        "cancelling before the first poll must release the URL claim"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_while_awaiting_capacity_releases_reservation_even_after_late_patch(
+) {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (_context, registry, queue, service) = paused_service(2).await;
+    let url = "grpc://10.0.0.52:8000";
+    register_worker(&registry, url, Some("m"));
+    let old_id = registry.get_id_by_url(url).expect("live worker id");
+
+    let held1 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot 1 reserved");
+    let held2 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot 2 reserved");
+
+    let patch_body: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 2})).expect("valid patch");
+    let mut patch = Box::pin(service.update_worker(old_id.as_str(), patch_body));
+    assert!(
+        poll_fn(|cx| Poll::Ready(patch.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "PATCH parks while queue is full"
+    );
+
+    assert!(registry.remove(&old_id).is_some());
+
+    let mut first_post = Box::pin(service.create_worker(worker_spec(url)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(first_post.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "first POST parks while queue is full"
+    );
+    let first_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("first POST reserved an id");
+
+    drop(held1);
+    patch.await.expect("late PATCH admits once slot 1 opens");
+
+    let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
+    let second_polled = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
+    assert!(
+        matches!(
+            &second_polled,
+            Poll::Ready(Err(WorkerServiceError::CreateInProgress {
+                worker_id: Some(ref id),
+                ..
+            })) if *id == first_id
+        ),
+        "second POST must be refused as CreateInProgress even after late PATCH, got {second_polled:?}"
+    );
+
+    // The URL's status entry is the PATCH's now: a DELETE still finds the parked registration.
+    service
+        .delete_worker(first_id.as_str())
+        .await
+        .expect("DELETE of the parked id is accepted");
+    assert!(
+        QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&first_id),
+        "a DELETE must mark the parked POST's id after a late PATCH took its status entry"
+    );
+
+    drop(first_post);
+    assert!(
+        !QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&first_id),
+        "cancelling parked POST must retire the DELETE's mark"
+    );
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_none(),
+        "cancelling parked POST must release its url_to_id reservation"
+    );
+    assert!(
+        !queue.has_registration_in_flight(url),
+        "cancelling parked POST must clear active_registrations"
+    );
+
+    drop(held2);
+    let retry = service
+        .create_worker(worker_spec(url))
+        .await
+        .expect("retry POST succeeds after cancel");
+    assert_ne!(
+        retry.worker_id, first_id,
+        "retry POST must mint a fresh WorkerId after cancellation"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_after_live_worker_registered_preserves_live_worker() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (_context, registry, queue, service) = paused_service(1).await;
+    let url = "grpc://10.0.0.53:8000";
+    let _held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot reserved");
+
+    let mut post = Box::pin(service.create_worker(worker_spec(url)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(post.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "POST parks while queue is full"
+    );
+    let reserved_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("POST reserved id");
+
+    register_worker(&registry, url, Some("m"));
+    let live_id = registry.get_id_by_url(url).expect("live worker registered");
+    assert_eq!(live_id, reserved_id);
+
+    drop(post);
+    assert!(
+        registry.get(&live_id).is_some(),
+        "cancelling POST must preserve a live worker at the same URL"
+    );
+    assert_eq!(registry.get_id_by_url(url), Some(live_id));
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_after_newer_reservation_took_url_preserves_newer_reservation() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (_context, registry, queue, service) = paused_service(1).await;
+    let url = "grpc://10.0.0.54:8000";
+    let _held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot reserved");
+
+    let mut post = Box::pin(service.create_worker(worker_spec(url)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(post.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "POST parks while queue is full"
+    );
+    let old_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("POST reserved id");
+
+    registry.release_reservation_if_id(url, &old_id);
+    let newer_id = registry.reserve_id_for_url(url);
+    assert_ne!(newer_id, old_id);
+
+    drop(post);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(newer_id),
+        "cancelling POST must preserve a distinct newer reservation"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_with_delete_cancel_mark_leaves_no_mark_in_both_orders() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (_context, registry, queue, service) = paused_service(1).await;
+    let _held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot reserved");
+
+    // Order A: DELETE marks the parked POST id, then POST cancels.
+    let url_a = "grpc://10.0.0.55:8000";
+    let mut post_a = Box::pin(service.create_worker(worker_spec(url_a)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(post_a.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "POST A parks while queue is full"
+    );
+    let id_a = registry
+        .get_id_by_url_or_reservation(url_a)
+        .expect("POST A reserved id");
+
+    service
+        .delete_worker(id_a.as_str())
+        .await
+        .expect("DELETE marks parked POST A");
+    // A second DELETE's hold on the same mark.
+    queue.set_cancel_mark(&id_a);
+    assert!(QueueTest::state(&queue)
+        .cancelled_before_start
+        .contains(&id_a));
+
+    drop(post_a);
+    assert!(
+        registry.get_id_by_url_or_reservation(url_a).is_none(),
+        "cancelling POST A must release its reservation"
+    );
+    assert!(
+        !QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&id_a),
+        "cancelling POST A after DELETE must retire its cancel mark"
+    );
+    assert!(
+        !QueueTest::mark_holders(&queue).contains_key(&id_a),
+        "cancelling POST A after DELETE must drop all mark_holders counts"
+    );
+
+    // Order B: POST cancels before cancel_registration finishes checking the URL.
+    let url_b = "grpc://10.0.0.56:8000";
+    let mut post_b = Box::pin(service.create_worker(worker_spec(url_b)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(post_b.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "POST B parks while queue is full"
+    );
+    let id_b = registry
+        .get_id_by_url_or_reservation(url_b)
+        .expect("POST B reserved id");
+
+    drop(post_b);
+    let cancelled = cancel_registration(&queue, url_b, &id_b)
+        .await
+        .expect("cancel_registration after cancel");
+    assert_eq!(cancelled, 0);
+    assert!(
+        !QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&id_b),
+        "cancel_registration after POST cancel must leave no cancel mark"
+    );
+    assert!(
+        !QueueTest::mark_holders(&queue).contains_key(&id_b),
+        "cancel_registration after POST cancel must leave no mark_holders entry"
+    );
+}
+
+#[tokio::test]
+async fn create_worker_success_disarms_guard_and_keeps_reservation_and_cancel_mark() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (_context, registry, queue, service) = paused_service(1).await;
+    let url = "grpc://10.0.0.57:8000";
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot reserved");
+
+    let mut post = Box::pin(service.create_worker(worker_spec(url)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(post.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "POST parks while queue is full"
+    );
+    let id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("POST reserved id");
+
+    service
+        .delete_worker(id.as_str())
+        .await
+        .expect("DELETE marks parked POST");
+    assert!(QueueTest::state(&queue)
+        .cancelled_before_start
+        .contains(&id));
+
+    drop(held);
+    let result = post.await.expect("POST succeeds once capacity opens");
+    assert_eq!(result.worker_id, id);
+
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(id.clone()),
+        "successful POST must keep its reservation owned by the queued job"
+    );
+    assert!(
+        QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&id),
+        "successful POST must keep any cancel mark owned by the queued job"
+    );
+    assert_eq!(
+        QueueTest::mark_holders(&queue).get(&id).map(|v| *v),
+        Some(1),
+        "successful POST must keep its mark_holders count"
+    );
+    assert!(
+        queue.has_registration_in_flight(url),
+        "successful POST must transfer active_registrations into the queued job"
+    );
+}

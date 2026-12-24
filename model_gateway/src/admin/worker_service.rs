@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, pin::pin, sync::Arc};
 
 use axum::{
     http::StatusCode,
@@ -603,6 +603,50 @@ impl IntoResponse for GetWorkerResponse {
     }
 }
 
+/// Holds a `POST`'s reservation until the queue takes its job. Dropped armed (the queue refused
+/// the job, or the request was dropped while it waited for a slot), no 202 goes out, so nothing
+/// may keep the URL reserved or the id marked (#1533, #13745).
+struct ReservationGuard<'a> {
+    registry: &'a WorkerRegistry,
+    queue: &'a JobQueue,
+    url: &'a str,
+    worker_id: &'a WorkerId,
+    armed: bool,
+}
+
+impl<'a> ReservationGuard<'a> {
+    fn new(
+        registry: &'a WorkerRegistry,
+        queue: &'a JobQueue,
+        url: &'a str,
+        worker_id: &'a WorkerId,
+    ) -> Self {
+        Self {
+            registry,
+            queue,
+            url,
+            worker_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // Release the URL mapping before retiring the cancel mark so a concurrent DELETE in
+            // `cancel_registration` sees the reservation gone and clears its own mark.
+            self.registry
+                .release_reservation_if_id(self.url, self.worker_id);
+            self.queue.retire_cancel_mark(self.worker_id);
+        }
+    }
+}
+
 /// Serves the admin API's worker requests: validates them, reads the registry and queues the jobs
 /// that register, update and remove workers.
 pub struct WorkerService {
@@ -709,7 +753,7 @@ impl WorkerService {
 
         // The queue's claim comes before the reservation, so a POST refused here reserves nothing
         // and no id without a job behind it is left for a DELETE to mark.
-        if !queue.claim_if_idle(&job) {
+        let Some(claim) = queue.claim_guard_if_idle(&job) else {
             let worker_id = self
                 .worker_registry
                 .get_id_by_url_or_reservation(&worker_url);
@@ -717,7 +761,7 @@ impl WorkerService {
                 url: WorkerSpec::new(worker_url).redacted_url(),
                 worker_id,
             });
-        }
+        };
 
         // The stable id for the 202, reserved behind the claim. A mapping
         // found here has no job behind it: a reservation left over (a
@@ -725,12 +769,17 @@ impl WorkerService {
         // registered under their own URLs), adopted as it always was.
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
-        queue.submit_claimed(job).await.map_err(|e| {
-            // No 202 goes out, so nothing may keep this URL reserved (#1533).
-            self.worker_registry
-                .release_reservation_if_id(&worker_url, &worker_id);
-            WorkerServiceError::QueueSubmitFailed { message: e }
-        })?;
+        // Pinned before the guard so on cancel the guard drops first, releasing the reservation
+        // and any cancel mark before the claim frees the URL for a retry.
+        {
+            let submission = pin!(queue.submit_guarded(job, claim));
+            let mut guard =
+                ReservationGuard::new(&self.worker_registry, queue, &worker_url, &worker_id);
+            submission
+                .await
+                .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+            guard.disarm();
+        }
 
         let location = format!("/workers/{}", worker_id.as_str());
 
