@@ -63,6 +63,8 @@ struct WireRoadCounts {
     f16_verdicts: usize,
     f32_inits: usize,
     next_direct_canvas: usize,
+    next_overview_reuse: usize,
+    next_samples_overview_reuse: usize,
 }
 
 #[cfg(test)]
@@ -80,6 +82,8 @@ thread_local! {
             f16_verdicts: 0,
             f32_inits: 0,
             next_direct_canvas: 0,
+            next_overview_reuse: 0,
+            next_samples_overview_reuse: 0,
         })
     };
 }
@@ -1140,11 +1144,17 @@ impl LlavaNextProcessor {
 
             let best_resolution = self.select_best_resolution(original_size);
             feature_token_counts.push(self.validate_image_tokens(image, best_resolution)?);
-            let image_padded = self.resize_and_pad_image(image, best_resolution);
-            let image_original_resize =
-                resize_as_reference(image, target_size, target_size, filter).into_owned();
+            let overview = resize_as_reference(image, target_size, target_size, filter);
+            let ((new_w, new_h), paste) = padded_placement(original_size, best_resolution);
+            let image_padded = if (new_w, new_h) == (target_size, target_size) {
+                #[cfg(test)]
+                record_wire_road(|c| c.next_samples_overview_reuse += 1);
+                pad_dynamic_into_canvas(&overview, best_resolution, paste)
+            } else {
+                self.resize_and_pad_image(image, best_resolution)
+            };
 
-            let mut samples = vec![image_original_resize];
+            let mut samples = vec![overview.into_owned()];
             samples.extend(self.divide_to_samples(&image_padded, sample_side));
 
             per_image.push(samples);
@@ -1238,10 +1248,28 @@ impl LlavaNextProcessor {
                 let overview =
                     resize_to_rgb_pooled(image, overview_size, filter, "LLaVA-NeXT overview")?;
                 write(overview_dst, overview.as_slice(), None);
-                drop(overview);
                 let (tiles_dst, pad_dst) =
                     rest.split_at_mut(plan.grid.0 * plan.grid.1 * patch_bytes);
-                let canvas = resize_and_pad_canvas(image, plan.target, filter)?;
+                let ((new_w, new_h), paste) = padded_placement(image.dimensions(), plan.target);
+                let canvas = if (new_w, new_h) == overview_size {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.next_overview_reuse += 1);
+                    if paste == (0, 0) && plan.target == overview_size {
+                        overview
+                    } else {
+                        let c = pad_rgb_into_canvas(
+                            overview.as_slice(),
+                            (new_w, new_h),
+                            paste,
+                            plan.target,
+                        )?;
+                        drop(overview);
+                        c
+                    }
+                } else {
+                    drop(overview);
+                    resize_and_pad_canvas(image, plan.target, filter)?
+                };
                 write(tiles_dst, canvas.as_slice(), Some(plan));
                 drop(canvas);
                 pad_dst.fill(0);
@@ -1674,19 +1702,14 @@ fn padded_placement(
     ((new_width, new_height), (paste_x, paste_y))
 }
 
-fn resize_and_pad_image(
-    image: &DynamicImage,
-    target: (u32, u32),
-    filter: FilterType,
+fn pad_dynamic_into_canvas(
+    resized: &DynamicImage,
+    (target_width, target_height): (u32, u32),
+    (paste_x, paste_y): (u32, u32),
 ) -> DynamicImage {
-    let (target_width, target_height) = target;
-    let ((new_width, new_height), (paste_x, paste_y)) =
-        padded_placement(image.dimensions(), target);
-    let resized = resize_as_reference(image, new_width, new_height, filter);
-
     // An alpha channel is dropped as the reference's RGB conversion drops it, at every size, so
     // nothing blends over the black canvas.
-    let rgb = match &*resized {
+    let rgb = match resized {
         DynamicImage::ImageRgb8(rgb) => Cow::Borrowed(rgb),
         other => Cow::Owned(other.to_rgb8()),
     };
@@ -1698,6 +1721,16 @@ fn resize_and_pad_image(
         paste_y,
         [0, 0, 0],
     ))
+}
+
+fn resize_and_pad_image(
+    image: &DynamicImage,
+    target: (u32, u32),
+    filter: FilterType,
+) -> DynamicImage {
+    let ((new_width, new_height), paste) = padded_placement(image.dimensions(), target);
+    let resized = resize_as_reference(image, new_width, new_height, filter);
+    pad_dynamic_into_canvas(&resized, target, paste)
 }
 
 fn check_pixel_limit(size: (u32, u32), pixel_bytes: u64, what: &str) -> Result<(), TransformError> {
@@ -1744,6 +1777,35 @@ fn resize_to_rgb_pooled<'a>(
         out.copy_from_slice(&rgb_bytes(&resize(image, width, height, filter)).2);
     }
     Ok(RgbBuf::Recycled(out))
+}
+
+/// Copies pre-resized RGB bytes into a black-padded pooled canvas at `(paste_x, paste_y)`.
+fn pad_rgb_into_canvas(
+    src: &[u8],
+    (new_w, new_h): (u32, u32),
+    (paste_x, paste_y): (u32, u32),
+    target: (u32, u32),
+) -> Result<RgbBuf<'static>, TransformError> {
+    let canvas_bytes = checked_rgb_len(target, "LLaVA-NeXT canvas")?;
+    let mut canvas = take_pooled(canvas_bytes, "LLaVA-NeXT canvas")?;
+    let row_bytes = target.0 as usize * 3;
+    let (top_bytes, pic_bytes) = (paste_y as usize * row_bytes, new_h as usize * row_bytes);
+    if paste_x == 0 && new_w == target.0 {
+        canvas[top_bytes..top_bytes + pic_bytes].copy_from_slice(src);
+    } else {
+        let (src_row_bytes, left_bytes) = (new_w as usize * 3, paste_x as usize * 3);
+        for (dst_row, src_row) in canvas[top_bytes..top_bytes + pic_bytes]
+            .chunks_exact_mut(row_bytes)
+            .zip(src.chunks_exact(src_row_bytes))
+        {
+            dst_row[..left_bytes].fill(0);
+            dst_row[left_bytes..left_bytes + src_row_bytes].copy_from_slice(src_row);
+            dst_row[left_bytes + src_row_bytes..].fill(0);
+        }
+    }
+    canvas[..top_bytes].fill(0);
+    canvas[top_bytes + pic_bytes..].fill(0);
+    Ok(RgbBuf::Recycled(canvas))
 }
 
 /// Resizes `image` to fit inside `target` and writes every byte of the black-padded RGB canvas
@@ -6632,6 +6694,316 @@ mod tests {
             assert!(
                 F32Formula::for_table(&d_norm, &base_table).is_none(),
                 "divisor[{channel}] mismatch must refuse F32Formula"
+            );
+        }
+    }
+
+    #[test]
+    fn llava_next_overview_reuse_matches_canvas_road_and_clears_poisoned_bands() {
+        use image::{ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+        static OVERVIEW_REUSE_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let make_all_colors = |w: u32, h: u32, seed: u32| -> [(&'static str, DynamicImage); 10] {
+            let px = |x: u32, y: u32, c: u32| -> u8 {
+                ((x.wrapping_mul(31) ^ y.wrapping_mul(17) ^ seed.wrapping_mul(13) ^ (c * 53)) % 251
+                    + 3) as u8
+            };
+            let px16 = |x: u32, y: u32, c: u32| -> u16 {
+                (u16::from(px(x, y, c)) * 257) ^ ((x.wrapping_add(y).wrapping_add(c)) as u16)
+            };
+            [
+                (
+                    "L8",
+                    DynamicImage::ImageLuma8(ImageBuffer::from_fn(w, h, |x, y| {
+                        Luma([px(x, y, 0)])
+                    })),
+                ),
+                (
+                    "La8",
+                    DynamicImage::ImageLumaA8(ImageBuffer::from_fn(w, h, |x, y| {
+                        LumaA([px(x, y, 0), px(x, y, 1)])
+                    })),
+                ),
+                (
+                    "Rgb8",
+                    DynamicImage::ImageRgb8(ImageBuffer::from_fn(w, h, |x, y| {
+                        Rgb([px(x, y, 0), px(x, y, 1), px(x, y, 2)])
+                    })),
+                ),
+                (
+                    "Rgba8",
+                    DynamicImage::ImageRgba8(ImageBuffer::from_fn(w, h, |x, y| {
+                        Rgba([px(x, y, 0), px(x, y, 1), px(x, y, 2), px(x, y, 3)])
+                    })),
+                ),
+                (
+                    "L16",
+                    DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
+                        Luma([px16(x, y, 0)])
+                    })),
+                ),
+                (
+                    "La16",
+                    DynamicImage::ImageLumaA16(ImageBuffer::from_fn(w, h, |x, y| {
+                        LumaA([px16(x, y, 0), px16(x, y, 1)])
+                    })),
+                ),
+                (
+                    "Rgb16",
+                    DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
+                        Rgb([px16(x, y, 0), px16(x, y, 1), px16(x, y, 2)])
+                    })),
+                ),
+                (
+                    "Rgba16",
+                    DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
+                        Rgba([px16(x, y, 0), px16(x, y, 1), px16(x, y, 2), px16(x, y, 3)])
+                    })),
+                ),
+                (
+                    "Rgb32F",
+                    DynamicImage::ImageRgb32F(ImageBuffer::from_fn(w, h, |x, y| {
+                        Rgb([
+                            f32::from(px(x, y, 0)) / 255.0,
+                            f32::from(px(x, y, 1)) / 255.0,
+                            f32::from(px(x, y, 2)) / 255.0,
+                        ])
+                    })),
+                ),
+                (
+                    "Rgba32F",
+                    DynamicImage::ImageRgba32F(ImageBuffer::from_fn(w, h, |x, y| {
+                        Rgba([
+                            f32::from(px(x, y, 0)) / 255.0,
+                            f32::from(px(x, y, 1)) / 255.0,
+                            f32::from(px(x, y, 2)) / 255.0,
+                            f32::from(px(x, y, 3)) / 255.0,
+                        ])
+                    })),
+                ),
+            ]
+        };
+        let poison_pool = |sizes: &[usize]| {
+            let mut held = Vec::with_capacity(sizes.len() * 2);
+            for &len in sizes {
+                for _ in 0..2 {
+                    let mut b = buffer_pool::try_take(len.max(64)).unwrap();
+                    b.fill(0xA5);
+                    held.push(b);
+                }
+            }
+            for b in held {
+                buffer_pool::recycle(b);
+            }
+        };
+        let ref_wire_from_main_road =
+            |proc: &LlavaNextProcessor, image: &DynamicImage, dtype: EncoderDtype| -> Vec<u8> {
+                let side = proc.base.target_side();
+                let filter = proc.base.transforms.filter;
+                let best = proc.select_best_resolution(image.dimensions());
+                let overview = resize_as_reference(image, side, side, filter).into_owned();
+                let padded = resize_and_pad_image(image, best, filter);
+                let mut samples = vec![overview];
+                samples.extend(divide_to_samples(&padded, side));
+                if dtype == EncoderDtype::Uint8 {
+                    let encoder_input: EncoderInput =
+                        batch_patches(&[samples], &proc.base.transforms.table, |s| {
+                            proc.patch_pixels(s)
+                        })
+                        .unwrap()
+                        .into();
+                    return encoder_input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+                }
+                let writer = WireWriter::of_table(&proc.base.transforms.table, dtype).unwrap();
+                let (wire, shape) =
+                    batch_patches_into_wire(&[samples], &writer, |s| proc.patch_pixels(s)).unwrap();
+                let norm = PixelNorm {
+                    channel_block: shape[3] * shape[4],
+                    ..proc.base.transforms.norm
+                };
+                EncoderInput::wire(wire, dtype, shape.to_vec(), norm)
+                    .unwrap()
+                    .into_bytes_as(dtype)
+                    .unwrap()
+            };
+
+        buffer_pool::with_pool(&OVERVIEW_REUSE_POOL, || {
+            // Direct parity across all 10 color types, asymmetric odd bands, and both filters.
+            // 211x422x3 = 267,126 B (>= buffer_pool::SMALLEST) so bands come from poisoned pool.
+            let odd_targets: &[(u32, (u32, u32))] = &[
+                (211, (422, 211)),
+                (211, (211, 422)),
+                (15, (30, 15)),
+                (15, (15, 30)),
+                (15, (45, 15)),
+                (15, (15, 45)),
+                (15, (15, 15)),
+            ];
+            for (color_name, img) in make_all_colors(17, 17, 7) {
+                for filter in [FilterType::CatmullRom, FilterType::Triangle] {
+                    for &(side, target) in odd_targets {
+                        if side == 211 && color_name != "Rgb8" && filter != FilterType::CatmullRom {
+                            continue;
+                        }
+                        let ((nw, nh), paste) = padded_placement(img.dimensions(), target);
+                        assert_eq!((nw, nh), (side, side), "{color_name} {target:?}");
+                        poison_pool(&[512 << 10, 1 << 20]);
+                        assert!(OVERVIEW_REUSE_POOL.held() >= 512 << 10);
+                        let overview =
+                            resize_to_rgb_pooled(&img, (side, side), filter, "LLaVA-NeXT overview")
+                                .unwrap();
+                        let got = pad_rgb_into_canvas(overview.as_slice(), (nw, nh), paste, target)
+                            .unwrap();
+                        let want = resize_and_pad_canvas(&img, target, filter).unwrap();
+                        assert_eq!(
+                            got.as_slice(),
+                            want.as_slice(),
+                            "direct pad mismatch {color_name} {filter:?} {target:?}"
+                        );
+                    }
+                }
+            }
+
+            // Odd-side asymmetric bands catch swapped left/right bands and off-by-one paste.
+            let make_proc = |side: u32, pinpoints: Vec<(u32, u32)>| {
+                let cfg = PreProcessorConfig {
+                    size: Some(std::collections::HashMap::from([(
+                        "shortest_edge".to_string(),
+                        side,
+                    )])),
+                    crop_size: Some(std::collections::HashMap::from([
+                        ("height".to_string(), side),
+                        ("width".to_string(), side),
+                    ])),
+                    ..PreProcessorConfig::default()
+                };
+                let mut proc = LlavaNextProcessor::new().with_preprocessor_config(&cfg);
+                proc.image_grid_pinpoints = pinpoints;
+                proc
+            };
+            let odd_cases = [
+                (15_u32, (30_u32, 15_u32), (15_u32, 15_u32), true),
+                (15, (15, 30), (15, 15), true),
+                (15, (15, 15), (15, 15), true),
+                (15, (30, 15), (14, 15), false),
+                (15, (15, 30), (15, 14), false),
+                (336, (672, 336), (256, 256), true),
+                (336, (336, 336), (256, 256), true),
+            ];
+            for (side, pin, (w, h), expect_reuse) in odd_cases {
+                let proc = make_proc(side, vec![pin]);
+                let img = DynamicImage::ImageRgb8(gradient(w, h, (w * 13 + h) as usize));
+                for dtype in [
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    EncoderDtype::Float32,
+                    EncoderDtype::Uint8,
+                ] {
+                    if side == 336 {
+                        poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
+                    } else {
+                        poison_pool(&[4096, 16384, 65536]);
+                    }
+                    let _ = take_wire_road_counts();
+                    let got = on_caller(|| {
+                        match proc.preprocess_wire(&[&img], dtype) {
+                            Some(res) => res.unwrap(),
+                            None => proc.preprocess(&[&img]).unwrap(),
+                        }
+                        .encoder_input
+                        .into_bytes_as(dtype)
+                        .unwrap()
+                    });
+                    let counts = take_wire_road_counts();
+                    let want = ref_wire_from_main_road(&proc, &img, dtype);
+                    assert_eq!(got, want, "odd wire {dtype} {w}x{h} pin={pin:?}");
+                    let want_hits = usize::from(expect_reuse);
+                    if counts.next_direct_canvas > 0 {
+                        assert_eq!(
+                            counts.next_overview_reuse, want_hits,
+                            "direct reuse count {dtype} {w}x{h} pin={pin:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            counts.next_samples_overview_reuse, want_hits,
+                            "samples reuse count {dtype} {w}x{h} pin={pin:?}"
+                        );
+                    }
+                }
+            }
+
+            // Default side=336 hits plus 1-px boundary misses (300x300 ceils to 336x337).
+            let default_proc = LlavaNextProcessor::new();
+            let boundary_cases: &[((u32, u32), bool)] = &[
+                ((1, 1), true),
+                ((256, 256), true),
+                ((336, 336), true),
+                ((300, 300), false),
+                ((256, 255), false),
+                ((255, 256), false),
+                ((337, 337), false),
+            ];
+            for &((w, h), expect_reuse) in boundary_cases {
+                let img = DynamicImage::ImageRgba8(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        ((x * 19 + y * 7) % 251 + 2) as u8,
+                        ((x * 11 + y * 23) % 251 + 2) as u8,
+                        ((x * 3 + y * 29) % 251 + 2) as u8,
+                        ((x ^ y) % 251 + 2) as u8,
+                    ])
+                }));
+                for dtype in [
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    EncoderDtype::Float32,
+                    EncoderDtype::Uint8,
+                ] {
+                    poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
+                    let _ = take_wire_road_counts();
+                    let got = on_caller(|| {
+                        match default_proc.preprocess_wire(&[&img], dtype) {
+                            Some(res) => res.unwrap(),
+                            None => default_proc.preprocess(&[&img]).unwrap(),
+                        }
+                        .encoder_input
+                        .into_bytes_as(dtype)
+                        .unwrap()
+                    });
+                    let counts = take_wire_road_counts();
+                    let want = ref_wire_from_main_road(&default_proc, &img, dtype);
+                    assert_eq!(got, want, "default wire {dtype} {w}x{h}");
+                    let want_hits = usize::from(expect_reuse);
+                    if counts.next_direct_canvas > 0 {
+                        assert_eq!(
+                            counts.next_overview_reuse, want_hits,
+                            "default direct reuse count {dtype} {w}x{h}"
+                        );
+                    } else {
+                        assert_eq!(
+                            counts.next_samples_overview_reuse, want_hits,
+                            "default samples reuse count {dtype} {w}x{h}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn llava_next_overview_reuse_preserves_canvas_reservation_error() {
+        let img = DynamicImage::ImageRgb8(gradient(16, 16, 3));
+        let src = vec![7_u8; 16 * 16 * 3];
+        for bad_target in [(13_378, 13_378), (u32::MAX, u32::MAX)] {
+            let got = pad_rgb_into_canvas(&src, (16, 16), (0, 0), bad_target)
+                .err()
+                .expect("oversized canvas must fail");
+            let want = resize_and_pad_canvas(&img, bad_target, FilterType::CatmullRom)
+                .err()
+                .expect("main canvas road must fail identically");
+            assert_eq!(got.to_string(), want.to_string(), "{bad_target:?}");
+            assert!(
+                got.to_string().contains("LLaVA-NeXT canvas"),
+                "missing canvas context: {got}"
             );
         }
     }
