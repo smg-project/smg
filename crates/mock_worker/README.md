@@ -1442,12 +1442,15 @@ gives `0`. With `--admin`, a `cached_tokens` of `0` takes the fleet record's
 count when that is above `0`.
 
 The `status` column takes, in precedence order, `send-error: ...`,
-`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `no-tokens`, or `ok`.
+`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `finish-abort` /
+`finish-error` / `finish-failed`, `no-tokens`, or `ok`.
 A `data:` JSON frame with a non-null top-level `error` is an error frame: the
 first one in a stream marks the row `sse-error` (with `: <code>` or `: <type>`
-when the error object states a non-empty string), keeps the columns seen before
-it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
-`t4.md`, and `unstated_completion_token_requests`.
+when the error object states a non-empty string). Otherwise, when the stream's
+last non-null string `choices[0].finish_reason` is `abort`, `error`, or
+`failed`, the row is marked `finish-abort`, `finish-error`, or `finish-failed`.
+Both keep the observed columns, count the row in `errors`, and leave it out of
+the `ok`-only figures, `t4.md`, and `unstated_completion_token_requests`.
 The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
 frame's `data:` lines with a line feed (falling back to parsing each `data:`
 line individually when the joined payload is not one JSON value), and ignores
