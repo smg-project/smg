@@ -397,6 +397,149 @@ fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
 
 #[cfg(feature = "in-process")]
 #[test]
+fn a_stored_workers_object_says_whether_it_takes_a_native_realtime_session() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{view::WireModes, Decision, Demands, InProcess, Role, ShedReason},
+        store::{GatewayId, Reachability},
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: "m".to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("valid native capabilities");
+
+    let replica = Replica::new();
+    let add = |key: &str, model: &str, wire: WireModes, labels: BTreeMap<String, String>| {
+        let reachable_from = if wire.contains(WireModes::ZMQ) {
+            Reachability::Gateway(GatewayId(1))
+        } else {
+            Reachability::Any
+        };
+        let stated = WorkerFacts {
+            models: vec![model.to_owned()],
+            wire_modes: wire,
+            labels,
+            reachable_from,
+            ..facts(key, 1)
+        };
+        let id = replica.write(stated);
+        let row = replica.objects.read_row(id).expect("registered row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+        id
+    };
+    let native_labels = || {
+        BTreeMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            encoded.clone(),
+        )])
+    };
+    let native_grpc = add("grpc://native:50051", "m", WireModes::GRPC, native_labels());
+    let plain_grpc = add("grpc://plain:50052", "m", WireModes::GRPC, BTreeMap::new());
+    let http_legacy = add(
+        "http://relay:8000",
+        "m",
+        WireModes::HTTP,
+        BTreeMap::from([("realtime".to_owned(), "true".to_owned())]),
+    );
+    let http_native_label = add("http://bad:8001", "m", WireModes::HTTP, native_labels());
+    let zmq_native_label = add("ipc://bad-zmq", "m", WireModes::ZMQ, native_labels());
+    add(
+        "http://only-relay:8002",
+        "relay-only",
+        WireModes::HTTP,
+        BTreeMap::from([("realtime".to_owned(), "true".to_owned())]),
+    );
+
+    let registry = replica.objects.registry();
+    let mixed = registry.model_generation("m").expect("mixed generation");
+    let lent = replica.objects.lent(&mixed, Role::Single);
+    let mut stated: Vec<(Option<WorkerId>, bool)> = lent
+        .facts
+        .expect("holder lends facts")
+        .iter()
+        .map(|f| (f.id, f.demands.support.native_realtime))
+        .collect();
+    stated.sort_by_key(|(id, _)| id.map_or(0, |w| w.0));
+    let mut expected = vec![
+        (Some(native_grpc), true),
+        (Some(plain_grpc), false),
+        (Some(http_legacy), false),
+        (Some(http_native_label), false),
+        (Some(zmq_native_label), false),
+    ];
+    expected.sort_by_key(|(id, _)| id.map_or(0, |w| w.0));
+    assert_eq!(stated, expected);
+
+    let mut document = PolicySpec::preset("random").expect("stock preset");
+    document.generation = 1;
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("valid spec"));
+    let demands = Demands {
+        native_realtime: true,
+        ..Demands::default()
+    };
+    for id in [&b"a"[..], b"b", b"c", b"d"] {
+        match demanding(&engine, lent, id, demands) {
+            Decision::Pick(pick) => {
+                let ids: Vec<WorkerId> = pick.targets.iter().map(|t| t.id).collect();
+                assert_eq!(ids, [native_grpc]);
+            }
+            other => panic!("expected native gRPC pick, got {other:?}"),
+        }
+    }
+    let relay_only = registry
+        .model_generation("relay-only")
+        .expect("relay-only generation");
+    match demanding(
+        &engine,
+        replica.objects.lent(&relay_only, Role::Single),
+        b"none",
+        demands,
+    ) {
+        Decision::Shed(shed) => {
+            assert_eq!(
+                (shed.reason, shed.emptied_by),
+                (ShedReason::NoEndpoints, "realtime")
+            );
+        }
+        other => panic!("expected realtime shed, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
 fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},

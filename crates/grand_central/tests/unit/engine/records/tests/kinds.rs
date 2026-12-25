@@ -363,6 +363,7 @@ fn stated_of(word: u64) -> Stated {
             stripped_decode: bit(26),
             media_hints: bit(27),
             media_detail: bit(28),
+            native_realtime: bit(29),
         },
     };
     (bit(0), facts)
@@ -390,6 +391,7 @@ fn demands_of(word: u64) -> Demands {
         references_unless_stripped: references[(word >> 2) as usize % 4],
         media_hints: bit(28),
         media_detail: bit(29),
+        native_realtime: bit(30),
     }
 }
 

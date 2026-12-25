@@ -25,13 +25,9 @@ pub(crate) use smg_external_router::error::{
 };
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
-pub(crate) use smg_grand_central::{
-    engine::Preemptible,
-    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
-};
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
+        Asked, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
         RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
@@ -40,6 +36,11 @@ use smg_grand_central::{
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
     tracking::{KeyRead, Placement, PlacementSide},
+};
+pub(crate) use smg_grand_central::{
+    engine::{ByHost, GivenUp, Preemptible},
+    service::client::DecisionUnavailable,
+    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_worker::{
     health::overload::{
@@ -643,6 +644,13 @@ fn count_key_source(read: KeyRead) {
     Metrics::record_routing_key_source(source);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RealtimeAsk {
+    None,
+    HttpRelay,
+    NativeGrpc,
+}
+
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -660,6 +668,31 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
+    placed_by_engine_saying::<COUNTED>(
+        engine, policies, model_id, snapshot, pool, ring, wire, inputs, stated, answer,
+    )
+    .0
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, the engine it asks and what the request states for it"
+)]
+fn placed_by_engine_saying<'k, const COUNTED: bool>(
+    engine: &'static InProcess,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    ring: Option<&dyn LentRing>,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> (Result<Placed, SingleMiss>, Option<GivenUp>) {
+    let given_up = std::cell::Cell::new(None);
+    let given_up_ref = &given_up;
     let places = {
         #[inline(always)]
         |request: &mut PlaceRequest<'_>| {
@@ -678,7 +711,11 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let seen = cache_trace::observe(snapshot.pool(pool));
             let place = move || {
                 consenting(engine, move || match held {
-                    Some(_) => engine.place_by(request, held).0,
+                    Some(_) => {
+                        let (answer, gone) = engine.place_by(request, held);
+                        given_up_ref.set(gone);
+                        answer
+                    }
                     None => place_named(engine, request, inputs.headers),
                 })
             };
@@ -718,9 +755,20 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
         placed.map(|placed| placed.issuing(issued))
     };
-    with_single_request::<false, _>(
-        engine, model_id, snapshot, pool, ring, wire, inputs, stated, places, says,
-    )
+    let placed = with_single_request(
+        engine,
+        model_id,
+        snapshot,
+        pool,
+        ring,
+        wire,
+        inputs,
+        stated,
+        RealtimeAsk::None,
+        places,
+        says,
+    );
+    (placed, given_up.get())
 }
 
 #[inline(always)]
@@ -740,7 +788,7 @@ fn place_named<'a>(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, and the engine whose word says who is lent a value"
 )]
-fn with_single_request<const REALTIME: bool, R>(
+fn with_single_request<R>(
     engine: &InProcess,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
@@ -749,6 +797,7 @@ fn with_single_request<const REALTIME: bool, R>(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     stated: Stated,
+    realtime: RealtimeAsk,
     with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
     says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
@@ -776,8 +825,10 @@ fn with_single_request<const REALTIME: bool, R>(
         wire,
         stated,
     );
-    if REALTIME {
-        request.demands.realtime = true;
+    match realtime {
+        RealtimeAsk::None => {}
+        RealtimeAsk::HttpRelay => request.demands.realtime = true,
+        RealtimeAsk::NativeGrpc => request.demands.native_realtime = true,
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
@@ -787,7 +838,7 @@ fn with_single_request<const REALTIME: bool, R>(
         request.paid_admission = Some(&paid);
     }
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    let answer = if !REALTIME && engine.issues_session_ids() {
+    let answer = if realtime == RealtimeAsk::None && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
@@ -1038,6 +1089,39 @@ impl OwnPlacer {
         clippy::too_many_arguments,
         reason = "the placement's own arguments, behind the placer"
     )]
+    pub(crate) fn select_single_uncounted_saying(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        answer: Option<AskedSingle<'_>>,
+    ) -> Option<(Result<Placed, SingleMiss>, Option<GivenUp>)> {
+        let engine = self.0?;
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let stated = stated();
+        let ring = ModelRing::of(engine, policies, model_id, &snapshot, &[Phase::Single]);
+        Some(placed_by_engine_saying::<false>(
+            engine,
+            policies,
+            model_id,
+            &snapshot,
+            pool,
+            ring.lent(),
+            None,
+            &inputs,
+            stated,
+            answer,
+        ))
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
     pub(crate) fn select_single_of(
         self,
         registry: &WorkerRegistry,
@@ -1131,6 +1215,7 @@ pub(crate) struct Asking {
 fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
     demands.runtime = request.demands.runtime;
     demands.realtime = request.demands.realtime;
+    demands.native_realtime |= request.demands.native_realtime;
     if request.demands.references != References::None {
         demands.references = request.demands.references;
     }
@@ -1140,6 +1225,12 @@ fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
 impl Asking {
     pub(crate) fn require(&mut self, demands: Demands) {
         self.demands = demands;
+    }
+
+    #[must_use]
+    pub(crate) fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
     pub(crate) fn ask(
@@ -1164,7 +1255,37 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
-        single_ask::<true>(self, model_id, &snapshot, pool, None, inputs, stated)
+        single_ask(
+            self,
+            model_id,
+            &snapshot,
+            pool,
+            None,
+            inputs,
+            stated,
+            RealtimeAsk::HttpRelay,
+        )
+    }
+
+    pub(crate) fn ask_native_realtime(
+        &self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let snapshot = registry.get_routing_snapshot(model_id);
+        single_ask(
+            self,
+            model_id,
+            &snapshot,
+            pool,
+            None,
+            inputs,
+            stated,
+            RealtimeAsk::NativeGrpc,
+        )
     }
 
     pub(crate) fn ask_of(
@@ -1176,7 +1297,16 @@ impl Asking {
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        single_ask::<false>(self, model_id, snapshot, pool, wire, inputs, stated)
+        single_ask(
+            self,
+            model_id,
+            snapshot,
+            pool,
+            wire,
+            inputs,
+            stated,
+            RealtimeAsk::None,
+        )
     }
 
     #[inline(always)]
@@ -1197,7 +1327,21 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 
 pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>, bool);
 
-fn single_ask<'k, const REALTIME: bool>(
+impl AskedSingle<'_> {
+    pub(crate) fn by_host(&self) -> Option<ByHost> {
+        self.0.by_host()
+    }
+
+    pub(crate) fn unavailable(&self) -> Option<&DecisionUnavailable> {
+        self.0.unavailable()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single ask combines placer, snapshot, pool, wire, inputs, stated, and realtime mode"
+)]
+fn single_ask<'k>(
     asking: &'k Asking,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
@@ -1205,6 +1349,7 @@ fn single_ask<'k, const REALTIME: bool>(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     stated: Stated,
+    realtime: RealtimeAsk,
 ) -> Ask<'k> {
     let (engine, under) = (asking.engine, &*asking.under);
     let had_candidates = !drawn_list(snapshot, pool, wire).is_empty();
@@ -1235,7 +1380,7 @@ fn single_ask<'k, const REALTIME: bool>(
         paid_admission_kept: None,
         ..*inputs
     };
-    let ask = with_single_request::<REALTIME, _>(
+    let ask = with_single_request(
         engine,
         model_id,
         snapshot,
@@ -1244,6 +1389,7 @@ fn single_ask<'k, const REALTIME: bool>(
         wire,
         &ask_inputs,
         stated,
+        realtime,
         asks,
         no_id,
     );

@@ -1330,6 +1330,7 @@ mod linked {
                 references_unless_stripped: References::Worker,
                 media_hints: true,
                 media_detail: true,
+                native_realtime: true,
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1367,6 +1368,7 @@ mod linked {
                     references_unless_stripped: proto::demands::References::Worker.into(),
                     media_hints: true,
                     media_detail: true,
+                    native_realtime: true,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1434,6 +1436,7 @@ mod linked {
                 references_unless_stripped: proto::demands::References::None.into(),
                 media_hints: false,
                 media_detail: false,
+                native_realtime: false,
             })
         );
     }
