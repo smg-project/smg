@@ -1891,9 +1891,12 @@ impl HuggingFaceTokenizer {
             .is_some_and(|dir| dir.join("tekken.json").is_file());
         let mut kept = None;
         let mut glm_flash_marked = false;
-        let special_tokens_marked = if let Some(written) =
-            glm::Checkpoint::mark_outputs(glm.as_ref(), || core.added(), &mut chat_template)?
-        {
+        let special_tokens_marked = if let Some(written) = glm::Checkpoint::mark_outputs(
+            glm.as_ref(),
+            || core.added(),
+            &mut chat_template,
+            &special_tokens,
+        )? {
             glm_flash_marked = true;
             kept = core.kept(&written);
             Some(marks::marked_special_tokens(&special_tokens))
@@ -2843,7 +2846,7 @@ impl HuggingFaceTokenizer {
             marked_jinja.then(|| self.core.added()).flatten(),
         )?;
         let messages = if self.glm_flash_marked {
-            glm53::prepare_marked_messages(messages)
+            glm53::prepare_marked_messages(messages, params.continue_final_message)
         } else {
             messages
         };
@@ -2940,7 +2943,7 @@ impl HuggingFaceTokenizer {
             control_spans,
             self.core.added(),
         )?;
-        let messages = glm53::prepare_marked_messages(messages);
+        let messages = glm53::prepare_marked_messages(messages, params.continue_final_message);
         let params = inputs.split(params);
         if use_jinja {
             self.chat_template
@@ -4702,8 +4705,12 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .then(|| self.core.added())
             .flatten();
         let mut fresh = ChatTemplateState::new(Some(template))?;
-        let glm_flash_written =
-            glm::Checkpoint::mark_outputs(self.glm.as_ref(), || self.core.added(), &mut fresh)?;
+        let glm_flash_written = glm::Checkpoint::mark_outputs(
+            self.glm.as_ref(),
+            || self.core.added(),
+            &mut fresh,
+            &self.special_tokens,
+        )?;
         if glm_flash_written.is_none() {
             if let Some(controls) = controls {
                 fresh.mark_controls(controls)?;

@@ -7120,6 +7120,7 @@ impl ChatTemplateState {
     pub(crate) fn mark_glm_flash_outputs(
         &mut self,
         controls: &AddedTokens,
+        special_tokens: &SpecialTokens,
     ) -> Result<Option<Vec<String>>> {
         use crate::encoders::glm53;
 
@@ -7142,6 +7143,22 @@ impl ChatTemplateState {
         }
         let mut written = Vec::new();
         self.mark_glm_flash_outputs_unchecked(controls, &mut written)?;
+        let named = [
+            &special_tokens.bos_token,
+            &special_tokens.eos_token,
+            &special_tokens.unk_token,
+            &special_tokens.pad_token,
+        ];
+        for spelling in glm53::FLASH_CONTROL_SPELLINGS
+            .iter()
+            .copied()
+            .chain(named.into_iter().flatten().map(String::as_str))
+            .filter(|spelling| !spelling.is_empty())
+        {
+            if !written.iter().any(|s| s == spelling) {
+                written.push(spelling.to_owned());
+            }
+        }
         Ok(Some(written))
     }
 

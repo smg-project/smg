@@ -76,6 +76,36 @@ const ARG_VALUE_CLOSE: &str = "</arg_value>";
 const TOOL_RESPONSE_OPEN: &str = "<tool_response>";
 const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 
+/// Individual control spellings emitted by the official GLM Flash renderer.
+pub(crate) const FLASH_CONTROL_SPELLINGS: &[&str] = &[
+    "[gMASK]",
+    "<sop>",
+    SYSTEM,
+    "<|user|>",
+    ASSISTANT,
+    OBSERVATION,
+    THINK_OPEN,
+    THINK_CLOSE,
+    TOOLS_OPEN,
+    TOOLS_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_CALL_CLOSE,
+    ARG_KEY_OPEN,
+    ARG_KEY_CLOSE,
+    ARG_VALUE_OPEN,
+    ARG_VALUE_CLOSE,
+    TOOL_RESPONSE_OPEN,
+    TOOL_RESPONSE_CLOSE,
+    "<|begin_of_image|>",
+    "<|image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+];
+
 /// The tool instruction text around the tool definitions, built once from the
 /// tags at first use.
 static TOOLS_PREFIX: LazyLock<String> = LazyLock::new(|| {
@@ -434,10 +464,15 @@ pub(crate) fn render(
 /// Splits legacy assistant `content` containing `</think>` into explicit
 /// `reasoning_content` and `content` before marked GLM Flash rendering,
 /// stripping dangling marks across consumed delimiters and running before
-/// `continue_final_message` so whitespace after `</think>` still cuts cleanly.
-pub(crate) fn prepare_marked_messages<'a>(messages: Cow<'a, [Value]>) -> Cow<'a, [Value]> {
+/// `continue_final_message` for lossless continuations.
+pub(crate) fn prepare_marked_messages<'a>(
+    messages: Cow<'a, [Value]>,
+    continue_final_message: bool,
+) -> Cow<'a, [Value]> {
     let mut out = messages;
+    let last_idx = out.len().saturating_sub(1);
     for idx in 0..out.len() {
+        let require_lossless = continue_final_message && idx == last_idx;
         let needs_split = {
             let msg = &out[idx];
             msg.get("role").and_then(Value::as_str) == Some("assistant")
@@ -448,7 +483,7 @@ pub(crate) fn prepare_marked_messages<'a>(messages: Cow<'a, [Value]>) -> Cow<'a,
                 && msg
                     .get("content")
                     .and_then(legacy_text_with_think_close)
-                    .is_some()
+                    .is_some_and(|text| !require_lossless || is_lossless_legacy_split(&text))
         };
         if !needs_split {
             continue;
@@ -470,7 +505,7 @@ pub(crate) fn prepare_marked_messages<'a>(messages: Cow<'a, [Value]>) -> Cow<'a,
 
 fn legacy_text_with_think_close(content: &Value) -> Option<Cow<'_, str>> {
     match content {
-        Value::String(text) => text
+        Value::String(text) => marks::strip(text)
             .contains(THINK_CLOSE)
             .then_some(Cow::Borrowed(text.as_str())),
         Value::Array(parts) => {
@@ -484,25 +519,84 @@ fn legacy_text_with_think_close(content: &Value) -> Option<Cow<'_, str>> {
                     return None;
                 }
             }
-            joined.contains(THINK_CLOSE).then_some(Cow::Owned(joined))
+            marks::strip(&joined)
+                .contains(THINK_CLOSE)
+                .then_some(Cow::Owned(joined))
         }
         _ => None,
     }
 }
 
-fn split_legacy_reasoning(text: &str) -> Option<(String, String)> {
-    let first_close = text.find(THINK_CLOSE)?;
-    let before_close = &text[..first_close];
-    let reasoning = match before_close.rfind(THINK_OPEN) {
-        Some(open) => &before_close[open + THINK_OPEN.len()..],
-        None => before_close,
+fn is_lossless_legacy_split(text: &str) -> bool {
+    let visible = marks::strip(text);
+    let Some(first_close) = visible.find(THINK_CLOSE) else {
+        return false;
     };
-    let last_close = text.rfind(THINK_CLOSE)?;
-    let answer = &text[last_close + THINK_CLOSE.len()..];
+    let Some(last_close) = visible.rfind(THINK_CLOSE) else {
+        return false;
+    };
+    first_close == last_close
+        && visible[..first_close]
+            .rfind(THINK_OPEN)
+            .is_none_or(|open| open == 0)
+}
+
+fn split_legacy_reasoning(text: &str) -> Option<(String, String)> {
+    let visible = marks::strip(text);
+    let first_close = visible.find(THINK_CLOSE)?;
+    let last_close = visible.rfind(THINK_CLOSE)?;
+    let reasoning_start_vis = visible[..first_close]
+        .rfind(THINK_OPEN)
+        .map(|open| open + THINK_OPEN.len());
+    let answer_start_vis = last_close + THINK_CLOSE.len();
+    let (reasoning, answer) = match visible {
+        Cow::Borrowed(_) => (
+            &text[reasoning_start_vis.unwrap_or(0)..first_close],
+            &text[answer_start_vis..],
+        ),
+        Cow::Owned(_) => {
+            let reasoning_start =
+                reasoning_start_vis.map_or(0, |offset| raw_offset_after_visible(text, offset));
+            let reasoning_end = raw_offset_before_visible(text, first_close);
+            let answer_start = raw_offset_after_visible(text, answer_start_vis);
+            (&text[reasoning_start..reasoning_end], &text[answer_start..])
+        }
+    };
     Some((
         strip_dangling_boundary_marks(reasoning),
         strip_dangling_boundary_marks(answer),
     ))
+}
+
+fn raw_offset_before_visible(text: &str, visible_offset: usize) -> usize {
+    let mut seen = 0;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, marks::START | marks::END) {
+            continue;
+        }
+        if seen == visible_offset {
+            return idx;
+        }
+        seen += ch.len_utf8();
+    }
+    text.len()
+}
+
+fn raw_offset_after_visible(text: &str, visible_offset: usize) -> usize {
+    if visible_offset == 0 {
+        return 0;
+    }
+    let mut seen = 0;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, marks::START | marks::END) {
+            continue;
+        }
+        seen += ch.len_utf8();
+        if seen == visible_offset {
+            return idx + ch.len_utf8();
+        }
+    }
+    text.len()
 }
 
 fn strip_dangling_boundary_marks(slice: &str) -> String {
@@ -621,7 +715,7 @@ fn render_inner(
                 context.literal(&mut out, THINK_OPEN);
                 let mut content = visible_text(&message["content"], context);
                 let mut reasoning = message["reasoning_content"].as_str().map(str::to_owned);
-                if reasoning.is_none() && content.contains(THINK_CLOSE) {
+                if reasoning.is_none() {
                     if context.controls.is_some() {
                         if let Some((split_reasoning, split_content)) =
                             split_legacy_reasoning(&content)
@@ -629,7 +723,7 @@ fn render_inner(
                             reasoning = Some(split_reasoning);
                             content = split_content;
                         }
-                    } else {
+                    } else if content.contains(THINK_CLOSE) {
                         reasoning = Some(
                             content
                                 .split(THINK_CLOSE)
