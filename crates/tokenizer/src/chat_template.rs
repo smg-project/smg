@@ -5425,13 +5425,33 @@ fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
 /// template trimmed the marker's trailing space. The text must end right
 /// there (whitespace aside), so the cut belongs to the final message;
 /// transformers only checks that the text appears somewhere in the prompt.
-fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Result<String> {
+fn cut_at_final_message(
+    mut rendered: String,
+    text: &str,
+    marker: &str,
+    marked: bool,
+) -> Result<String> {
     let tag_at = rendered
         .rfind(marker.trim_end())
         .filter(|&at| {
-            rendered[..at]
-                .trim_end_matches(python_isspace)
-                .ends_with(text.trim_matches(python_isspace))
+            let prefix = &rendered[..at];
+            if !marked {
+                let text = text.trim_matches(python_isspace);
+                return prefix.trim_end_matches(python_isspace).ends_with(text);
+            }
+            // A template or validated control span may bracket part of the final text
+            // with control marks. Compare visible characters while keeping marks intact.
+            let mut visible_prefix = prefix
+                .chars()
+                .rev()
+                .filter(|c| !matches!(*c, marks::START | marks::END))
+                .skip_while(|c| python_isspace(*c));
+            let visible_text = marks::strip(text);
+            visible_text
+                .trim_matches(python_isspace)
+                .chars()
+                .rev()
+                .all(|c| visible_prefix.next() == Some(c))
         })
         .ok_or_else(|| anyhow!("the final message does not appear in the rendered chat"))?;
     let cut = if rendered[tag_at..].starts_with(marker) {
@@ -5463,8 +5483,9 @@ fn render_continuing_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    marked: bool,
 ) -> Result<(String, bool)> {
-    continue_final_message(messages, params, |messages, params| {
+    continue_final_message(messages, params, marked, |messages, params| {
         render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
     })
 }
@@ -5474,6 +5495,7 @@ fn render_continuing_final_message(
 pub(crate) fn continue_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
+    marked: bool,
     render: impl Fn(&[JsonValue], ChatTemplateParams) -> Result<String>,
 ) -> Result<(String, bool)> {
     if params.add_generation_prompt {
@@ -5497,7 +5519,7 @@ pub(crate) fn continue_final_message(
         let mut tagged_messages = head.to_vec();
         tagged_messages.push(tagged);
         let rendered = render(&tagged_messages, params)?;
-        cut_at_final_message(rendered, text, &marker)
+        cut_at_final_message(rendered, text, &marker, marked)
     })();
     let reason = match continued {
         Ok(prompt) => return Ok((prompt, true)),
@@ -5545,10 +5567,11 @@ fn render_chat_template(
     messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    marked: bool,
     wide: WideOwnedMessage,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
-        return render_continuing_final_message(env, &messages, params, output_len);
+        return render_continuing_final_message(env, &messages, params, output_len, marked);
     }
     match messages {
         Cow::Borrowed(messages) => render_messages(env, messages.iter(), params, output_len),
@@ -6271,6 +6294,7 @@ impl ChatTemplateProcessor {
             Cow::Borrowed(messages),
             params,
             &self.output_len,
+            false,
             WideOwnedMessage::Lazy,
         )
         .map(|(prompt, _)| prompt)
@@ -7020,11 +7044,18 @@ impl ChatTemplateState {
                     thinking: None,
                     ..params
                 };
-                return render_chat_template(env, messages, params, &self.output_len, wide);
+                return render_chat_template(
+                    env,
+                    messages,
+                    params,
+                    &self.output_len,
+                    self.marked,
+                    wide,
+                );
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len, wide)
+        render_chat_template(env, messages, params, &self.output_len, self.marked, wide)
     }
 
     /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
@@ -7061,6 +7092,55 @@ impl ChatTemplateState {
             nested.mark_controls(controls)?;
         }
         Ok(())
+    }
+
+    /// GLM Flash compares and splits on unmarked delimiters in its statements.
+    /// In the official Flash template, a delimiter spelled in raw output or a
+    /// string literal of a print expression is written to the prompt.
+    pub(crate) fn mark_glm_flash_outputs(&mut self, controls: &AddedTokens) -> Result<bool> {
+        use crate::encoders::glm53;
+
+        let Some(env) = &self.env else {
+            return Ok(false);
+        };
+        let template = env.get_template("chat")?;
+        let source = self.source_of(&template);
+        if glm53::Template::detect(source) != Some(glm53::Template::Flash) {
+            return Ok(false);
+        }
+        if self.tool_use.is_some() || self.processor.is_some() {
+            tracing::debug!(
+                has_tool_use = self.tool_use.is_some(),
+                has_processor = self.processor.is_some(),
+                "skipping GLM Flash control output marking because secondary templates are present"
+            );
+            return Ok(false);
+        }
+        let mut marked = String::with_capacity(source.len());
+        let mut cursor = 0;
+        let mut printing = false;
+        for item in tokenize(source, false, SyntaxConfig, WhitespaceConfig::default()) {
+            let (token, span) = item?;
+            match token {
+                Token::VariableStart => printing = true,
+                Token::VariableEnd => printing = false,
+                _ => {}
+            }
+            if matches!(token, Token::TemplateData(_))
+                || (printing && matches!(token, Token::Str(_) | Token::String(_)))
+            {
+                let start = span.start_offset as usize;
+                let end = span.end_offset as usize;
+                marked.push_str(&source[cursor..start]);
+                marks::write_controls(&mut marked, &source[start..end], controls);
+                cursor = end;
+            }
+        }
+        marked.push_str(&source[cursor..]);
+        self.env = Some(build_environment(marked)?);
+        self.original_source = None;
+        self.marked = true;
+        Ok(true)
     }
 
     /// Whether the templates are compiled marked (see [`Self::mark_controls`]).

@@ -1888,7 +1888,11 @@ impl HuggingFaceTokenizer {
             .parent()
             .is_some_and(|dir| dir.join("tekken.json").is_file());
         let mut kept = None;
-        let special_tokens_marked = if structural_controls {
+        let glm_flash_marked =
+            glm::Checkpoint::mark_outputs(glm.as_ref(), || core.added(), &mut chat_template)?;
+        let special_tokens_marked = if glm_flash_marked {
+            Some(marks::marked_special_tokens(&special_tokens))
+        } else if structural_controls {
             if let Some(controls) = core.added() {
                 chat_template.mark_controls(controls)?;
             }
@@ -2845,7 +2849,7 @@ impl HuggingFaceTokenizer {
 
     /// Plain Jinja and GLM encode from flat text; Inkling2 emits typed segments;
     /// DeepSeek V3.2 and non-image V4.1 emit flat text with control spans directly;
-    /// marked Jinja, DeepSeek V4, and image/`content_blocks` V4.1 render marked
+    /// marked Jinja, marked GLM, DeepSeek V4, and image/`content_blocks` V4.1 render marked
     /// controls (`encoders::marks`) and select `FromText` or `Deferred` encoding
     /// so request text cannot forge a control.
     fn apply_with_encoding(
@@ -2864,7 +2868,9 @@ impl HuggingFaceTokenizer {
             Renderer::Jinja if !self.chat_template.marked() => {
                 self.apply_jinja(messages, params)?
             }
-            Renderer::Glm53(template) => self.apply_glm53(&messages, params, template)?,
+            Renderer::Glm53(template) if !self.chat_template.marked() => {
+                self.apply_glm53(&messages, params, template, &[])?
+            }
             Renderer::Inkling2 => {
                 return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
             }
@@ -2898,6 +2904,7 @@ impl HuggingFaceTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
         template: glm53::Template,
+        control_spans: &[ControlSpan],
     ) -> Result<(String, bool)> {
         // MiniJinja permits kwargs to replace the base context. Preserve that
         // uncommon API escape hatch rather than silently ignoring an override.
@@ -2906,7 +2913,22 @@ impl HuggingFaceTokenizer {
                 .iter()
                 .any(|key| kwargs.contains_key(*key))
         }) {
-            self.apply_jinja(Cow::Borrowed(messages), params)
+            self.apply_jinja_with_controls(Cow::Borrowed(messages), params, control_spans)
+        } else if self.chat_template.marked() {
+            let (messages, inputs) = marks::TemplateInputs::new(
+                Cow::Borrowed(messages),
+                &params,
+                self.special_tokens_marked.as_ref(),
+                &self.special_tokens,
+                control_spans,
+                self.core.added(),
+            )?;
+            glm53::render_with_controls(
+                &messages,
+                inputs.split(params),
+                template,
+                self.core.added(),
+            )
         } else {
             glm53::render(messages, params, template)
         }
@@ -4125,8 +4147,8 @@ impl Decoder for HuggingFaceTokenizer {
 }
 
 impl HuggingFaceTokenizer {
-    /// Marked prompt for marked Jinja and DeepSeek V4 (DeepSeek V3.2 and V4.1
-    /// render through their own span-first entries).
+    /// Marked prompt for marked Jinja, marked GLM, and DeepSeek V4 (DeepSeek
+    /// V3.2 and V4.1 render through their own span-first entries).
     fn render_marked(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4146,6 +4168,9 @@ impl HuggingFaceTokenizer {
             // message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => {
                 self.apply_jinja_with_controls(messages, params, control_spans)
+            }
+            Renderer::Glm53(template) if self.chat_template.marked() => {
+                self.apply_glm53(&messages, params, template, control_spans)
             }
             Renderer::Jinja
             | Renderer::Glm53(_)
@@ -4294,12 +4319,11 @@ impl HuggingFaceTokenizer {
         let generation_prompt = match self.renderer {
             Renderer::DeepseekV4 => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
-            Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
+            Renderer::Jinja | Renderer::Glm53(_) => {
+                generation_prompt_unless_continued && !continued_final_message
+            }
             // No marked prompt: `render_marked` refused above.
-            Renderer::DeepseekV32
-            | Renderer::DeepseekV41(_)
-            | Renderer::Glm53(_)
-            | Renderer::Inkling2 => false,
+            Renderer::DeepseekV32 | Renderer::DeepseekV41(_) | Renderer::Inkling2 => false,
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
@@ -4493,8 +4517,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             Renderer::Jinja if !self.chat_template.marked() => self
                 .apply_jinja(Cow::Borrowed(messages), params)
                 .map(|(text, _)| text),
-            Renderer::Glm53(template) => self
-                .apply_glm53(messages, params, template)
+            Renderer::Glm53(template) if !self.chat_template.marked() => self
+                .apply_glm53(messages, params, template, &[])
                 .map(|(text, _)| text),
             Renderer::Inkling2 => Ok(inkling2::render(messages, &params, None)?
                 .iter()
@@ -4550,7 +4574,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        if matches!(self.renderer, Renderer::Jinja) && self.chat_template.marked() {
+        if matches!(self.renderer, Renderer::Jinja | Renderer::Glm53(_))
+            && self.chat_template.marked()
+        {
             return self.apply_marked_with_encoding(
                 Cow::Owned(messages),
                 params,
@@ -4664,12 +4690,23 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .structural_controls
             .then(|| self.core.added())
             .flatten();
-        self.chat_template.replace_marked(template, controls)?;
+        let mut fresh = ChatTemplateState::new(Some(template))?;
+        let glm_flash_marked =
+            glm::Checkpoint::mark_outputs(self.glm.as_ref(), || self.core.added(), &mut fresh)?;
+        if !glm_flash_marked {
+            if let Some(controls) = controls {
+                fresh.mark_controls(controls)?;
+            }
+        }
+        self.chat_template = fresh;
         // Without the vocabulary file the new template is judged as the
         // checkpoint's own was at load: one that builds its control spellings
         // is marked, any other renders plain.
         let core = &self.core;
-        if !self.structural_controls {
+        if glm_flash_marked {
+            self.kept = None;
+            self.special_tokens_marked = Some(marks::marked_special_tokens(&self.special_tokens));
+        } else if !self.structural_controls {
             let written = self.chat_template.mark_built_controls(
                 &|text: &str| core.is_added(text),
                 || core.added_entries(),
