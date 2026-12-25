@@ -275,6 +275,16 @@ fn bed_json_reads_with_and_without_the_prefill_fleet() {
     assert_eq!(pd.prefill_admin_url, "p");
 }
 
+fn script_read(workers: &[Option<(u64, u64)>], queue: QueueRead) -> ScriptRead {
+    ScriptRead {
+        workers: workers
+            .iter()
+            .map(|entry| entry.map(|(hits, misses)| WorkerScriptCounts { hits, misses }))
+            .collect(),
+        queue,
+    }
+}
+
 #[test]
 fn script_counts_report_the_reads_that_failed_instead_of_zero_misses() {
     let answers = BTreeMap::from([
@@ -290,14 +300,12 @@ fn script_counts_report_the_reads_that_failed_instead_of_zero_misses() {
     let server = serve(answers, false);
     assert_eq!(
         script_counts_at(&server.url, 2, 40, "grpc"),
-        ScriptCounts {
-            hits: 5,
-            misses: 1,
-            unreadable: 1,
-            queued_left: Some(3)
-        }
+        script_read(&[Some((5, 1)), None], QueueRead::Readable(Some(3)))
     );
-    assert_eq!(script_counts_at(&server.url, 2, 40, "http").unreadable, 2);
+    assert_eq!(
+        script_counts_at(&server.url, 2, 40, "http"),
+        script_read(&[None, None], QueueRead::Readable(Some(3)))
+    );
     let http_answers = BTreeMap::from([
         (
             "GET /admin/script/http:40".to_string(),
@@ -309,10 +317,20 @@ fn script_counts_report_the_reads_that_failed_instead_of_zero_misses() {
         ),
     ]);
     let http_server = serve(http_answers, false);
-    let counts = script_counts_at(&http_server.url, 1, 40, "http");
-    assert_eq!((counts.hits, counts.misses, counts.unreadable), (7, 0, 0));
+    assert_eq!(
+        script_counts_at(&http_server.url, 1, 40, "http"),
+        script_read(&[Some((7, 0))], QueueRead::Readable(Some(0)))
+    );
     let empty = serve(BTreeMap::new(), false);
-    assert_eq!(script_counts_at(&empty.url, 2, 40, "grpc").unreadable, 3);
+    assert_eq!(
+        script_counts_at(&empty.url, 2, 40, "grpc"),
+        script_read(&[None, None], QueueRead::Unreadable)
+    );
+    let down_bed = Bed::new(&config(), Path::new("/h"), Path::new("/run"), false);
+    assert_eq!(
+        down_bed.script_counts(),
+        script_read(&[None, None, None, None], QueueRead::Unreadable)
+    );
 }
 
 #[test]
@@ -345,12 +363,7 @@ fn script_counts_require_both_hits_and_misses_as_unsigned_integers() {
         *other_body.lock().unwrap() = body.to_string();
         assert_eq!(
             script_counts_at(&server.url, 2, 40, "grpc"),
-            ScriptCounts {
-                hits: 11,
-                misses: 3,
-                unreadable: 1,
-                queued_left: Some(9),
-            },
+            script_read(&[Some((11, 3)), None], QueueRead::Readable(Some(9))),
             "case {label} ({body})"
         );
     }
@@ -358,13 +371,253 @@ fn script_counts_require_both_hits_and_misses_as_unsigned_integers() {
     *other_body.lock().unwrap() = r#"{"hits": 17, "misses": 5}"#.to_string();
     assert_eq!(
         script_counts_at(&server.url, 2, 40, "grpc"),
+        script_read(
+            &[Some((11, 3)), Some((17, 5))],
+            QueueRead::Readable(Some(9))
+        ),
+        "both workers healthy"
+    );
+}
+
+#[test]
+fn script_counts_keep_workers_in_port_order_with_distinct_counts() {
+    let answers = BTreeMap::from([
+        (
+            "GET /admin/script/grpc:40".to_string(),
+            (200, r#"{"hits": 13, "misses": 2}"#.to_string()),
+        ),
+        (
+            "GET /admin/script/grpc:41".to_string(),
+            (200, r#"{"hits": 29, "misses": 5}"#.to_string()),
+        ),
+        (
+            "GET /admin/script/all".to_string(),
+            (200, r#"{"queued": 41}"#.to_string()),
+        ),
+    ]);
+    let server = serve(answers, false);
+    assert_eq!(
+        script_counts_at(&server.url, 2, 40, "grpc"),
+        script_read(
+            &[Some((13, 2)), Some((29, 5))],
+            QueueRead::Readable(Some(41))
+        )
+    );
+    assert_eq!(
+        *server.seen.lock().unwrap(),
+        vec![
+            "GET /admin/script/grpc:40",
+            "GET /admin/script/grpc:41",
+            "GET /admin/script/all",
+        ]
+    );
+}
+
+#[test]
+fn script_delta_judges_each_worker_on_its_own() {
+    use QueueRead::{Readable as Q, Unreadable as QErr};
+
+    type Row<'a> = (
+        &'a str,
+        &'a [Option<(u64, u64)>],
+        QueueRead,
+        &'a [Option<(u64, u64)>],
+        QueueRead,
+        (u64, u64, u64, Option<u64>),
+    );
+    let cases: &[Row<'_>] = &[
+        (
+            "healthy two workers",
+            &[Some((11, 2)), Some((53, 7))],
+            Q(Some(257)),
+            &[Some((29, 5)), Some((89, 13))],
+            Q(Some(41)),
+            (54, 9, 0, Some(41)),
+        ),
+        (
+            "worker 0 idle between the reads",
+            &[Some((11, 2)), Some((17, 3))],
+            Q(Some(191)),
+            &[Some((11, 2)), Some((61, 13))],
+            Q(Some(37)),
+            (44, 10, 0, Some(37)),
+        ),
+        (
+            "worker 0 unreadable at first read only",
+            &[None, Some((17, 3))],
+            Q(Some(191)),
+            &[Some((23, 5)), Some((61, 11))],
+            Q(Some(37)),
+            (44, 8, 1, Some(37)),
+        ),
+        (
+            "worker 0 unreadable at second read only",
+            &[Some((23, 5)), Some((17, 3))],
+            Q(Some(191)),
+            &[None, Some((61, 11))],
+            Q(Some(37)),
+            (44, 8, 1, Some(37)),
+        ),
+        (
+            "worker 0 unreadable at both reads",
+            &[None, Some((17, 3))],
+            Q(Some(191)),
+            &[None, Some((61, 11))],
+            Q(Some(37)),
+            (44, 8, 2, Some(37)),
+        ),
+        (
+            "worker 0 misses down while worker 1 misses up",
+            &[Some((11, 7)), Some((19, 2))],
+            Q(Some(257)),
+            &[Some((43, 3)), Some((67, 6))],
+            Q(Some(53)),
+            (48, 4, 1, Some(53)),
+        ),
+        (
+            "worker 0 hits down while its misses go up",
+            &[Some((31, 2)), Some((13, 5))],
+            Q(Some(211)),
+            &[Some((17, 9)), Some((59, 11))],
+            Q(Some(47)),
+            (46, 6, 1, Some(47)),
+        ),
+        (
+            "shared queue failing at first read only",
+            &[Some((11, 2)), Some((23, 5))],
+            QErr,
+            &[Some((37, 6)), Some((71, 13))],
+            Q(Some(43)),
+            (74, 12, 1, Some(43)),
+        ),
+        (
+            "shared queue failing at second read only",
+            &[Some((11, 2)), Some((23, 5))],
+            Q(Some(197)),
+            &[Some((37, 6)), Some((71, 13))],
+            QErr,
+            (74, 12, 1, None),
+        ),
+        (
+            "shared queue failing at both reads",
+            &[Some((11, 2)), Some((23, 5))],
+            QErr,
+            &[Some((37, 6)), Some((71, 13))],
+            QErr,
+            (74, 12, 2, None),
+        ),
+        (
+            "shared queue readable without queued field",
+            &[Some((11, 2)), Some((23, 5))],
+            Q(None),
+            &[Some((37, 6)), Some((71, 13))],
+            Q(None),
+            (74, 12, 0, None),
+        ),
+        (
+            "everything failing",
+            &[None, None],
+            QErr,
+            &[None, None],
+            QErr,
+            (0, 0, 6, None),
+        ),
+        (
+            "three workers: healthy, unreadable before, and reset",
+            &[Some((11, 2)), None, Some((41, 7))],
+            Q(Some(311)),
+            &[Some((29, 5)), Some((53, 13)), Some((19, 17))],
+            Q(Some(61)),
+            (18, 3, 2, Some(61)),
+        ),
+        (
+            "worker count mismatch between reads",
+            &[Some((11, 2))],
+            Q(Some(191)),
+            &[Some((29, 5)), Some((53, 7))],
+            Q(Some(37)),
+            (18, 3, 1, Some(37)),
+        ),
+    ];
+    for &(label, w0, q0, w1, q1, (hits, misses, unreadable, queued_left)) in cases {
+        assert_eq!(
+            script_delta(&script_read(w0, q0), &script_read(w1, q1)),
+            ScriptCounts {
+                hits,
+                misses,
+                unreadable,
+                queued_left,
+            },
+            "case: {label}"
+        );
+    }
+}
+
+#[test]
+fn script_delta_over_http_drops_a_worker_unreadable_at_one_read() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::http::tests::serve_with;
+
+    let phase = Arc::new(AtomicU8::new(0));
+    let phase_in = Arc::clone(&phase);
+    let server = serve_with(
+        move |key| match (key, phase_in.load(Ordering::SeqCst)) {
+            ("GET /admin/script/grpc:40", 0) => (200, r#"{"misses": 3}"#.to_string()),
+            ("GET /admin/script/grpc:40", _) => (200, r#"{"hits": 10, "misses": 3}"#.to_string()),
+            ("GET /admin/script/all", 0) => (200, r#"{"queued": 40}"#.to_string()),
+            ("GET /admin/script/all", _) => (200, r#"{"queued": 27}"#.to_string()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    );
+    let before = script_counts_at(&server.url, 1, 40, "grpc");
+    phase.store(1, Ordering::SeqCst);
+    let after = script_counts_at(&server.url, 1, 40, "grpc");
+    assert_eq!(
+        script_delta(&before, &after),
+        ScriptCounts {
+            hits: 0,
+            misses: 0,
+            unreadable: 1,
+            queued_left: Some(27),
+        },
+        "unreadable before read must not leak second read's counts"
+    );
+}
+
+#[test]
+fn script_delta_over_http_flags_a_worker_reset_hidden_in_the_sum() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::http::tests::serve_with;
+
+    let phase = Arc::new(AtomicU8::new(0));
+    let phase_in = Arc::clone(&phase);
+    let server = serve_with(
+        move |key| match (key, phase_in.load(Ordering::SeqCst)) {
+            ("GET /admin/script/grpc:40", 0) => (200, r#"{"hits": 11, "misses": 1}"#.to_string()),
+            ("GET /admin/script/grpc:41", 0) => (200, r#"{"hits": 19, "misses": 0}"#.to_string()),
+            ("GET /admin/script/grpc:40", _) => (200, r#"{"hits": 31, "misses": 0}"#.to_string()),
+            ("GET /admin/script/grpc:41", _) => (200, r#"{"hits": 47, "misses": 1}"#.to_string()),
+            ("GET /admin/script/all", 0) => (200, r#"{"queued": 80}"#.to_string()),
+            ("GET /admin/script/all", _) => (200, r#"{"queued": 33}"#.to_string()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    );
+    let before = script_counts_at(&server.url, 2, 40, "grpc");
+    phase.store(1, Ordering::SeqCst);
+    let after = script_counts_at(&server.url, 2, 40, "grpc");
+    assert_eq!(
+        script_delta(&before, &after),
         ScriptCounts {
             hits: 28,
-            misses: 8,
-            unreadable: 0,
-            queued_left: Some(9),
+            misses: 1,
+            unreadable: 1,
+            queued_left: Some(33),
         },
-        "both workers healthy"
+        "one worker's reset must not cancel another worker's miss"
     );
 }
 

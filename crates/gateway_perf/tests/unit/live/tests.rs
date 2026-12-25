@@ -182,41 +182,81 @@ fn script_misses_and_unreadable_counters_keep_a_step_from_holding() {
 
 #[test]
 fn script_delta_subtracts_startup_baseline_and_keeps_unreadable_or_reset_invalid() {
+    use crate::bed::{
+        QueueRead::{Readable as Q, Unreadable as QErr},
+        ScriptRead, WorkerScriptCounts,
+    };
+
+    let delta = |w0: &[Option<(u64, u64)>], q0, w1: &[Option<(u64, u64)>], q1| {
+        let to_read = |ws: &[Option<(u64, u64)>], queue| ScriptRead {
+            workers: ws
+                .iter()
+                .map(|e| e.map(|(hits, misses)| WorkerScriptCounts { hits, misses }))
+                .collect(),
+            queue,
+        };
+        script_delta(&to_read(w0, q0), &to_read(w1, q1))
+    };
+
     assert_eq!(
-        script_delta(&counts(0, 0, 0, Some(300)), &counts(100, 0, 0, Some(50))),
+        delta(
+            &[Some((0, 0))],
+            Q(Some(300)),
+            &[Some((100, 0))],
+            Q(Some(50))
+        ),
         counts(100, 0, 0, Some(50))
     );
     assert_eq!(
-        script_delta(&counts(0, 1, 0, Some(300)), &counts(100, 1, 0, Some(50))),
+        delta(
+            &[Some((0, 1))],
+            Q(Some(300)),
+            &[Some((100, 1))],
+            Q(Some(50))
+        ),
         counts(100, 0, 0, Some(50))
     );
     assert_eq!(
-        script_delta(&counts(7, 1, 0, Some(300)), &counts(105, 3, 0, Some(0))),
+        delta(&[Some((7, 1))], Q(Some(300)), &[Some((105, 3))], Q(Some(0))),
         counts(98, 2, 0, Some(0))
     );
     assert_eq!(
-        script_delta(&counts(0, 0, 1, None), &counts(100, 0, 0, Some(50))).unreadable,
-        1
+        delta(&[Some((0, 0))], QErr, &[Some((100, 0))], Q(Some(50))),
+        counts(100, 0, 1, Some(50))
     );
     assert_eq!(
-        script_delta(&counts(0, 0, 0, Some(300)), &counts(100, 0, 2, None)).unreadable,
-        2
+        delta(
+            &[Some((0, 0)), Some((0, 0))],
+            Q(Some(300)),
+            &[Some((100, 0)), None],
+            QErr
+        ),
+        counts(100, 0, 2, None)
     );
     assert_eq!(
-        script_delta(&counts(10, 2, 0, Some(300)), &counts(5, 0, 0, Some(0))).unreadable,
-        1
+        delta(&[Some((10, 2))], Q(Some(300)), &[Some((5, 0))], Q(Some(0))),
+        counts(0, 0, 1, Some(0))
     );
     assert_eq!(
-        script_delta(&counts(10, 2, 0, Some(300)), &counts(20, 1, 0, Some(0))).unreadable,
-        1
+        delta(&[Some((10, 2))], Q(Some(300)), &[Some((20, 1))], Q(Some(0))),
+        counts(0, 0, 1, Some(0))
     );
     assert_eq!(
-        script_delta(&counts(0, 1, 0, Some(300)), &counts(0, 0, 1, Some(50))).unreadable,
-        1
+        delta(&[Some((0, 1))], Q(Some(300)), &[None], Q(Some(50))),
+        counts(0, 0, 1, Some(50))
     );
     assert_eq!(
-        script_delta(&counts(5, 1, 1, Some(300)), &counts(0, 0, 0, Some(50))).unreadable,
-        1
+        delta(&[None], Q(Some(300)), &[Some((0, 0))], Q(Some(50))),
+        counts(0, 0, 1, Some(50))
+    );
+    assert_eq!(
+        delta(
+            &[Some((5, 1)), None],
+            Q(Some(300)),
+            &[Some((0, 0)), Some((0, 0))],
+            Q(Some(50))
+        ),
+        counts(0, 0, 2, Some(50))
     );
 }
 
@@ -494,6 +534,46 @@ fn run_step_reads_script_counters_from_the_mock_admin_api() {
             "end-of-step {read} not after last scrape: {seen:?}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_step_rejects_a_step_when_one_worker_resets_while_another_misses() {
+    use crate::cells::tests::{
+        fake_bed_and_settings_with_workers, serve_two_worker_reset_and_miss,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sdir = dir.path().join("step");
+    fs::create_dir_all(&sdir).unwrap();
+    let summary_path = sdir.join("summary.json");
+    let server = serve_two_worker_reset_and_miss(move || if summary_path.exists() { 2 } else { 0 });
+    let (bed, settings) = fake_bed_and_settings_with_workers(dir.path(), &server.url, 2);
+    let ramp = Ramp {
+        rates: vec![10.0],
+        step_seconds: 1,
+        step_warmup: 0,
+        slo: slo(),
+    };
+    let measured = run_step(
+        &settings,
+        &bed,
+        path_named("chat").unwrap(),
+        10.0,
+        &ramp,
+        &sdir,
+    )
+    .unwrap();
+
+    assert_eq!(measured.script, counts(48, 4, 1, Some(53)));
+    assert!(!measured.holds);
+    assert_eq!(
+        measured.reasons,
+        [
+            "4 script misses (answers served by the engine simulator)",
+            "1 script counters unreadable (misses unknown)",
+        ]
+    );
 }
 
 #[test]

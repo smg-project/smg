@@ -227,11 +227,12 @@ or hub id>`.
   engine simulator instead of the script, unreadable script counters, missing jemalloc
   statistics) mean the cell did not measure what it should: the run exits 2 with its tables
   on disk; read `cells.json` before using its row. `cpu`, `alloc`, `mem` and `bed smoke`
-  read the mock engines' script counters before and after their load and judge the difference
-  (as `live` does), so a startup probe miss is not charged and in `bed smoke` one path's miss
-  is not charged to the next; counters that cannot be read at either point, a worker's answer
-  that does not state both `hits` and `misses` as unsigned integers, or counters that go down
-  during the load count as unreadable.
+  read the mock engines' script counters before and after their load and judge each worker's
+  difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
+  smoke` one path's miss is not charged to the next; a worker unreadable at either point (or
+  whose answer does not state both `hits` and `misses` as unsigned integers) adds nothing to
+  hits or misses and counts once per failed read, and a worker whose hits or misses went down
+  during the load adds nothing and counts as unreadable.
 
 Measured spreads on one shared many-core machine (1-minute load 19-36), the same binary on
 both sides, three interleaved repeats per side, 10,000 requests per cell, the gateway pinned
@@ -273,10 +274,11 @@ that holds; the strict reading (the last holding step before the first failing o
 beside it, with the failing steps below the hold named. Steps run on a fresh gateway each, so a
 step never inherits the previous step's queue. `live` reads the mock engines' script counters
 (hits, misses, unreadable counters, and queued answers left) before the client starts and after
-it stops, and judges the step on the difference, so the bring-up probe is not counted: a step
-with script misses (answers served by the engine simulator instead of the script), unreadable
-counters (including a worker answer without both `hits` and `misses` as unsigned integers), or
-counters that went down during the step (counted as unreadable) does not hold.
+it stops, and judges each worker's difference on its own, so the bring-up probe is not counted:
+a step with script misses (answers served by the engine simulator instead of the script),
+unreadable counters (including a worker answer without both `hits` and `misses` as unsigned
+integers), or a worker whose counters went down during the step (counted as unreadable, adding
+nothing to hits or misses) does not hold.
 When any step of any side has misses or unreadable counters, `live` writes `live.json` and
 `live.md` and exits 2, as `cpu`, `alloc` and `mem` do; SLO breaches on clean steps still exit 0.
 

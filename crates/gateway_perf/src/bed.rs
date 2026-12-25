@@ -429,7 +429,7 @@ impl Bed {
         fs::read_to_string(self.run_dir.join("bed").join("gateway.log")).unwrap_or_default()
     }
 
-    pub fn script_counts(&self) -> ScriptCounts {
+    pub(crate) fn script_counts(&self) -> ScriptRead {
         match self.admin_url() {
             Ok(admin) => script_counts_at(
                 admin,
@@ -437,9 +437,9 @@ impl Bed {
                 self.cfg.ports().mock_base,
                 self.cfg.fleet.wire(),
             ),
-            Err(_) => ScriptCounts {
-                unreadable: u64::from(self.cfg.workers) + 1,
-                ..ScriptCounts::default()
+            Err(_) => ScriptRead {
+                workers: vec![None; usize::from(self.cfg.workers)],
+                queue: QueueRead::Unreadable,
             },
         }
     }
@@ -495,9 +495,32 @@ pub struct ScriptCounts {
     pub queued_left: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerScriptCounts {
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueRead {
+    Readable(Option<u64>),
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptRead {
+    pub(crate) workers: Vec<Option<WorkerScriptCounts>>,
+    pub(crate) queue: QueueRead,
+}
+
 /// The counts over the `workers` engines from `mock_base` on the `wire` (the script
-/// API keys an engine `<wire>:<port>`), and the shared queue.
-pub fn script_counts_at(admin_url: &str, workers: u16, mock_base: u16, wire: &str) -> ScriptCounts {
+/// API keys an engine `<wire>:<port>`), and the shared queue, kept per worker.
+pub(crate) fn script_counts_at(
+    admin_url: &str,
+    workers: u16,
+    mock_base: u16,
+    wire: &str,
+) -> ScriptRead {
     let timeout = Duration::from_secs(30);
     let read = |url: String| -> Option<Value> {
         http::get(&url, timeout)
@@ -505,42 +528,70 @@ pub fn script_counts_at(admin_url: &str, workers: u16, mock_base: u16, wire: &st
             .and_then(|text| serde_json::from_str(&text).ok())
     };
     let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
-    let mut counts = ScriptCounts::default();
-    for i in 0..workers {
-        match read(format!("{admin_url}/admin/script/{wire}:{}", mock_base + i))
-            .and_then(|state| Some((count(&state, "hits")?, count(&state, "misses")?)))
-        {
-            Some((hits, misses)) => {
-                counts.hits += hits;
-                counts.misses += misses;
-            }
-            None => counts.unreadable += 1,
-        }
-    }
-    match read(format!("{admin_url}/admin/script/all")) {
-        Some(shared) => {
-            counts.queued_left = shared
+    let workers = (0..workers)
+        .map(|i| {
+            read(format!("{admin_url}/admin/script/{wire}:{}", mock_base + i)).and_then(|state| {
+                Some(WorkerScriptCounts {
+                    hits: count(&state, "hits")?,
+                    misses: count(&state, "misses")?,
+                })
+            })
+        })
+        .collect();
+    let queue = match read(format!("{admin_url}/admin/script/all")) {
+        Some(shared) => QueueRead::Readable(
+            shared
                 .get("queued")
                 .or_else(|| shared.get("queue"))
-                .and_then(Value::as_u64);
-        }
-        None => counts.unreadable += 1,
-    }
-    counts
+                .and_then(Value::as_u64),
+        ),
+        None => QueueRead::Unreadable,
+    };
+    ScriptRead { workers, queue }
 }
 
-pub fn script_delta(before: &ScriptCounts, after: &ScriptCounts) -> ScriptCounts {
-    let reset = before.unreadable == 0
-        && after.unreadable == 0
-        && (after.hits < before.hits || after.misses < before.misses);
+/// Judges the change between two reads of the bed's fixed worker set, one worker at a time.
+pub(crate) fn script_delta(before: &ScriptRead, after: &ScriptRead) -> ScriptCounts {
+    let mut hits: u64 = 0;
+    let mut misses: u64 = 0;
+    let mut unreadable: u64 = 0;
+    let worker_count = before.workers.len().max(after.workers.len());
+    for i in 0..worker_count {
+        match (
+            before.workers.get(i).copied().flatten(),
+            after.workers.get(i).copied().flatten(),
+        ) {
+            (Some(b), Some(a)) => {
+                if a.hits < b.hits || a.misses < b.misses {
+                    unreadable = unreadable.saturating_add(1);
+                } else {
+                    hits = hits.saturating_add(a.hits - b.hits);
+                    misses = misses.saturating_add(a.misses - b.misses);
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                unreadable = unreadable.saturating_add(1);
+            }
+            (None, None) => {
+                unreadable = unreadable.saturating_add(2);
+            }
+        }
+    }
+    if matches!(before.queue, QueueRead::Unreadable) {
+        unreadable = unreadable.saturating_add(1);
+    }
+    let queued_left = match after.queue {
+        QueueRead::Readable(q) => q,
+        QueueRead::Unreadable => {
+            unreadable = unreadable.saturating_add(1);
+            None
+        }
+    };
     ScriptCounts {
-        hits: after.hits.saturating_sub(before.hits),
-        misses: after.misses.saturating_sub(before.misses),
-        unreadable: before
-            .unreadable
-            .saturating_add(after.unreadable)
-            .saturating_add(u64::from(reset)),
-        queued_left: after.queued_left,
+        hits,
+        misses,
+        unreadable,
+        queued_left,
     }
 }
 
