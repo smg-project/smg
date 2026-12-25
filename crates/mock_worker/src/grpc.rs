@@ -4340,17 +4340,18 @@ mod tests {
             .chain(o1s.iter().copied())
             .chain([501, 502])
             .collect();
+        let keys_short = Engine::block_keys(&t2_short, 4);
         let (c2s, _) = run("turn-2-short", t2_short, 1).await;
         assert_eq!(c2s, 8, "one token short of boundary loses nothing");
 
         let mut stores = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while stores.len() < 5 {
+        while stores.len() < 6 {
             let batch = tokio::time::timeout_at(deadline, kv_stream.next())
                 .await
                 .unwrap_or_else(|_| {
                     panic!(
-                        "timed out waiting for 5 Stored events (got {})",
+                        "timed out waiting for 6 Stored events (got {})",
                         stores.len()
                     )
                 })
@@ -4364,13 +4365,16 @@ mod tests {
             }
         }
         assert_eq!(
-            stores[..3],
+            stores,
             [
                 (None, vec![keys_bound[0]]),
                 (Some(keys_bound[0]), vec![keys_bound[1]]),
                 (Some(keys_bound[1]), vec![keys_bound[2]]),
+                (None, vec![keys_short[0]]),
+                (Some(keys_short[0]), vec![keys_short[1]]),
+                (Some(keys_short[1]), vec![keys_short[2]]),
             ],
-            "t1 stores k0 and k1; t2 stores k2 under k1"
+            "both multi-turn chains emit their ruled Stored events and parents"
         );
     }
 

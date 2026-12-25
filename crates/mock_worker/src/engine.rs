@@ -3145,6 +3145,7 @@ impl SchedulerState {
         stored
     }
 
+    /// Must run after a successful `ensure` and before `emit_token` on the request's next decode pass.
     fn flush_decode_block(&mut self, idx: usize, p: &EngineParams) -> Vec<Completed> {
         let bs = p.block_size.max(1) as usize;
         let r = &mut self.running[idx];
@@ -3744,34 +3745,10 @@ pub(crate) fn step_sequence_for_test(
     p: &EngineParams,
     requests: &[(&str, Vec<u32>, u32)],
 ) -> Vec<SequenceStep> {
-    let mut st = SchedulerState::new();
-    let mut out = Vec::new();
-    for (id, prompt, max_new) in requests {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        st.enqueue(
-            NewRequest {
-                request_id: (*id).to_string(),
-                prompt_token_ids: prompt.clone(),
-                max_new: *max_new,
-                choice: 0,
-                events: tx,
-            },
-            p,
-        );
-        let mut cached = 0u32;
-        let mut batches = Vec::new();
-        while !st.is_idle() {
-            let step = st.step(p);
-            if let Some(admitted) = step.admitted.first() {
-                cached = admitted.cached_tokens;
-            }
-            if let Some(batch) = step.batch {
-                batches.push((batch, step.spans));
-            }
-        }
-        out.push((cached, batches));
-    }
-    out
+    step_passes_for_test(p, requests)
+        .into_iter()
+        .map(|(cached, passes)| (cached, passes.into_iter().flatten().collect()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -4676,30 +4653,54 @@ mod tests {
         ));
         assert_eq!(st.pool.cached(), 0);
         verify_pool(&st, &p, "finish-clear");
+    }
 
+    #[test]
+    fn live_clear_drops_unstored_decode_block_and_recomputes_it_after_cleared() {
         let tight = EngineParams {
+            block_size: 4,
             max_batched_tokens: 4,
-            ..p
+            output_prefix: vec![901, 902, 903, 904],
+            ..Default::default()
         };
+        let prompt: Vec<u32> = (10..16).collect();
+        let full: Vec<u32> = prompt.iter().copied().chain([901, 902]).collect();
+        let keys = Engine::block_keys(&full, 4);
+
         let mut st = SchedulerState::new();
-        let (r, rx) = req("req-live-clear", prompt, 4);
+        let (r, _rx) = req("req-live-clear", prompt, 4);
         st.enqueue(r, &tight);
         assert!(st.step(&tight).batch.is_some());
         assert!(st.step(&tight).batch.is_none());
         assert!(st.step(&tight).batch.is_none());
         assert_eq!(st.running[0].pending, vec![14, 15, 901, 902]);
-        drop(rx);
+        assert!(!st.pool.refs.contains_key(&keys[1]));
+        verify_pool(&st, &tight, "live-clear-before");
+
         st.reset();
         let cleared = st.step(&tight);
-        let evs = &cleared.batch.as_ref().expect("cleared").events;
-        assert_eq!(evs.len(), 1);
+        let batch = cleared.batch.as_ref().expect("cleared and chunk 1");
         assert!(matches!(
-            evs[0].data,
+            batch.events[0].data,
             Some(common::kv_cache_event::Data::Cleared(_))
         ));
-        assert!(cleared.inserted.is_empty() && !st.pool.refs.contains_key(&keys[1]));
-        assert!(st.is_idle());
-        verify_pool(&st, &tight, "live-clear");
+        let stores = stored_events(batch);
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].blocks[0].block_hash as u64, keys[0]);
+        assert!(!st.pool.refs.contains_key(&keys[1]));
+        verify_pool(&st, &tight, "live-clear-pass");
+
+        let resumed = st.step(&tight);
+        let stores = stored_events(resumed.batch.as_ref().expect("recomputed decode block"));
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].parent_block_hash, Some(keys[0] as i64));
+        assert_eq!(stores[0].blocks[0].block_hash as u64, keys[1]);
+        assert_eq!(stores[0].blocks[0].token_ids, vec![14, 15, 901, 902]);
+        verify_pool(&st, &tight, "live-clear-resumed");
+
+        let done = st.step(&tight);
+        assert!(done.batch.is_none() && st.is_idle());
+        verify_pool(&st, &tight, "live-clear-done");
     }
 
     #[test]
