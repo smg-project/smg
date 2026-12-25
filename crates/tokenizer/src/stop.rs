@@ -280,9 +280,18 @@ impl StopSequenceDecoder {
         if stops.any(|pattern| pattern.contains(text)) {
             return None;
         }
-        let decodes_to_it =
-            |id: &_| matches!(self.sequence.decode_token(*id), Ok(own) if own == text);
-        self.token_to_id(text).filter(decodes_to_it)
+        let id = self.token_to_id(text)?;
+        match self.sequence.decode_token(id) {
+            Ok(own) => (own == text).then_some(id),
+            Err(error) => {
+                tracing::warn!(
+                    token_id = id,
+                    %error,
+                    "Could not decode a tag's token. Tags are read by their text."
+                );
+                None
+            }
+        }
     }
 
     /// How many decode steps of this stream found the decoder had rewritten
@@ -906,6 +915,10 @@ mod tests {
             let decoder = StopSequenceDecoder::new(tokenizer, stops(), hides_special_tokens);
             assert_eq!(decoder.id_released_with("<eos>").is_some(), expected);
         }
+        let adds_a_newline = MockTokenizer::new().with_tokens(&[("<tag>", 7), ("<tag>\n", 7)]);
+        let decoder = StopSequenceDecoder::new(Arc::new(adds_a_newline), stops(), false);
+        assert_eq!(decoder.token_to_id("<tag>"), Some(7));
+        assert_eq!(decoder.id_released_with("<tag>"), None);
     }
 
     #[test]
