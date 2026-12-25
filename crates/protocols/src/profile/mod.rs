@@ -461,6 +461,24 @@ impl ProviderProfile {
         effort
     }
 
+    /// Validate a Responses `reasoning.effort` for a converted Chat prompt under this profile.
+    ///
+    /// GLM-5.4 cannot switch thinking off and refuses `none` on gRPC Responses as well as Chat.
+    pub fn validate_responses_reasoning_effort(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &str,
+    ) -> Result<(), validator::ValidationError> {
+        if self == Self::Zai
+            && self.is_resolved_series(requested, canonical, zai::is_glm54_name)
+            && zai::glm53_level(effort).is_none()
+        {
+            return Err(zai::invalid_responses_effort());
+        }
+        Ok(())
+    }
+
     /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
     /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
     /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
@@ -1803,7 +1821,29 @@ mod tests {
                     mapped,
                     "resolved {target}"
                 );
+                assert!(
+                    zai.validate_responses_reasoning_effort(target, None, effort)
+                        .is_ok(),
+                    "{target} {effort}"
+                );
+                assert!(
+                    zai.validate_responses_reasoning_effort(ALIAS, Some(target), effort)
+                        .is_ok(),
+                    "resolved {target} {effort}"
+                );
             }
+
+            let direct_err = zai
+                .validate_responses_reasoning_effort(target, None, "none")
+                .expect_err("direct GLM-5.4 Responses effort none must fail");
+            assert_eq!(direct_err.code, "reasoning_effort_not_allowed", "{target}");
+            let resolved_err = zai
+                .validate_responses_reasoning_effort(ALIAS, Some(target), "none")
+                .expect_err("aliased GLM-5.4 Responses effort none must fail");
+            assert_eq!(
+                resolved_err.code, "reasoning_effort_not_allowed",
+                "resolved {target}"
+            );
 
             let bad_cases = [
                 (
@@ -1874,6 +1914,10 @@ mod tests {
             .expect("card alias");
         card_alias.model = "opaque-card-target".to_string();
         assert!(zai.supports_chat_tool_references_for(&card_alias));
+        let card_err = zai
+            .validate_responses_reasoning_effort("glm-5.4", Some("opaque-card-target"), "none")
+            .expect_err("GLM-5.4 card alias must reject Responses effort none");
+        assert_eq!(card_err.code, "reasoning_effort_not_allowed");
 
         let mut shadowed = chat("glm-5.2", json!({}));
         zai.prepare_resolved_chat(&mut shadowed, "glm-5.2", Some(SHADOWED_PROD))
@@ -1881,6 +1925,12 @@ mod tests {
         shadowed.model = SHADOWED_PROD.to_string();
         assert!(zai.supports_chat_tool_references(SHADOWED_PROD));
         assert!(!zai.supports_chat_tool_references_for(&shadowed));
+        assert!(zai
+            .validate_responses_reasoning_effort("glm-5.2", Some(SHADOWED_PROD), "none")
+            .is_ok());
+        assert!(zai
+            .validate_responses_reasoning_effort("zai-org/GLM-5.3", None, "none")
+            .is_ok());
 
         let mut req = chat("restore-defaults/glm-5.4", json!({"do_sample": false}));
         zai.normalize_chat(&mut req);

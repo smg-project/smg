@@ -36,6 +36,8 @@ const DO_SAMPLE: &str = "do_sample";
 
 const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+const FORCED_THINKING_EFFORTS_HINT: &str = "low, high or max, or minimal, medium or xhigh";
+
 const TOOL_TYPE: &str = "function";
 
 const TOOL_STREAM: &str = "tool_stream";
@@ -98,7 +100,7 @@ fn is_glm54(model: &str) -> bool {
     is_series(model, &GLM54_MARKERS)
 }
 
-fn is_glm54_name(model: &str) -> bool {
+pub(super) fn is_glm54_name(model: &str) -> bool {
     model_matches(model, &GLM54_MARKERS)
 }
 
@@ -231,7 +233,15 @@ pub(super) fn validate_thinking(
     validate_efforts(
         req,
         |effort| glm53_level(effort).is_some(),
-        "low, high or max, or minimal, medium or xhigh",
+        FORCED_THINKING_EFFORTS_HINT,
+    )
+}
+
+pub(super) fn invalid_responses_effort() -> validator::ValidationError {
+    pinned(
+        "reasoning_effort_not_allowed",
+        "reasoning.effort",
+        FORCED_THINKING_EFFORTS_HINT,
     )
 }
 

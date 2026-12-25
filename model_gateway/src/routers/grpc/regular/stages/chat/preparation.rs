@@ -66,7 +66,8 @@ impl ChatPreparationStage {
 }
 
 /// On failure only, check the same content and, if planning failed, the same media order
-/// with the canonical profile's visible tools. A profile mismatch alone proves nothing.
+/// with the canonical profile's visible tools and canonical tool-reference contract.
+/// A profile mismatch alone proves nothing.
 fn content_refusal(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -76,9 +77,16 @@ fn content_refusal(
 ) -> Response {
     let mut response = error::bad_request("unsupported_content_part", message);
     let canonical = ProviderProfile::for_model(&request.model);
-    if canonical != provider {
+    let tool_references_differ = provider.supports_chat_tool_references_for(request)
+        != canonical.supports_chat_tool_references(&request.model);
+    if canonical != provider || tool_references_differ {
         let original = utils::request_as_rendered_for(request, canonical);
-        if utils::validate_chat_template_content_parts(&original, canonical, media_listing).is_ok()
+        if utils::validate_canonical_chat_template_content_parts(
+            &original,
+            canonical,
+            media_listing,
+        )
+        .is_ok()
             && accepts_plan(&original)
         {
             response.extensions_mut().insert(ProfileContentRefusal);

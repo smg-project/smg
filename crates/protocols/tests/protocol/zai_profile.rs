@@ -97,12 +97,22 @@ fn glm54_and_glm_loop_map_efforts_force_thinking_and_apply_flash_sampling() {
             let req = normalized(model, json!({"reasoning_effort": alias}));
             assert_eq!(req.reasoning_effort.as_deref(), Some(mapped), "{model}");
             assert!(req.validate().is_ok(), "{model} {alias}");
+            assert!(
+                zai.validate_responses_reasoning_effort(model, None, alias)
+                    .is_ok(),
+                "{model} responses {alias}"
+            );
             assert_eq!(
                 zai.responses_reasoning_effort(model, None, alias),
                 mapped,
                 "{model} responses {alias}"
             );
         }
+
+        let resp_none = zai
+            .validate_responses_reasoning_effort(model, None, "none")
+            .expect_err("GLM-5.4 Responses must refuse effort none");
+        assert_eq!(resp_none.code, "reasoning_effort_not_allowed", "{model}");
 
         let req = normalized(model, json!({"reasoning_effort": "none"}));
         assert_eq!(req.reasoning_effort.as_deref(), Some("none"), "{model}");
@@ -116,6 +126,11 @@ fn glm54_and_glm_loop_map_efforts_force_thinking_and_apply_flash_sampling() {
 
     for non_match in ["glm-5.40", "glm_looping"] {
         assert!(!zai.supports_chat_tool_references(non_match), "{non_match}");
+        assert!(
+            zai.validate_responses_reasoning_effort(non_match, None, "none")
+                .is_ok(),
+            "{non_match}"
+        );
         let req = normalized(
             non_match,
             json!({"thinking": {"type": "disabled"}, "reasoning_effort": "none"}),
@@ -125,6 +140,10 @@ fn glm54_and_glm_loop_map_efforts_force_thinking_and_apply_flash_sampling() {
 
     let profile = ProviderProfile::for_resolved_model(ALIAS, Some("zai-org/GLM-5.4"));
     assert_eq!(profile, zai);
+    let resp_alias_none = profile
+        .validate_responses_reasoning_effort(ALIAS, Some("zai-org/GLM-5.4"), "none")
+        .expect_err("aliased GLM-5.4 Responses must refuse effort none");
+    assert_eq!(resp_alias_none.code, "reasoning_effort_not_allowed");
     let mut req = normalized(ALIAS, json!({"reasoning_effort": "medium"}));
     assert!(profile
         .prepare_resolved_chat(&mut req, ALIAS, Some("zai-org/GLM-5.4"))
