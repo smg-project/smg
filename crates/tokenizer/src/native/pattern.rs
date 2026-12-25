@@ -825,6 +825,22 @@ impl Pattern {
         matches!(self.matcher, Matcher::Template(_))
     }
 
+    pub(super) fn has_cased_lean_scan(&self) -> bool {
+        matches!(self.matcher, Matcher::Cased(_))
+    }
+
+    /// `text` must be pure ASCII (`text.is_ascii()`).
+    #[inline(always)]
+    pub(super) fn for_each_cased_ascii_match<F: FnMut(usize, usize)>(&self, text: &str, mut f: F) {
+        debug_assert!(
+            text.is_ascii(),
+            "the cased ASCII lean scan reads no byte beyond ASCII"
+        );
+        if let Matcher::Cased(scanner) = &self.matcher {
+            scanner.for_each_ascii_match(&self.classes, text, &mut f);
+        }
+    }
+
     /// With `ASCII`, `text` must be all ASCII and the lean scan may stop at a piece's end before
     /// the text's end; the returned place says where.
     #[must_use = "the lean scan may stop before the text's end"]
