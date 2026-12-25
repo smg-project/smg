@@ -1042,12 +1042,19 @@ fn unstated_completion_token_requests<'a>(rows: impl IntoIterator<Item = &'a Req
         .count()
 }
 
-fn warn_unstated_completion_tokens(count: usize) {
-    if count > 0 {
+fn ok_rows_notice(count: usize, msg: &str) -> Option<String> {
+    (count > 0).then(|| {
         let noun = if count == 1 { "request" } else { "requests" };
-        eprintln!(
-            "requests.csv: {count} ok {noun} stated no final usage.completion_tokens; wrote the count of chunks seen"
-        );
+        format!("requests.csv: {count} ok {noun} {msg}")
+    })
+}
+
+fn warn_unstated_completion_tokens(count: usize) {
+    if let Some(line) = ok_rows_notice(
+        count,
+        "stated no final usage.completion_tokens; wrote the count of chunks seen",
+    ) {
+        eprintln!("{line}");
     }
 }
 
@@ -1084,11 +1091,7 @@ fn stream_shape_notices(counts: StreamShapeCounts) -> Vec<String> {
         ),
     ]
     .into_iter()
-    .filter(|&(n, _)| n > 0)
-    .map(|(n, msg)| {
-        let noun = if n == 1 { "request" } else { "requests" };
-        format!("requests.csv: {n} ok {noun} {msg}")
-    })
+    .filter_map(|(n, msg)| ok_rows_notice(n, msg))
     .collect()
 }
 
@@ -2272,6 +2275,11 @@ mod tests {
         for reason in [json!({"type": "stop"}), json!(1), json!(true)] {
             check(&[c("a"), finish_reason_chunk(reason), usage_ct(1)], true);
         }
+        check(&[content_usage("a", Some("length"), 1)], true);
+        let reasoning_and_finish = json!({"id": "chatcmpl-r", "choices": [
+            {"index": 0, "delta": {"reasoning_content": "t"}, "finish_reason": "length"}
+        ]});
+        check(&[reasoning_and_finish, usage_ct(1)], true);
         check(
             &[c("a"), finish_reason_chunk(Value::Null), usage_ct(1)],
             false,

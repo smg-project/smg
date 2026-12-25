@@ -1453,7 +1453,8 @@ ignored, as around a JSON payload, and a final `data: [DONE]` line not closed
 by the blank line ending an SSE event is not seen because the reader drops an
 unclosed final event, JSON or not), and `cached_above_prompt_requests` (the
 stream stated a positive `prompt_tokens` and a `cached_tokens` strictly above
-it; rows whose stream stated no prompt count are not counted). None of the three
+it, evaluated before any `--admin` `cached_tokens` fill-in; rows whose stream
+stated no prompt count are not counted). None of the three
 changes `status` or adds a `requests.csv` column, and the counts say nothing
 about why a stream omitted a signal or stated that count.
 `prompt_tokens` reads `usage.prompt_tokens` (positive 32-bit unsigned integers
