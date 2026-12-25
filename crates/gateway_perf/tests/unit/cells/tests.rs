@@ -258,6 +258,184 @@ fn a_cell_whose_requests_the_drain_cut_off_warns_like_one_with_failed_requests()
     );
 }
 
+#[test]
+fn read_summary_counters_requires_all_five_as_unsigned_integers() {
+    let base = json!({"sent": 17, "ok": 11, "failed": 2, "skipped": 3, "unfinished": 1});
+    let healthy = read_summary_counters(&base);
+    assert_eq!(
+        healthy,
+        SummaryCounters {
+            sent: 17,
+            ok: 11,
+            failed: 2,
+            skipped: 3,
+            unfinished: 1,
+            unreadable: Vec::new(),
+        }
+    );
+    assert_eq!(unreadable_counters_message(&healthy.unreadable), None);
+
+    for (key, want) in [
+        ("sent", (0, 11, 2, 3, 1)),
+        ("ok", (17, 0, 2, 3, 1)),
+        ("failed", (17, 11, 0, 3, 1)),
+        ("skipped", (17, 11, 2, 0, 1)),
+        ("unfinished", (17, 11, 2, 3, 0)),
+    ] {
+        let mut s = base.clone();
+        s.as_object_mut().unwrap().remove(key);
+        let got = read_summary_counters(&s);
+        assert_eq!(
+            (got.sent, got.ok, got.failed, got.skipped, got.unfinished),
+            want,
+            "missing {key}"
+        );
+        assert_eq!(got.unreadable, [key], "missing {key}");
+        assert_eq!(
+            unreadable_counters_message(&got.unreadable).as_deref(),
+            Some(format!("client summary counters unreadable ({key})").as_str())
+        );
+    }
+
+    for (label, key, bad_val) in [
+        ("string on sent", "sent", json!("3")),
+        ("string on failed", "failed", json!("3")),
+        ("negative on ok", "ok", json!(-1)),
+        ("negative on skipped", "skipped", json!(-1)),
+        ("fractional on failed", "failed", json!(1.5)),
+        ("fractional on unfinished", "unfinished", json!(2.0)),
+        ("null on skipped", "skipped", Value::Null),
+        ("null on sent", "sent", Value::Null),
+        ("object on unfinished", "unfinished", json!({})),
+    ] {
+        let mut s = base.clone();
+        s[key] = bad_val;
+        let got = read_summary_counters(&s);
+        assert_eq!(got.unreadable, [key], "{label}");
+        assert_eq!(
+            unreadable_counters_message(&got.unreadable).as_deref(),
+            Some(format!("client summary counters unreadable ({key})").as_str()),
+            "{label}"
+        );
+    }
+
+    let mut two = base.clone();
+    two.as_object_mut().unwrap().remove("unfinished");
+    two["sent"] = json!("3");
+    let got = read_summary_counters(&two);
+    assert_eq!(
+        (got.sent, got.ok, got.failed, got.skipped, got.unfinished),
+        (0, 11, 2, 3, 0)
+    );
+    assert_eq!(got.unreadable, ["sent", "unfinished"]);
+    assert_eq!(
+        unreadable_counters_message(&got.unreadable).as_deref(),
+        Some("client summary counters unreadable (sent, unfinished)")
+    );
+
+    let mut two_more = base;
+    two_more["skipped"] = Value::Null;
+    two_more["ok"] = json!(-1);
+    let got = read_summary_counters(&two_more);
+    assert_eq!(got.unreadable, ["ok", "skipped"]);
+    assert_eq!(
+        unreadable_counters_message(&got.unreadable).as_deref(),
+        Some("client summary counters unreadable (ok, skipped)")
+    );
+
+    let empty = read_summary_counters(&json!({}));
+    assert_eq!(empty.unreadable, SUMMARY_COUNTERS);
+    assert_eq!(
+        unreadable_counters_message(&empty.unreadable).as_deref(),
+        Some("client summary counters unreadable (sent, ok, failed, skipped, unfinished)")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_loaded_cell_warns_when_client_summary_counters_are_unreadable_and_an_idle_cell_does_not() {
+    let spec = path_named("chat").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cdir = dir.path().join("unreadable");
+    fs::create_dir_all(&cdir).unwrap();
+    let summary = cdir.join("summary.json");
+    let server = serve_script_admin(
+        move || if summary.exists() { 2 } else { 0 },
+        Some((0, 0)),
+        Some((50, 0)),
+        Some((100, 0)),
+        Some(50),
+    );
+    let (bed, mut settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let missing_unfinished = dir.path().join("missing_unfinished.sh");
+    write_executable_script(
+        &missing_unfinished,
+        "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{\"sent\":100,\"ok\":100,\"failed\":0,\"skipped\":0,\"achieved_rps\":10.0,\"ttft_ms\":{\"p50\":1.0,\"p99\":5.0},\"e2e_ms\":{\"p50\":2.0,\"p99\":10.0}}\nEOF\n",
+    );
+    let healthy_client = settings.bed.load_bin.clone();
+    settings.bed.load_bin = missing_unfinished;
+
+    let measured = measure_with(&settings, &bed, Some(spec), &cdir, |_| {}).unwrap();
+    let mut bad_rec = CellRecord::default();
+    fill_record(&mut bad_rec, true, &measured, "");
+    assert_eq!(
+        (
+            bad_rec.sent,
+            bad_rec.ok,
+            bad_rec.failed,
+            bad_rec.skipped,
+            bad_rec.unfinished
+        ),
+        (100, 100, 0, 0, 0)
+    );
+    assert!(
+        bad_rec
+            .warnings
+            .contains(&"client summary counters unreadable (unfinished)".to_string()),
+        "{:?}",
+        bad_rec.warnings
+    );
+
+    settings.bed.load_bin = healthy_client;
+    let healthy_dir = dir.path().join("healthy");
+    fs::create_dir_all(&healthy_dir).unwrap();
+    let measured = measure_with(&settings, &bed, Some(spec), &healthy_dir, |_| {}).unwrap();
+    let mut good_rec = CellRecord::default();
+    fill_record(&mut good_rec, true, &measured, "");
+    let non_je: Vec<&str> = good_rec
+        .warnings
+        .iter()
+        .filter(|w| !w.contains("jemalloc"))
+        .map(String::as_str)
+        .collect();
+    assert!(non_je.is_empty(), "{:?}", good_rec.warnings);
+
+    let idle_dir = dir.path().join("idle");
+    fs::create_dir_all(&idle_dir).unwrap();
+    let idle_measured = measure_with(&settings, &bed, None, &idle_dir, |_| {}).unwrap();
+    let mut idle_rec = CellRecord::default();
+    fill_record(&mut idle_rec, false, &idle_measured, "");
+    assert_eq!(
+        (
+            idle_rec.sent,
+            idle_rec.ok,
+            idle_rec.failed,
+            idle_rec.skipped,
+            idle_rec.unfinished
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(idle_rec.statuses, json!({}));
+    assert_eq!(idle_rec.errors, json!({}));
+    let idle_non_je: Vec<&str> = idle_rec
+        .warnings
+        .iter()
+        .filter(|w| !w.contains("jemalloc"))
+        .map(String::as_str)
+        .collect();
+    assert!(idle_non_je.is_empty(), "{:?}", idle_rec.warnings);
+}
+
 #[cfg(unix)]
 fn script_counts(
     hits: u64,
@@ -839,8 +1017,8 @@ fn mem_soak_record_warns_on_failed_requests_and_script_misses() {
         queued_left: None,
     };
     let summaries = [
-        json!({"sent": 10, "ok": 9, "failed": 1}),
-        json!({"sent": 10, "ok": 7, "failed": 2, "unfinished": 1}),
+        json!({"sent": 10, "ok": 9, "failed": 1, "skipped": 0, "unfinished": 0}),
+        json!({"sent": 10, "ok": 7, "failed": 2, "skipped": 0, "unfinished": 1}),
     ];
     let spec = path_named("stream").unwrap();
     let measured = SoakMeasured {
@@ -872,6 +1050,91 @@ fn mem_soak_record_warns_on_failed_requests_and_script_misses() {
     assert_eq!(value["rows"][0]["after"], "start");
     assert_eq!(value["rows"][0]["status"]["VmRSS"], 1024);
     assert_eq!(value["unfinished"], 1);
+}
+
+#[test]
+fn mem_soak_record_warns_once_when_any_window_summary_counters_are_unreadable() {
+    let snap = || Snapshot {
+        status: BTreeMap::from([("VmRSS".to_string(), 1024), ("VmHWM".to_string(), 2048)]),
+        ..Snapshot::default()
+    };
+    let rows = || {
+        vec![
+            SoakRow {
+                after: "start".to_string(),
+                snap: snap(),
+            },
+            SoakRow {
+                after: "window 1".to_string(),
+                snap: snap(),
+            },
+            SoakRow {
+                after: "window 2".to_string(),
+                snap: snap(),
+            },
+            SoakRow {
+                after: "burst".to_string(),
+                snap: snap(),
+            },
+            SoakRow {
+                after: "10 s idle".to_string(),
+                snap: snap(),
+            },
+        ]
+    };
+    let clean_script = ScriptCounts {
+        hits: 30,
+        misses: 0,
+        unreadable: 0,
+        queued_left: Some(0),
+    };
+    let spec = path_named("stream").unwrap();
+
+    let measured = SoakMeasured {
+        rows: rows(),
+        summaries: vec![
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0}),
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0}),
+            json!({"sent": 10, "ok": 10, "failed": "0", "skipped": 0}),
+        ],
+        script: clean_script.clone(),
+    };
+    let record = soak_record("pr", spec, "r1", Path::new("/d"), measured, 2, 10).unwrap();
+    assert_eq!(
+        (record.sent, record.ok, record.failed, record.unfinished),
+        (30, 30, 0, 0)
+    );
+    assert_eq!(
+        record.warnings,
+        ["client summary counters unreadable (failed, unfinished)"]
+    );
+
+    let missing_skipped = SoakMeasured {
+        rows: rows(),
+        summaries: vec![
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0}),
+            json!({"sent": 10, "ok": 10, "failed": 0, "unfinished": 0}),
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0}),
+        ],
+        script: clean_script.clone(),
+    };
+    let record = soak_record("pr", spec, "r1", Path::new("/d"), missing_skipped, 2, 10).unwrap();
+    assert_eq!(
+        record.warnings,
+        ["client summary counters unreadable (skipped)"]
+    );
+
+    let healthy = SoakMeasured {
+        rows: rows(),
+        summaries: vec![
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0}),
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0}),
+            json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0}),
+        ],
+        script: clean_script,
+    };
+    let record = soak_record("pr", spec, "r1", Path::new("/d"), healthy, 2, 10).unwrap();
+    assert!(record.warnings.is_empty(), "{:?}", record.warnings);
 }
 
 #[cfg(target_os = "linux")]
@@ -1073,6 +1336,79 @@ fn smoke_paths_fails_when_script_counts_lose_their_fields_during_load() {
     assert_eq!(
         smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap(),
         1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_fails_when_client_summary_counters_are_unreadable() {
+    let spec = path_named("chat").unwrap().clone();
+    let run_case = |summary_json: &str| -> (bool, ScriptCounts, Vec<String>, i32) {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = dir.path().join("smoke").join("chat").join("summary.json");
+        let server = serve_script_admin(
+            move || if summary.exists() { 2 } else { 0 },
+            Some((0, 0)),
+            Some((2, 0)),
+            Some((4, 0)),
+            Some(12),
+        );
+        let (bed, mut settings) = fake_bed_and_settings(dir.path(), &server.url);
+        let client = dir.path().join("smoke_client.sh");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{summary_json}\nEOF\n"
+            ),
+        );
+        settings.bed.load_bin = client;
+        let mut lines = Vec::new();
+        let outcomes = smoke_paths_run_with(&settings, &bed, std::slice::from_ref(&spec), |line| {
+            lines.push(line.to_string());
+        })
+        .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+        let rc = smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
+        (outcomes[0].0, outcomes[0].1.clone(), lines, rc)
+    };
+
+    let (ok, counts, lines, rc) = run_case(
+        r#"{"sent":4,"ok":4,"skipped":0,"unfinished":0,"statuses":{"200":4},"frames_per_request":1.0}"#,
+    );
+    assert!(!ok, "smoke path passed with missing failed counter");
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 4, ok 4, failed 0, statuses {"200":4}, frames/req 1.0, script hits 4 misses 0 unreadable 0, client summary counters unreadable (failed)"#
+        ]
+    );
+
+    let (ok, _counts, lines, rc) = run_case(
+        r#"{"sent":4,"ok":4,"failed":0,"skipped":0,"statuses":{"200":4},"frames_per_request":1.0}"#,
+    );
+    assert!(!ok, "smoke path passed with missing unfinished counter");
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 4, ok 4, failed 0, statuses {"200":4}, frames/req 1.0, script hits 4 misses 0 unreadable 0, client summary counters unreadable (unfinished)"#
+        ]
+    );
+
+    let (ok, counts, lines, rc) = run_case(
+        r#"{"sent":4,"ok":4,"failed":0,"skipped":0,"unfinished":0,"statuses":{"200":4},"frames_per_request":1.0}"#,
+    );
+    assert!(ok, "healthy smoke path failed");
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 0);
+    assert_eq!(
+        lines,
+        [
+            r#"ok   chat: sent 4, ok 4, failed 0, statuses {"200":4}, frames/req 1.0, script hits 4 misses 0 unreadable 0"#
+        ]
     );
 }
 
