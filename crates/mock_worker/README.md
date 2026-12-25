@@ -1451,7 +1451,10 @@ it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
 The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
 frame's `data:` lines with a line feed (falling back to parsing each `data:`
 line individually when the joined payload is not one JSON value), and ignores
-non-`data:` lines. A final frame that no empty line closes is dropped.
+non-`data:` lines. A final frame that no empty line closes is dropped. An SSE
+line or assembled frame above 1 MiB (counted across a frame's trimmed `data:`
+lines as each line's bytes plus one) stops reading that stream and marks the row
+`stream-error: ...` while keeping observations seen before the overflow.
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \

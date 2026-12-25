@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::{
     engine::TimingModel,
-    sse::{LineSplitter, SplitError},
+    sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES},
 };
 
 const WORDS: [&str; 8] = [
@@ -442,8 +442,6 @@ pub fn resolve_uncached_tokens(usage: Option<(u32, u32)>, requested: usize) -> (
         None => (u32::try_from(requested).unwrap_or(u32::MAX), true),
     }
 }
-
-const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 
 fn fresh_seed() -> u64 {
     static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
