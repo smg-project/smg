@@ -676,6 +676,7 @@ struct StreamObserver {
     stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
     sse_error: Option<String>,
+    failed_finish: Option<&'static str>,
 }
 
 fn sse_error_status(err: &Value) -> String {
@@ -687,6 +688,15 @@ fn sse_error_status(err: &Value) -> String {
     match detail {
         Some(detail) => format!("sse-error: {detail}"),
         None => "sse-error".to_string(),
+    }
+}
+
+fn failed_finish_status(reason: &str) -> Option<&'static str> {
+    match reason {
+        "abort" => Some("finish-abort"),
+        "error" => Some("finish-error"),
+        "failed" => Some("finish-failed"),
+        _ => None,
     }
 }
 
@@ -724,9 +734,13 @@ impl StreamObserver {
         // A thinking model streams its reasoning first: `reasoning_content`
         // on chat deltas (`reasoning` on some engines). It is output too.
         let has_reasoning = non_empty("reasoning_content") || non_empty("reasoning");
-        let finished = choice
+        let finish_reason = choice
             .and_then(|c| c.get("finish_reason"))
-            .is_some_and(|f| !f.is_null());
+            .filter(|f| !f.is_null());
+        if let Some(reason) = finish_reason.and_then(Value::as_str) {
+            self.failed_finish = failed_finish_status(reason);
+        }
+        let finished = finish_reason.is_some();
         if has_content || has_reasoning {
             if has_content {
                 self.tokens_seen += 1;
@@ -764,10 +778,10 @@ impl StreamObserver {
         }
     }
 
-    /// Fold the observations into the result. An SSE error frame marks an `ok`
-    /// stream `sse-error` ahead of `no-tokens` while keeping everything seen
-    /// before it; otherwise a finish-only stream with a counted token is
-    /// served with invisible output and one with no token at all is `no-tokens`.
+    /// Fold observations into `result`. On an `ok` stream, `sse-error` wins
+    /// over a failed finish reason (`abort`, `error`, `failed`), both ahead of
+    /// `no-tokens` while keeping all seen fields; otherwise a finish-only
+    /// stream with a counted token is invisible output and none is `no-tokens`.
     fn finish(self, started: Instant, result: &mut ReqResult) {
         result.request_id = self.request_id;
         result.worker = self.worker;
@@ -801,6 +815,8 @@ impl StreamObserver {
         if result.status == "ok" {
             if let Some(status) = self.sse_error {
                 result.status = status;
+            } else if let Some(status) = self.failed_finish {
+                result.status = status.to_string();
             } else if result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0) {
                 result.status = "no-tokens".to_string();
             }
@@ -1355,6 +1371,93 @@ fn requests_csv(results: &[ReqResult]) -> (String, usize) {
     (csv, altered)
 }
 
+fn build_summary(
+    args: &Args,
+    results: &[ReqResult],
+    row_count: usize,
+    wall_s: f64,
+    decisions: usize,
+    truth_per_worker: &Value,
+) -> Value {
+    let scored: Vec<&ReqResult> = results.iter().filter(|r| r.row >= args.warmup).collect();
+    let ok: Vec<&ReqResult> = scored
+        .iter()
+        .copied()
+        .filter(|r| r.status == "ok")
+        .collect();
+    let mut ttft: Vec<f64> = ok.iter().filter_map(|r| r.ttft_ms).collect();
+    ttft.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut itl_means: Vec<f64> = ok.iter().filter_map(|r| r.itl_mean_ms).collect();
+    itl_means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut itl_p99s: Vec<f64> = ok.iter().filter_map(|r| r.itl_p99_ms).collect();
+    itl_p99s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut e2e: Vec<f64> = ok.iter().map(|r| r.latency_ms).collect();
+    e2e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let prompt_total: u64 = ok.iter().map(|r| u64::from(r.prompt_tokens)).sum();
+    let cached_total: u64 = ok.iter().map(|r| u64::from(r.cached_tokens)).sum();
+    let oracle_total: u64 = ok
+        .iter()
+        .filter_map(|r| r.oracle_tokens)
+        .map(u64::from)
+        .sum();
+    let oracle_known = ok.iter().filter(|r| r.oracle_tokens.is_some()).count();
+    let within_slo = ok
+        .iter()
+        .filter(|r| {
+            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
+                && r.itl_mean_ms.is_none_or(|m| m <= args.slo_itl_ms)
+        })
+        .count();
+    let within_slo_strict = ok
+        .iter()
+        .filter(|r| {
+            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
+                && r.itl_p99_ms.is_none_or(|p| p <= args.slo_itl_ms)
+        })
+        .count();
+    let mut per_worker: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for r in &ok {
+        let e = per_worker.entry(r.worker.clone()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += u64::from(r.prompt_tokens.saturating_sub(r.cached_tokens));
+    }
+    let counts: Vec<f64> = per_worker.values().map(|v| v.0 as f64).collect();
+    let balance_max_over_mean = if counts.is_empty() {
+        f64::NAN
+    } else {
+        counts.iter().copied().fold(0.0, f64::max) / mean(&counts)
+    };
+    json!({
+        "label": args.label,
+        "rows": row_count,
+        "scored": scored.len(),
+        "ok": ok.len(),
+        "errors": scored.len() - ok.len(),
+        "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
+        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
+        "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
+        "speedup": args.speedup,
+        "wall_s": wall_s,
+        "req_per_s": ok.len() as f64 / wall_s,
+        "ttft_ms": {"mean": mean(&ttft), "p50": percentile(&ttft, 0.5), "p90": percentile(&ttft, 0.9), "p99": percentile(&ttft, 0.99)},
+        "itl_mean_ms": {"mean": mean(&itl_means), "p90": percentile(&itl_means, 0.9), "p99": percentile(&itl_means, 0.99)},
+        "itl_p99_ms_per_request": {"p50": percentile(&itl_p99s, 0.5), "p90": percentile(&itl_p99s, 0.9)},
+        "e2e_ms": {"p50": percentile(&e2e, 0.5), "p99": percentile(&e2e, 0.99)},
+        "goodput_req_per_s": within_slo as f64 / wall_s,
+        "within_slo_fraction": if ok.is_empty() { f64::NAN } else { within_slo as f64 / ok.len() as f64 },
+        "within_slo_strict_fraction": if ok.is_empty() { f64::NAN } else { within_slo_strict as f64 / ok.len() as f64 },
+        "prefix_reuse": if prompt_total == 0 { f64::NAN } else { cached_total as f64 / prompt_total as f64 },
+        "oracle_prefix_reuse": if prompt_total == 0 || oracle_known == 0 { f64::NAN } else { oracle_total as f64 / prompt_total as f64 },
+        "hit_over_oracle": if oracle_total == 0 { f64::NAN } else { cached_total as f64 / oracle_total as f64 },
+        "oracle_known": oracle_known,
+        "per_worker_requests": per_worker.iter().map(|(w, v)| json!({"worker": w, "requests": v.0, "uncached_prompt_tokens": v.1})).collect::<Vec<_>>(),
+        "t4": decision_summary(&ok, decisions),
+        "engine_truth_per_worker": truth_per_worker.get("workers").cloned().unwrap_or(Value::Array(Vec::new())),
+        "balance_max_over_mean": balance_max_over_mean,
+        "slo": {"ttft_ms": args.slo_ttft_ms, "itl_ms": args.slo_itl_ms, "itl_metric": "per-request mean (strict variant: per-request p99)"},
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     mock_worker::tls::install_crypto_provider();
@@ -1525,83 +1628,14 @@ async fn main() -> Result<()> {
         }
     }
 
-    let scored: Vec<&ReqResult> = results.iter().filter(|r| r.row >= args.warmup).collect();
-    let ok: Vec<&ReqResult> = scored
-        .iter()
-        .copied()
-        .filter(|r| r.status == "ok")
-        .collect();
-    let mut ttft: Vec<f64> = ok.iter().filter_map(|r| r.ttft_ms).collect();
-    ttft.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut itl_means: Vec<f64> = ok.iter().filter_map(|r| r.itl_mean_ms).collect();
-    itl_means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut itl_p99s: Vec<f64> = ok.iter().filter_map(|r| r.itl_p99_ms).collect();
-    itl_p99s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut e2e: Vec<f64> = ok.iter().map(|r| r.latency_ms).collect();
-    e2e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let prompt_total: u64 = ok.iter().map(|r| u64::from(r.prompt_tokens)).sum();
-    let cached_total: u64 = ok.iter().map(|r| u64::from(r.cached_tokens)).sum();
-    let oracle_total: u64 = ok
-        .iter()
-        .filter_map(|r| r.oracle_tokens)
-        .map(u64::from)
-        .sum();
-    let oracle_known = ok.iter().filter(|r| r.oracle_tokens.is_some()).count();
-    let within_slo = ok
-        .iter()
-        .filter(|r| {
-            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
-                && r.itl_mean_ms.is_none_or(|m| m <= args.slo_itl_ms)
-        })
-        .count();
-    let within_slo_strict = ok
-        .iter()
-        .filter(|r| {
-            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
-                && r.itl_p99_ms.is_none_or(|p| p <= args.slo_itl_ms)
-        })
-        .count();
-    let mut per_worker: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for r in &ok {
-        let e = per_worker.entry(r.worker.clone()).or_insert((0, 0));
-        e.0 += 1;
-        e.1 += u64::from(r.prompt_tokens.saturating_sub(r.cached_tokens));
-    }
-    let counts: Vec<f64> = per_worker.values().map(|v| v.0 as f64).collect();
-    let balance_max_over_mean = if counts.is_empty() {
-        f64::NAN
-    } else {
-        counts.iter().copied().fold(0.0, f64::max) / mean(&counts)
-    };
-    let summary = json!({
-        "label": args.label,
-        "rows": rows.len(),
-        "scored": scored.len(),
-        "ok": ok.len(),
-        "errors": scored.len() - ok.len(),
-        "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
-        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
-        "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
-        "speedup": args.speedup,
-        "wall_s": wall_s,
-        "req_per_s": ok.len() as f64 / wall_s,
-        "ttft_ms": {"mean": mean(&ttft), "p50": percentile(&ttft, 0.5), "p90": percentile(&ttft, 0.9), "p99": percentile(&ttft, 0.99)},
-        "itl_mean_ms": {"mean": mean(&itl_means), "p90": percentile(&itl_means, 0.9), "p99": percentile(&itl_means, 0.99)},
-        "itl_p99_ms_per_request": {"p50": percentile(&itl_p99s, 0.5), "p90": percentile(&itl_p99s, 0.9)},
-        "e2e_ms": {"p50": percentile(&e2e, 0.5), "p99": percentile(&e2e, 0.99)},
-        "goodput_req_per_s": within_slo as f64 / wall_s,
-        "within_slo_fraction": if ok.is_empty() { f64::NAN } else { within_slo as f64 / ok.len() as f64 },
-        "within_slo_strict_fraction": if ok.is_empty() { f64::NAN } else { within_slo_strict as f64 / ok.len() as f64 },
-        "prefix_reuse": if prompt_total == 0 { f64::NAN } else { cached_total as f64 / prompt_total as f64 },
-        "oracle_prefix_reuse": if prompt_total == 0 || oracle_known == 0 { f64::NAN } else { oracle_total as f64 / prompt_total as f64 },
-        "hit_over_oracle": if oracle_total == 0 { f64::NAN } else { cached_total as f64 / oracle_total as f64 },
-        "oracle_known": oracle_known,
-        "per_worker_requests": per_worker.iter().map(|(w, v)| json!({"worker": w, "requests": v.0, "uncached_prompt_tokens": v.1})).collect::<Vec<_>>(),
-        "t4": decision_summary(&ok, decisions.len()),
-        "engine_truth_per_worker": truth_per_worker.get("workers").cloned().unwrap_or(Value::Array(Vec::new())),
-        "balance_max_over_mean": balance_max_over_mean,
-        "slo": {"ttft_ms": args.slo_ttft_ms, "itl_ms": args.slo_itl_ms, "itl_metric": "per-request mean (strict variant: per-request p99)"},
-    });
+    let summary = build_summary(
+        &args,
+        &results,
+        rows.len(),
+        wall_s,
+        decisions.len(),
+        &truth_per_worker,
+    );
     fs::create_dir_all(&args.out)?;
     fs::write(
         args.out.join("summary.json"),
@@ -1828,6 +1862,20 @@ mod tests {
     }
 
     #[test]
+    fn a_finish_only_stream_with_non_string_finish_reason_counts_as_served() {
+        for reason in [json!({"type": "abort"}), json!(1)] {
+            let row = observe_ok(&[finish_reason_chunk(reason.clone()), usage_full(34, 16, 1)]);
+            assert_eq!(
+                token_summary(&row),
+                ("ok", 1, true, 0, 0, 1),
+                "reason: {reason}"
+            );
+            assert_eq!(row.ttft_ms, Some(10.0), "reason: {reason}");
+            assert_eq!((row.prompt_tokens, row.cached_tokens), (34, 16));
+        }
+    }
+
+    #[test]
     fn a_stream_with_no_output_at_all_is_no_tokens() {
         let usage: Value = serde_json::from_str(
             r#"{"id":"chatcmpl-y","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}"#,
@@ -1985,6 +2033,142 @@ mod tests {
         let bare_first = json!({"error": "serialization_failed"});
         let r_bare = observe_ok(&[c, bare_first, second]);
         assert_eq!(r_bare.status, "sse-error");
+    }
+
+    fn finish_reason_chunk(reason: Value) -> Value {
+        json!({"id": "chatcmpl-f", "system_fingerprint": "grpc:19600", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+    }
+
+    #[test]
+    fn failed_finish_reasons_mark_status_and_keep_counts_and_times() {
+        let stream_for = |reason: &str| {
+            observe_ok(&[
+                delta_chunk("reasoning_content", "think"),
+                delta_chunk("content", "hi"),
+                delta_chunk("content", "!"),
+                finish_reason_chunk(json!(reason)),
+                usage_full(32, 16, 3),
+            ])
+        };
+        let baseline = stream_for("stop");
+        assert_eq!(baseline.status, "ok");
+        let baseline_json = serde_json::to_value(&baseline).expect("serialize");
+
+        for (reason, expected) in [
+            ("abort", "finish-abort"),
+            ("error", "finish-error"),
+            ("failed", "finish-failed"),
+        ] {
+            let mut row = stream_for(reason);
+            assert_eq!(row.status, expected);
+            row.status = "ok".to_string();
+            assert_eq!(
+                serde_json::to_value(&row).expect("serialize"),
+                baseline_json,
+                "only status may differ for {reason}"
+            );
+
+            let empty = observe_ok(&[finish_reason_chunk(json!(reason))]);
+            assert_eq!(token_summary(&empty), (expected, 0, false, 0, 0, 0));
+            assert_eq!(empty.ttft_ms, Some(10.0));
+
+            let empty_zero = observe_ok(&[finish_reason_chunk(json!(reason)), usage_ct(0)]);
+            assert_eq!(token_summary(&empty_zero), (expected, 0, true, 0, 0, 0));
+
+            let finish_only =
+                observe_ok(&[finish_reason_chunk(json!(reason)), usage_full(34, 16, 1)]);
+            assert_eq!(token_summary(&finish_only), (expected, 1, true, 0, 0, 1));
+            assert_eq!(
+                (finish_only.prompt_tokens, finish_only.cached_tokens),
+                (34, 16)
+            );
+        }
+    }
+
+    #[test]
+    fn last_non_null_string_finish_reason_wins_and_sse_error_beats_it() {
+        let c = |s| delta_chunk("content", s);
+        let f = finish_reason_chunk;
+        let err = json!({"error": {"message": "upstream reset", "type": "stream_error"}});
+        let other_choice = json!({"id": "chatcmpl-c", "choices": [
+            {"index": 0, "delta": {}, "finish_reason": "stop"},
+            {"index": 1, "delta": {}, "finish_reason": "abort"}
+        ]});
+        let check = |chunks: &[Value], want: &str| assert_eq!(observe_ok(chunks).status, want);
+        check(&[c("a"), finish_stop(), f(json!("abort"))], "finish-abort");
+        check(&[c("a"), f(json!("abort")), finish_stop()], "ok");
+        check(
+            &[c("a"), content_usage("b", Some("abort"), 2)],
+            "finish-abort",
+        );
+        check(
+            &[
+                c("a"),
+                f(json!("abort")),
+                content_usage("b", Some("stop"), 2),
+            ],
+            "ok",
+        );
+        check(
+            &[c("a"), f(json!("abort")), f(json!("failed"))],
+            "finish-failed",
+        );
+        check(
+            &[
+                c("a"),
+                f(json!("error")),
+                f(Value::Null),
+                usage_full(12, 4, 1),
+            ],
+            "finish-error",
+        );
+        check(
+            &[c("a"), f(json!("abort")), f(json!({"type": "stop"}))],
+            "finish-abort",
+        );
+        check(&[c("a"), f(json!("abort")), f(json!(1))], "finish-abort");
+        check(
+            &[c("a"), f(json!("abort")), err.clone()],
+            "sse-error: stream_error",
+        );
+        check(&[c("a"), err, f(json!("abort"))], "sse-error: stream_error");
+        check(&[c("a"), other_choice], "ok");
+        assert_eq!(
+            observe_stream(&[c("a"), f(json!("abort"))], "stream-error: eof").status,
+            "stream-error: eof"
+        );
+    }
+
+    #[test]
+    fn other_and_non_string_finish_reasons_stay_ok() {
+        let c = |s| delta_chunk("content", s);
+        let strings = [
+            "stop",
+            "length",
+            "tool_calls",
+            "content_filter",
+            "custom_reason",
+            "",
+            "ABORT",
+            "Error",
+            "FAILED",
+        ];
+        for reason in strings.into_iter().map(Value::from).chain([
+            json!({"type": "abort"}),
+            json!(1),
+            json!(true),
+        ]) {
+            assert_eq!(
+                observe_ok(&[c("a"), finish_reason_chunk(reason.clone()), usage_ct(1)]).status,
+                "ok",
+                "{reason}"
+            );
+            assert_eq!(
+                observe_ok(&[finish_reason_chunk(reason.clone()), usage_ct(0)]).status,
+                "no-tokens",
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -2533,6 +2717,71 @@ mod tests {
         assert!(!row.completion_tokens_stated);
         assert_eq!(row.completion_tokens, 2);
         assert_eq!(unstated_completion_token_requests(&[row]), 0);
+    }
+
+    #[test]
+    fn summary_moves_failed_finish_row_from_ok_to_errors() {
+        let c = |s| delta_chunk("content", s);
+        let make = |idx: usize, chunks: &[Value], worker: &str, agree: bool, latency_ms: f64| {
+            let mut r = observe_ok(chunks);
+            (
+                r.row,
+                r.trace_row,
+                r.worker,
+                r.branch,
+                r.agree,
+                r.latency_ms,
+            ) = (
+                idx,
+                idx,
+                worker.to_string(),
+                "event_hit".to_string(),
+                Some(agree),
+                latency_ms,
+            );
+            r
+        };
+        let ok_chunks = [c("a"), c("b"), finish_stop(), usage_full(100, 50, 2)];
+        let abort_chunks = [
+            delta_chunk("reasoning_content", "think"),
+            c("cut"),
+            finish_reason_chunk(json!("abort")),
+        ];
+        let rows = [
+            make(0, &ok_chunks, "http:1", true, 50.0),
+            make(1, &abort_chunks, "http:2", false, 900.0),
+            make(2, &ok_chunks, "http:1", true, 70.0),
+        ];
+        assert_eq!(rows[1].status, "finish-abort");
+        let args = Args::try_parse_from(["replay", "--trace", "t.jsonl"]).expect("args");
+        let s = build_summary(&args, &rows, rows.len(), 2.0, 3, &Value::Null);
+        assert_eq!(
+            (&s["rows"], &s["scored"], &s["ok"], &s["errors"]),
+            (&json!(3), &json!(3), &json!(2), &json!(1))
+        );
+        assert_eq!(
+            (
+                &s["unstated_completion_token_requests"],
+                &s["reasoning_tokens"]
+            ),
+            (&json!(0), &json!(0))
+        );
+        assert_eq!(
+            (&s["e2e_ms"]["p99"], &s["t4"]["joined"]),
+            (&json!(70.0), &json!(2))
+        );
+        assert_eq!(
+            s["per_worker_requests"],
+            json!([{"worker": "http:1", "requests": 2, "uncached_prompt_tokens": 100}])
+        );
+        assert!(decision_table(&rows, 10).0.contains("agreement: 2/2"));
+        let (csv, altered) = requests_csv(&rows);
+        assert_eq!(altered, 0);
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv").expect("csv");
+        assert_eq!(
+            (parsed[&0].ok, parsed[&1].ok, parsed[&2].ok),
+            (Some(true), Some(false), Some(true))
+        );
     }
 
     #[test]
@@ -3377,6 +3626,128 @@ mod tests {
         assert_eq!(cut_row.tokens_seen, 2);
         assert_eq!(cut_row.completion_tokens, 2);
         assert!(cut_row.ttft_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_one_marks_failed_finish_reason_lets_stream_error_win_and_serves_next_row() {
+        use tokio::io::AsyncWriteExt;
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+        let tok = |id: &str, t: &str| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{t}\"}},\"finish_reason\":null}}]}}\n\n")
+        };
+        let fin = |id: &str, reason: &str| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n")
+        };
+        let usage = |id: &str, p: u32| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{p},\"completion_tokens\":2,\"prompt_tokens_details\":{{\"cached_tokens\":4}}}}}}\n\n")
+        };
+        let http_200 = |body: String| {
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let abort_resp = http_200(format!(
+            "{}{}{}{}data: [DONE]\n\n",
+            tok("chatcmpl-abort", "hel"),
+            tok("chatcmpl-abort", "lo"),
+            fin("chatcmpl-abort", "abort"),
+            usage("chatcmpl-abort", 16),
+        ));
+        let cut_body = format!(
+            "{}{}{}",
+            tok("chatcmpl-cut", "hel"),
+            tok("chatcmpl-cut", "lo"),
+            fin("chatcmpl-cut", "abort"),
+        );
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{cut_body}\r\n",
+            cut_body.len(),
+        )
+        .into_bytes();
+        let next_resp = http_200(format!(
+            "{}{}{}{}data: [DONE]\n\n",
+            tok("chatcmpl-next", "ok"),
+            tok("chatcmpl-next", "!"),
+            fin("chatcmpl-next", "stop"),
+            usage("chatcmpl-next", 12),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<()> = JoinSet::new();
+        server.spawn(async move {
+            for resp in [abort_resp, cut_resp, next_resp] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                read_http_request(&mut sock).await.expect("read req");
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let url = format!("http://{addr}/v1/chat/completions");
+        let run_row = |row_index: usize| {
+            run_one(Job {
+                client: client.clone(),
+                url: url.clone(),
+                model: "mock-model".to_string(),
+                row_index,
+                trace_row: row_index,
+                row: TraceRow {
+                    timestamp: 0,
+                    input_length: 16,
+                    output_length: 4,
+                    hash_ids: vec![1],
+                },
+                body_prompt: "hello".to_string(),
+                max_output: 4,
+                sent_at_ms: 0.0,
+                chat_template_kwargs: None,
+            })
+        };
+
+        let [abort_row, cut_row, next_row] = tokio::time::timeout(TEST_TIMEOUT, async {
+            [run_row(0).await, run_row(1).await, run_row(2).await]
+        })
+        .await
+        .expect("requests timed out");
+
+        assert_eq!(abort_row.status, "finish-abort");
+        assert_eq!(
+            (abort_row.request_id.as_str(), abort_row.worker.as_str()),
+            ("chatcmpl-abort", "http:mock")
+        );
+        assert_eq!((abort_row.prompt_tokens, abort_row.cached_tokens), (16, 4));
+        assert_eq!(
+            token_summary(&abort_row),
+            ("finish-abort", 2, true, 2, 0, 0)
+        );
+        assert!(abort_row.ttft_ms.is_some() && abort_row.itl_mean_ms.is_some());
+
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "got: {}",
+            cut_row.status
+        );
+        assert_eq!(
+            (
+                cut_row.request_id.as_str(),
+                cut_row.tokens_seen,
+                cut_row.completion_tokens
+            ),
+            ("chatcmpl-cut", 2, 2)
+        );
+        assert!(cut_row.ttft_ms.is_some());
+
+        assert_eq!(token_summary(&next_row), ("ok", 2, true, 2, 0, 0));
+        assert_eq!(next_row.request_id, "chatcmpl-next");
+
+        tokio::time::timeout(TEST_TIMEOUT, server.join_next())
+            .await
+            .expect("server timed out")
+            .expect("server task")
+            .expect("server join");
     }
 
     #[tokio::test]
