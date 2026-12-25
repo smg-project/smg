@@ -677,10 +677,10 @@ fn soak_windows_judges_the_change_of_script_counters_over_the_soak() {
             case.q_end,
         );
         let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
-        let measured = soak_windows_with(&settings, &bed, spec, &cdir, 1, 2.0, |_| {}).unwrap();
+        let measured = soak_windows_with(&settings, &bed, spec, &cdir, 2, 2.0, |_| {}).unwrap();
         assert_eq!(measured.script, case.want, "{}", case.label);
 
-        let rec = soak_record("pr", spec, "r1", &cdir, measured, 1, settings.requests).unwrap();
+        let rec = soak_record("pr", spec, "r1", &cdir, measured, 2, settings.requests).unwrap();
         let want: Vec<&str> = case.warn.into_iter().collect();
         assert_eq!(rec.warnings, want, "{}", case.label);
 
