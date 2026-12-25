@@ -7530,48 +7530,51 @@ mod tests {
                 .map(|u| (u * sep_slope + sep_intercept).to_le_bytes()); 3];
         assert_eq!(sep_levels[0][128], 0x3f00_0000_u32.to_le_bytes());
 
-        // `affine_dispatch!` runs runtime AVX2+FMA iff AVX2+FMA are detected without static AVX2.
-        let has_runtime_fma = host_f32_formula_runs() && {
-            #[cfg(target_arch = "x86_64")]
-            {
-                std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2")
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
-        };
-        if has_runtime_fma {
-            let f32_formula = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels)
-                .expect("runtime AVX2+FMA host must accept FMA-only f32 table");
-            #[cfg(target_arch = "x86_64")]
-            assert!(
-                f32_formula.mul_add_params().is_none(),
-                "FMA-only f32 table must refuse mul_add_params"
-            );
-            #[cfg(not(target_arch = "x86_64"))]
-            let _ = f32_formula;
-        } else {
-            assert!(
-                F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels).is_none(),
-                "static-AVX2 or non-FMA build must decline FMA-only f32 table"
-            );
-            if host_f32_formula_runs() {
-                let sep_formula = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels)
-                    .expect("static-AVX2 / no-FMA AVX2 host must accept separate-rounding table");
-                #[cfg(target_arch = "x86_64")]
+        #[cfg(target_arch = "x86_64")]
+        {
+            // `affine_dispatch!` runs runtime AVX2+FMA iff AVX2+FMA are detected without static AVX2.
+            let has_runtime_fma = host_f32_formula_runs()
+                && std::arch::is_x86_feature_detected!("fma")
+                && !cfg!(target_feature = "avx2");
+            if has_runtime_fma {
+                let f32_formula = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels)
+                    .expect("runtime AVX2+FMA host must accept FMA-only f32 table");
                 assert!(
-                    sep_formula.mul_add_params().is_some(),
-                    "separate-rounding table must accept mul_add_params"
+                    f32_formula.mul_add_params().is_none(),
+                    "FMA-only f32 table must refuse mul_add_params"
                 );
-                #[cfg(not(target_arch = "x86_64"))]
-                let _ = sep_formula;
             } else {
                 assert!(
-                    F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_none(),
-                    "without host AVX2, separate-rounding f32 table must decline"
+                    F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels).is_none(),
+                    "static-AVX2 or non-FMA build must decline FMA-only f32 table"
                 );
+                if host_f32_formula_runs() {
+                    let sep_formula =
+                        F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).expect(
+                            "static-AVX2 / no-FMA AVX2 host must accept separate-rounding table",
+                        );
+                    assert!(
+                        sep_formula.mul_add_params().is_some(),
+                        "separate-rounding table must accept mul_add_params"
+                    );
+                } else {
+                    assert!(
+                        F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_none(),
+                        "without host AVX2, separate-rounding f32 table must decline"
+                    );
+                }
             }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert!(
+                F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels).is_none(),
+                "non-x86 target must decline FMA-only f32 table"
+            );
+            assert!(
+                F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_none(),
+                "non-x86 target must decline separate-rounding f32 table"
+            );
         }
 
         let mut proc = LlavaNextProcessor::from_configs(
