@@ -65,9 +65,10 @@ pub trait PushedLoadSink: Send + Sync {
     );
 
     /// Take a record received at `received_at` with conservative `sent_by` anchor for `sampled_at`
-    /// dispatch accounting only (not an upper bound on sample time, and never for poll ordering or
-    /// freshness). The default forwards `received_at` unchanged for SemVer safety; monitor sinks
-    /// should override this to call [`WorkerMonitor::apply_pushed_load_sent_by`].
+    /// and placeholder `observe_at` dispatch accounting only (not an upper bound on sample time,
+    /// and never for poll ordering or freshness). The default forwards `received_at` unchanged for
+    /// SemVer safety; monitor sinks should override this to call
+    /// [`WorkerMonitor::apply_pushed_load_sent_by`].
     fn push_load_sent_by(
         self: Arc<Self>,
         worker: &Arc<dyn Worker>,
