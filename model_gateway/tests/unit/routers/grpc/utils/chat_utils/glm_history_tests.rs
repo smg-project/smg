@@ -9,6 +9,10 @@ use super::*;
 
 const MINIMAL_TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
 
+const TOJSON_TEMPLATE: &str = "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
+        tool={{ tc.function.name }};args={{ tc.function.arguments | tojson }};\
+        {% endfor %}{% endfor %}";
+
 fn glm53_fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/tokenizer/tests/fixtures/glm53")
@@ -16,33 +20,26 @@ fn glm53_fixture(name: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn build_hf_tokenizer(config: Value, template: &str) -> llm_tokenizer::HuggingFaceTokenizer {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tokenizer.json");
-    std::fs::write(&path, MINIMAL_TOKENIZER_JSON).unwrap();
-    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-    std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
-    llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
-}
-
-fn build_hf_tokenizer_with_config(
+/// Load a minimal checkpoint from a standalone template or named templates.
+fn load_checkpoint(
     config: Value,
-    tokenizer_config: Value,
+    file: &str,
+    contents: &str,
 ) -> llm_tokenizer::HuggingFaceTokenizer {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tokenizer.json");
     std::fs::write(&path, MINIMAL_TOKENIZER_JSON).unwrap();
     std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-    std::fs::write(
-        dir.path().join("tokenizer_config.json"),
-        tokenizer_config.to_string(),
-    )
-    .unwrap();
+    std::fs::write(dir.path().join(file), contents).unwrap();
     llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
 }
 
-fn build_tokenizer(config: Value, template: &str, cached: bool) -> Arc<dyn Tokenizer> {
-    let tokenizer: Arc<dyn Tokenizer> = Arc::new(build_hf_tokenizer(config, template));
+/// Exercise both direct rendering and capability forwarding through the cache.
+fn maybe_cached(
+    tokenizer: llm_tokenizer::HuggingFaceTokenizer,
+    cached: bool,
+) -> Arc<dyn Tokenizer> {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
     if cached {
         Arc::new(llm_tokenizer::CachedTokenizer::new(
             tokenizer,
@@ -69,6 +66,20 @@ fn tool_arguments_request(model: &str, arguments: Option<Value>) -> ChatCompleti
     .unwrap()
 }
 
+/// Render the history through the gateway's normal template preparation.
+fn render_history(request: &ChatCompletionRequest, tokenizer: &dyn Tokenizer) -> String {
+    process_chat_messages_with_placeholders(
+        request,
+        tokenizer,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&request.model),
+    )
+    .unwrap()
+    .0
+    .text
+}
+
 #[test]
 fn historical_tool_arguments_follow_official_glm_renderer_through_cached_tokenizers() {
     let text_template = glm53_fixture("chat_template.jinja");
@@ -92,7 +103,10 @@ fn historical_tool_arguments_follow_official_glm_renderer_through_cached_tokeniz
                 flash_template.as_str(),
             ),
         ] {
-            let tokenizer = build_tokenizer(config.clone(), template, cached);
+            let tokenizer = maybe_cached(
+                load_checkpoint(config.clone(), "chat_template.jinja", template),
+                cached,
+            );
             let model = if glm { "arbitrary-alias" } else { "glm-5.3" };
             for (arguments, glm_fragment, generic_fragment) in [
                 (None, "", ""),
@@ -149,16 +163,7 @@ fn historical_tool_arguments_follow_official_glm_renderer_through_cached_tokeniz
             ] {
                 let request = tool_arguments_request(model, arguments.clone());
                 let original = serde_json::to_value(&request).unwrap();
-                let rendered = process_chat_messages_with_placeholders(
-                    &request,
-                    tokenizer.as_ref(),
-                    None,
-                    MediaPartOrder::MediaFirst,
-                    ProviderProfile::for_model(&request.model),
-                )
-                .unwrap()
-                .0
-                .text;
+                let rendered = render_history(&request, tokenizer.as_ref());
                 let expected = format!(
                     "<tool_call>weather_lookup{}</tool_call>",
                     if glm { glm_fragment } else { generic_fragment }
@@ -226,8 +231,9 @@ fn argument_policies_normalize_non_object_and_blank_values() {
 #[test]
 fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
     let text_template = glm53_fixture("chat_template.jinja");
-    let mut tokenizer = build_hf_tokenizer(
+    let mut tokenizer = load_checkpoint(
         json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+        "chat_template.jinja",
         &text_template,
     );
     assert_eq!(
@@ -238,12 +244,7 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
     );
 
     tokenizer
-        .set_chat_template(
-            "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
-             tool={{ tc.function.name }};args={{ tc.function.arguments | tojson }};\
-             {% endfor %}{% endfor %}"
-                .to_string(),
-        )
+        .set_chat_template(TOJSON_TEMPLATE.to_string())
         .unwrap();
     assert_eq!(
         tokenizer
@@ -253,16 +254,7 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
     );
 
     let request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
-    let rendered = process_chat_messages_with_placeholders(
-        &request,
-        &tokenizer,
-        None,
-        MediaPartOrder::MediaFirst,
-        ProviderProfile::for_model(&request.model),
-    )
-    .unwrap()
-    .0
-    .text;
+    let rendered = render_history(&request, &tokenizer);
     assert_eq!(rendered, "tool=weather_lookup;args={};");
 
     tokenizer
@@ -274,13 +266,47 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
             .tool_call_arguments_policies,
         ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::StrictJson)
     );
+    let rendered = render_history(&request, &tokenizer);
+    assert!(
+        rendered.contains("<tool_call>weather_lookup</tool_call>"),
+        "modified GLM template should render an empty argument object, got {rendered}"
+    );
 }
 
+/// Check the selected template with and without a reserved context override.
+fn assert_slot_render(
+    request: &mut ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    expected: ToolCallArgumentsPolicy,
+) {
+    use ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
+
+    for kwargs in [
+        None,
+        Some(HashMap::from([(
+            "add_generation_prompt".into(),
+            json!(false),
+        )])),
+    ] {
+        request.chat_template_kwargs = kwargs;
+        let rendered = render_history(request, tokenizer);
+        match expected {
+            StrictJson => assert_eq!(rendered, "tool=weather_lookup;args={};"),
+            GlmObjectFallback => assert!(
+                rendered.contains(
+                    "<tool_call>weather_lookup<arg_key>arguments</arg_key><arg_value>[]</arg_value></tool_call>"
+                ),
+                "official template should preserve [] with tools={:?} and kwargs={:?}, got {rendered}", request.tools, request.chat_template_kwargs
+            ),
+        }
+    }
+}
+
+/// Only the selected official template should receive wrapped arguments, even
+/// when a template kwarg overrides the generation prompt.
 #[test]
-fn tool_use_only_glm_template_applies_fallback_only_when_tools_declared() {
-    const PLAIN_DEFAULT: &str = "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
-        tool={{ tc.function.name }};args={{ tc.function.arguments | tojson }};\
-        {% endfor %}{% endfor %}";
+fn historical_arguments_follow_the_selected_glm_template_slot() {
+    use ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
 
     let text_template = glm53_fixture("chat_template.jinja");
     let flash_template = glm53_fixture("chat_template_flash.jinja");
@@ -293,24 +319,6 @@ fn tool_use_only_glm_template_applies_fallback_only_when_tools_declared() {
         }
     }]);
 
-    let make_request = |tools: Option<Value>| -> ChatCompletionRequest {
-        let mut body = json!({
-            "model": "arbitrary-alias",
-            "messages": [
-                {"role": "assistant", "tool_calls": [{
-                    "id": "call_weather",
-                    "type": "function",
-                    "function": {"name": "weather_lookup", "arguments": "[]"}
-                }]},
-                {"role": "tool", "tool_call_id": "call_weather", "content": "晴朗"}
-            ]
-        });
-        if let Some(tools) = tools {
-            body["tools"] = tools;
-        }
-        serde_json::from_value(body).unwrap()
-    };
-
     for (config, official) in [
         (
             json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
@@ -321,74 +329,54 @@ fn tool_use_only_glm_template_applies_fallback_only_when_tools_declared() {
             flash_template.as_str(),
         ),
     ] {
-        for (has_default, templates) in [
+        for (default, tool_use, without_tools, with_tools) in [
             (
-                true,
-                json!([
-                    {"name": "default", "template": PLAIN_DEFAULT},
-                    {"name": "tool_use", "template": official},
-                ]),
+                Some(TOJSON_TEMPLATE),
+                official,
+                StrictJson,
+                GlmObjectFallback,
             ),
-            (false, json!([{"name": "tool_use", "template": official}])),
+            (None, official, StrictJson, GlmObjectFallback),
+            (
+                Some(official),
+                TOJSON_TEMPLATE,
+                GlmObjectFallback,
+                StrictJson,
+            ),
         ] {
+            let mut templates = Vec::new();
+            if let Some(source) = default {
+                templates.push(json!({"name": "default", "template": source}));
+            }
+            templates.push(json!({"name": "tool_use", "template": tool_use}));
+            let contents = json!({"chat_template": templates}).to_string();
             for cached in [false, true] {
-                let hf: Arc<dyn Tokenizer> = Arc::new(build_hf_tokenizer_with_config(
-                    config.clone(),
-                    json!({"chat_template": templates}),
-                ));
-                let tokenizer: Arc<dyn Tokenizer> = if cached {
-                    Arc::new(llm_tokenizer::CachedTokenizer::new(
-                        hf,
-                        llm_tokenizer::CacheConfig::default(),
-                    ))
-                } else {
-                    hf
-                };
+                let tokenizer = maybe_cached(
+                    load_checkpoint(config.clone(), "tokenizer_config.json", &contents),
+                    cached,
+                );
                 assert_eq!(
-                    tokenizer.renderer_capabilities().tool_call_arguments_policies,
+                    tokenizer
+                        .renderer_capabilities()
+                        .tool_call_arguments_policies,
                     ToolCallArgumentsPolicies {
-                        without_tools: ToolCallArgumentsPolicy::StrictJson,
-                        with_tools: ToolCallArgumentsPolicy::GlmObjectFallback,
+                        without_tools,
+                        with_tools
                     },
-                    "tool_use-only official GLM template should split policies (has_default={has_default}, cached={cached}, config={config})"
+                    "wrong slot policies for {config}, cached={cached}"
                 );
 
-                if has_default {
-                    let without_tools = make_request(None);
-                    let rendered = process_chat_messages_with_placeholders(
-                        &without_tools,
-                        tokenizer.as_ref(),
-                        None,
-                        MediaPartOrder::MediaFirst,
-                        ProviderProfile::for_model(&without_tools.model),
-                    )
-                    .unwrap()
-                    .0
-                    .text;
-                    assert_eq!(
-                        rendered, "tool=weather_lookup;args={};",
-                        "request without tools must render plain default with StrictJson (cached={cached}, config={config})"
-                    );
-                }
-
-                for tools in [json!([]), one_tool.clone()] {
-                    let with_tools = make_request(Some(tools.clone()));
-                    let rendered = process_chat_messages_with_placeholders(
-                        &with_tools,
-                        tokenizer.as_ref(),
-                        None,
-                        MediaPartOrder::MediaFirst,
-                        ProviderProfile::for_model(&with_tools.model),
-                    )
-                    .unwrap()
-                    .0
-                    .text;
-                    assert!(
-                        rendered.contains(
-                            "<tool_call>weather_lookup<arg_key>arguments</arg_key><arg_value>[]</arg_value></tool_call>"
-                        ),
-                        "request with tools must render official GLM tool_use with GlmObjectFallback (has_default={has_default}, cached={cached}, tools={tools}, config={config}), got:\n{rendered}"
-                    );
+                let mut request = tool_arguments_request("arbitrary-alias", Some(json!("[]")));
+                for (tools, expected) in [
+                    (None, without_tools),
+                    (Some(json!([])), with_tools),
+                    (Some(one_tool.clone()), with_tools),
+                ] {
+                    if tools.is_none() && default.is_none() {
+                        continue;
+                    }
+                    request.tools = tools.map(|value| serde_json::from_value(value).unwrap());
+                    assert_slot_render(&mut request, tokenizer.as_ref(), expected);
                 }
             }
         }

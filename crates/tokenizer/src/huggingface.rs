@@ -62,7 +62,7 @@ use crate::{
         append_step_text, AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder,
         EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
         RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
-        ToolCallArgumentsPolicies, ToolCallArgumentsPolicy, ToolTurn,
+        ToolCallArgumentsPolicies, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -1828,13 +1828,10 @@ impl HuggingFaceTokenizer {
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
             checkpoint.media_handling(&chat_template, &special_tokens)
         });
-        let tool_call_arguments_policies = if matches!(renderer, Renderer::Glm53(_)) {
-            ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::GlmObjectFallback)
-        } else {
+        let tool_call_arguments_policies =
             glm.as_ref().map_or_else(Default::default, |checkpoint| {
                 checkpoint.tool_call_arguments_policies(&chat_template)
-            })
-        };
+            });
         let deepseek_v31 = tokenizer_path
             .parent()
             .and_then(deepseek_v31::Checkpoint::load);
@@ -4669,18 +4666,12 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let mut next = ChatTemplateState::new(Some(template))?;
         let glm_state = self.glm.as_ref().map(|checkpoint| {
-            let renderer = checkpoint
-                .renderer(&next)
-                .map_or(Renderer::Jinja, Renderer::Glm53);
-            let tool_call_arguments_policies = if matches!(renderer, Renderer::Glm53(_)) {
-                ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::GlmObjectFallback)
-            } else {
-                checkpoint.tool_call_arguments_policies(&next)
-            };
             (
-                renderer,
+                checkpoint
+                    .renderer(&next)
+                    .map_or(Renderer::Jinja, Renderer::Glm53),
                 checkpoint.media_handling(&next, &self.special_tokens),
-                tool_call_arguments_policies,
+                checkpoint.tool_call_arguments_policies(&next),
             )
         });
         if let Some(controls) = self

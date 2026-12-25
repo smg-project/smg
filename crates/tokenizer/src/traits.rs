@@ -56,9 +56,9 @@ pub enum ToolCallArgumentsPolicy {
     /// Parse JSON object strings and replace non-object or missing arguments with `{}`.
     #[default]
     StrictJson,
-    /// Parse JSON object strings, normalize missing/null/blank arguments to `{}`, and wrap other
-    /// non-object values as `{"arguments": value}` for official GLM-5.3 / GLM Flash templates
-    /// (native `Renderer::Glm53(_)` or named template slots); refreshed on `set_chat_template`.
+    /// Official GLM templates iterate over argument keys. Parse JSON object strings,
+    /// treat missing, null or blank arguments as `{}`, and preserve other non-object
+    /// values as `{"arguments": value}` so the template can render them.
     GlmObjectFallback,
 }
 

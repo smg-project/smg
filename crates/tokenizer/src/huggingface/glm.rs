@@ -832,6 +832,15 @@ mod tests {
             matches!(distinct.renderer, Renderer::Jinja),
             "distinct tool_use template should keep Renderer::Jinja"
         );
+        assert_eq!(
+            distinct
+                .renderer_capabilities()
+                .tool_call_arguments_policies,
+            ToolCallArgumentsPolicies {
+                without_tools: ToolCallArgumentsPolicy::GlmObjectFallback,
+                with_tools: ToolCallArgumentsPolicy::StrictJson,
+            }
+        );
         let messages = [serde_json::json!({"role": "user", "content": "hello"})];
         let tools = [serde_json::json!({
             "type": "function",
