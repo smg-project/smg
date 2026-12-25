@@ -273,6 +273,14 @@ impl StopSequenceDecoder {
         self.sequence.token_to_id(text)
     }
 
+    /// Whether a stop sequence contains `text`, which may then be released with a later token's.
+    pub fn stops_on_text_with(&self, text: &str) -> bool {
+        self.rules
+            .matcher
+            .as_ref()
+            .is_some_and(|m| m.patterns.iter().any(|pattern| pattern.contains(text)))
+    }
+
     /// How many decode steps of this stream found the decoder had rewritten
     /// text already emitted and streamed a best-effort remainder instead.
     pub fn prefix_mismatches(&self) -> u32 {
@@ -872,6 +880,19 @@ mod tests {
     }
 
     mod rest;
+
+    #[test]
+    fn a_stop_sequence_that_contains_a_text_is_found_whether_hidden_or_visible() {
+        let decoder = origin_decoder(
+            StopSequenceConfig::default()
+                .with_stop_sequence("Observation:")
+                .with_visible_stop_sequence("</think>\nfoo"),
+        );
+        assert!(decoder.stops_on_text_with("</think>"));
+        assert!(decoder.stops_on_text_with("Observation:"));
+        assert!(!decoder.stops_on_text_with("<think>"));
+        assert!(!origin_decoder(StopSequenceConfig::default()).stops_on_text_with("</think>"));
+    }
 
     #[test]
     fn a_structural_origin_is_retained_before_stop_jail_release() {

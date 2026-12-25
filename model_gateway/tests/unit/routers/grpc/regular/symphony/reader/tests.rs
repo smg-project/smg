@@ -3182,3 +3182,106 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         "the read of a long output held the thread to its end"
     );
 }
+
+/// The thought and the answer `pieces` read as after a prompt that opened the thought, the same one
+/// token a step and all in one. Each piece is a token of a byte-level vocabulary, as each tag is.
+fn read_in_the_thought(
+    format: Arc<Format>,
+    pieces: &[&str],
+    stop: Option<&str>,
+) -> (String, String) {
+    let mut vocab = serde_json::Map::new();
+    for piece in ["<think>", "</think>", "｜DSML｜"].iter().chain(pieces) {
+        let id = vocab.len();
+        vocab.entry(*piece).or_insert(json!(id));
+    }
+    let id = |piece: &&str| vocab[*piece].as_u64().and_then(|id| u32::try_from(id).ok());
+    let ids: Vec<u32> = pieces.iter().filter_map(id).collect();
+    let file = tempfile::NamedTempFile::new().expect("a file");
+    let tokenizer = json!({
+        "version": "1.0",
+        "decoder": {
+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false,
+        },
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+    });
+    std::fs::write(file.path(), tokenizer.to_string()).expect("written");
+    let path = file.path().to_str().expect("a path");
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(llm_tokenizer::HuggingFaceTokenizer::from_file(path).expect("a tokenizer"));
+    let assignment = Assignment {
+        format,
+        prompt: "<｜Assistant｜><think>".to_string(),
+        forbids_calls: Forbids::Nothing,
+        past_the_end: false,
+        forcing: None,
+        opener: None,
+        forced_ids: None,
+        json_answer: false,
+        span: Span::none(),
+        marked: Some(Arc::default()),
+    };
+    let [streamed, whole] = [1, ids.len()].map(|step| {
+        let stops = llm_tokenizer::StopSequenceConfig {
+            stop_sequences: stop.map(str::to_string).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut decoder = StopSequenceDecoder::new(Arc::clone(&tokenizer), stops, false);
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
+        let mut events = events.into_owned().drain();
+        for ids in ids.chunks(step) {
+            let mut delta = Delta::default();
+            let mut out = Events::new();
+            reader
+                .read(&mut decoder, ids, &mut delta, &mut out)
+                .expect("read");
+            events.extend(out.into_owned().drain());
+        }
+        let mut out = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut out)
+            .expect("ended");
+        events.extend(out.into_owned().drain());
+        (thought_of(&events), content_of(&events))
+    });
+    assert_eq!(streamed, whole, "one token a step against all in one");
+    whole
+}
+
+#[test]
+fn a_tag_deepseek_v4_1_quotes_is_text_and_the_tag_it_writes_is_not() {
+    // The emoji's four bytes come in two tokens, on each side of the tags.
+    let pieces = [
+        "Match`<", "think", ">`or`</", "think", ">`", "ðŁ", "ĻĤ", "</think>", "ðŁ", "ĻĤ", "`</",
+        "think", ">`is", "gone", ".",
+    ];
+    let expected = (
+        "Match`<think>`or`</think>`🙂".to_string(),
+        "🙂`</think>`isgone.".to_string(),
+    );
+    for stop in [None, Some("gone!"), Some("k>x")] {
+        let table = Table::DeepSeekV4_1.shared();
+        assert_eq!(
+            read_in_the_thought(table, &pieces, stop),
+            expected,
+            "{stop:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tag_a_stop_sequence_contains_is_read_by_its_spelling() {
+    let pieces = ["a", ".", "</think>", "b", "</", "think", ">", "c"];
+    let table = Table::DeepSeekV4_1.shared();
+    let read = read_in_the_thought(table, &pieces, Some(".</think>\nStop"));
+    assert_eq!(read, ("a.".to_string(), "b</think>c".to_string()));
+}
+
+#[test]
+fn a_thought_a_grammar_ends_at_the_tags_text_ends_there_in_whatever_tokens() {
+    let table = by_spelling(Table::DeepSeekV4_1.shared());
+    let pieces = ["It", "ends", "</", "think", ">", "{\"a\"", ":1}"];
+    let read = read_in_the_thought(table, &pieces, None);
+    assert_eq!(read, ("Itends".to_string(), "{\"a\":1}".to_string()));
+}

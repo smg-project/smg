@@ -409,6 +409,11 @@ impl<'a> Asks<'a> {
         }
     }
 
+    /// Whether the request itself asks the engine to hold the output to a format.
+    pub(crate) fn sets_a_format(self) -> bool {
+        self.json_answer() || self.constrains_outside_the_format() || self.own_structural_tag()
+    }
+
     /// A template's format stands around a request's own structural tag, so a compiled table does
     /// not refuse it as it refuses a `regex` or an `ebnf`.
     pub(super) fn own_structural_tag(self) -> bool {

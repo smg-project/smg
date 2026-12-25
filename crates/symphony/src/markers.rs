@@ -1,7 +1,9 @@
 //! A marker can arrive split across chunks, so [`Scanner`] holds back text that ends in the
 //! beginning of a marker and releases everything else as soon as it is certain.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, ops::RangeInclusive, sync::Arc};
+
+use crate::input::TokenSpan;
 
 /// What a piece of the model's text turned out to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,9 +22,40 @@ impl Piece<'_> {
     }
 }
 
+/// The vocabulary tokens that make a marker, and where the model wrote them.
+#[derive(Clone, Debug)]
+pub(crate) struct Written {
+    /// By marker: where its token stands in it, and the token's id.
+    markers: Vec<Option<(usize, u32)>>,
+    /// From the lowest of those ids to the highest: few of an output's tokens are in it.
+    ids: RangeInclusive<u32>,
+    /// The tokens with those ids not yet passed, at their bytes in the output.
+    tokens: VecDeque<TokenSpan>,
+    received: usize,
+}
+
+impl Written {
+    /// Whether the marker found `left` bytes before the output's end so far has its token.
+    fn wrote(&mut self, marker: usize, left: usize) -> bool {
+        let Some((at, id)) = self.markers[marker] else {
+            return true;
+        };
+        let start = self.received - left + at;
+        // Only the last token to start by `start` can have written the byte there; its span may
+        // begin with bytes the decoder held back.
+        let mut last = None;
+        while self.tokens.front().is_some_and(|next| next.start <= start) {
+            last = self.tokens.pop_front();
+        }
+        last.is_some_and(|last| last.token_id == id && start <= last.end)
+    }
+}
+
 /// Splits a growing text into content and markers, holding back only what may still be a marker.
 #[derive(Clone, Debug)]
 pub struct Scanner {
+    /// `None` where every marker goes by its spelling.
+    pub(crate) written: Option<Box<Written>>,
     markers: Arc<[String]>,
     held: String,
     /// Only the first byte of a multi-byte character can be among them, so a scan never cuts one.
@@ -158,6 +191,7 @@ impl Scanner {
         }
         let longest = markers.iter().map(String::len).max().unwrap_or(0);
         Self {
+            written: None,
             markers,
             held: String::new(),
             starts,
@@ -170,6 +204,49 @@ impl Scanner {
     #[cfg(test)]
     pub fn marker(&self, index: usize) -> &str {
         &self.markers[index]
+    }
+
+    /// A marker that holds one of these tokens counts only where the model wrote that token.
+    pub(crate) fn read_by_token(&mut self, tokens: &[(&str, u32)]) {
+        let ids = || tokens.iter().map(|(_, id)| *id);
+        self.written = ids().min().zip(ids().max()).map(|(low, high)| {
+            let own = |marker: &String| {
+                let mut tokens = tokens.iter();
+                tokens.find_map(|(token, id)| Some((marker.find(token)?, *id)))
+            };
+            Box::new(Written {
+                markers: self.markers.iter().map(own).collect(),
+                ids: low..=high,
+                tokens: VecDeque::new(),
+                received: self.held.len(),
+            })
+        });
+    }
+
+    /// Takes note of a delta before it is fed; `spans` is `None` once a delta came without them.
+    #[inline]
+    pub(crate) fn note(&mut self, text: &str, spans: Option<&[TokenSpan]>) {
+        let Some(written) = &mut self.written else {
+            return;
+        };
+        let Some(spans) = spans else {
+            self.written = None;
+            return;
+        };
+        let at = written.received;
+        written.received += text.len();
+        for span in spans {
+            if written.ids.contains(&span.token_id)
+                && !span.continued
+                && (written.markers.iter().flatten()).any(|(_, id)| *id == span.token_id)
+            {
+                written.tokens.push_back(TokenSpan {
+                    start: at + span.start,
+                    end: at + span.end,
+                    ..*span
+                });
+            }
+        }
     }
 
     /// The bytes held back because they may still become a marker.
@@ -270,7 +347,12 @@ impl Scanner {
                 self.held.push_str(rest);
                 return;
             }
-            if let Some(index) = self.longest_marker_at(rest) {
+            let found = self.longest_marker_at(rest).filter(|&index| {
+                self.written
+                    .as_mut()
+                    .is_none_or(|written| written.wrote(index, rest.len()))
+            });
+            if let Some(index) = found {
                 Self::release(spans, released, at);
                 spans.push(Span::Marker(index));
                 at += self.markers[index].len();
