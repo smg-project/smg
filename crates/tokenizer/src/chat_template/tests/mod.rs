@@ -2927,6 +2927,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             CacheKind
         )>()
     );
+    // `OnceLock<usize>` stands in for `limit` + `sizing`: two words when `Mutex<()>` fits in one.
     match size_of::<Mutex<()>>().cmp(&size_of::<usize>()) {
         // `marks: AtomicU8` adds one word where `Mutex<()>` fills a full word.
         std::cmp::Ordering::Equal => assert_eq!(
@@ -2938,6 +2939,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             size_of::<TojsonBudget>(),
             size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
         ),
+        // A `Mutex<()>` wider than a word grows `TojsonBudget` past both layouts.
         std::cmp::Ordering::Greater => {}
     }
 
