@@ -1811,11 +1811,6 @@ impl HuggingFaceTokenizer {
         let tokenizer = HfTokenizer::from(tokenizer);
         encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
-        let renderer = glm
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.renderer(chat_template_str.as_deref()))
-            .map(Renderer::Glm53)
-            .unwrap_or(renderer);
         let mut chat_template = ChatTemplateState::from_checkpoint(
             ConfigChatTemplates {
                 default: chat_template_str,
@@ -1823,6 +1818,11 @@ impl HuggingFaceTokenizer {
             },
             processor_template,
         )?;
+        let renderer = glm
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.renderer(&chat_template))
+            .map(Renderer::Glm53)
+            .unwrap_or(renderer);
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
             checkpoint.media_handling(&chat_template, &special_tokens)
         });
@@ -4656,15 +4656,17 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// Refresh media handling and the tools block only after a replacement
     /// template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
-        let glm_renderer = self
-            .glm
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.renderer(Some(&template)));
         let controls = self
             .structural_controls
             .then(|| self.core.added())
             .flatten();
         self.chat_template.replace_marked(template, controls)?;
+        if let Some(checkpoint) = &self.glm {
+            self.renderer = checkpoint
+                .renderer(&self.chat_template)
+                .map_or(Renderer::Jinja, Renderer::Glm53);
+            self.profile = self.renderer.profile();
+        }
         // Without the vocabulary file the new template is judged as the
         // checkpoint's own was at load: one that builds its control spellings
         // is marked, any other renders plain.
@@ -4682,10 +4684,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 self.special_tokens_marked =
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
-        }
-        if self.glm.is_some() {
-            self.renderer = glm_renderer.map_or(Renderer::Jinja, Renderer::Glm53);
-            self.profile = self.renderer.profile();
         }
         self.media_handling = self
             .glm
