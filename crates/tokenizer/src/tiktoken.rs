@@ -1886,7 +1886,16 @@ fn encode_segments_into(
     ids: &mut Vec<TokenIdType>,
 ) -> Result<()> {
     for segment in segments {
-        if checkpoint_pieces && may_cut(&segment.text) {
+        if segment.has_seams() {
+            let text = segment.text.as_str();
+            let mut pos = 0usize;
+            for &end in segment.seam_offsets() {
+                let end = usize::from(end);
+                encode_piece(allowed, native, &text[pos..end], segment.allow_special, ids)?;
+                pos = end;
+            }
+            encode_piece(allowed, native, &text[pos..], segment.allow_special, ids)?;
+        } else if checkpoint_pieces && may_cut(&segment.text) {
             for piece in self::checkpoint_pieces(&segment.text) {
                 encode_piece(allowed, native, piece, segment.allow_special, ids)?;
             }

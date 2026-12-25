@@ -75,6 +75,81 @@ impl From<String> for SegmentText {
     }
 }
 
+/// Sealed static Kimi K3 message-open tags paired with their piecewise seam tables.
+/// Each entry validates its seam offsets against its text at compile time.
+pub(crate) mod k3_tags {
+    /// Static XTML tag text paired with its `STATIC_SEAM_TABLES` index (`0` = unsplit).
+    #[derive(Clone, Copy)]
+    pub(crate) struct StaticTag {
+        text: &'static str,
+        seams: u8,
+    }
+
+    impl StaticTag {
+        /// Builds a pieced static tag after verifying at compile time that `seams`
+        /// indexes `expected` in `STATIC_SEAM_TABLES` and that every offset is
+        /// strictly increasing, inside `text`, and on a UTF-8 character boundary.
+        const fn pieced(text: &'static str, seams: u8, expected: &'static [u8]) -> Self {
+            assert!(seams >= 1 && (seams as usize) <= STATIC_SEAM_TABLES.len());
+            let row = STATIC_SEAM_TABLES[(seams - 1) as usize];
+            assert!(!expected.is_empty() && row.len() == expected.len());
+            let bytes = text.as_bytes();
+            let mut prev = 0usize;
+            let mut i = 0;
+            while i < expected.len() {
+                assert!(row[i] == expected[i]);
+                let end = expected[i] as usize;
+                assert!(end > prev && end < bytes.len());
+                assert!((bytes[end] & 0xC0) != 0x80);
+                prev = end;
+                i += 1;
+            }
+            Self { text, seams }
+        }
+
+        /// Builds an unsplit static tag (`seams == 0`), refusing text with `' '` or `'='`.
+        pub(crate) const fn unsplit(text: &'static str) -> Self {
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                assert!(bytes[i] != b' ' && bytes[i] != b'=');
+                i += 1;
+            }
+            Self { text, seams: 0 }
+        }
+
+        #[inline(always)]
+        pub(super) const fn parts(self) -> (&'static str, u8) {
+            (self.text, self.seams)
+        }
+    }
+
+    macro_rules! k3_message_tags {
+        ($( $name:ident = ($id:literal, $text:literal, $seams:expr) ),* $(,)?) => {
+            pub(super) const STATIC_SEAM_TABLES: &[&[u8]] = &[ $( $seams ),* ];
+            $( pub(crate) const $name: StaticTag = StaticTag::pieced($text, $id, $seams); )*
+        };
+    }
+
+    k3_message_tags! {
+        ROLE_USER_PLAIN = (1, "message role=\"user\"", &[7, 12, 14, 18]),
+        ROLE_SYSTEM_PLAIN = (2, "message role=\"system\"", &[7, 12, 14, 20]),
+        ROLE_ASSISTANT_PLAIN = (3, "message role=\"assistant\"", &[7, 12, 14, 23]),
+        ROLE_USER_NAME = (4, "message role=\"user\" name=\"", &[7, 12, 14, 18, 19, 24]),
+        ROLE_SYSTEM_NAME = (5, "message role=\"system\" name=\"", &[7, 12, 14, 20, 21, 26]),
+        ROLE_ASSISTANT_NAME = (6, "message role=\"assistant\" name=\"", &[7, 12, 14, 23, 24, 29]),
+        SYS_TOOL_DECLARE = (7, "message role=\"system\" type=\"tool-declare\"", &[7, 12, 14, 20, 21, 26, 28, 40]),
+        SYS_THINKING_EFFORT = (8, "message role=\"system\" type=\"thinking-effort\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
+        SYS_TOOL_CHOICE = (9, "message role=\"system\" type=\"tool-choice\"", &[7, 12, 14, 20, 21, 26, 28, 39]),
+        SYS_RESPONSE_FORMAT = (10, "message role=\"system\" type=\"response-format\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
+    }
+
+    pub(crate) const THINK: StaticTag = StaticTag::unsplit("think");
+    pub(crate) const RESPONSE: StaticTag = StaticTag::unsplit("response");
+    pub(crate) const TOOLS: StaticTag = StaticTag::unsplit("tools");
+    pub(crate) const QUOTE: StaticTag = StaticTag::unsplit("\"");
+}
+
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
 /// allow_special }`; the DeepSeek reference's special ranges). Each backend
@@ -87,13 +162,19 @@ pub(crate) struct PromptSegment {
     /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
     /// marker string inside message text stays text.
     pub(crate) allow_special: bool,
+    /// `0` when encoded whole; `1..` indexes [`k3_tags::STATIC_SEAM_TABLES`] so
+    /// coalesced static tags encode piece by piece under any pretokenize pattern.
+    seams: u8,
 }
+
+const _: () = assert!(size_of::<PromptSegment>() == 32);
 
 impl PromptSegment {
     pub(crate) fn control(text: impl Into<String>) -> Self {
         Self {
             text: SegmentText(Cow::Owned(text.into())),
             allow_special: true,
+            seams: 0,
         }
     }
 
@@ -101,6 +182,7 @@ impl PromptSegment {
         Self {
             text: SegmentText(Cow::Owned(text.into())),
             allow_special: false,
+            seams: 0,
         }
     }
 
@@ -109,6 +191,7 @@ impl PromptSegment {
         Self {
             text: SegmentText(Cow::Borrowed(text)),
             allow_special: true,
+            seams: 0,
         }
     }
 
@@ -117,7 +200,32 @@ impl PromptSegment {
         Self {
             text: SegmentText(Cow::Borrowed(text)),
             allow_special: false,
+            seams: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn from_static_tag(tag: k3_tags::StaticTag) -> Self {
+        let (text, seams) = tag.parts();
+        Self {
+            text: SegmentText(Cow::Borrowed(text)),
+            allow_special: false,
+            seams,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_seams(&self) -> bool {
+        self.seams != 0
+    }
+
+    #[inline]
+    pub(crate) fn seam_offsets(&self) -> &'static [u8] {
+        self.seams
+            .checked_sub(1)
+            .and_then(|i| k3_tags::STATIC_SEAM_TABLES.get(usize::from(i)))
+            .copied()
+            .unwrap_or(&[])
     }
 
     #[inline]
@@ -125,6 +233,7 @@ impl PromptSegment {
         Self {
             text: SegmentText(text),
             allow_special: false,
+            seams: 0,
         }
     }
 }
