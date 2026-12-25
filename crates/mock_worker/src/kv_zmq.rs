@@ -2180,14 +2180,22 @@ mod tests {
             )]
         );
         assert!(stores[2].is_empty());
+    }
 
-        let chunked = EngineParams {
+    #[test]
+    fn vllm_window_only_chunked_store_keeps_its_unretained_predecessor() {
+        let p = EngineParams {
+            block_size: 4,
             max_batched_tokens: 8,
-            ..p
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 4,
+            }],
+            ..EngineParams::default()
         };
         let p_chunk: Vec<u32> = (601..=616).collect();
         let k_chunk = Engine::block_keys(&p_chunk, 4);
-        let (_, c_stores) = relay_window_only_sequence(&chunked, &[("chunk", p_chunk, 0)], false);
+        let (_, c_stores) = relay_window_only_sequence(&p, &[("chunk", p_chunk, 0)], false);
         assert_eq!(
             c_stores[0],
             vec![(
@@ -2248,7 +2256,12 @@ mod tests {
         assert_eq!(relayed.len(), 5, "b0(g0), b1(g0,g1), b2(g0,g1)");
         let h0 = relayed[0].3[0].0;
         let h1 = relayed[1].3[0].0;
+        let h2 = relayed[3].3[0].0;
+        assert_ne!(h0, h1);
+        assert_ne!(h1, h2);
+        let want_groups = [Some(0), Some(0), Some(1), Some(0), Some(1)];
         let want_parents = [None, Some(h0), Some(h0), Some(h1), Some(h1)];
+        let want_hashes = [h0, h1, h1, h2, h2];
         let want_tokens: &[&[u32]] = &[
             &[701, 702, 703, 704],
             &[705, 706, 707, 708],
@@ -2256,14 +2269,22 @@ mod tests {
             &[709, 710, 711, 712],
             &[709, 710, 711, 712],
         ];
-        for (i, ((_, parent, salt, blocks), (&wp, &wt))) in relayed
+        for (i, ((group, parent, salt, blocks), (((&wg, &wp), &wh), &wt))) in relayed
             .iter()
-            .zip(want_parents.iter().zip(want_tokens))
+            .zip(
+                want_groups
+                    .iter()
+                    .zip(&want_parents)
+                    .zip(&want_hashes)
+                    .zip(want_tokens),
+            )
             .enumerate()
         {
+            assert_eq!(*group, wg, "store {i} group");
             assert_eq!(*parent, wp, "store {i} parent");
             assert_eq!(salt.as_deref(), Some("tenant-s"), "store {i} salt");
             assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].0, wh, "store {i} hash");
             assert_eq!(blocks[0].1.as_slice(), wt, "store {i} tokens");
         }
     }
