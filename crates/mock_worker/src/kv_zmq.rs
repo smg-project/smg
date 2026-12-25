@@ -2067,6 +2067,179 @@ mod tests {
         );
     }
 
+    type RelayedWindowStore = (Option<i64>, Vec<(u64, Vec<u32>)>);
+
+    fn relay_window_only_sequence(
+        p: &EngineParams,
+        requests: &[(&str, Vec<u32>, u32)],
+    ) -> (Vec<u32>, Vec<Vec<RelayedWindowStore>>) {
+        use std::collections::BTreeSet;
+        let out = crate::engine::step_sequence_for_test(p, requests);
+        let mut relay = Normalizer::new();
+        let mut published: BTreeSet<(Option<u32>, i64)> = BTreeSet::new();
+        let (mut seq, mut eid) = (0u64, 0u64);
+        let mut cached = Vec::with_capacity(out.len());
+        let mut relayed_per_req = Vec::with_capacity(out.len());
+        for ((id, _, _), (c, batches)) in requests.iter().zip(out) {
+            cached.push(c);
+            let mut req_stores = Vec::new();
+            for (batch, spans) in &batches {
+                seq += 1;
+                let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+                let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                let norm = relay.normalize_batch(wire, seq, &mut eid);
+                assert_eq!(relay.counts().dropped, [0; 9], "{id}: relay dropped");
+                assert_eq!(norm.events.len(), batch.events.len(), "{id}: event count");
+                for (eng_ev, rel_ev) in batch.events.iter().zip(&norm.events) {
+                    match (&eng_ev.data, &rel_ev.data) {
+                        (
+                            Some(common::kv_cache_event::Data::Stored(eng)),
+                            Some(common::kv_cache_event::Data::Stored(rel)),
+                        ) => {
+                            if let Some(parent) = rel.parent_block_hash {
+                                assert!(
+                                    published.contains(&(rel.group_idx, parent)),
+                                    "{id}: unpublished parent {parent:#x} in {:?}",
+                                    rel.group_idx
+                                );
+                            }
+                            let got: Vec<(u64, Vec<u32>)> = rel
+                                .blocks
+                                .iter()
+                                .map(|b| (b.block_hash as u64, b.token_ids.clone()))
+                                .collect();
+                            let want: Vec<(u64, Vec<u32>)> = eng
+                                .blocks
+                                .iter()
+                                .map(|b| (b.block_hash as u64, b.token_ids.clone()))
+                                .collect();
+                            assert_eq!(got, want, "{id}: relay tail pairing");
+                            for b in &rel.blocks {
+                                assert!(
+                                    published.insert((rel.group_idx, b.block_hash)),
+                                    "{id}: duplicate relayed store {:#x}",
+                                    b.block_hash
+                                );
+                            }
+                            req_stores.push((rel.parent_block_hash, got));
+                        }
+                        (_, Some(common::kv_cache_event::Data::Removed(rel))) => {
+                            for &h in &rel.block_hashes {
+                                assert!(published.remove(&(rel.group_idx, h)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            relayed_per_req.push(req_stores);
+        }
+        (cached, relayed_per_req)
+    }
+
+    #[test]
+    fn vllm_window_only_decode_then_extend_relays_with_published_parents() {
+        let decode_out = vec![201, 202, 203, 204];
+        let p1: Vec<u32> = (1..=8).collect();
+        let p2: Vec<u32> = (1..=8)
+            .chain(decode_out.iter().copied())
+            .chain(50..=53)
+            .collect();
+        let p3: Vec<u32> = p2.iter().copied().chain([99]).collect();
+        let keys = Engine::block_keys(&p2, 4);
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 4,
+            }],
+            output_prefix: decode_out,
+            ..EngineParams::default()
+        };
+        let (cached, stores) =
+            relay_window_only_sequence(&p, &[("r1", p1, 4), ("r2", p2, 0), ("r3", p3, 0)]);
+        assert_eq!(cached, vec![0, 8, 16]);
+        assert_eq!(
+            stores[0],
+            vec![(
+                None,
+                vec![(keys[0], vec![1, 2, 3, 4]), (keys[1], vec![5, 6, 7, 8])]
+            )]
+        );
+        assert_eq!(
+            stores[1],
+            vec![(
+                Some(keys[1] as i64),
+                vec![
+                    (keys[2], vec![201, 202, 203, 204]),
+                    (keys[3], vec![50, 51, 52, 53]),
+                ]
+            )]
+        );
+        assert!(stores[2].is_empty());
+
+        let chunked = EngineParams {
+            max_batched_tokens: 8,
+            ..p
+        };
+        let p_chunk: Vec<u32> = (601..=616).collect();
+        let k_chunk = Engine::block_keys(&p_chunk, 4);
+        let (_, c_stores) = relay_window_only_sequence(&chunked, &[("chunk", p_chunk, 0)]);
+        assert_eq!(
+            c_stores[0],
+            vec![(
+                None,
+                vec![
+                    (k_chunk[2], vec![609, 610, 611, 612]),
+                    (k_chunk[3], vec![613, 614, 615, 616]),
+                ]
+            )],
+            "chunked window-only store after masked chunk has no unpublished parent"
+        );
+    }
+
+    #[test]
+    fn vllm_sparse_store_splits_around_already_held_middle_block() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 8,
+            }],
+            ..EngineParams::default()
+        };
+        let r1_a: Vec<u32> = (1..=8).chain(201..=208).collect();
+        let r2_a: Vec<u32> = (1..=8).chain(301..=304).collect();
+        let r3_a: Vec<u32> = r2_a.iter().copied().chain([305]).collect();
+        let ka = Engine::block_keys(&r2_a, 4);
+        let (cached_a, stores_a) =
+            relay_window_only_sequence(&p, &[("r1a", r1_a, 0), ("r2a", r2_a, 0), ("r3a", r3_a, 0)]);
+        assert_eq!(cached_a[1], 0);
+        assert_eq!(cached_a[2], 12);
+        assert_eq!(
+            stores_a[1],
+            vec![
+                (None, vec![(ka[0], vec![1, 2, 3, 4])]),
+                (Some(ka[1] as i64), vec![(ka[2], vec![301, 302, 303, 304])]),
+            ]
+        );
+
+        let r1_b: Vec<u32> = (11..=22).chain(401..=408).collect();
+        let r2_b: Vec<u32> = (11..=22).chain(501..=504).collect();
+        let r3_b: Vec<u32> = r2_b.iter().copied().chain([505]).collect();
+        let kb = Engine::block_keys(&r2_b, 4);
+        let (cached_b, stores_b) =
+            relay_window_only_sequence(&p, &[("r1b", r1_b, 0), ("r2b", r2_b, 0), ("r3b", r3_b, 0)]);
+        assert_eq!(cached_b[2], 16);
+        assert_eq!(
+            stores_b[1],
+            vec![
+                (None, vec![(kb[1], vec![15, 16, 17, 18])]),
+                (Some(kb[2] as i64), vec![(kb[3], vec![501, 502, 503, 504])]),
+            ]
+        );
+    }
+
     #[test]
     fn the_relay_forwards_every_group_of_a_hybrid_batch_the_sparse_ones_hashes_only() {
         let mut batch = sample_batch();
