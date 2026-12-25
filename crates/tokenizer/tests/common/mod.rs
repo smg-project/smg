@@ -487,3 +487,97 @@ pub const MIN_TOKENIZER_JSON_WITH_SENTINELS: &str = r#"{
         "merges": []
     }
 }"#;
+
+/// Loads a synthetic DeepSeek tokenizer for `arch` (`DeepseekV32ForCausalLM` or
+/// `DeepseekV41ForCausalLM`) with the family's special tokens registered.
+#[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
+pub fn deepseek_prepared_tokenizer(arch: &str) -> llm_tokenizer::huggingface::HuggingFaceTokenizer {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("config.json"),
+        format!(r#"{{"architectures":["{arch}"]}}"#),
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "<\u{ff5c}System\u{ff5c}>",
+        "<think>",
+        "</think>",
+        "\u{ff5c}DSML\u{ff5c}",
+        "<\u{ff5c}deepseek_image\u{ff5c}>",
+    ];
+    let hf_raw = byte_level_bpe(&FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    llm_tokenizer::huggingface::HuggingFaceTokenizer::from_file(
+        tok_path.to_str().expect("utf8 path"),
+    )
+    .expect("load deepseek tokenizer")
+}
+
+/// Builds `count` multi-parameter function-schema tool definitions for pin suites.
+pub fn make_deepseek_tools(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|idx| {
+            let mut props = Map::new();
+            for f in 0..7 {
+                props.insert(
+                    format!("param_{idx}_{f}"),
+                    json!({
+                        "type": if f % 3 == 0 { "string" } else { "integer" },
+                        "description": format!("Detailed parameter {f} for tool_{idx}.")
+                    }),
+                );
+            }
+            json!({
+                "type": "function",
+                "function": {
+                    "name": format!("tool_{idx}"),
+                    "description": format!("Tool {idx} executes indexed backend operations."),
+                    "parameters": {
+                        "type": "object",
+                        "properties": Value::Object(props),
+                        "required": [format!("param_{idx}_0")],
+                        "additionalProperties": false
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// Resolves token IDs from either `PromptEncoding::FromText` or `Deferred`.
+#[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
+pub fn resolve_prompt_ids<T: llm_tokenizer::traits::Tokenizer + ?Sized>(
+    tok: &T,
+    out: llm_tokenizer::traits::ChatTemplateOutput,
+) -> Vec<u32> {
+    use llm_tokenizer::traits::PromptEncoding;
+    match out.encoding {
+        PromptEncoding::FromText => tok
+            .encode(&out.text, false)
+            .expect("encode FromText")
+            .into_token_ids(),
+        PromptEncoding::Deferred(job) => job.run().expect("run Deferred").into_token_ids(),
+    }
+}
+
+pub fn kimi_k3_byte_dir(added_tokens_decoder: Value) -> std::io::Result<tempfile::TempDir> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let dir = tempfile::tempdir()?;
+    let mut model = String::new();
+    for b in 0u8..=255 {
+        model.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
+    }
+    fs::write(dir.path().join("tiktoken.model"), model)?;
+    let cfg = json!({ "added_tokens_decoder": added_tokens_decoder });
+    fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string())?;
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK3ForConditionalGeneration"], "model_type": "kimi_k3"}"#,
+    )?;
+    Ok(dir)
+}

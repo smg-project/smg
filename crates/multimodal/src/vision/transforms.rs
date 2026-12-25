@@ -1896,12 +1896,23 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.whole {
-            if C != 1 && (split.pairs / 2 == 1 || split.pairs / 2 > super::SPLIT_FOURS_MAX_GROUPS) {
-                return h_whole_band_special::<C>(
-                    src, kernel, split, in_w, out_w, y0, band, scratch,
-                );
+            const _: () = assert!(super::SPLIT_FOURS_MAX_GROUPS >= 4);
+            if C != 1 {
+                let groups = split.pairs / 2;
+                if groups == 1 || groups > super::SPLIT_FOURS_MAX_GROUPS {
+                    return h_whole_band_special::<C>(
+                        src, kernel, split, in_w, out_w, y0, band, scratch,
+                    );
+                }
+                if (2..=4).contains(&groups) {
+                    return h_whole_band_g24::<C>(
+                        src, kernel, split, in_w, out_w, y0, band, scratch,
+                    );
+                }
             }
-            return h_whole_band::<C, false>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            return h_whole_band::<C, PAIR_SINGLE>(
+                src, kernel, split, in_w, out_w, y0, band, scratch,
+            );
         }
         if C != 1 {
             return h_split_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
@@ -2335,12 +2346,18 @@ mod avx2 {
         }
     }
 
+    /// Closed pair-mode discriminants for `h_whole_band`: single-row (`0`), one-group pair (`1`),
+    /// and two-to-four-group pair (`2`).
+    const PAIR_SINGLE: u8 = 0;
+    const PAIR_G1: u8 = 1;
+    const PAIR_G24: u8 = 2;
+
     #[target_feature(enable = "avx2")]
     #[expect(
         clippy::too_many_arguments,
         reason = "the pass's scratch rides along so every band of a pass reuses it"
     )]
-    fn h_whole_band<const C: usize, const PAIR_G1: bool>(
+    fn h_whole_band<const C: usize, const PAIR_MODE: u8>(
         src: &[u8],
         kernel: &FixedKernel,
         split: &SplitTaps,
@@ -2350,11 +2367,12 @@ mod avx2 {
         band: &mut [u8],
         scratch: &mut BandScratch,
     ) {
+        const { assert!(PAIR_MODE <= PAIR_G24, "invalid h_whole_band pair mode") };
         let row_in = in_w * C;
         let row_out = out_w * C;
         let reach = if C == 1 {
             2 * split.pairs
-        } else if PAIR_G1 {
+        } else if PAIR_MODE == PAIR_G1 {
             16
         } else {
             4 * C * (split.pairs / 2 - 1) + 16
@@ -2398,18 +2416,48 @@ mod avx2 {
                 let row_b = &src[(y + 1) * row_in..(y + 2) * row_in];
                 tail_b[..kept].copy_from_slice(&row_b[tail_from * C..]);
                 let (out_a, out_b) = step.split_at_mut(row_out);
-                if PAIR_G1 {
-                    h_whole_fours_pair_g1::<C>(
-                        (row_a, row_b),
-                        fours,
-                        near,
-                        kernel,
-                        split,
-                        (out_a, out_b),
-                    );
-                } else {
-                    h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
-                    h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
+                match PAIR_MODE {
+                    PAIR_G1 => {
+                        h_whole_fours_pair_g1::<C>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        );
+                    }
+                    PAIR_G24 => match split.pairs / 2 {
+                        2 => h_whole_fours_pair_g::<C, 2>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        ),
+                        3 => h_whole_fours_pair_g::<C, 3>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        ),
+                        // `h_whole_band_g24` asserts `split.pairs / 2` is in `2..=4`.
+                        _ => h_whole_fours_pair_g::<C, 4>(
+                            (row_a, row_b),
+                            fours,
+                            near,
+                            kernel,
+                            split,
+                            (out_a, out_b),
+                        ),
+                    },
+                    _ => {
+                        h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, out_a);
+                        h_whole_fours::<C>(row_b, 0..fours, near, kernel, split, out_b);
+                    }
                 }
                 h_whole_outputs::<C>(
                     row_a,
@@ -2438,7 +2486,7 @@ mod avx2 {
         if !rest.is_empty() {
             let row_a = &src[y * row_in..(y + 1) * row_in];
             tail_a[..kept].copy_from_slice(&row_a[tail_from * C..]);
-            if PAIR_G1 {
+            if PAIR_MODE == PAIR_G1 {
                 h_whole_fours_of::<C, 1>(row_a, 0..fours, near, kernel, split, rest);
             } else {
                 h_whole_fours::<C>(row_a, 0..fours, near, kernel, split, rest);
@@ -2474,10 +2522,33 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.pairs / 2 == 1 {
-            h_whole_band::<C, true>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            h_whole_band::<C, PAIR_G1>(src, kernel, split, in_w, out_w, y0, band, scratch);
         } else {
             h_whole_band_long::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's scratch rides along so every band of a pass reuses it"
+    )]
+    fn h_whole_band_g24<const C: usize>(
+        src: &[u8],
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        in_w: usize,
+        out_w: usize,
+        y0: usize,
+        band: &mut [u8],
+        scratch: &mut BandScratch,
+    ) {
+        assert!(
+            (2..=4).contains(&(split.pairs / 2)),
+            "h_whole_band_g24 requires two to four tap groups"
+        );
+        h_whole_band::<C, PAIR_G24>(src, kernel, split, in_w, out_w, y0, band, scratch);
     }
 
     #[target_feature(enable = "avx2")]
@@ -2957,6 +3028,9 @@ mod avx2 {
     thread_local! {
         static PAIRED_G1_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static PAIRED_G1_FAST_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G24_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G24_FAST_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G24_FAR_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -2985,6 +3059,29 @@ mod avx2 {
             "paired width-pass input row too short for 16-byte window"
         );
         &row[at..at + 16].as_chunks::<16>().0[0]
+    }
+
+    /// Near fours the fast loop may take: for `C == 3` the final four is held back when fewer than
+    /// four trailing bytes follow it in the row so 16-byte stores stay inside `out_a`/`out_b`.
+    #[inline(always)]
+    fn fast_fours_count<const C: usize>(
+        near_quads: usize,
+        tap_quads: usize,
+        out_len: usize,
+    ) -> usize {
+        near_quads
+            .min(tap_quads)
+            .min(out_len.saturating_sub(16 - 4 * C) / (4 * C))
+    }
+
+    /// Bytes touched by `fast_n` 16-byte stores of `fast_fours_count::<C>`.
+    #[inline(always)]
+    fn fast_fours_bytes<const C: usize>(fast_n: usize) -> usize {
+        if fast_n == 0 {
+            0
+        } else {
+            fast_n * (4 * C) + (16 - 4 * C)
+        }
     }
 
     /// Writes `0..fours` for two rows of a one-group (`split.pairs / 2 == 1`) whole-tap pass.
@@ -3022,16 +3119,10 @@ mod avx2 {
             .as_chunks::<4>()
             .0;
         let near = near.min(fours);
-        let fast_n = (near / 4)
-            .min(taps_all.len())
-            .min(out_a.len().saturating_sub(16 - 4 * C) / (4 * C));
+        let fast_n = fast_fours_count::<C>(near / 4, taps_all.len(), out_a.len());
         let near_fours = &split.fours[..fast_n];
         let (near_taps, far_taps) = taps_all.split_at(fast_n);
-        let fast_bytes = if fast_n == 0 {
-            0
-        } else {
-            fast_n * (4 * C) + (16 - 4 * C)
-        };
+        let fast_bytes = fast_fours_bytes::<C>(fast_n);
         let dst_a = &mut out_a[..fast_bytes];
         let dst_b = &mut out_b[..fast_bytes];
         for (idx, (four, [t01_a, t01_b, t23_a, t23_b])) in
@@ -3103,6 +3194,151 @@ mod avx2 {
             let sums01_b = pair_sum_g1(b0, b1, t01_a, t01_b, shuffles, half);
             let sums23_b = pair_sum_g1(b2, b3, t23_a, t23_b, shuffles, half);
             place_b = put_four::<C>(place_b, four_pixels::<C>(sums01_b, sums23_b, shift));
+        }
+    }
+
+    /// Writes `0..fours` for two rows of a `G`-group (`2..=4`) whole-tap pass, sharing
+    /// window bounds and tap loads across the pair without spilling vector registers.
+    /// For `C == 3`, 16-byte stores write up to four trailing bytes past `fours * 3` inside
+    /// `out_a`/`out_b`; the caller must write `fours..out_w` afterward.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn h_whole_fours_pair_g<const C: usize, const G: usize>(
+        (row_a, row_b): (&[u8], &[u8]),
+        fours: usize,
+        near: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        (out_a, out_b): (&mut [u8], &mut [u8]),
+    ) {
+        if fours == 0 {
+            return;
+        }
+        #[cfg(test)]
+        PAIRED_G24_CALLS.with(|calls| calls.set(calls.get() + 1));
+        debug_assert_eq!(split.pairs / 2, G);
+        debug_assert_eq!(row_a.len(), row_b.len());
+        debug_assert_eq!(out_a.len(), out_b.len());
+        let (first, second) = (paired::<C>(0), paired::<C>(1));
+        let half = _mm256_set1_epi32(kernel.half());
+        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
+        let reach = 4 * C * (G - 1) + 16;
+        let near_read = NEAR_STEPS + reach;
+        let per_two = 16 * G;
+        let row_len = row_a.len().min(row_b.len());
+        let (row_a, row_b) = (&row_a[..row_len], &row_b[..row_len]);
+        let out_len = out_a.len().min(out_b.len());
+        let out_a = &mut out_a[..out_len];
+        let out_b = &mut out_b[..out_len];
+        let mut taps = split.wide[..fours / 2 * per_two]
+            .as_chunks::<8>()
+            .0
+            .as_chunks::<2>()
+            .0
+            .chunks_exact(2 * G);
+        let near = near.min(fours);
+        let fast_n = fast_fours_count::<C>(near / 4, taps.len(), out_a.len());
+        let fast_bytes = fast_fours_bytes::<C>(fast_n);
+        let dst_a = &mut out_a[..fast_bytes];
+        let dst_b = &mut out_b[..fast_bytes];
+
+        macro_rules! sum_one_pair {
+            ($p0:expr, $p1:expr, $pair_taps:expr) => {{
+                let (mut sum01, mut sum23) = (half, _mm256_setzero_si256());
+                for (g, [t01, t23]) in $pair_taps.iter().enumerate() {
+                    let off = g * (4 * C);
+                    let pixels =
+                        _mm256_set_m128i(load16(slice16($p1, off)), load16(slice16($p0, off)));
+                    sum01 = _mm256_add_epi32(
+                        sum01,
+                        _mm256_madd_epi16(_mm256_shuffle_epi8(pixels, first), lanes(t01)),
+                    );
+                    sum23 = _mm256_add_epi32(
+                        sum23,
+                        _mm256_madd_epi16(_mm256_shuffle_epi8(pixels, second), lanes(t23)),
+                    );
+                }
+                _mm256_add_epi32(sum01, sum23)
+            }};
+        }
+
+        macro_rules! eval_four {
+            ($w0:expr, $w1:expr, $w2:expr, $w3:expr, $t01:expr, $t23:expr) => {{
+                let s01 = sum_one_pair!($w0, $w1, $t01);
+                let s23 = sum_one_pair!($w2, $w3, $t23);
+                four_pixels::<C>(s01, s23, shift)
+            }};
+        }
+
+        for (idx, (four, quad_taps)) in split.fours[..fast_n].iter().zip(taps.by_ref()).enumerate()
+        {
+            #[cfg(test)]
+            PAIRED_G24_FAST_ITERS.with(|iters| iters.set(iters.get() + 1));
+            let (taps01, taps23) = quad_taps.split_at(G);
+            let base = four.base as usize;
+            let [s1, s2, s3] = four.steps;
+            let (s1, s2, s3) = (usize::from(s1), usize::from(s2), usize::from(s3));
+            let at = idx * (4 * C);
+            let read_a = &row_a[base..base + near_read];
+            let px_a = eval_four!(
+                &read_a[..reach],
+                &read_a[s1..s1 + reach],
+                &read_a[s2..s2 + reach],
+                &read_a[s3..s3 + reach],
+                taps01,
+                taps23
+            );
+            if let Some(da) = dst_a[at..at + 16].first_chunk_mut::<16>() {
+                store16(da, px_a);
+            }
+            let read_b = &row_b[base..base + near_read];
+            let px_b = eval_four!(
+                &read_b[..reach],
+                &read_b[s1..s1 + reach],
+                &read_b[s2..s2 + reach],
+                &read_b[s3..s3 + reach],
+                taps01,
+                taps23
+            );
+            if let Some(db) = dst_b[at..at + 16].first_chunk_mut::<16>() {
+                store16(db, px_b);
+            }
+        }
+        let mut place_a = &mut out_a[fast_n * (4 * C)..];
+        let mut place_b = &mut out_b[fast_n * (4 * C)..];
+        for (bounds, quad_taps) in kernel.bounds[fast_n * 4..fours]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(taps)
+        {
+            #[cfg(test)]
+            PAIRED_G24_FAR_ITERS.with(|iters| iters.set(iters.get() + 1));
+            let (taps01, taps23) = quad_taps.split_at(G);
+            let (x0, x1, x2, x3) = (
+                bounds[0].0 * C,
+                bounds[1].0 * C,
+                bounds[2].0 * C,
+                bounds[3].0 * C,
+            );
+            let px_a = eval_four!(
+                &row_a[x0..x0 + reach],
+                &row_a[x1..x1 + reach],
+                &row_a[x2..x2 + reach],
+                &row_a[x3..x3 + reach],
+                taps01,
+                taps23
+            );
+            place_a = put_four::<C>(place_a, px_a);
+            let px_b = eval_four!(
+                &row_b[x0..x0 + reach],
+                &row_b[x1..x1 + reach],
+                &row_b[x2..x2 + reach],
+                &row_b[x3..x3 + reach],
+                taps01,
+                taps23
+            );
+            place_b = put_four::<C>(place_b, px_b);
         }
     }
 
@@ -3831,6 +4067,10 @@ mod avx2 {
     }
 
     const V_BAND_WIDE_MIN_ROW: usize = 64;
+    const V_CONST_MAX_PAIRS: usize = 4;
+    const V_WHOLE_WIDE_MIN_PAIRS: usize = V_CONST_MAX_PAIRS + 1;
+    const V_WHOLE_WIDE_MAX_PAIRS: usize = 7;
+    const _: () = assert!(V_WHOLE_WIDE_MIN_PAIRS == 5 && V_WHOLE_WIDE_MAX_PAIRS == 7);
 
     const V_PACK_PERMUTE: i32 = 0b11_01_10_00;
 
@@ -3845,7 +4085,13 @@ mod avx2 {
         band: &mut [u8],
     ) {
         if row_len >= V_BAND_WIDE_MIN_ROW {
-            v_band_wide(src, first_row, kernel, split, row_len, y0, band);
+            if split.whole
+                && (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&split.pairs)
+            {
+                v_band_wide_whole_57(src, first_row, kernel, split, row_len, y0, band);
+            } else {
+                v_band_wide(src, first_row, kernel, split, row_len, y0, band);
+            }
         } else {
             v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
         }
@@ -3945,6 +4191,15 @@ mod avx2 {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static V_ROW_CONST_14_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_P57_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_P57_SUB5_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_GENERAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static V_ROW_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[target_feature(enable = "avx2")]
     #[inline(never)]
     fn v_band_wide(
@@ -3965,6 +4220,178 @@ mod avx2 {
             v_rows::<true>(src, first_row, kernel, split, row_len, y0, band);
         } else {
             v_rows::<false>(src, first_row, kernel, split, row_len, y0, band);
+        }
+    }
+
+    /// Shared constant-pair vertical row body expanded into both `v_row_const` and
+    /// `v_row_const_whole_57` so each keeps a single caller (avoiding LLVM un-inlining `P = 4`
+    /// out of `v_band_wide` under Cargo's default release profile).
+    macro_rules! v_row_const_body {
+        ($whole:expr, $p:ident, $src:expr, $row_len:expr, $start:expr, $n:expr, $hi:expr, $lo:expr, $half:expr, $shift:expr, $chunks:expr) => {{
+            let mut rem = &$src[$start * $row_len..][..$n * $row_len];
+            let mut pairs_a: [&[[u8; 32]]; $p] = [&[]; $p];
+            let mut pairs_b: [&[[u8; 32]]; $p] = [&[]; $p];
+            for k in 0..$p {
+                if rem.len() < $row_len {
+                    debug_assert!(false, "short window");
+                    return false;
+                }
+                let (ra, after_a) = rem.split_at($row_len);
+                let (rb, next) = if after_a.len() >= $row_len {
+                    after_a.split_at($row_len)
+                } else {
+                    (ra, after_a)
+                };
+                rem = next;
+                pairs_a[k] = ra.as_chunks::<32>().0;
+                pairs_b[k] = rb.as_chunks::<32>().0;
+            }
+            let n_chunks = $chunks.len();
+            if (0..$p).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
+                debug_assert!(false, "short row");
+                return false;
+            }
+            let zero = _mm256_setzero_si256();
+            let tap_lo: [__m256i; $p] = std::array::from_fn(|k| _mm256_set1_epi32($lo[k]));
+            let tap_hi: [__m256i; $p] = std::array::from_fn(|k| {
+                if $whole {
+                    zero
+                } else {
+                    _mm256_set1_epi32($hi[k])
+                }
+            });
+            for (x, out) in $chunks.iter_mut().enumerate() {
+                let (mut sums_hi, mut sums_lo) = ([zero; 4], [$half; 4]);
+                for k in 0..$p {
+                    let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
+                    v_madd_cols::<$whole>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
+                }
+                store32(out, v_pack_32::<$whole>(sums_hi, sums_lo, $shift));
+            }
+            true
+        }};
+    }
+
+    /// Whole-tap constant-pair row kernel owned exclusively by `v_band_wide_whole_57`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_row_const_whole_57<const P: usize>(
+        src: &[u8],
+        row_len: usize,
+        (start, n): (usize, usize),
+        lo: &[i32],
+        (half, shift): (__m256i, __m128i),
+        chunks: &mut [[u8; 32]],
+    ) -> bool {
+        v_row_const_body!(true, P, src, row_len, start, n, lo, lo, half, shift, chunks)
+    }
+
+    /// Out-of-line whole-tap vertical band pass for kernels with 5 to 7 tap pairs, kept separate
+    /// from `v_rows` so `v_band_wide`'s 1-to-4-pair codegen compiles unchanged.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn v_band_wide_whole_57(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        assert!(
+            row_len >= V_BAND_WIDE_MIN_ROW
+                && split.whole
+                && (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&split.pairs),
+            "v_band_wide_whole_57 requires wide rows and whole taps with 5 to 7 pairs"
+        );
+        let round = (
+            _mm256_set1_epi32(kernel.half()),
+            _mm_cvtsi32_si128(kernel.precision as i32),
+        );
+        let (mut rest_band, mut i, mut tap_off) = (band, 0, 0);
+        while rest_band.len() >= row_len {
+            let (start, n) = kernel.bounds[y0 + i];
+            let (start, pairs) = (start - first_row, n.div_ceil(2));
+            let lo = &split.lo[tap_off..tap_off + pairs];
+            let (out_row, next) = rest_band.split_at_mut(row_len);
+            rest_band = next;
+            let wrote = {
+                let (chunks, rest) = out_row.as_chunks_mut::<32>();
+                let row = (start, n);
+                let ok = match pairs {
+                    1 => {
+                        let ok = v_row_const_whole_57::<1>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    2 => {
+                        let ok = v_row_const_whole_57::<2>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    3 => {
+                        let ok = v_row_const_whole_57::<3>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    4 => {
+                        let ok = v_row_const_whole_57::<4>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_SUB5_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    5 => {
+                        let ok = v_row_const_whole_57::<5>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    6 => {
+                        let ok = v_row_const_whole_57::<6>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    7 => {
+                        let ok = v_row_const_whole_57::<7>(src, row_len, row, lo, round, chunks);
+                        #[cfg(test)]
+                        if ok {
+                            V_ROW_P57_CALLS.with(|c| c.set(c.get() + 1));
+                        }
+                        ok
+                    }
+                    _ => {
+                        debug_assert_eq!(pairs, 0, "v_band_wide_whole_57 covers 1..=7 pairs");
+                        false
+                    }
+                };
+                if ok && !rest.is_empty() {
+                    let done = chunks.len() * 32;
+                    v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
+                }
+                ok
+            };
+            if !wrote {
+                v_band_fallback(src, kernel, (first_row, row_len, y0 + i), out_row);
+            }
+            i += 1;
+            tap_off += split.pairs;
         }
     }
 
@@ -4033,47 +4460,7 @@ mod avx2 {
         (half, shift): (__m256i, __m128i),
         chunks: &mut [[u8; 32]],
     ) -> bool {
-        let mut rem = &src[start * row_len..][..n * row_len];
-        let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
-        let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
-        for k in 0..P {
-            if rem.len() < row_len {
-                debug_assert!(false, "short window");
-                return false;
-            }
-            let (ra, after_a) = rem.split_at(row_len);
-            let (rb, next) = if after_a.len() >= row_len {
-                after_a.split_at(row_len)
-            } else {
-                (ra, after_a)
-            };
-            rem = next;
-            pairs_a[k] = ra.as_chunks::<32>().0;
-            pairs_b[k] = rb.as_chunks::<32>().0;
-        }
-        let n_chunks = chunks.len();
-        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
-            debug_assert!(false, "short row");
-            return false;
-        }
-        let zero = _mm256_setzero_si256();
-        let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
-        let tap_hi: [__m256i; P] = std::array::from_fn(|k| {
-            if WHOLE {
-                zero
-            } else {
-                _mm256_set1_epi32(hi[k])
-            }
-        });
-        for (x, out) in chunks.iter_mut().enumerate() {
-            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
-            for k in 0..P {
-                let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
-                v_madd_cols::<WHOLE>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
-            }
-            store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
-        }
-        true
+        v_row_const_body!(WHOLE, P, src, row_len, start, n, hi, lo, half, shift, chunks)
     }
 
     #[target_feature(enable = "avx2")]
@@ -4229,6 +4616,8 @@ mod avx2 {
         (first_row, row_len, y): (usize, usize, usize),
         band: &mut [u8],
     ) {
+        #[cfg(test)]
+        V_ROW_FALLBACK_CALLS.with(|c| c.set(c.get() + 1));
         super::pil_v_band(src, first_row, kernel, row_len, y, band);
     }
 
@@ -4292,11 +4681,31 @@ mod avx2 {
                 let (row, taps) = ((start, n), (hi, lo));
                 let ok = match pairs {
                     0 => false,
-                    1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
-                    2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
-                    3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
-                    4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
-                    _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
+                    1 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks)
+                    }
+                    2 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks)
+                    }
+                    3 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks)
+                    }
+                    4 => {
+                        #[cfg(test)]
+                        V_ROW_CONST_14_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks)
+                    }
+                    _ => {
+                        #[cfg(test)]
+                        V_ROW_GENERAL_CALLS.with(|c| c.set(c.get() + 1));
+                        v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks)
+                    }
                 };
                 if ok && !rest.is_empty() {
                     let done = chunks.len() * 32;
@@ -4326,6 +4735,464 @@ mod avx2 {
     }
 
     #[cfg(test)]
+    mod v_rows_p57_tests {
+        use super::{
+            super::{
+                buffer_pool, resize_pil_bytes_in, Buffers, FixedKernel, HeightPass,
+                KernelQuantization, PilResizeFilter, SplitTaps,
+            },
+            V_CONST_MAX_PAIRS, V_ROW_CONST_14_CALLS, V_ROW_FALLBACK_CALLS, V_ROW_GENERAL_CALLS,
+            V_ROW_P57_CALLS, V_ROW_P57_SUB5_CALLS, V_WHOLE_WIDE_MAX_PAIRS, V_WHOLE_WIDE_MIN_PAIRS,
+        };
+
+        fn make_rows(in_h: usize, row_len: usize, seed: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(in_h * row_len);
+            for y in 0..in_h {
+                for x in 0..row_len {
+                    let v =
+                        (x.wrapping_mul(37) ^ y.wrapping_mul(103) ^ seed.wrapping_mul(19)) as u8;
+                    out.push(v);
+                }
+            }
+            out
+        }
+
+        struct BandCounts {
+            pairs: usize,
+            whole: bool,
+            c14: usize,
+            c_sub5: usize,
+            c57: usize,
+            cgen: usize,
+            cfb: usize,
+        }
+
+        fn check_v_band(
+            (in_h, out_h, row_len): (usize, usize, usize),
+            (y0, rows): (usize, usize),
+            filter: PilResizeFilter,
+            quant: KernelQuantization,
+            seed: usize,
+        ) -> BandCounts {
+            let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+            let split = SplitTaps::new(&kernel, y0, rows, 2, 2);
+            let full_src = make_rows(in_h, row_len, seed);
+            // Exercise `first_row > 0` whenever `y0 > 0`, matching `BandedPasses::rows`.
+            let first_row = if y0 > 0 { kernel.bounds[y0].0 } else { 0 };
+            let src = &full_src[first_row * row_len..];
+
+            let mut want = vec![0x5a_u8; rows * row_len];
+            HeightPass::Portable.rows(src, first_row, &kernel, row_len, y0, &mut want);
+
+            V_ROW_CONST_14_CALLS.with(|c| c.set(0));
+            V_ROW_P57_CALLS.with(|c| c.set(0));
+            V_ROW_P57_SUB5_CALLS.with(|c| c.set(0));
+            V_ROW_GENERAL_CALLS.with(|c| c.set(0));
+            V_ROW_FALLBACK_CALLS.with(|c| c.set(0));
+            let mut got = vec![0xa5_u8; rows * row_len];
+            HeightPass::Avx2.rows(src, first_row, &kernel, row_len, y0, &mut got);
+            let c14 = V_ROW_CONST_14_CALLS.with(std::cell::Cell::get);
+            let c57 = V_ROW_P57_CALLS.with(std::cell::Cell::get);
+            let c_sub5 = V_ROW_P57_SUB5_CALLS.with(std::cell::Cell::get);
+            let cgen = V_ROW_GENERAL_CALLS.with(std::cell::Cell::get);
+            let cfb = V_ROW_FALLBACK_CALLS.with(std::cell::Cell::get);
+
+            assert_eq!(
+                got, want,
+                "portable height parity in_h={in_h} out_h={out_h} row_len={row_len} first_row={first_row} y0={y0} rows={rows} pairs={} whole={} filter={filter:?} quant={quant:?}",
+                split.pairs, split.whole
+            );
+
+            let takes_p57 = row_len >= 64
+                && split.whole
+                && (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&split.pairs);
+            if takes_p57 {
+                let want_p57 = kernel.bounds[y0..y0 + rows]
+                    .iter()
+                    .filter(|&&(_, n)| {
+                        (V_WHOLE_WIDE_MIN_PAIRS..=V_WHOLE_WIDE_MAX_PAIRS).contains(&n.div_ceil(2))
+                    })
+                    .count();
+                let want_sub5 = kernel.bounds[y0..y0 + rows]
+                    .iter()
+                    .filter(|&&(_, n)| (1..=V_CONST_MAX_PAIRS).contains(&n.div_ceil(2)))
+                    .count();
+                assert_eq!(
+                    (c_sub5, c57, cgen, cfb),
+                    (want_sub5, want_p57, 0, 0),
+                    "p57 row counts in_h={in_h} out_h={out_h} row_len={row_len} pairs={} y0={y0} rows={rows}",
+                    split.pairs
+                );
+            } else {
+                assert_eq!(
+                    (c_sub5, c57),
+                    (0, 0),
+                    "non-p57 band entered p57 path in_h={in_h} out_h={out_h} row_len={row_len} pairs={} whole={}",
+                    split.pairs, split.whole
+                );
+            }
+            BandCounts {
+                pairs: split.pairs,
+                whole: split.whole,
+                c14,
+                c_sub5,
+                c57,
+                cgen,
+                cfb,
+            }
+        }
+
+        #[test]
+        fn v_rows_p57_matches_portable_across_pairs_channels_widths_and_clamped_rows() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut saw_p = [0usize; 8];
+            let mut saw_tail = [false; 32];
+            let mut saw_h = [false; 10];
+            // Covers P = 5, 6, 7 across full outputs and every output height 1..=9 (10->2 and 9->1
+            // reach P = 5; 6->2 and 3->1 below stay at P <= 3 on the non-p57 path).
+            let pair_shapes: &[(usize, usize)] = &[
+                (100, 46),
+                (120, 42),
+                (140, 44),
+                (26, 9),
+                (24, 8),
+                (21, 7),
+                (18, 6),
+                (15, 5),
+                (12, 4),
+                (9, 3),
+                (10, 2),
+                (9, 1),
+            ];
+            for (idx, &(in_h, out_h)) in pair_shapes.iter().enumerate() {
+                for rem in 0..32usize {
+                    let row_len = 64 + rem + if idx % 2 == 1 { 32 } else { 0 };
+                    let b = check_v_band(
+                        (in_h, out_h, row_len),
+                        (0, out_h),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        idx * 37 + rem,
+                    );
+                    if b.whole && (5..=7).contains(&b.pairs) && b.c57 > 0 {
+                        saw_p[b.pairs] += 1;
+                        saw_tail[row_len % 32] = true;
+                        if out_h < saw_h.len() {
+                            saw_h[out_h] = true;
+                        }
+                    }
+                }
+            }
+            for (idx, &(in_h, out_h, want_pairs)) in
+                [(6usize, 2usize, 3usize), (3, 1, 2)].iter().enumerate()
+            {
+                for rem in 0..32usize {
+                    let row_len = 64 + rem;
+                    let b = check_v_band(
+                        (in_h, out_h, row_len),
+                        (0, out_h),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        900 + idx * 37 + rem,
+                    );
+                    assert_eq!(
+                        (b.pairs, b.c14, b.c_sub5, b.c57, b.cgen, b.cfb),
+                        (want_pairs, out_h, 0, 0, 0, 0),
+                        "short non-p57 height {in_h}->{out_h} row_len={row_len}"
+                    );
+                }
+            }
+            // Pin both sides of `V_BAND_WIDE_MIN_ROW` (63 narrow vs 64 wide) plus `first_row > 0` sub-bands.
+            for &(in_h, out_h) in &[(720usize, 336usize), (1080, 378), (1080, 336)] {
+                let b63 = check_v_band(
+                    (in_h, out_h, 63),
+                    (0, 8),
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                    in_h + 63,
+                );
+                assert_eq!((b63.c_sub5, b63.c57), (0, 0));
+                for &row_len in &[64usize, 67, 96, 128, 131, 160] {
+                    for (y0, rows) in [
+                        (0, 1),
+                        (0, 3),
+                        (0, 8),
+                        (out_h / 2, 7),
+                        (out_h - 5, 5),
+                        (out_h - 1, 1),
+                    ] {
+                        check_v_band(
+                            (in_h, out_h, row_len),
+                            (y0, rows),
+                            PilResizeFilter::Bicubic,
+                            KernelQuantization::TorchUint8,
+                            in_h + y0 + row_len,
+                        );
+                    }
+                }
+            }
+            // Bilinear whole-tap in P = 5..=7 (support = 1.0 -> 5x..7x downscale on out_h = 40).
+            let mut saw_bilinear = false;
+            for in_h in (180..=300).step_by(12) {
+                let b = check_v_band(
+                    (in_h, 40, 99),
+                    (0, 40),
+                    PilResizeFilter::Bilinear,
+                    KernelQuantization::TorchUint8,
+                    in_h,
+                );
+                if b.whole && (5..=7).contains(&b.pairs) && b.c57 > 0 {
+                    saw_bilinear = true;
+                }
+            }
+            assert!(saw_bilinear, "Bilinear never reached p57 path");
+            for (p, &count) in saw_p.iter().enumerate().skip(5) {
+                assert!(count > 0, "P={p} never ran through v_band_wide_whole_57");
+            }
+            for (h, &hit) in saw_h.iter().enumerate().skip(1) {
+                assert!(
+                    hit,
+                    "output height {h} never ran through v_band_wide_whole_57"
+                );
+            }
+            for (r, &hit) in saw_tail.iter().enumerate() {
+                assert!(hit, "trailing byte remainder {r} never covered");
+            }
+        }
+
+        #[test]
+        fn v_rows_p57_gates_isolate_p4_p57_and_p8() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut crossed_45 = false;
+            let mut crossed_78 = false;
+            let mut prev_p = None;
+            for in_h in 45..=220usize {
+                let k = FixedKernel::new(
+                    in_h,
+                    40,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let s = SplitTaps::new(&k, 0, 40, 2, 2);
+                if !s.whole {
+                    continue;
+                }
+                let p = s.pairs;
+                if prev_p == Some(4) && p == 5 {
+                    crossed_45 = true;
+                    let b4 = check_v_band(
+                        (in_h - 1, 40, 99),
+                        (0, 40),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        in_h,
+                    );
+                    assert_eq!((b4.pairs, b4.c57, b4.cgen), (4, 0, 0));
+                    assert!(b4.c14 > 0, "P=4 must hit V_ROW_CONST_14_CALLS");
+                    let b5 = check_v_band(
+                        (in_h, 40, 99),
+                        (0, 40),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        in_h + 1,
+                    );
+                    assert_eq!((b5.pairs, b5.cgen, b5.cfb), (5, 0, 0));
+                    assert!(b5.c57 > 0, "P=5 must hit V_ROW_P57_CALLS");
+                }
+                if prev_p == Some(7) && p == 8 {
+                    crossed_78 = true;
+                    let b7 = check_v_band(
+                        (in_h - 1, 40, 99),
+                        (0, 40),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        in_h + 2,
+                    );
+                    assert_eq!((b7.pairs, b7.cgen, b7.cfb), (7, 0, 0));
+                    assert!(b7.c57 > 0, "P=7 must hit V_ROW_P57_CALLS");
+                    let b8 = check_v_band(
+                        (in_h, 40, 99),
+                        (0, 40),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        in_h + 3,
+                    );
+                    assert_eq!((b8.pairs, b8.c57), (8, 0));
+                    assert!(b8.cgen > 0, "P=8 must hit V_ROW_GENERAL_CALLS");
+                }
+                prev_p = Some(p);
+            }
+            assert!(crossed_45, "never crossed 4|5 boundary");
+            assert!(crossed_78, "never crossed 7|8 boundary");
+
+            // Mixed-pair bands across dispatch edges: bicubic 1080->504 mixes 2 P=3, 178 P=4,
+            // 324 P=5 rows; bicubic 1080->300 mixes 2 P=5, 180 P=7, 118 P=8 rows; Lanczos 96->40
+            // mixes 2 P=4, 2 P=6, 22 P=7, 14 P=8 rows so both 1..=4 const and general arms run.
+            let b_mix5 = check_v_band(
+                (1080, 504, 131),
+                (0, 504),
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                1584,
+            );
+            assert_eq!(
+                (b_mix5.pairs, b_mix5.c_sub5, b_mix5.c57, b_mix5.cfb),
+                (5, 180, 324, 0),
+                "1080->504 mixed 3/4/5-pair rows must stay on const kernels with 0 fallbacks"
+            );
+            let b_mix8 = check_v_band(
+                (1080, 300, 131),
+                (0, 300),
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                1380,
+            );
+            assert_eq!(
+                (
+                    b_mix8.pairs,
+                    b_mix8.c14,
+                    b_mix8.c_sub5,
+                    b_mix8.c57,
+                    b_mix8.cgen,
+                    b_mix8.cfb,
+                ),
+                (8, 0, 0, 0, 300, 0)
+            );
+            let b_lanczos8 = check_v_band(
+                (96, 40, 131),
+                (0, 40),
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+                136,
+            );
+            assert_eq!(
+                (
+                    b_lanczos8.pairs,
+                    b_lanczos8.c14,
+                    b_lanczos8.c_sub5,
+                    b_lanczos8.c57,
+                    b_lanczos8.cgen,
+                    b_lanczos8.cfb,
+                ),
+                (8, 2, 0, 0, 38, 0),
+                "Lanczos 96->40 must split 2 P=4 const rows and 38 general rows with 0 p57/fallback"
+            );
+
+            let mut saw_nonwhole = false;
+            for in_h in [100usize, 120, 140] {
+                let b = check_v_band(
+                    (in_h, 40, 99),
+                    (0, 40),
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::Pillow,
+                    in_h + 9,
+                );
+                if !b.whole {
+                    saw_nonwhole = true;
+                    assert_eq!((b.c_sub5, b.c57), (0, 0));
+                }
+            }
+            assert!(
+                saw_nonwhole,
+                "never exercised non-whole Pillow height kernel"
+            );
+        }
+
+        #[test]
+        fn v_rows_p57_dirty_pooled_public_resize_matches_portable() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+            // Width 261 makes every 3-channel output >= 256 KiB (336 * 261 * 3 = 263,088 B).
+            for &(in_h, out_h) in &[(720usize, 336usize), (1080, 378), (1080, 336)] {
+                let w = 261usize;
+                let src = make_rows(in_h, w * 3, in_h);
+                let k = FixedKernel::new(
+                    in_h,
+                    out_h,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let mut want = vec![0x5a_u8; out_h * w * 3];
+                HeightPass::Portable.rows(&src, 0, &k, w * 3, 0, &mut want);
+                buffer_pool::with_pool(&POOL, || {
+                    let len = out_h * w * 3;
+                    let mut dirty = Buffers::Pooled.output(len);
+                    dirty.fill(0xa5);
+                    let addr = dirty.as_ptr();
+                    buffer_pool::recycle(dirty);
+                    V_ROW_P57_CALLS.with(|c| c.set(0));
+                    V_ROW_FALLBACK_CALLS.with(|c| c.set(0));
+                    let got = resize_pil_bytes_in::<3>(
+                        &src,
+                        (w as u32, in_h as u32),
+                        (w as u32, out_h as u32),
+                        (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                        Buffers::Pooled,
+                    );
+                    assert_eq!(
+                        got.as_ptr(),
+                        addr,
+                        "pooled output not reused {in_h}->{out_h}"
+                    );
+                    if !super::super::avx512::detected() {
+                        assert!(
+                            V_ROW_P57_CALLS.with(std::cell::Cell::get) > 0,
+                            "pooled resize did not enter v_band_wide_whole_57 for {in_h}->{out_h}"
+                        );
+                        assert_eq!(V_ROW_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+                    }
+                    assert_eq!(got, want, "pooled resize mismatch {in_h}->{out_h}");
+                    buffer_pool::recycle(got);
+                });
+            }
+
+            // 2D multi-band `BandedPasses` resize (`520x1080 -> 261x378`, `first_row > 0`, pooled `mid` + output).
+            let src2 = make_rows(1080, 520 * 3, 777);
+            let fresh = resize_pil_bytes_in::<3>(
+                &src2,
+                (520, 1080),
+                (261, 378),
+                (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                Buffers::Fresh,
+            );
+            buffer_pool::with_pool(&POOL, || {
+                let len = 378 * 261 * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xa5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                V_ROW_P57_CALLS.with(|c| c.set(0));
+                V_ROW_FALLBACK_CALLS.with(|c| c.set(0));
+                let got = resize_pil_bytes_in::<3>(
+                    &src2,
+                    (520, 1080),
+                    (261, 378),
+                    (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                    Buffers::Pooled,
+                );
+                assert_eq!(got.as_ptr(), addr, "2D banded pooled output not reused");
+                if !super::super::avx512::detected() {
+                    assert!(
+                        V_ROW_P57_CALLS.with(std::cell::Cell::get) > 0,
+                        "2D banded resize did not enter v_band_wide_whole_57"
+                    );
+                    assert_eq!(V_ROW_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+                }
+                assert_eq!(
+                    got, fresh,
+                    "2D banded dirty pooled resize diverged from fresh"
+                );
+                buffer_pool::recycle(got);
+            });
+        }
+    }
+    #[cfg(test)]
     mod paired_g1_tests {
         use super::{
             super::{
@@ -4354,7 +5221,7 @@ mod avx2 {
             }
         }
 
-        fn make_pixels<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
+        pub(super) fn make_pixels<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
             let mut out = Vec::with_capacity(w * h * C);
             for y in 0..h {
                 for x in 0..w {
@@ -4370,7 +5237,7 @@ mod avx2 {
             out
         }
 
-        fn near_and_fours<const C: usize>(
+        pub(super) fn near_and_fours<const C: usize>(
             in_w: usize,
             out_w: usize,
             kernel: &FixedKernel,
@@ -4829,6 +5696,665 @@ mod avx2 {
                 }
                 assert!(found, "did not construct G={target_g} whole-tap kernel");
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod paired_g24_tests {
+        use super::{
+            super::{
+                buffer_pool, resize_pil_bytes_in, BandScratch, Buffers, FixedKernel,
+                KernelQuantization, PilResizeFilter, SplitTaps, WidthPass,
+            },
+            paired_g1_tests::{make_pixels, near_and_fours},
+            NEAR_STEPS, PAIRED_G1_CALLS, PAIRED_G24_CALLS, PAIRED_G24_FAR_ITERS,
+            PAIRED_G24_FAST_ITERS,
+        };
+
+        #[cfg(not(target_feature = "avx2"))]
+        #[multiversion::multiversion(targets("x86_64+avx2"))]
+        fn invoke_pair_g2_c3(
+            rows: (&[u8], &[u8]),
+            fours: usize,
+            near: usize,
+            kernel: &FixedKernel,
+            split: &SplitTaps,
+            outs: (&mut [u8], &mut [u8]),
+        ) {
+            multiversion::target::match_target! {
+                "x86_64+avx2" => {
+                    super::h_whole_fours_pair_g::<3, 2>(rows, fours, near, kernel, split, outs);
+                }
+                _ => {
+                    let _ = (rows, fours, near, kernel, split, outs);
+                }
+            }
+        }
+
+        fn check_with_kernel<const C: usize>(
+            (in_w, out_w): (usize, usize),
+            (total_h, y0, rows): (usize, usize, usize),
+            kernel: &FixedKernel,
+            label: &str,
+            seed: usize,
+            scratch: Option<&mut BandScratch>,
+        ) -> (usize, usize, usize, usize, usize, usize, usize) {
+            let split = SplitTaps::of_width::<C>(kernel);
+            let groups = split.pairs / 2;
+            let whole = split.whole;
+            let (near, fours) = if whole && groups >= 1 {
+                near_and_fours::<C>(in_w, out_w, kernel, &split)
+            } else {
+                (0, 0)
+            };
+            let src = make_pixels::<C>(in_w, total_h, seed);
+
+            let mut want = vec![0x5a_u8; rows * out_w * C];
+            WidthPass::Portable.rows::<C>(
+                &src,
+                kernel,
+                in_w,
+                out_w,
+                y0,
+                &mut want,
+                &mut BandScratch::default(),
+            );
+
+            let avx = WidthPass::Avx2(split);
+            PAIRED_G1_CALLS.with(|c| c.set(0));
+            PAIRED_G24_CALLS.with(|c| c.set(0));
+            PAIRED_G24_FAST_ITERS.with(|c| c.set(0));
+            PAIRED_G24_FAR_ITERS.with(|c| c.set(0));
+            let mut got = vec![0xa5_u8; rows * out_w * C];
+            let mut own_scratch = BandScratch::default();
+            let sc = scratch.unwrap_or(&mut own_scratch);
+            avx.rows::<C>(&src, kernel, in_w, out_w, y0, &mut got, sc);
+            let g1_calls = PAIRED_G1_CALLS.with(std::cell::Cell::get);
+            let g24_calls = PAIRED_G24_CALLS.with(std::cell::Cell::get);
+            let fast_iters = PAIRED_G24_FAST_ITERS.with(std::cell::Cell::get);
+            let far_iters = PAIRED_G24_FAR_ITERS.with(std::cell::Cell::get);
+
+            let want_g1 = if C != 1 && whole && groups == 1 && fours > 0 {
+                rows / 2
+            } else {
+                0
+            };
+            let want_g24 = if C != 1 && whole && (2..=4).contains(&groups) && fours > 0 {
+                rows / 2
+            } else {
+                0
+            };
+            assert_eq!(
+                (g1_calls, g24_calls),
+                (want_g1, want_g24),
+                "calls C={C} in_w={in_w} out_w={out_w} G={groups} rows={rows} {label}"
+            );
+            if want_g24 > 0 {
+                let want_fast_per_pair = (near / 4)
+                    .min(fours / 4)
+                    .min((out_w * C).saturating_sub(16 - 4 * C) / (4 * C));
+                let want_far_per_pair = fours / 4 - want_fast_per_pair;
+                assert_eq!(
+                    (fast_iters, far_iters),
+                    (want_g24 * want_fast_per_pair, want_g24 * want_far_per_pair),
+                    "fast/far loop counts C={C} in_w={in_w} out_w={out_w} G={groups} {label}"
+                );
+            }
+            assert_eq!(
+                got, want,
+                "portable parity C={C} in_w={in_w} out_w={out_w} G={groups} y0={y0} rows={rows} {label}"
+            );
+
+            if rows >= 2 {
+                let row_out = out_w * C;
+                let mut sc_single = BandScratch::default();
+                for r in 0..rows {
+                    let mut single = vec![0xa5_u8; row_out];
+                    avx.rows::<C>(
+                        &src,
+                        kernel,
+                        in_w,
+                        out_w,
+                        y0 + r,
+                        &mut single,
+                        &mut sc_single,
+                    );
+                    assert_eq!(
+                        &got[r * row_out..(r + 1) * row_out],
+                        &single[..],
+                        "single-row AVX2 C={C} row={r}/{rows} in_w={in_w} out_w={out_w} G={groups} {label}"
+                    );
+                }
+            }
+            (
+                groups, g1_calls, g24_calls, fast_iters, far_iters, near, fours,
+            )
+        }
+
+        fn check_case<const C: usize>(
+            dims: (usize, usize),
+            band: (usize, usize, usize),
+            filter: PilResizeFilter,
+            quant: KernelQuantization,
+            seed: usize,
+        ) -> (usize, usize, usize, usize, usize, usize, usize) {
+            let kernel = FixedKernel::new(dims.0, dims.1, filter, quant);
+            let label = format!("filter={filter:?} quant={quant:?}");
+            check_with_kernel::<C>(dims, band, &kernel, &label, seed, None)
+        }
+
+        #[test]
+        fn paired_g24_matches_portable_across_channels_groups_widths_near_and_odd_rows() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut saw_g_c3 = [0usize; 5];
+            let mut saw_g_c4 = [0usize; 5];
+            let mut saw_near_zero = false;
+            let mut saw_near_mid = false;
+            let mut saw_near_full = false;
+            let mut saw_fast = 0usize;
+            let mut saw_far = 0usize;
+            let shapes: &[(usize, usize)] = &[
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 2),
+                (5, 2),
+                (6, 3),
+                (7, 3),
+                (8, 3),
+                (9, 4),
+                // G = 2 with output-width remainders 0..=3 across widths 64..=73
+                (120, 64),
+                (120, 65),
+                (120, 66),
+                (120, 67),
+                (120, 68),
+                (120, 69),
+                (120, 70),
+                (120, 71),
+                (120, 72),
+                (120, 73),
+                // G = 3
+                (300, 100),
+                (300, 101),
+                (300, 102),
+                (300, 103),
+                (1920, 672),
+                // G = 4
+                (400, 100),
+                (400, 101),
+                (400, 102),
+                (400, 103),
+                (1080, 336),
+                // (384, 96) hits 0 < near < fours; (80, 20) hits near == 0 (row_in < NEAR_STEPS + reach)
+                (384, 96),
+                (80, 20),
+            ];
+            for (i, &dims) in shapes.iter().enumerate() {
+                for band in [(1, 0, 1), (2, 0, 2), (3, 0, 3), (5, 2, 3), (4, 0, 4)] {
+                    let (g3, _, c3, f3_fast, f3_far, n3, f3) = check_case::<3>(
+                        dims,
+                        band,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        i + band.2,
+                    );
+                    if (2..=4).contains(&g3) && c3 > 0 {
+                        saw_g_c3[g3] += 1;
+                        saw_fast += f3_fast;
+                        saw_far += f3_far;
+                        if n3 == 0 {
+                            saw_near_zero = true;
+                        } else if n3 < f3 {
+                            saw_near_mid = true;
+                        } else {
+                            saw_near_full = true;
+                        }
+                    }
+                    let (g4, _, c4, f4_fast, f4_far, _, _) = check_case::<4>(
+                        dims,
+                        band,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        i + band.2 + 50,
+                    );
+                    if (2..=4).contains(&g4) && c4 > 0 {
+                        saw_g_c4[g4] += 1;
+                        saw_fast += f4_fast;
+                        saw_far += f4_far;
+                    }
+                }
+            }
+            // Cropped-window shapes (`near == fours == 16`) for each G in 2..=4 across w = 16..=19:
+            // C = 3 clamps fast iterations to [3, 3, 4, 4] (far [1, 1, 0, 0]); C = 4 runs [4, 4, 4, 4].
+            for target_g in 2..=4usize {
+                for (w, expected_fast_c3) in [(16usize, 3usize), (17, 3), (18, 4), (19, 4)] {
+                    let mut found = false;
+                    for k_in_w in (w + 1)..=(w * 5) {
+                        let k = FixedKernel::new(
+                            k_in_w,
+                            w,
+                            PilResizeFilter::Bicubic,
+                            KernelQuantization::TorchUint8,
+                        );
+                        let s = SplitTaps::of_width::<3>(&k);
+                        if !s.whole || s.pairs / 2 != target_g {
+                            continue;
+                        }
+                        let reach4 = 4 * 4 * (target_g - 1) + 16;
+                        let in_w = k_in_w + NEAR_STEPS + reach4;
+                        let label = format!("near_full G={target_g} k_in_w={k_in_w} w={w}");
+                        let (g3, _, c3, fast3, far3, n3, f3) =
+                            check_with_kernel::<3>((in_w, w), (3, 0, 3), &k, &label, 200 + w, None);
+                        assert_eq!((g3, c3, n3, f3), (target_g, 1, 16, 16), "{label} C=3");
+                        assert_eq!(
+                            (fast3, far3),
+                            (expected_fast_c3, 4 - expected_fast_c3),
+                            "{label} C=3 fast/far clamp"
+                        );
+                        let (g4, _, c4, fast4, far4, n4, f4) =
+                            check_with_kernel::<4>((in_w, w), (3, 0, 3), &k, &label, 300 + w, None);
+                        assert_eq!((g4, c4, n4, f4), (target_g, 1, 16, 16), "{label} C=4");
+                        assert_eq!((fast4, far4), (4, 0), "{label} C=4 fast/far");
+                        saw_near_full = true;
+                        saw_fast += fast3 + fast4;
+                        saw_far += far3 + far4;
+                        found = true;
+                        break;
+                    }
+                    assert!(
+                        found,
+                        "did not construct near==fours kernel for G={target_g} w={w}"
+                    );
+                }
+            }
+            for g in 2..=4 {
+                assert!(saw_g_c3[g] > 0, "C=3 G={g} never hit paired path");
+                assert!(saw_g_c4[g] > 0, "C=4 G={g} never hit paired path");
+            }
+            assert!(saw_near_zero, "never covered near == 0");
+            assert!(saw_near_mid, "never covered 0 < near < fours");
+            assert!(saw_near_full, "never covered near == fours");
+            assert!(saw_fast > 0, "fast loop never ran");
+            assert!(saw_far > 0, "far loop never ran");
+        }
+
+        #[test]
+        fn paired_g24_gates_isolate_g1_g24_and_g5_to_g8() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut crossed = [false; 5];
+            let mut prev_g = None;
+            for out_w in (60..=399).rev() {
+                let k = FixedKernel::new(
+                    400,
+                    out_w,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let s = SplitTaps::of_width::<3>(&k);
+                if !s.whole {
+                    continue;
+                }
+                let g = s.pairs / 2;
+                if let Some(pg) = prev_g {
+                    if pg < g && (1..=4).contains(&pg) && g == pg + 1 {
+                        crossed[pg] = true;
+                        for w in [out_w + 1, out_w] {
+                            check_case::<3>(
+                                (400, w),
+                                (4, 0, 4),
+                                PilResizeFilter::Bicubic,
+                                KernelQuantization::TorchUint8,
+                                w,
+                            );
+                            check_case::<4>(
+                                (400, w),
+                                (4, 0, 4),
+                                PilResizeFilter::Bicubic,
+                                KernelQuantization::TorchUint8,
+                                w + 7,
+                            );
+                        }
+                    }
+                }
+                prev_g = Some(g);
+            }
+            for (edge, &hit) in crossed.iter().enumerate().skip(1) {
+                assert!(hit, "never crossed G={edge} -> G={}", edge + 1);
+            }
+
+            for want_g in 5..=8usize {
+                let mut found = false;
+                for in_w in (400..=1_200).step_by(8) {
+                    let k = FixedKernel::new(
+                        in_w,
+                        100,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                    );
+                    let s = SplitTaps::of_width::<3>(&k);
+                    if !s.whole || s.pairs / 2 != want_g {
+                        continue;
+                    }
+                    let (g, g1, g24, _, _, _, _) = check_case::<3>(
+                        (in_w, 100),
+                        (4, 0, 4),
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                        want_g,
+                    );
+                    assert_eq!(g, want_g);
+                    assert_eq!((g1, g24), (0, 0), "G={want_g} must stay off paired paths");
+                    found = true;
+                    break;
+                }
+                assert!(found, "did not construct G={want_g} whole-tap kernel");
+            }
+        }
+
+        #[test]
+        fn paired_g24_c3_store16_preserves_row_b_and_c4_alpha_stays_per_row() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for (in_w, out_w) in [(240, 128), (360, 128), (480, 128)] {
+                let k = FixedKernel::new(
+                    in_w,
+                    out_w,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let src3 = make_pixels::<3>(in_w, 5, in_w);
+                let mut want3 = vec![0x5a_u8; 5 * out_w * 3];
+                let mut got3 = vec![0xa5_u8; 5 * out_w * 3];
+                WidthPass::Portable.rows::<3>(
+                    &src3,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut want3,
+                    &mut BandScratch::default(),
+                );
+                WidthPass::Avx2(SplitTaps::of_width::<3>(&k)).rows::<3>(
+                    &src3,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut got3,
+                    &mut BandScratch::default(),
+                );
+                assert_eq!(got3, want3, "C=3 {in_w}->{out_w}");
+
+                let mut src4 = make_pixels::<4>(in_w, 3, in_w + 11);
+                for x in 0..in_w {
+                    src4[x * 4 + 3] = 10;
+                    src4[(in_w + x) * 4 + 3] = 240;
+                    src4[(2 * in_w + x) * 4 + 3] = 125;
+                }
+                let mut want4 = vec![0x5a_u8; 3 * out_w * 4];
+                let mut got4 = vec![0xa5_u8; 3 * out_w * 4];
+                WidthPass::Portable.rows::<4>(
+                    &src4,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut want4,
+                    &mut BandScratch::default(),
+                );
+                WidthPass::Avx2(SplitTaps::of_width::<4>(&k)).rows::<4>(
+                    &src4,
+                    &k,
+                    in_w,
+                    out_w,
+                    0,
+                    &mut got4,
+                    &mut BandScratch::default(),
+                );
+                assert_eq!(got4, want4, "C=4 alpha per-row {in_w}->{out_w}");
+            }
+        }
+
+        #[test]
+        #[cfg_attr(
+            target_feature = "avx2",
+            ignore = "requires runtime AVX2 dispatch for the target_feature(avx2) kernel; runs on default build"
+        )]
+        fn paired_g24_panics_on_short_row_instead_of_skipping_outputs() {
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                if !std::arch::is_x86_feature_detected!("avx2") {
+                    return;
+                }
+                let k = FixedKernel::new(
+                    120,
+                    64,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let split = SplitTaps::of_width::<3>(&k);
+                assert_eq!(split.pairs / 2, 2);
+                let short = vec![0x33_u8; 8];
+                let mut out_a = vec![0xa5_u8; 64 * 3];
+                let mut out_b = vec![0xa5_u8; 64 * 3];
+                PAIRED_G24_CALLS.with(|c| c.set(0));
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    invoke_pair_g2_c3((&short, &short), 8, 0, &k, &split, (&mut out_a, &mut out_b));
+                }));
+                assert!(
+                    caught.is_err(),
+                    "short row must panic inside h_whole_fours_pair_g"
+                );
+                assert_eq!(
+                    PAIRED_G24_CALLS.with(std::cell::Cell::get),
+                    1,
+                    "panic must come from h_whole_fours_pair_g"
+                );
+            }
+        }
+
+        #[test]
+        fn paired_g24_bilinear_pillow_c1_and_dirty_scratch() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut dirty_sc = BandScratch::default();
+            let mut saw_bilinear_paired = false;
+            let mut saw_nonwhole = false;
+            for filter in [PilResizeFilter::Bicubic, PilResizeFilter::Bilinear] {
+                for quant in [KernelQuantization::TorchUint8, KernelQuantization::Pillow] {
+                    for &(in_w, out_w) in &[(240usize, 128usize), (360, 100), (480, 100)] {
+                        let k = FixedKernel::new(in_w, out_w, filter, quant);
+                        let s = SplitTaps::of_width::<3>(&k);
+                        let label = format!("filter={filter:?} quant={quant:?}");
+                        let (_, _, g24_c3, _, _, _, _) = check_with_kernel::<3>(
+                            (in_w, out_w),
+                            (3, 0, 3),
+                            &k,
+                            &label,
+                            in_w,
+                            Some(&mut dirty_sc),
+                        );
+                        let c3_len = dirty_sc.bytes.len();
+                        assert!(c3_len > 0, "C=3 case did not size scratch: {label}");
+                        dirty_sc.bytes.fill(0xcd);
+                        let (_, _, g24_c3_dirty, _, _, _, _) = check_with_kernel::<3>(
+                            (in_w, out_w),
+                            (3, 0, 3),
+                            &k,
+                            &label,
+                            in_w,
+                            Some(&mut dirty_sc),
+                        );
+                        assert_eq!(
+                            dirty_sc.bytes.len(),
+                            c3_len,
+                            "C=3 dirty repeat resized scratch: {label}"
+                        );
+                        if s.whole {
+                            let half = c3_len / 2;
+                            assert!(
+                                dirty_sc.bytes[half - 16..half].iter().all(|&b| b == 0)
+                                    && dirty_sc.bytes[c3_len - 16..].iter().all(|&b| b == 0),
+                                "C=3 h_whole_band left poisoned bytes in tail padding: {label}"
+                            );
+                        }
+                        assert_eq!(g24_c3_dirty, g24_c3);
+                        if matches!(filter, PilResizeFilter::Bilinear) && g24_c3 > 0 {
+                            saw_bilinear_paired = true;
+                        }
+                        if !s.whole {
+                            saw_nonwhole = true;
+                            assert_eq!(g24_c3, 0, "non-whole split must not call paired G24");
+                        }
+                        let (_, g1_c1, g24_c1, _, _, _, _) = check_with_kernel::<1>(
+                            (in_w, out_w),
+                            (3, 0, 3),
+                            &k,
+                            &label,
+                            in_w + 5,
+                            Some(&mut dirty_sc),
+                        );
+                        let c1_len = dirty_sc.bytes.len();
+                        assert!(c1_len > 0, "C=1 case did not size scratch: {label}");
+                        dirty_sc.bytes.fill(0xcd);
+                        let (_, g1_c1_dirty, g24_c1_dirty, _, _, _, _) = check_with_kernel::<1>(
+                            (in_w, out_w),
+                            (3, 0, 3),
+                            &k,
+                            &label,
+                            in_w + 5,
+                            Some(&mut dirty_sc),
+                        );
+                        assert_eq!(
+                            dirty_sc.bytes.len(),
+                            c1_len,
+                            "C=1 dirty repeat resized scratch: {label}"
+                        );
+                        if SplitTaps::of_width::<1>(&k).whole {
+                            let half = c1_len / 2;
+                            assert!(
+                                dirty_sc.bytes[half - 16..half].iter().all(|&b| b == 0)
+                                    && dirty_sc.bytes[c1_len - 16..].iter().all(|&b| b == 0),
+                                "C=1 h_whole_band left poisoned bytes in tail padding: {label}"
+                            );
+                        }
+                        assert_eq!((g1_c1, g24_c1), (0, 0), "C=1 must never call paired paths");
+                        assert_eq!(
+                            (g1_c1_dirty, g24_c1_dirty),
+                            (0, 0),
+                            "C=1 dirty repeat must never call paired paths"
+                        );
+                    }
+                }
+            }
+            assert!(
+                saw_bilinear_paired,
+                "Bilinear whole-tap never hit paired G24"
+            );
+            assert!(saw_nonwhole, "never exercised non-whole Pillow split");
+        }
+
+        #[test]
+        fn paired_g24_dirty_pooled_resize_reuses_buffer_and_matches_portable() {
+            let runs_avx2_rows = WidthPass::runs_avx2_rows();
+            static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+            // 960x320 -> 320x320 (307,200 B >= 256 KiB, G = 3 whole-tap bicubic).
+            let (in_w, in_h, out_w, out_h) = (960usize, 320usize, 320usize, 320usize);
+            let src = make_pixels::<3>(in_w, in_h, 42);
+            let k = FixedKernel::new(
+                in_w,
+                out_w,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            let split = SplitTaps::of_width::<3>(&k);
+            assert!(split.whole && (2..=4).contains(&(split.pairs / 2)));
+            let mut want = vec![0x5a_u8; out_w * out_h * 3];
+            WidthPass::Portable.rows::<3>(
+                &src,
+                &k,
+                in_w,
+                out_w,
+                0,
+                &mut want,
+                &mut BandScratch::default(),
+            );
+            buffer_pool::with_pool(&POOL, || {
+                let len = out_w * out_h * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xa5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                PAIRED_G24_CALLS.with(|c| c.set(0));
+                let got = resize_pil_bytes_in::<3>(
+                    &src,
+                    (in_w as u32, in_h as u32),
+                    (out_w as u32, out_h as u32),
+                    (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                    Buffers::Pooled,
+                );
+                assert_eq!(
+                    got.as_ptr(),
+                    addr,
+                    "pooled output did not reuse dirty buffer"
+                );
+                if runs_avx2_rows {
+                    assert!(
+                        PAIRED_G24_CALLS.with(std::cell::Cell::get) > 0,
+                        "pooled resize did not run paired G24 path"
+                    );
+                }
+                assert_eq!(
+                    got, want,
+                    "dirty pooled resize diverged from portable width pass"
+                );
+                buffer_pool::recycle(got);
+
+                // Two-dimensional banded resize through pooled `mid` and output buffers (>= 256 KiB).
+                let src2 = make_pixels::<3>(960, 640, 99);
+                let fresh = resize_pil_bytes_in::<3>(
+                    &src2,
+                    (960, 640),
+                    (320, 320),
+                    (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                    Buffers::Fresh,
+                );
+                let mut dirty_out = Buffers::Pooled.output(320 * 320 * 3);
+                dirty_out.fill(0xa5);
+                let out_addr = dirty_out.as_ptr();
+                buffer_pool::recycle(dirty_out);
+                PAIRED_G24_CALLS.with(|c| c.set(0));
+                let pooled = resize_pil_bytes_in::<3>(
+                    &src2,
+                    (960, 640),
+                    (320, 320),
+                    (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                    Buffers::Pooled,
+                );
+                assert_eq!(
+                    pooled.as_ptr(),
+                    out_addr,
+                    "2D banded pooled output not reused"
+                );
+                if runs_avx2_rows {
+                    assert!(
+                        PAIRED_G24_CALLS.with(std::cell::Cell::get) > 0,
+                        "2D banded resize did not run paired G24 path"
+                    );
+                }
+                assert_eq!(
+                    pooled, fresh,
+                    "2D banded dirty pooled resize diverged from fresh"
+                );
+                buffer_pool::recycle(pooled);
+            });
         }
     }
 }
@@ -7555,8 +9081,219 @@ fn torch_aa_sums_to_window_try_avx2(_sums: &[[[f32; 4]; 8]], _dst: &mut [f32]) -
     false
 }
 
+#[cfg(target_arch = "x86_64")]
+const TORCH_AA_VERT_TILE: usize = 32;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn eval_vert_4([r0, r1, r2, r3]: [f32; 4], [w0, w1, w2, w3]: [f32; 4]) -> f32 {
+    let v = w0 * r0;
+    w3.mul_add(r3, w2.mul_add(r2, w1.mul_add(r1, v)))
+}
+
+/// Register-tiled 4-tap vertical accumulation for `torch_aa`: accumulates 32-float tiles with
+/// `w0 * r0` followed by three fused `mul_add` taps (`torch_aa_plain_until(4) == 0`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn torch_aa_vert_4_body(
+    dst: &mut [f32],
+    rows: &[f32],
+    row: usize,
+    first: usize,
+    kept: usize,
+    weights: &[f32],
+) {
+    let srows: [&[f32]; 4] = std::array::from_fn(|k| &rows[((first + k) % kept) * row..][..row]);
+    let ws: [f32; 4] = std::array::from_fn(|k| weights[k]);
+    let (dst_tiles, dst_rem) = dst.as_chunks_mut::<TORCH_AA_VERT_TILE>();
+    let n_tiles = dst_tiles.len();
+    let tile_rows: [&[[f32; TORCH_AA_VERT_TILE]]; 4] =
+        std::array::from_fn(|k| &srows[k].as_chunks::<TORCH_AA_VERT_TILE>().0[..n_tiles]);
+    for ti in 0..n_tiles {
+        let [r0, r1, r2, r3] = [
+            &tile_rows[0][ti],
+            &tile_rows[1][ti],
+            &tile_rows[2][ti],
+            &tile_rows[3][ti],
+        ];
+        dst_tiles[ti] = std::array::from_fn(|k| eval_vert_4([r0[k], r1[k], r2[k], r3[k]], ws));
+    }
+    if !dst_rem.is_empty() {
+        let off = n_tiles * TORCH_AA_VERT_TILE;
+        let rem = dst_rem.len();
+        let [r0, r1, r2, r3]: [&[f32]; 4] = std::array::from_fn(|k| &srows[k][off..off + rem]);
+        for i in 0..rem {
+            dst_rem[i] = eval_vert_4([r0[i], r1[i], r2[i], r3[i]], ws);
+        }
+    }
+}
+
+/// Dispatches the 4-tap register-tiled vertical pass on `x86_64+fma`; returns `false` on non-FMA
+/// and non-`x86_64` targets so no scalar FMA clone is emitted.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+fma"))]
+#[inline(never)]
+fn torch_aa_vert_4(
+    dst: &mut [f32],
+    rows: &[f32],
+    row: usize,
+    first: usize,
+    kept: usize,
+    weights: &[f32],
+) -> bool {
+    multiversion::target::match_target! {
+        "x86_64+fma" => {
+            torch_aa_vert_4_body(dst, rows, row, first, kept, weights);
+            true
+        }
+        _ => {
+            let _ = (dst, rows, row, first, kept, weights);
+            false
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn torch_aa_vert_4(
+    _dst: &mut [f32],
+    _rows: &[f32],
+    _row: usize,
+    _first: usize,
+    _kept: usize,
+    _weights: &[f32],
+) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn eval_vert_6_init(r: [f32; 6], w: [f32; 6]) -> f32 {
+    let v = w[0] * r[0];
+    let v = v + w[1] * r[1];
+    let v = v + w[2] * r[2];
+    let v = v + w[3] * r[3];
+    let v = v + w[4] * r[4];
+    v + w[5] * r[5]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn eval_vert_tail<const TAIL: usize>(acc: f32, r: [f32; TAIL], w: [f32; TAIL]) -> f32 {
+    const { assert!(TAIL == 5 || TAIL == 6) };
+    let v = acc + w[0] * r[0];
+    let v = v + w[1] * r[1];
+    let v = v + w[2] * r[2];
+    let v = w[3].mul_add(r[3], v);
+    let v = w[4].mul_add(r[4], v);
+    if TAIL == 6 {
+        w[5].mul_add(r[5], v)
+    } else {
+        v
+    }
+}
+
+/// Column-blocked 11- and 12-tap vertical accumulation for `torch_aa` (`TAIL = 5` for 11, `6` for
+/// 12): folds taps `0..6` then `6..6+TAIL` per 32-float block so the working set stays
+/// L1D-resident while preserving `torch_aa_plain_until` order (8 plain, 2/3 fused taps).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn torch_aa_vert_wide_body<const TAIL: usize>(
+    dst: &mut [f32],
+    rows: &[f32],
+    row: usize,
+    first: usize,
+    kept: usize,
+    weights: &[f32],
+) {
+    const { assert!(TAIL == 5 || TAIL == 6) };
+    let (dst_tiles, dst_rem) = dst.as_chunks_mut::<TORCH_AA_VERT_TILE>();
+    let n_tiles = dst_tiles.len();
+    let w0: [f32; 6] = std::array::from_fn(|k| weights[k]);
+    let w1: [f32; TAIL] = std::array::from_fn(|k| weights[6 + k]);
+    let t0: [&[[f32; TORCH_AA_VERT_TILE]]; 6] = std::array::from_fn(|k| {
+        &rows[((first + k) % kept) * row..][..row]
+            .as_chunks::<TORCH_AA_VERT_TILE>()
+            .0[..n_tiles]
+    });
+    let t1: [&[[f32; TORCH_AA_VERT_TILE]]; TAIL] = std::array::from_fn(|k| {
+        &rows[((first + 6 + k) % kept) * row..][..row]
+            .as_chunks::<TORCH_AA_VERT_TILE>()
+            .0[..n_tiles]
+    });
+    for ti in 0..n_tiles {
+        let mut acc: [f32; TORCH_AA_VERT_TILE] =
+            std::array::from_fn(|j| eval_vert_6_init(std::array::from_fn(|k| t0[k][ti][j]), w0));
+        for j in 0..TORCH_AA_VERT_TILE {
+            acc[j] = eval_vert_tail(acc[j], std::array::from_fn(|k| t1[k][ti][j]), w1);
+        }
+        dst_tiles[ti] = acc;
+    }
+    if !dst_rem.is_empty() {
+        let off = n_tiles * TORCH_AA_VERT_TILE;
+        let rem = dst_rem.len();
+        let r0: [&[f32]; 6] =
+            std::array::from_fn(|k| &rows[((first + k) % kept) * row + off..][..rem]);
+        let r1: [&[f32]; TAIL] =
+            std::array::from_fn(|k| &rows[((first + 6 + k) % kept) * row + off..][..rem]);
+        for i in 0..rem {
+            let a = eval_vert_6_init(std::array::from_fn(|k| r0[k][i]), w0);
+            dst_rem[i] = eval_vert_tail(a, std::array::from_fn(|k| r1[k][i]), w1);
+        }
+    }
+}
+
+/// Dispatches the column-blocked 11- or 12-tap vertical pass on `x86_64+fma`; returns `false` on
+/// non-FMA and non-`x86_64` targets so no scalar FMA clone is emitted.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+fma"))]
+#[inline(never)]
+fn torch_aa_vert_wide<const TAIL: usize>(
+    dst: &mut [f32],
+    rows: &[f32],
+    row: usize,
+    first: usize,
+    kept: usize,
+    weights: &[f32],
+) -> bool {
+    multiversion::target::match_target! {
+        "x86_64+fma" => {
+            torch_aa_vert_wide_body::<TAIL>(dst, rows, row, first, kept, weights);
+            true
+        }
+        _ => {
+            let _ = (dst, rows, row, first, kept, weights);
+            false
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn torch_aa_vert_wide<const TAIL: usize>(
+    _dst: &mut [f32],
+    _rows: &[f32],
+    _row: usize,
+    _first: usize,
+    _kept: usize,
+    _weights: &[f32],
+) -> bool {
+    false
+}
+
 #[inline(always)]
 fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    torch_aa_passes_impl::<F, WIDTH_KEPT, false>(data, in_w, x, y, sample)
+}
+
+#[inline(always)]
+fn torch_aa_passes_impl<F: FnMut(&[f32]), const WIDTH_KEPT: bool, const USE_VERT_SPEC: bool>(
     data: &[u8],
     in_w: usize,
     x: &TorchAaAxis<'_>,
@@ -7718,40 +9455,64 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
                 break;
             }
             let first = start % kept;
-            let wrapped = (first + count).saturating_sub(kept);
-            let mut taps = y.weights[written][..count].iter().zip(
-                rows[first * row..(first + count - wrapped) * row]
-                    .chunks_exact(row)
-                    .chain(rows[..wrapped * row].chunks_exact(row)),
-            );
             let base = in_strip * row;
-            let first = taps.next();
-            if out.len() == base {
-                match first {
-                    Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
-                    None => out.resize(base + row, 0.0),
+            let ran_spec = if USE_VERT_SPEC && matches!(count, 4 | 11 | 12) {
+                if out.len() == base {
+                    // Keep `out` non-escaping here: passing `&mut out` to an out-of-line appending
+                    // kernel slows the surrounding generic vertical loop on 1080p and 4K rows.
+                    out.resize(base + row, 0.0);
+                }
+                let dst = &mut out[base..][..row];
+                match count {
+                    4 => torch_aa_vert_4(dst, rows, row, first, kept, &y.weights[written]),
+                    11 => torch_aa_vert_wide::<5>(dst, rows, row, first, kept, &y.weights[written]),
+                    12 => torch_aa_vert_wide::<6>(dst, rows, row, first, kept, &y.weights[written]),
+                    _ => false,
                 }
             } else {
-                let dst = &mut out[base..][..row];
-                match first {
-                    Some((&weight, src)) => {
-                        for (d, &v) in dst.iter_mut().zip(src) {
-                            *d = weight * v;
-                        }
+                false
+            };
+            #[cfg(test)]
+            if ran_spec {
+                torch_aa_test::record_vert_specialized(count);
+            }
+            if !ran_spec {
+                #[cfg(test)]
+                torch_aa_test::record_vert_generic();
+                let wrapped = (first + count).saturating_sub(kept);
+                let mut taps = y.weights[written][..count].iter().zip(
+                    rows[first * row..(first + count - wrapped) * row]
+                        .chunks_exact(row)
+                        .chain(rows[..wrapped * row].chunks_exact(row)),
+                );
+                let first = taps.next();
+                if out.len() == base {
+                    match first {
+                        Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
+                        None => out.resize(base + row, 0.0),
                     }
-                    // A strip holds the rows of the strip before.
-                    None => dst.fill(0.0),
+                } else {
+                    let dst = &mut out[base..][..row];
+                    match first {
+                        Some((&weight, src)) => {
+                            for (d, &v) in dst.iter_mut().zip(src) {
+                                *d = weight * v;
+                            }
+                        }
+                        // A strip holds the rows of the strip before.
+                        None => dst.fill(0.0),
+                    }
                 }
-            }
-            let dst = &mut out[base..][..row];
-            for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
-                for (d, &v) in dst.iter_mut().zip(src) {
-                    *d += weight * v;
+                let dst = &mut out[base..][..row];
+                for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
+                    for (d, &v) in dst.iter_mut().zip(src) {
+                        *d += weight * v;
+                    }
                 }
-            }
-            for (&weight, src) in taps {
-                for (d, &v) in dst.iter_mut().zip(src) {
-                    *d = weight.mul_add(v, *d);
+                for (&weight, src) in taps {
+                    for (d, &v) in dst.iter_mut().zip(src) {
+                        *d = weight.mul_add(v, *d);
+                    }
                 }
             }
             written += 1;
@@ -7796,7 +9557,7 @@ fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
-    torch_aa_passes(data, in_w, x, y, sample)
+    torch_aa_passes_impl::<F, false, true>(data, in_w, x, y, sample)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -7809,7 +9570,7 @@ fn torch_aa_passes_fma_kept_width<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
-    torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
+    torch_aa_passes_impl::<F, true, true>(data, in_w, x, y, sample)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9315,7 +11076,46 @@ mod torch_aa_test {
         static SUMS_AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
         static SUMS_AVX2_QUAD_PAIRS: Cell<usize> = const { Cell::new(0) };
         static SUMS_AVX2_ODD_ROWS: Cell<usize> = const { Cell::new(0) };
+        static VERT_CONST_4: Cell<usize> = const { Cell::new(0) };
+        static VERT_CONST_11: Cell<usize> = const { Cell::new(0) };
+        static VERT_CONST_12: Cell<usize> = const { Cell::new(0) };
+        static VERT_GENERIC: Cell<usize> = const { Cell::new(0) };
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_vert_specialized(count: usize) {
+        match count {
+            4 => VERT_CONST_4.set(VERT_CONST_4.get() + 1),
+            11 => VERT_CONST_11.set(VERT_CONST_11.get() + 1),
+            12 => VERT_CONST_12.set(VERT_CONST_12.get() + 1),
+            _ => panic!("unexpected specialized vertical tap count {count}"),
+        }
+    }
+
+    pub(super) fn record_vert_generic() {
+        VERT_GENERIC.set(VERT_GENERIC.get() + 1);
+    }
+
+    pub(super) fn take_vert_taps() -> (usize, usize, usize, usize) {
+        (
+            VERT_CONST_4.replace(0),
+            VERT_CONST_11.replace(0),
+            VERT_CONST_12.replace(0),
+            VERT_GENERIC.replace(0),
+        )
+    }
+
+    /// True when `torch_aa_passes_with_fma` enters the FMA road and runs `torch_aa_vert_4` (no
+    /// AVX-512 float `torch_aa` arm exists, so AVX-512 hosts also run it; non-x86 runs generic).
+    pub(super) fn vert_4_available() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            !FMA_HIDDEN.get() && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -14422,20 +16222,21 @@ mod tests {
         }
     }
 
+    fn torch_aa_reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
+        let plain = torch_aa_plain_until(taps.len());
+        let mut sum = 0.0_f32;
+        for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
+            sum = match k {
+                0 => weight * value,
+                k if k <= plain => sum + weight * value,
+                _ => weight.mul_add(value, sum),
+            };
+        }
+        sum
+    }
+
     #[test]
     fn the_torch_passes_sum_every_value_in_the_reference_order_at_every_width() {
-        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
-            let plain = torch_aa_plain_until(taps.len());
-            let mut sum = 0.0_f32;
-            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
-                sum = match k {
-                    0 => weight * value,
-                    k if k <= plain => sum + weight * value,
-                    _ => weight.mul_add(value, sum),
-                };
-            }
-            sum
-        }
         let (out_w, out_h) = (5_usize, 4_usize);
         for (width, height) in [
             (1_usize, 1_usize),
@@ -14469,14 +16270,14 @@ mod tests {
                     let (start, count) = x_bounds[x];
                     let row = &data[y * width * 3..][..width * 3];
                     let values = (start..start + count).map(|j| f32::from(row[j * 3 + c]));
-                    reference(&x_weights[x][..count], values)
+                    torch_aa_reference(&x_weights[x][..count], values)
                 })
                 .collect();
             for (i, &value) in got.iter().enumerate() {
                 let (y, at) = (i / (out_w * 3), i % (out_w * 3));
                 let (start, count) = y_bounds[y];
                 let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
-                let want = reference(&y_weights[y][..count], values);
+                let want = torch_aa_reference(&y_weights[y][..count], values);
                 assert_eq!(
                     value.to_bits(),
                     want.to_bits(),
@@ -15052,18 +16853,6 @@ mod tests {
 
     #[test]
     fn the_torch_passes_read_every_byte_through_its_own_channel() {
-        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
-            let plain = torch_aa_plain_until(taps.len());
-            let mut sum = 0.0_f32;
-            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
-                sum = match k {
-                    0 => weight * value,
-                    k if k <= plain => sum + weight * value,
-                    _ => weight.mul_add(value, sum),
-                };
-            }
-            sum
-        }
         let sample = |channel: usize, byte: u8| match channel {
             0 => f32::from(byte) * 0.75 - 3.0,
             1 => 250.0 - f32::from(byte),
@@ -15093,7 +16882,7 @@ mod tests {
                         let (start, count) = x_bounds[x];
                         let row = &data[y * width * 3..][..width * 3];
                         let values = (start..start + count).map(|j| sample(c, row[j * 3 + c]));
-                        reference(&x_weights[x][..count], values)
+                        torch_aa_reference(&x_weights[x][..count], values)
                     })
                     .collect();
                 let want: Vec<u32> = (0..out_h * out_w * 3)
@@ -15101,7 +16890,7 @@ mod tests {
                         let (y, at) = (i / (out_w * 3), i % (out_w * 3));
                         let (start, count) = y_bounds[y];
                         let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
-                        reference(&y_weights[y][..count], values).to_bits()
+                        torch_aa_reference(&y_weights[y][..count], values).to_bits()
                     })
                     .collect();
                 let x = TorchAaAxis {
@@ -15637,6 +17426,394 @@ mod tests {
                 bits(&last),
                 bits(&whole[whole.len() - last.len()..]),
                 "the last strip of {strip} rows"
+            );
+        }
+    }
+
+    fn torch_aa_vert_scalar_ref(
+        rows: &[f32],
+        row: usize,
+        first: usize,
+        kept: usize,
+        weights: &[f32],
+        count: usize,
+    ) -> Vec<f32> {
+        (0..row)
+            .map(|i| {
+                torch_aa_reference(
+                    &weights[..count],
+                    (0..count).map(|t| rows[((first + t) % kept) * row + i]),
+                )
+            })
+            .collect()
+    }
+
+    fn torch_aa_resize_scalar_ref(
+        data: &[u8],
+        in_w: usize,
+        in_h: usize,
+        out_w: usize,
+        out_h: usize,
+    ) -> Vec<f32> {
+        let (xb, xw) = torch_aa_weights(in_w, out_w, TorchAaFilter::Bicubic);
+        let (yb, yw) = torch_aa_weights(in_h, out_h, TorchAaFilter::Bicubic);
+        let row = out_w * 3;
+        let mid: Vec<f32> = (0..in_h * row)
+            .map(|i| {
+                let (y, x, c) = (i / row, i / 3 % out_w, i % 3);
+                let (start, count) = xb[x];
+                let src = &data[y * in_w * 3..][..in_w * 3];
+                torch_aa_reference(
+                    &xw[x][..count],
+                    (start..start + count).map(|j| f32::from(src[j * 3 + c])),
+                )
+            })
+            .collect();
+        let mut out = vec![0.0_f32; out_h * row];
+        for oy in 0..out_h {
+            let (start, count) = yb[oy];
+            let r = torch_aa_vert_scalar_ref(&mid, row, start, in_h, &yw[oy], count);
+            out[oy * row..(oy + 1) * row].copy_from_slice(&r);
+        }
+        out
+    }
+
+    #[test]
+    fn torch_aa_vert_4_matches_scalar_and_dispatches_by_count() {
+        let to_bits = |s: &[f32]| -> Vec<u32> { s.iter().map(|v| v.to_bits()).collect() };
+        let expect_vert_4 = torch_aa_test::vert_4_available();
+
+        let weights = [0.193_71_f32, 0.317_19_f32, 0.289_43_f32, 0.199_67_f32];
+        let mut split_diff_found = false;
+        for &kept in &[4usize, 8] {
+            for &row in &[3usize, 6, 30, 32, 33, 63, 64, 67, 96, 105] {
+                let rows: Vec<f32> = (0..kept * row)
+                    .map(|i| {
+                        ((i.wrapping_mul(73).wrapping_add(19) % 256) as f32) * 1.137_19 - 87.31
+                    })
+                    .collect();
+                for &first in &[0usize, 1, kept - 1, kept - 2] {
+                    let want = torch_aa_vert_scalar_ref(&rows, row, first, kept, &weights, 4);
+                    let mut got = vec![f32::from_bits(0x7fc0_dead); row];
+                    let ran = torch_aa_vert_4(&mut got, &rows, row, first, kept, &weights);
+                    assert_eq!(ran, expect_vert_4, "vert_4 dispatch mismatch");
+                    if ran {
+                        assert_eq!(
+                            to_bits(&got),
+                            to_bits(&want),
+                            "vert_4 parity kept={kept} row={row} first={first}"
+                        );
+                    }
+                    let mut shifted = vec![0.0_f32; row];
+                    let r0 = &rows[(first % kept) * row..][..row];
+                    let r1 = &rows[((first + 1) % kept) * row..][..row];
+                    let r2 = &rows[((first + 2) % kept) * row..][..row];
+                    let r3 = &rows[((first + 3) % kept) * row..][..row];
+                    for i in 0..row {
+                        let v = weights[0] * r0[i] + weights[1] * r1[i];
+                        shifted[i] = weights[3].mul_add(r3[i], weights[2].mul_add(r2[i], v));
+                    }
+                    if to_bits(&shifted) != to_bits(&want) {
+                        split_diff_found = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            split_diff_found,
+            "4-tap test inputs must distinguish moving the plain/FMA split by one tap"
+        );
+
+        let (iw, ih, ow, oh) = (41usize, 360usize, 23usize, 384usize);
+        let img360: Vec<u8> = (0..iw * ih * 3)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) % 256) as u8)
+            .collect();
+        let want360 = torch_aa_resize_scalar_ref(&img360, iw, ih, ow, oh);
+        let _ = torch_aa_test::take_vert_taps();
+        let got360 =
+            resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, ow as u32, oh as u32)
+                .unwrap();
+        let want_360 = if expect_vert_4 {
+            (380, 0, 0, 4)
+        } else {
+            (0, 0, 0, 384)
+        };
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_360,
+            "360p 4-tap dispatch"
+        );
+        assert_eq!(to_bits(&got360), to_bits(&want360), "360p odd-width parity");
+
+        let _ = torch_aa_test::take();
+        let _ = torch_aa_test::take_vert_taps();
+        let got360_kept =
+            resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, iw as u32, oh as u32)
+                .unwrap();
+        assert_eq!(
+            torch_aa_test::take(),
+            Some(true),
+            "41x360 -> 41x384 must take kept-width body"
+        );
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_360,
+            "360p kept-width 4-tap dispatch"
+        );
+        assert_eq!(
+            to_bits(&got360_kept),
+            to_bits(&torch_aa_resize_scalar_ref(&img360, iw, ih, iw, oh)),
+            "360p kept-width bit parity"
+        );
+
+        let w360 = TorchAaBicubicWeights::new(iw as u32, ih as u32, ow as u32, oh as u32).unwrap();
+        let mut sc = TorchAaScratch::default();
+        let mut stripped = Vec::with_capacity(want360.len());
+        let _ = torch_aa_test::take_vert_taps();
+        w360.resize_strips_with_scratch(&img360, 16, &mut sc, |s| stripped.extend_from_slice(s))
+            .unwrap();
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_360,
+            "360p multi-strip dispatch"
+        );
+        assert_eq!(
+            to_bits(&stripped),
+            to_bits(&want360),
+            "360p multi-strip parity"
+        );
+
+        let _ = torch_aa_test::take_vert_taps();
+        let got_nofma = torch_aa_test::without_fma(|| {
+            resize_bicubic_torch_aa_f32(&img360, iw as u32, ih as u32, ow as u32, oh as u32)
+                .unwrap()
+        });
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            (0, 0, 0, 384),
+            "without_fma must stay on generic road"
+        );
+        assert_eq!(to_bits(&got_nofma), to_bits(&want360), "without_fma parity");
+
+        let (iw3, ih3, ow3, oh3) = (19usize, 60usize, 11usize, 48usize);
+        let img_n: Vec<u8> = (0..iw3 * ih3 * 3)
+            .map(|i| ((i.wrapping_mul(29).wrapping_add(3)) % 256) as u8)
+            .collect();
+        let (yb3, _) = torch_aa_weights(ih3, oh3, TorchAaFilter::Bicubic);
+        let n4 = yb3.iter().filter(|&&(_, c)| c == 4).count();
+        let n5 = yb3.iter().filter(|&&(_, c)| c == 5).count();
+        assert!(
+            n4 > 0 && n5 > 0,
+            "expected both 4- and 5-tap rows: {n4}/{n5}"
+        );
+        let _ = torch_aa_test::take_vert_taps();
+        let got_n =
+            resize_bicubic_torch_aa_f32(&img_n, iw3 as u32, ih3 as u32, ow3 as u32, oh3 as u32)
+                .unwrap();
+        let want_n = if expect_vert_4 {
+            (n4, 0, 0, oh3 - n4)
+        } else {
+            (0, 0, 0, oh3)
+        };
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_n,
+            "count 5 neighbor must stay on generic road"
+        );
+        assert_eq!(
+            to_bits(&got_n),
+            to_bits(&torch_aa_resize_scalar_ref(&img_n, iw3, ih3, ow3, oh3)),
+            "count 4/5 neighbor bit parity"
+        );
+    }
+
+    #[test]
+    fn torch_aa_vert_wide_matches_scalar_and_dispatches_by_count() {
+        let to_bits = |s: &[f32]| -> Vec<u32> { s.iter().map(|v| v.to_bits()).collect() };
+        let expect_fma = torch_aa_test::vert_4_available();
+
+        let weights12 = [
+            -0.017_31_f32,
+            0.031_47,
+            0.089_13,
+            0.143_29,
+            0.178_51,
+            0.181_19,
+            0.159_83,
+            0.118_71,
+            0.071_23,
+            0.034_67,
+            0.013_19,
+            -0.003_91,
+        ];
+        for count in [11usize, 12] {
+            let mut split_diff_found = false;
+            for &kept in &[count, 16] {
+                for &row in &[3usize, 31, 32, 33, 63, 64, 67, 99, 129] {
+                    let rows: Vec<f32> = (0..kept * row)
+                        .map(|i| {
+                            ((i.wrapping_mul(79).wrapping_add(23) % 256) as f32) * 1.173_13 - 91.47
+                        })
+                        .collect();
+                    for &first in &[0usize, 1, kept - 1, kept - 5] {
+                        let want =
+                            torch_aa_vert_scalar_ref(&rows, row, first, kept, &weights12, count);
+                        let mut got = vec![f32::from_bits(0x7fc0_dead); row];
+                        let ran = if count == 12 {
+                            torch_aa_vert_wide::<6>(&mut got, &rows, row, first, kept, &weights12)
+                        } else {
+                            torch_aa_vert_wide::<5>(
+                                &mut got,
+                                &rows,
+                                row,
+                                first,
+                                kept,
+                                &weights12[..11],
+                            )
+                        };
+                        assert_eq!(ran, expect_fma, "vert_{count} dispatch mismatch");
+                        if ran {
+                            assert_eq!(
+                                to_bits(&got),
+                                to_bits(&want),
+                                "vert_{count} parity kept={kept} row={row} first={first}"
+                            );
+                        }
+                        let shifted: Vec<f32> = (0..row)
+                            .map(|i| {
+                                let mut acc = weights12[0] * rows[(first % kept) * row + i];
+                                for t in 1..8 {
+                                    acc += weights12[t] * rows[((first + t) % kept) * row + i];
+                                }
+                                for t in 8..count {
+                                    acc = weights12[t]
+                                        .mul_add(rows[((first + t) % kept) * row + i], acc);
+                                }
+                                acc
+                            })
+                            .collect();
+                        if to_bits(&shifted) != to_bits(&want) {
+                            split_diff_found = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                split_diff_found,
+                "{count}-tap inputs must distinguish moving the plain/FMA split by one tap"
+            );
+        }
+
+        let (iw, ih, ow, oh) = (37usize, 1080usize, 23usize, 384usize);
+        let img1080: Vec<u8> = (0..iw * ih * 3)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) % 256) as u8)
+            .collect();
+        let want1080 = torch_aa_resize_scalar_ref(&img1080, iw, ih, ow, oh);
+        let want_1080 = if expect_fma {
+            (0, 284, 96, 4)
+        } else {
+            (0, 0, 0, 384)
+        };
+
+        let _ = torch_aa_test::take_vert_taps();
+        let got1080 =
+            resize_bicubic_torch_aa_f32(&img1080, iw as u32, ih as u32, ow as u32, oh as u32)
+                .unwrap();
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_1080,
+            "1080p changed-width 11/12-tap dispatch"
+        );
+        assert_eq!(to_bits(&got1080), to_bits(&want1080), "1080p bit parity");
+
+        let _ = torch_aa_test::take();
+        let _ = torch_aa_test::take_vert_taps();
+        let got1080_kept =
+            resize_bicubic_torch_aa_f32(&img1080, iw as u32, ih as u32, iw as u32, oh as u32)
+                .unwrap();
+        assert_eq!(
+            torch_aa_test::take(),
+            Some(true),
+            "37x1080 -> 37x384 must take kept-width body"
+        );
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            want_1080,
+            "1080p kept-width 11/12-tap dispatch"
+        );
+        assert_eq!(
+            to_bits(&got1080_kept),
+            to_bits(&torch_aa_resize_scalar_ref(&img1080, iw, ih, iw, oh)),
+            "1080p kept-width bit parity"
+        );
+
+        let w1080 = TorchAaBicubicWeights::new(iw as u32, ih as u32, ow as u32, oh as u32).unwrap();
+        for strip in [1usize, 16] {
+            let mut sc = TorchAaScratch::default();
+            let mut stripped = Vec::with_capacity(want1080.len());
+            let _ = torch_aa_test::take_vert_taps();
+            w1080
+                .resize_strips_with_scratch(&img1080, strip, &mut sc, |s| {
+                    stripped.extend_from_slice(s);
+                })
+                .unwrap();
+            assert_eq!(
+                torch_aa_test::take_vert_taps(),
+                want_1080,
+                "1080p strip={strip} dispatch"
+            );
+            assert_eq!(
+                to_bits(&stripped),
+                to_bits(&want1080),
+                "1080p strip={strip} reuse parity"
+            );
+        }
+
+        let _ = torch_aa_test::take_vert_taps();
+        let got_nofma = torch_aa_test::without_fma(|| {
+            resize_bicubic_torch_aa_f32(&img1080, iw as u32, ih as u32, ow as u32, oh as u32)
+                .unwrap()
+        });
+        assert_eq!(
+            torch_aa_test::take_vert_taps(),
+            (0, 0, 0, 384),
+            "1080p without_fma must stay on generic road"
+        );
+        assert_eq!(
+            to_bits(&got_nofma),
+            to_bits(&want1080),
+            "1080p without_fma parity"
+        );
+
+        for (nh, target_taps) in [(900usize, 10usize), (1280, 13)] {
+            let (yb, _) = torch_aa_weights(nh, oh, TorchAaFilter::Bicubic);
+            let n_target = yb.iter().filter(|&&(_, c)| c == target_taps).count();
+            let n4 = yb.iter().filter(|&&(_, c)| c == 4).count();
+            let n11 = yb.iter().filter(|&&(_, c)| c == 11).count();
+            let n12 = yb.iter().filter(|&&(_, c)| c == 12).count();
+            assert!(
+                n_target > 0,
+                "expected {target_taps}-tap neighbor rows for {nh}->{oh}"
+            );
+            let img_n: Vec<u8> = (0..11 * nh * 3)
+                .map(|i| ((i.wrapping_mul(31).wrapping_add(5)) % 256) as u8)
+                .collect();
+            let _ = torch_aa_test::take_vert_taps();
+            let got_n = resize_bicubic_torch_aa_f32(&img_n, 11, nh as u32, 7, oh as u32).unwrap();
+            let want_n = if expect_fma {
+                (n4, n11, n12, oh - n4 - n11 - n12)
+            } else {
+                (0, 0, 0, oh)
+            };
+            assert_eq!(
+                torch_aa_test::take_vert_taps(),
+                want_n,
+                "count {target_taps} neighbor must stay on generic road"
+            );
+            assert_eq!(
+                to_bits(&got_n),
+                to_bits(&torch_aa_resize_scalar_ref(&img_n, 11, nh, 7, oh)),
+                "count {target_taps} neighbor parity"
             );
         }
     }

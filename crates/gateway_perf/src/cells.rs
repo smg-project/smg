@@ -13,10 +13,10 @@ use serde_json::{json, Value};
 
 pub use crate::results::{Results, SideResults};
 use crate::{
-    bed::{enqueue, Bed, BedConfig, ScriptCounts},
-    counters::{parse_jemalloc, settled_snapshot, snapshot, PerfStat, Snapshot},
+    bed::{enqueue, script_delta, Bed, BedConfig, ScriptCounts},
+    counters::{parse_jemalloc, settled_snapshot_with, snapshot, PerfStat, Snapshot},
     gate, hms, loadavg, now_seconds,
-    paths::{answers, interleaved_order, PathSpec},
+    paths::{answer, interleaved_order, PathSpec},
     py_g,
     report::{numbers_table, thousands},
     SIDES,
@@ -229,6 +229,16 @@ fn measure(
     spec: Option<&PathSpec>,
     cdir: &Path,
 ) -> Result<Measured> {
+    measure_with(settings, bed, spec, cdir, thread::sleep)
+}
+
+fn measure_with(
+    settings: &Settings,
+    bed: &Bed,
+    spec: Option<&PathSpec>,
+    cdir: &Path,
+    mut wait: impl FnMut(Duration),
+) -> Result<Measured> {
     let rate = spec.map_or(0.0, |s| s.rate * settings.rate_scale);
     let seconds = spec.map_or(settings.idle_seconds, |_| {
         window_seconds(settings.requests, rate)
@@ -236,21 +246,19 @@ fn measure(
     if let Some(spec) = spec {
         enqueue(
             bed,
-            &answers(
-                spec,
-                (rate * seconds as f64) as usize + 256,
-                settings.bed.fleet.wire(),
-            ),
+            &answer(spec, settings.bed.fleet.wire()),
+            (rate * seconds as f64) as usize + 256,
         )?;
     }
-    thread::sleep(Duration::from_secs(2));
+    wait(Duration::from_secs(2));
     let s0 = snapshot(bed)?;
     let perf = if settings.counters {
         Some(PerfStat::start(bed.pid()?, &cdir.join("perf.csv"))?)
     } else {
         None
     };
-    thread::sleep(Duration::from_millis(500));
+    wait(Duration::from_millis(500));
+    let script0 = spec.map(|_| bed.script_counts());
     let summary = match spec {
         Some(spec) => run_client(
             settings,
@@ -266,16 +274,16 @@ fn measure(
             },
         )?,
         None => {
-            thread::sleep(Duration::from_secs(seconds));
+            wait(Duration::from_secs(seconds));
             json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "statuses": {}, "errors": {}})
         }
     };
-    thread::sleep(Duration::from_secs(1));
+    wait(Duration::from_secs(1));
     let counters = perf.map(PerfStat::stop).unwrap_or_default();
     // The memory after the window is the gated figure: it is read once the purge this
     // snapshot's scrape starts has ended.
-    let s1 = settled_snapshot(bed)?;
-    let script = spec.map(|_| bed.script_counts());
+    let s1 = settled_snapshot_with(bed, &mut wait)?;
+    let script = script0.map(|before| script_delta(&before, &bed.script_counts()));
     Ok(Measured {
         summary,
         s0,
@@ -774,6 +782,13 @@ pub fn soak_record(
     })
 }
 
+fn soak_row(bed: &Bed, after: String, wait: impl FnOnce(Duration)) -> Result<SoakRow> {
+    Ok(SoakRow {
+        after,
+        snap: settled_snapshot_with(bed, wait)?,
+    })
+}
+
 fn soak_windows(
     settings: &Settings,
     bed: &Bed,
@@ -782,28 +797,32 @@ fn soak_windows(
     windows: usize,
     burst: f64,
 ) -> Result<SoakMeasured> {
+    soak_windows_with(settings, bed, spec, cdir, windows, burst, thread::sleep)
+}
+
+fn soak_windows_with(
+    settings: &Settings,
+    bed: &Bed,
+    spec: &PathSpec,
+    cdir: &Path,
+    windows: usize,
+    burst: f64,
+    mut wait: impl FnMut(Duration),
+) -> Result<SoakMeasured> {
     let rate = spec.rate * settings.rate_scale;
     let seconds = window_seconds(settings.requests, rate);
     let mut rows = Vec::new();
     let mut summaries = Vec::new();
-    let row = |after: String| -> Result<SoakRow> {
-        Ok(SoakRow {
-            after,
-            snap: settled_snapshot(bed)?,
-        })
-    };
-    thread::sleep(Duration::from_secs(2));
-    rows.push(row("start".to_string())?);
+    wait(Duration::from_secs(2));
+    rows.push(soak_row(bed, "start".to_string(), &mut wait)?);
+    let script0 = bed.script_counts();
     for w in 1..=windows {
         let wdir = cdir.join(format!("window-{w}"));
         fs::create_dir_all(&wdir)?;
         enqueue(
             bed,
-            &answers(
-                spec,
-                (rate * seconds as f64) as usize + 256,
-                settings.bed.fleet.wire(),
-            ),
+            &answer(spec, settings.bed.fleet.wire()),
+            (rate * seconds as f64) as usize + 256,
         )?;
         summaries.push(run_client(
             settings,
@@ -818,21 +837,22 @@ fn soak_windows(
                 threads: 4,
             },
         )?);
-        thread::sleep(Duration::from_secs(2));
-        rows.push(row(format!(
-            "window {w} ({} requests)",
-            thousands((w as u64 * settings.requests) as f64, 0, false)
-        ))?);
+        wait(Duration::from_secs(2));
+        rows.push(soak_row(
+            bed,
+            format!(
+                "window {w} ({} requests)",
+                thousands((w as u64 * settings.requests) as f64, 0, false)
+            ),
+            &mut wait,
+        )?);
     }
     let bdir = cdir.join("burst");
     fs::create_dir_all(&bdir)?;
     enqueue(
         bed,
-        &answers(
-            spec,
-            (rate * burst * seconds as f64) as usize + 256,
-            settings.bed.fleet.wire(),
-        ),
+        &answer(spec, settings.bed.fleet.wire()),
+        (rate * burst * seconds as f64) as usize + 256,
     )?;
     summaries.push(run_client(
         settings,
@@ -847,14 +867,18 @@ fn soak_windows(
             threads: 4,
         },
     )?);
-    thread::sleep(Duration::from_secs(2));
-    rows.push(row(format!("burst window (x{} rate)", py_g(burst, 6)))?);
-    thread::sleep(Duration::from_secs(10));
-    rows.push(row("10 s idle".to_string())?);
+    wait(Duration::from_secs(2));
+    rows.push(soak_row(
+        bed,
+        format!("burst window (x{} rate)", py_g(burst, 6)),
+        &mut wait,
+    )?);
+    wait(Duration::from_secs(10));
+    rows.push(soak_row(bed, "10 s idle".to_string(), &mut wait)?);
     Ok(SoakMeasured {
         rows,
         summaries,
-        script: bed.script_counts(),
+        script: script_delta(&script0, &bed.script_counts()),
     })
 }
 
@@ -995,11 +1019,21 @@ pub fn smoke(settings: &Settings, paths: &[PathSpec]) -> Result<i32> {
 }
 
 fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32> {
-    let mut rc = 0;
+    let outcomes = smoke_paths_run(settings, bed, paths)?;
+    Ok(i32::from(outcomes.iter().any(|(ok, _)| !ok)))
+}
+
+fn smoke_paths_run(
+    settings: &Settings,
+    bed: &Bed,
+    paths: &[PathSpec],
+) -> Result<Vec<(bool, ScriptCounts)>> {
+    let mut outcomes = Vec::with_capacity(paths.len());
     for spec in paths {
         let sdir = settings.out.join("smoke").join(spec.name);
         fs::create_dir_all(&sdir)?;
-        enqueue(bed, &answers(spec, 16, settings.bed.fleet.wire()))?;
+        enqueue(bed, &answer(spec, settings.bed.fleet.wire()), 16)?;
+        let script0 = bed.script_counts();
         let summary = run_client(
             settings,
             bed,
@@ -1013,7 +1047,7 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
                 threads: 2,
             },
         )?;
-        let counts = bed.script_counts();
+        let counts = script_delta(&script0, &bed.script_counts());
         let first = fs::read_to_string(sdir.join("client.err"))
             .unwrap_or_default()
             .lines()
@@ -1027,9 +1061,6 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
             && count(&summary, "failed") == 0
             && counts.misses == 0
             && counts.unreadable == 0;
-        if !ok {
-            rc = 1;
-        }
         println!(
             "{} {}: sent {}, ok {}, failed {}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}",
             if ok { "ok  " } else { "FAIL" },
@@ -1046,8 +1077,9 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
         if !first.is_empty() {
             println!("     {first}");
         }
+        outcomes.push((ok, counts));
     }
-    Ok(rc)
+    Ok(outcomes)
 }
 
 pub fn bed_for(settings: &Settings, jemalloc_stats: bool) -> Result<Bed> {

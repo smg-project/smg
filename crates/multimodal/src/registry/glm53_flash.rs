@@ -61,40 +61,55 @@ impl Glm53FlashSpec {
         if !distinct.len().is_multiple_of(FRAMES_PER_GROUP) {
             distinct.push(last);
         }
-        Some(
-            distinct
-                .iter()
-                .step_by(FRAMES_PER_GROUP)
-                .map(|&index| (index as f64 / sampling.source_fps).floor())
-                .collect(),
-        )
+        let seconds: Vec<f64> = distinct
+            .iter()
+            .step_by(FRAMES_PER_GROUP)
+            .map(|&index| (index as f64 / sampling.source_fps).floor())
+            .collect();
+        seconds
+            .iter()
+            .all(|second| second.is_finite())
+            .then_some(seconds)
     }
 
-    fn video_replacements(
-        metadata: &ModelMetadata,
+    fn media_group_seconds(media: &[MediaItemInfo]) -> Vec<Option<Vec<f64>>> {
+        media
+            .iter()
+            .map(|item| item.video_sampling.as_ref().and_then(Self::group_seconds))
+            .collect()
+    }
+
+    fn per_grid_seconds(
+        input: &PreprocessedEncoderInputs,
+        item_count: usize,
+    ) -> RegistryResult<&[f32]> {
+        match input.model_specific.get("video_second_per_grid") {
+            Some(ModelSpecificValue::Tensor { data, .. })
+                if !data.is_empty()
+                    && (data.len() == 1 || data.len() == item_count)
+                    && data.iter().all(|seconds| seconds.is_finite()) =>
+            {
+                Ok(data.as_slice())
+            }
+            _ => Err(ModelRegistryError::InvalidPreprocessedField {
+                field: "video_second_per_grid".to_string(),
+            }),
+        }
+    }
+
+    fn video_group_timestamps(
         input: &PreprocessedEncoderInputs,
         seconds: &[Option<Vec<f64>>],
-    ) -> RegistryResult<Vec<PromptReplacement>> {
+    ) -> RegistryResult<Vec<Vec<f64>>> {
         let grids = Self::video_grid_t(input)?;
         if grids.len() != input.feature_token_counts.len() {
             return Err(ModelRegistryError::InvalidPreprocessedField {
                 field: "video_grid_thw item count".to_string(),
             });
         }
-        let image_id = Self::image_id(metadata)?;
-        let begin = metadata.token_id(BEGIN)?;
-        let end = metadata.token_id(END)?;
         // The paired vision processor always emits this; defaulting would silently caption every
         // frame with wrong timestamps.
-        let per_grid_seconds = match input.model_specific.get("video_second_per_grid") {
-            Some(ModelSpecificValue::Tensor { data, .. }) if !data.is_empty() => data[0],
-            _ => {
-                return Err(ModelRegistryError::InvalidPreprocessedField {
-                    field: "video_second_per_grid".to_string(),
-                })
-            }
-        };
-
+        let per_grid_seconds = Self::per_grid_seconds(input, grids.len())?;
         input
             .feature_token_counts
             .iter()
@@ -106,11 +121,40 @@ impl Glm53FlashSpec {
                         field: "video_grid_thw temporal token layout".to_string(),
                     });
                 }
-                let per_grid = count / grid_t;
-                let sampled = seconds.get(item).and_then(|seconds| seconds.as_deref());
+                let sampled = seconds.get(item).and_then(Option::as_deref);
+                let step = per_grid_seconds
+                    .get(item)
+                    .copied()
+                    .unwrap_or(per_grid_seconds[0]);
+                Ok((0..grid_t)
+                    .map(|index| {
+                        sampled
+                            .and_then(|clip| clip.get(index).copied())
+                            .unwrap_or_else(|| index as f64 * f64::from(step))
+                    })
+                    .collect())
+            })
+            .collect()
+    }
+
+    fn video_replacements(
+        metadata: &ModelMetadata,
+        input: &PreprocessedEncoderInputs,
+        seconds: &[Option<Vec<f64>>],
+    ) -> RegistryResult<Vec<PromptReplacement>> {
+        let image_id = Self::image_id(metadata)?;
+        let begin = metadata.token_id(BEGIN)?;
+        let end = metadata.token_id(END)?;
+        let timestamps = Self::video_group_timestamps(input, seconds)?;
+        input
+            .feature_token_counts
+            .iter()
+            .zip(timestamps)
+            .map(|(&count, clip_timestamps)| {
+                let per_grid = count / clip_timestamps.len();
                 let mut tokens = Vec::new();
-                let mut ranges = Vec::with_capacity(grid_t);
-                for index in 0..grid_t {
+                let mut ranges = Vec::with_capacity(clip_timestamps.len());
+                for second in clip_timestamps {
                     tokens.push(begin);
                     ranges.push(PlaceholderRange {
                         offset: tokens.len(),
@@ -118,9 +162,6 @@ impl Glm53FlashSpec {
                     });
                     tokens.extend(std::iter::repeat_n(image_id, per_grid));
                     tokens.push(end);
-                    let second = sampled
-                        .and_then(|seconds| seconds.get(index).copied())
-                        .unwrap_or_else(|| f64::from(index as f32 * per_grid_seconds));
                     tokens.extend(
                         metadata.encode_plain("glm53_flash", &format!("{second:.1} seconds"))?,
                     );
@@ -169,7 +210,7 @@ impl ModelProcessorSpec for Glm53FlashSpec {
         let id = metadata.model_id.to_ascii_lowercase();
         matches!(
             metadata.config_model_type(),
-            Some("glm53_flash" | "glm5_next")
+            Some("glm53_flash" | "glm5_next" | "glm_loop")
         ) || ["glm-5.3-flash", "glm5.3-flash", "glm-5-next", "glm5-next"]
             .iter()
             .any(|name| id.contains(name))
@@ -292,11 +333,23 @@ impl ModelProcessorSpec for Glm53FlashSpec {
         if modality != Modality::Video {
             return self.prompt_replacements_for(metadata, preprocessed, modality);
         }
-        let seconds: Vec<Option<Vec<f64>>> = media
-            .iter()
-            .map(|item| item.video_sampling.as_ref().and_then(Self::group_seconds))
-            .collect();
+        let seconds = Self::media_group_seconds(media);
         Self::video_replacements(metadata, preprocessed, &seconds)
+    }
+
+    fn video_timestamps(
+        &self,
+        _metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        _preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        if preprocessed.feature_token_counts.is_empty() {
+            return Ok(None);
+        }
+        let seconds = Self::media_group_seconds(media);
+        let timestamps = Self::video_group_timestamps(preprocessed, &seconds)?;
+        Ok(Some(timestamps.into_iter().map(Some).collect()))
     }
 
     fn video_frame_sampling(&self) -> FrameSampling {
@@ -476,12 +529,14 @@ mod tests {
         let timestamp = metadata.encode_plain("glm53_flash", "0.0 seconds").unwrap();
         assert_eq!(&replacement.tokens[4..15], timestamp.as_slice());
 
-        let legacy = json!({"model_type":"glm5_next"});
-        assert!(Glm53FlashSpec.matches(&ModelMetadata {
-            model_id: "legacy",
-            tokenizer: &tokenizer,
-            config: &legacy,
-        }));
+        for model_type in ["glm5_next", "glm_loop"] {
+            let config = json!({"model_type":model_type});
+            assert!(Glm53FlashSpec.matches(&ModelMetadata {
+                model_id: "served-name",
+                tokenizer: &tokenizer,
+                config: &config,
+            }));
+        }
     }
 
     #[test]
@@ -903,6 +958,128 @@ mod tests {
             LOADER_MAX_FRAMES as u64 - 1,
             "compares for {LOADER_MAX_FRAMES} ascending frames"
         );
+    }
+
+    #[test]
+    fn glm53_flash_video_timestamps_match_sampled_and_fallback_stamps() {
+        let tokenizer = tokenizer();
+        let pre = PreProcessorConfig::default();
+        let registry = ModelRegistry::new();
+
+        for model_type in ["glm53_flash", "glm5_next"] {
+            let config = json!({"model_type": model_type, "image_token_id": IMAGE_ID});
+            let metadata = ModelMetadata {
+                model_id: "zai-org/GLM-5.3-Flash",
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let spec = registry.lookup(&metadata).expect("glm53_flash spec");
+            assert_eq!(spec.name(), "glm53_flash");
+
+            let batch = test_preprocessed_with_tokens(&[], &[8, 4])
+                .with_extra(
+                    "video_grid_thw",
+                    ModelSpecificValue::int_2d(vec![4, 2, 4, 2, 2, 4], 2, 3),
+                )
+                .with_extra(
+                    "video_second_per_grid",
+                    ModelSpecificValue::Tensor {
+                        data: vec![1.0, 0.5],
+                        shape: vec![2],
+                    },
+                );
+            let media = [
+                MediaItemInfo {
+                    video_sampling: Some(VideoSamplingInfo {
+                        source_fps: 30.0,
+                        frame_indices: vec![0, 8, 17, 26, 35, 44, 53, 62],
+                    }),
+                    ..MediaItemInfo::default()
+                },
+                MediaItemInfo::default(),
+            ];
+            let timestamps = spec
+                .video_timestamps(&metadata, &batch, &media, &pre)
+                .unwrap()
+                .expect("glm53_flash emits per-group video timestamps");
+            assert_eq!(
+                timestamps,
+                vec![Some(vec![0.0, 0.0, 1.0, 1.0]), Some(vec![0.0, 0.5])]
+            );
+
+            // Prompt fallback stamps read the same per-clip video_second_per_grid entry.
+            let replacements = spec
+                .prompt_replacements_with_media(&metadata, &batch, Modality::Video, &media, &pre)
+                .unwrap();
+            let expected_second: Vec<TokenId> = ["0.0", "0.5"]
+                .iter()
+                .flat_map(|second| {
+                    [BEGIN_ID, IMAGE_ID, IMAGE_ID, END_ID]
+                        .into_iter()
+                        .map(|id| id as TokenId)
+                        .chain(
+                            metadata
+                                .encode_plain("glm53_flash", &format!("{second} seconds"))
+                                .unwrap(),
+                        )
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(replacements[1].tokens, expected_second);
+
+            // Empty batch returns Ok(None).
+            let empty = test_preprocessed_with_tokens(&[], &[]);
+            assert_eq!(
+                spec.video_timestamps(&metadata, &empty, &[], &pre).unwrap(),
+                None
+            );
+        }
+
+        // Missing, non-finite, or mismatched video_second_per_grid fails loudly.
+        let config = json!({"model_type": "glm5_next", "image_token_id": IMAGE_ID});
+        let metadata = ModelMetadata {
+            model_id: "zai-org/GLM-5.3-Flash",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let missing = test_preprocessed_with_tokens(&[], &[4]).with_extra(
+            "video_grid_thw",
+            ModelSpecificValue::int_2d(vec![2, 2, 4], 1, 3),
+        );
+        assert!(matches!(
+            Glm53FlashSpec.video_timestamps(&metadata, &missing, &[], &pre),
+            Err(ModelRegistryError::InvalidPreprocessedField { ref field })
+                if field == "video_second_per_grid"
+        ));
+        let non_finite = missing.clone().with_extra(
+            "video_second_per_grid",
+            ModelSpecificValue::Tensor {
+                data: vec![f32::NAN],
+                shape: vec![1],
+            },
+        );
+        assert!(matches!(
+            Glm53FlashSpec.video_timestamps(&metadata, &non_finite, &[], &pre),
+            Err(ModelRegistryError::InvalidPreprocessedField { ref field })
+                if field == "video_second_per_grid"
+        ));
+        let mismatched = test_preprocessed_with_tokens(&[], &[4, 4])
+            .with_extra(
+                "video_grid_thw",
+                ModelSpecificValue::int_2d(vec![2, 2, 4, 2, 2, 4], 2, 3),
+            )
+            .with_extra(
+                "video_second_per_grid",
+                ModelSpecificValue::Tensor {
+                    data: vec![1.0, 0.5, 0.25],
+                    shape: vec![3],
+                },
+            );
+        assert!(matches!(
+            Glm53FlashSpec.video_timestamps(&metadata, &mismatched, &[], &pre),
+            Err(ModelRegistryError::InvalidPreprocessedField { ref field })
+                if field == "video_second_per_grid"
+        ));
     }
 
     #[test]

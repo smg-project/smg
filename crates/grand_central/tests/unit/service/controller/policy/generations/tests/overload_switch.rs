@@ -137,7 +137,14 @@ fn stating_under(
     let holder = Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(START);
     let holder = Arc::new(holder);
     let lag = Lag::new(Duration::ZERO).1;
-    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), fence, lag);
+    let door = Generations::stating(
+        Arc::clone(&store),
+        stock(),
+        Arc::clone(&holder),
+        fence,
+        lag,
+        None,
+    );
     (store, holder, door)
 }
 

@@ -32,7 +32,7 @@ use crate::{
         join_segments,
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
-            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
+            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt_cow, KimiXtml,
             PendingStubCache, RenderedXtml, SYSTEM_REWRITES,
         },
         marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
@@ -1474,7 +1474,7 @@ impl TiktokenTokenizer {
         // a piecewise encode job. The renderer reads none of `params.special_tokens`, so
         // `apply_chat_template`'s injection is a no-op here.
         let RenderedXtml { segments, pending } =
-            render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
+            render_kimi_k3_xtml_prompt_cow(model, messages, &params, assistant_prefix)?;
         let text = join_segments(&segments);
         // Piecewise encoding makes the stub's own count its share of the full
         // encode: its ids, resolved once here (cached per tokenizer on the two
@@ -2460,6 +2460,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        encoders::kimi_k3_xtml::render_kimi_k3_xtml_prompt,
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };

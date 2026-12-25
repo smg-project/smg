@@ -18,7 +18,7 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
         drop_thinking_would_change, field, find_last_user_index, push_response_format,
-        render_request_tools_schemas, text, to_json, tool_schemas, PromptScratchHold, Turn,
+        resolve_request_tools_schemas, text, to_json, tool_schemas, PromptScratchHold, Turn,
         ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
         USER_SP_TOKEN,
     },
@@ -26,7 +26,7 @@ use super::{
     RendererProfile,
 };
 use crate::{
-    chat_template::{NativeToolsFormat, PreparedTools, ThinkingKeyName, ThinkingToggle},
+    chat_template::{PreparedTools, ThinkingKeyName, ThinkingToggle},
     traits::{RendererCapabilities, ToolTurn},
 };
 
@@ -229,18 +229,6 @@ fn push_tools_and_response_format<S: PromptSink>(
 ) {
     push_tools_schemas(prompt, schemas);
     push_response_format(prompt, response_format);
-}
-
-fn resolve_request_tools_schemas<'a>(
-    request_tools: &[Value],
-    prepared_tools: Option<&'a PreparedTools>,
-) -> Cow<'a, str> {
-    match prepared_tools {
-        Some(prepared) => prepared
-            .native_tools_text(request_tools, NativeToolsFormat::DeepseekSchemas)
-            .unwrap_or_else(|_| Cow::Owned(render_request_tools_schemas(request_tools))),
-        None => Cow::Owned(render_request_tools_schemas(request_tools)),
-    }
 }
 
 fn render_message<S: PromptSink>(
@@ -889,9 +877,11 @@ pub(crate) mod tests {
     use super::{
         super::deepseek_common::{
             kept_prompt_scratch_capacity, object_arguments_render_one_parameter_per_key_through,
+            render_request_tools_schemas,
         },
         *,
     };
+    use crate::chat_template::NativeToolsFormat;
 
     fn user(text: &str) -> Value {
         json!({ "role": "user", "content": text })
@@ -2539,7 +2529,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn prepared_tools_cache_not_consulted_by_deepseek_v4_v41_kimi_k3_or_jinja() {
+    fn prepared_tools_cache_shared_by_v32_and_v41_isolated_from_kimi_k3_and_untouched_by_v4_or_jinja(
+    ) {
         use crate::{
             chat_template::ChatTemplateParams, huggingface::HuggingFaceTokenizer,
             tiktoken::TiktokenTokenizer, traits::Tokenizer,
@@ -2624,10 +2615,100 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(v32_cached, v32_uncached);
         assert!(warmed_v32.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(!warmed_v32.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
 
-        let non_users: [(&str, &dyn Tokenizer); 4] = [
+        let v41_uncached = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fresh_v41 = PreparedTools::new(tools.clone());
+        let v41_cold = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(fresh_v41.tools()),
+                    prepared_tools: Some(&fresh_v41),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v41_cold, v41_uncached);
+        assert!(fresh_v41.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(!fresh_v41.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let v41_from_v32 = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(warmed_v32.tools()),
+                    prepared_tools: Some(&warmed_v32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v41_from_v32, v41_uncached);
+        assert_eq!(warmed_v32.native_builds(), 1);
+
+        // Warm Kimi K3 on the same PreparedTools, then verify K3 -> V4.1 -> K3 isolation.
+        let k3_uncached = kimi_k3
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let k3_on_shared = kimi_k3
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(warmed_v32.tools()),
+                    prepared_tools: Some(&warmed_v32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(k3_on_shared, k3_uncached);
+        assert!(warmed_v32.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(warmed_v32.native_builds(), 2);
+        let v41_after_k3 = v41
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(warmed_v32.tools()),
+                    prepared_tools: Some(&warmed_v32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v41_after_k3, v41_uncached);
+        let k3_after_v41 = kimi_k3
+            .apply_chat_template(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(warmed_v32.tools()),
+                    prepared_tools: Some(&warmed_v32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(k3_after_v41, k3_uncached);
+        assert_eq!(warmed_v32.native_builds(), 2);
+
+        let non_users: [(&str, &dyn Tokenizer); 3] = [
             ("deepseek-v4", &v4),
-            ("deepseek-v4.1", &v41),
             ("kimi-k3", &kimi_k3),
             ("jinja", &jinja),
         ];
@@ -2657,7 +2738,12 @@ pub(crate) mod tests {
             assert_eq!(with_fresh, uncached, "{label} cold prepared mismatch");
             assert!(
                 !fresh.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
-                "{label} must not consult or fill native tools cache"
+                "{label} must not consult or fill DeepseekSchemas slot"
+            );
+            assert_eq!(
+                fresh.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                label == "kimi-k3",
+                "{label} KimiK3Declare slot"
             );
             let with_warm = tok
                 .apply_chat_template(
@@ -2670,7 +2756,10 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(with_warm, uncached, "{label} warm-V3.2 prepared mismatch");
+            assert_eq!(
+                with_warm, uncached,
+                "{label} warmed-slots prepared mismatch"
+            );
         }
     }
 
