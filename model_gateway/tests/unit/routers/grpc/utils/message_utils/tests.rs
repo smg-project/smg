@@ -1902,6 +1902,54 @@ fn a_replayed_mcp_exchange_is_refused_naming_the_block() {
     );
 }
 
+#[test]
+fn messages_api_stays_on_strict_json_for_glm_checkpoints() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crates/tokenizer/tests/fixtures/glm53");
+    let template = std::fs::read_to_string(fixture_dir.join("chat_template.jinja")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+
+    let tok = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        tok.renderer_capabilities().tool_call_arguments_policy,
+        ToolCallArgumentsPolicy::GlmObjectFallback
+    );
+
+    for input in [json!("not-json"), json!([1, 2])] {
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "arbitrary-alias",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "Check weather"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "weather_lookup", "input": input}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "sunny"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let rendered = render(&request, &tok);
+        assert!(
+            rendered.contains("<tool_call>weather_lookup</tool_call>"),
+            "messages path should render non-object input as empty object, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("<arg_key>arguments</arg_key>"),
+            "messages path must stay on StrictJson instead of wrapping under arguments, got:\n{rendered}"
+        );
+    }
+}
+
 fn v41_messages_stub(
     encoder: Option<&str>,
 ) -> (

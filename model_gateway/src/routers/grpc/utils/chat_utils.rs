@@ -684,10 +684,10 @@ pub(crate) async fn encode_prompt_blocking(
 }
 
 /// Format assistant tool-call arguments for chat templates: JSON strings are parsed into objects
-/// and missing or null arguments become `{}` under both policies. Under
-/// [`ToolCallArgumentsPolicy::GlmObjectFallback`], non-object strings are wrapped as
-/// `{"arguments": raw}` and non-null non-string values are left unchanged. Edits the template copy
-/// only.
+/// and missing, null, or blank arguments become `{}` under both policies. Under
+/// [`ToolCallArgumentsPolicy::GlmObjectFallback`], other non-object values are wrapped as
+/// `{"arguments": value}` with a warning so GLM renderers always receive an object. Edits the
+/// template copy only.
 pub(crate) fn process_tool_call_arguments(messages: &mut [Value], policy: ToolCallArgumentsPolicy) {
     for msg in messages {
         // One walk of the turn's few fields finds its role and its tool
@@ -712,14 +712,34 @@ pub(crate) fn process_tool_call_arguments(messages: &mut [Value], policy: ToolCa
                 continue;
             };
             match policy {
-                ToolCallArgumentsPolicy::GlmObjectFallback => match function.get_mut("arguments") {
-                    Some(arguments @ Value::String(_)) => normalize_glm_tool_arguments(arguments),
-                    Some(arguments @ Value::Null) => *arguments = json!({}),
-                    None => {
-                        function.insert("arguments".to_string(), json!({}));
+                ToolCallArgumentsPolicy::GlmObjectFallback => {
+                    let (mut tool, mut arguments) = ("", None);
+                    for (key, value) in function.iter_mut() {
+                        match key.as_str() {
+                            "name" => tool = value.as_str().unwrap_or(""),
+                            "arguments" => arguments = Some(value),
+                            _ => {}
+                        }
                     }
-                    Some(_) => {}
-                },
+                    match arguments {
+                        Some(Value::Object(_)) => {}
+                        Some(arguments @ Value::String(_)) => {
+                            normalize_glm_tool_arguments(tool, arguments);
+                        }
+                        Some(arguments @ Value::Null) => *arguments = json!({}),
+                        Some(other) => {
+                            tracing::warn!(
+                                tool,
+                                "tool call arguments in history are not a JSON object; wrapped \
+                                 under arguments key"
+                            );
+                            *other = wrap_glm_tool_argument(other.take());
+                        }
+                        None => {
+                            function.insert("arguments".to_string(), json!({}));
+                        }
+                    }
+                }
                 ToolCallArgumentsPolicy::StrictJson => {
                     let arguments = match function.get("arguments") {
                         Some(Value::Object(_)) => continue,
@@ -739,10 +759,21 @@ pub(crate) fn process_tool_call_arguments(messages: &mut [Value], policy: ToolCa
     }
 }
 
-fn normalize_glm_tool_arguments(arguments: &mut Value) {
+fn wrap_glm_tool_argument(value: Value) -> Value {
+    Value::Object(serde_json::Map::from_iter([(
+        "arguments".to_owned(),
+        value,
+    )]))
+}
+
+fn normalize_glm_tool_arguments(tool: &str, arguments: &mut Value) {
     let Value::String(text) = arguments else {
         return;
     };
+    if text.trim().is_empty() {
+        *arguments = json!({});
+        return;
+    }
     // Remove leading JSON whitespace once. The fallback keeps the entire
     // original string, including its leading and trailing whitespace.
     // Every skipped byte is ASCII, so the first other byte is a character boundary.
@@ -755,10 +786,23 @@ fn normalize_glm_tool_arguments(arguments: &mut Value) {
         .then(|| serde_json::from_str::<Value>(object));
     *arguments = match parsed {
         Some(Ok(object @ Value::Object(_))) => object,
-        _ => Value::Object(serde_json::Map::from_iter([(
-            "arguments".to_owned(),
-            Value::String(std::mem::take(text)),
-        )])),
+        Some(Err(error)) => {
+            tracing::warn!(
+                tool,
+                bytes = text.len(),
+                %error,
+                "tool call arguments in history are not valid JSON; wrapped under arguments key"
+            );
+            wrap_glm_tool_argument(Value::String(std::mem::take(text)))
+        }
+        None | Some(Ok(_)) => {
+            tracing::warn!(
+                tool,
+                bytes = text.len(),
+                "tool call arguments in history are not a JSON object; wrapped under arguments key"
+            );
+            wrap_glm_tool_argument(Value::String(std::mem::take(text)))
+        }
     };
 }
 
@@ -2472,7 +2516,7 @@ fn prepare_chat_template(
     // The Transformers contract gives renderers parsed objects for history
     // arguments. Some native renderers and Jinja templates read the raw string.
     if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(&mut messages, tokenizer.tool_call_arguments_policy());
+        process_tool_call_arguments(&mut messages, capabilities.tool_call_arguments_policy);
     }
 
     // Supply the empty description where the selected template requires one.

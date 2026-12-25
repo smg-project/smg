@@ -50,6 +50,17 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// Historical tool-call argument handling before chat-template rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallArgumentsPolicy {
+    /// Parse JSON object strings and replace non-object or missing arguments with `{}`.
+    #[default]
+    StrictJson,
+    /// Parse JSON object strings, normalize missing/null/blank arguments to `{}`, and wrap other
+    /// non-object values as `{"arguments": value}` for GLM templates iterating `arguments.items()`.
+    GlmObjectFallback,
+}
+
 /// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
 /// message in request order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +97,9 @@ pub struct RendererCapabilities {
     /// The renderer parses tool-call `arguments` strings itself or writes them as sent; the gateway
     /// must forward them as written instead of pre-parsing them.
     pub raw_tool_call_arguments: bool,
+    /// How the gateway prepares historical tool-call arguments when `raw_tool_call_arguments` is
+    /// false.
+    pub tool_call_arguments_policy: ToolCallArgumentsPolicy,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
     /// at its position.
@@ -803,17 +817,6 @@ pub trait Decoder: Send + Sync {
     }
 }
 
-/// Historical tool-call argument handling before chat-template rendering.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ToolCallArgumentsPolicy {
-    /// Parse JSON object strings and replace non-object or missing arguments with `{}`.
-    #[default]
-    StrictJson,
-    /// Parse JSON object strings and wrap non-object strings as `{"arguments": raw}` for GLM
-    /// templates that iterate over `arguments.items()`.
-    GlmObjectFallback,
-}
-
 /// A model's encoder and decoder together, with its vocabulary, special tokens and chat template.
 pub trait Tokenizer: Encoder + Decoder {
     fn vocab_size(&self) -> usize;
@@ -871,12 +874,6 @@ pub trait Tokenizer: Encoder + Decoder {
             continued_final_message,
             generation_prompt: generation_prompt_unless_continued && !continued_final_message,
         })
-    }
-
-    /// Policy for preparing historical tool-call arguments, selected from checkpoint metadata
-    /// rather than the request's routing name.
-    fn tool_call_arguments_policy(&self) -> ToolCallArgumentsPolicy {
-        ToolCallArgumentsPolicy::StrictJson
     }
 
     /// [`Self::apply_chat_template_with_encoding`] on messages the caller hands over.

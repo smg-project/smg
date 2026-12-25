@@ -2354,8 +2354,10 @@ impl TokenizerTrait for TiktokenTokenizer {
     /// The profile's, or the Jinja template's; this tokenizer resolves no
     /// media handling of its own.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.template_answers()
-            .renderer_capabilities(RendererProfile::TEMPLATE_CAPABILITIES.media_handling)
+        self.template_answers().renderer_capabilities(
+            RendererProfile::TEMPLATE_CAPABILITIES.media_handling,
+            RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policy,
+        )
     }
 
     fn native_thinking_mode(

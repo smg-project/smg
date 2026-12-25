@@ -24,16 +24,14 @@ fn build_tokenizer(config: Value, template: &str, cached: bool) -> Arc<dyn Token
     }
 }
 
-// A real HF tokenizer + Jinja template that reads tool names and argument items.
-// The non-mapping branch also makes the original array/scalar behavior observable.
+// A real HF tokenizer + Jinja template that iterates `arguments.items()`,
+// requiring mapping arguments just like GLM templates.
 fn tool_arguments_tokenizer(config: Value, cached: bool) -> Arc<dyn Tokenizer> {
     let template = concat!(
         "{% for message in messages %}{% for call in message.tool_calls | default([]) %}",
         "tool={{ call.function.name }};",
-        "{% if call.function.arguments is mapping %}",
         "{% for key, value in call.function.arguments.items() %}",
         "{{ key }}={{ value | tojson }};{% endfor %}",
-        "{% else %}raw={{ call.function.arguments | tojson }};{% endif %}",
         "{% endfor %}{% endfor %}",
     );
     build_tokenizer(config, template, cached)
@@ -78,9 +76,9 @@ fn historical_tool_arguments_follow_metadata_through_cached_tokenizers() {
             let tokenizer = tool_arguments_tokenizer(config.clone(), cached);
             let model = if glm { "arbitrary-alias" } else { "glm-5.3" };
             for (raw, glm_expected, generic_expected) in [
-                ("", "arguments=\"\";", ""),
-                ("   ", "arguments=\"   \";", ""),
-                ("\t\n", r#"arguments="\t\n";"#, ""),
+                ("", "", ""),
+                ("   ", "", ""),
+                ("\t\n", "", ""),
                 ("not-json", "arguments=\"not-json\";", ""),
                 ("[]", "arguments=\"[]\";", ""),
                 ("null", "arguments=\"null\";", ""),
@@ -122,12 +120,16 @@ fn historical_tool_arguments_follow_metadata_through_cached_tokenizers() {
 }
 
 #[test]
-fn argument_policies_normalize_missing_and_null_and_preserve_other_non_strings() {
+fn argument_policies_normalize_non_object_and_blank_values() {
     for arguments in [
         None,
         Some(json!(null)),
+        Some(json!("")),
+        Some(json!("   ")),
+        Some(json!("\t\n")),
         Some(json!([])),
         Some(json!(42)),
+        Some(json!(true)),
         Some(json!({"x": 1})),
     ] {
         let mut function = json!({"name": "lookup"});
@@ -140,11 +142,13 @@ fn argument_policies_normalize_missing_and_null_and_preserve_other_non_strings()
         process_tool_call_arguments(&mut glm, ToolCallArgumentsPolicy::GlmObjectFallback);
         let expected_glm = match &arguments {
             None | Some(Value::Null) => json!({}),
-            Some(other) => other.clone(),
+            Some(Value::String(text)) if text.trim().is_empty() => json!({}),
+            Some(object @ Value::Object(_)) => object.clone(),
+            Some(other) => json!({"arguments": other}),
         };
         assert_eq!(
             glm[0]["tool_calls"][0]["function"]["arguments"], expected_glm,
-            "GlmObjectFallback should normalize missing/null to {{}} and preserve other non-strings for {arguments:?}"
+            "GlmObjectFallback should normalize missing/null/blank to {{}} and wrap other non-objects for {arguments:?}"
         );
 
         let mut generic = original;
@@ -157,6 +161,115 @@ fn argument_policies_normalize_missing_and_null_and_preserve_other_non_strings()
         assert_eq!(
             generic[0]["tool_calls"][0]["function"]["arguments"], expected_generic,
             "StrictJson should keep objects and normalize non-objects/missing to {{}} for {arguments:?}"
+        );
+    }
+}
+
+#[test]
+fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/tokenizer/tests/fixtures/glm53");
+    let text_template = std::fs::read_to_string(fixture_dir.join("chat_template.jinja")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), text_template).unwrap();
+
+    let mut tokenizer =
+        llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        tokenizer.renderer_capabilities().tool_call_arguments_policy,
+        ToolCallArgumentsPolicy::GlmObjectFallback
+    );
+
+    tokenizer
+        .set_chat_template(
+            "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
+             tool={{ tc.function.name }};args={{ tc.function.arguments | tojson }};\
+             {% endfor %}{% endfor %}"
+                .to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        tokenizer.renderer_capabilities().tool_call_arguments_policy,
+        ToolCallArgumentsPolicy::StrictJson
+    );
+
+    let request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+    let rendered = process_chat_messages_with_placeholders(
+        &request,
+        &tokenizer,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&request.model),
+    )
+    .unwrap()
+    .0
+    .text;
+    assert_eq!(rendered, "tool=weather_lookup;args={};");
+}
+
+#[test]
+fn glm_fallback_warns_only_when_wrapping_non_object_or_malformed_arguments() {
+    use crate::observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove};
+
+    let warnings = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(warnings.clone());
+
+    for silent in [
+        json!(""),
+        json!("   "),
+        json!("\t\n"),
+        json!("{}"),
+        json!({"x": 1}),
+        Value::Null,
+    ] {
+        let mut messages = vec![json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "lookup", "arguments": silent}}]
+        })];
+        process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::GlmObjectFallback);
+    }
+    assert!(
+        warnings.lines().is_empty(),
+        "blank, null, and object arguments must not warn: {:?}",
+        warnings.lines()
+    );
+
+    for (seen, (raw, expected_substring)) in [
+        (
+            json!(" {broken"),
+            "not valid JSON; wrapped under arguments key",
+        ),
+        (
+            json!("[]"),
+            "not a JSON object; wrapped under arguments key",
+        ),
+        (
+            json!([1, 2]),
+            "not a JSON object; wrapped under arguments key",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut messages = vec![json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "lookup", "arguments": raw}}]
+        })];
+        process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::GlmObjectFallback);
+        let captured = warnings.lines();
+        assert_eq!(captured.len(), seen + 1, "expected one warning for {raw:?}");
+        assert_eq!(captured[seen].0, tracing::Level::WARN);
+        assert!(
+            captured[seen].1.contains(expected_substring),
+            "expected warning containing {expected_substring:?}, got {:?}",
+            captured[seen].1
         );
     }
 }
@@ -206,14 +319,19 @@ fn real_glm53_templates_render_omitted_null_and_non_object_historical_tool_argum
                 "<tool_call>weather_lookup</tool_call>",
             ),
             (
+                "empty",
+                Some(json!("")),
+                "<tool_call>weather_lookup</tool_call>",
+            ),
+            (
                 "spaces",
                 Some(json!("   ")),
-                "<tool_call>weather_lookup<arg_key>arguments</arg_key><arg_value>   </arg_value></tool_call>",
+                "<tool_call>weather_lookup</tool_call>",
             ),
             (
                 "whitespace",
                 Some(json!("\t\n")),
-                "<tool_call>weather_lookup<arg_key>arguments</arg_key><arg_value>\t\n</arg_value></tool_call>",
+                "<tool_call>weather_lookup</tool_call>",
             ),
             (
                 "raw-text",
