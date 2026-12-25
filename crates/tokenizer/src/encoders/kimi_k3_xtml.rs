@@ -50,8 +50,9 @@ use super::RendererProfile;
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
-        developer_messages_as_system, serialize_with_python_json, ChatTemplateContentFormat,
-        ChatTemplateParams, JsonSeparators, SystemRewrites, ThinkingKeyName, ThinkingToggle,
+        developer_messages_as_system, serialize_with_python_json_plain, ChatTemplateContentFormat,
+        ChatTemplateParams, JsonSeparators, NativeToolsFormat, SystemRewrites, ThinkingKeyName,
+        ThinkingToggle,
     },
     json_dumps, small_map,
     traits::RendererCapabilities,
@@ -449,15 +450,12 @@ fn render_xtml_cow(
         None => messages,
     };
 
-    // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
-    let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
-
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
     let mut out: Vec<PromptSegment> = Vec::new();
 
-    if let Some(tools) = tools {
-        push_tool_declare(&mut out, tools, false)?;
+    if params.tools.is_some_and(|t| !t.is_empty()) {
+        push_request_tool_declare(&mut out, params)?;
     }
 
     // Effort directive (`thinking-effort` internal system message). Only emitted
@@ -488,7 +486,7 @@ fn render_xtml_cow(
                     MessageFields::Role(role, name, content) => {
                         push_role_message(&mut out, role, name, content);
                     }
-                    MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
+                    MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools)?,
                     MessageFields::Tool(name, content) => {
                         push_tool_message(&mut out, &msgs[..idx], name, content, &mut cursor)?;
                     }
@@ -772,7 +770,7 @@ fn emit_messages_owned(
                 push_content_ref(out, content);
             }
             OwnedFields::SystemTools(tools) => {
-                push_tool_declare(out, tools, true)?;
+                push_tool_declare(out, tools)?;
                 continue;
             }
             OwnedFields::Tool(name, content) => {
@@ -1237,29 +1235,55 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
     }
 }
 
-fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: bool) -> Result<()> {
+const STATIC_TOOL_DECLARE_HEAD: &str = "# Tools\n\
+     Here are the available tools, described in JSONSchema.\n\n\
+     ```json\n";
+const DYNAMIC_TOOL_DECLARE_HEAD: &str = "## New Tools Available\n\
+     The system dynamically extends the toolset via lazy-loading.\n\
+     You have access to all existing and extended tools.\n\
+     Here are the specs for the extended tools.\n\n\
+     ```json\n";
+const TOOL_DECLARE_TAIL: &str = "\n```";
+
+/// Renders Kimi K3's compact sorted-key JSON tool list for
+/// [`crate::chat_template::PreparedTools`] and dynamic system tool declarations,
+/// independent of thread-local `PRESERVE_MARKS`.
+pub(crate) fn render_tool_declare_json(tools: &[Value]) -> Result<String> {
     let spelled_apart = Cell::new(false);
     let sorted: Vec<SortedKeys<'_>> = tools
         .iter()
         .map(|tool| SortedKeys::new(tool, &spelled_apart))
         .collect();
-    let compact = json_compact(&sorted, &spelled_apart)?;
-    let body = if dynamic {
-        format!(
-            "## New Tools Available\n\
-             The system dynamically extends the toolset via lazy-loading.\n\
-             You have access to all existing and extended tools.\n\
-             Here are the specs for the extended tools.\n\n\
-             ```json\n{compact}\n```"
-        )
-    } else {
-        format!(
-            "# Tools\n\
-             Here are the available tools, described in JSONSchema.\n\n\
-             ```json\n{compact}\n```"
-        )
-    };
+    json_compact(&sorted, &spelled_apart)
+}
+
+fn push_tool_declare_body(out: &mut Vec<PromptSegment>, head: &str, compact: &str) {
+    let mut body = String::with_capacity(head.len() + compact.len() + TOOL_DECLARE_TAIL.len());
+    body.push_str(head);
+    body.push_str(compact);
+    body.push_str(TOOL_DECLARE_TAIL);
     push_internal_system_owned(out, static_attr!("tool-declare"), body);
+}
+
+#[inline(never)]
+fn push_request_tool_declare(
+    out: &mut Vec<PromptSegment>,
+    params: &ChatTemplateParams<'_>,
+) -> Result<()> {
+    let Some(tools) = params.tools.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let compact = match params.prepared_tools {
+        Some(prepared) => prepared.native_tools_text(tools, NativeToolsFormat::KimiK3Declare)?,
+        None => Cow::Owned(render_tool_declare_json(tools)?),
+    };
+    push_tool_declare_body(out, STATIC_TOOL_DECLARE_HEAD, &compact);
+    Ok(())
+}
+
+fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value]) -> Result<()> {
+    let compact = render_tool_declare_json(tools)?;
+    push_tool_declare_body(out, DYNAMIC_TOOL_DECLARE_HEAD, &compact);
     Ok(())
 }
 
@@ -1543,7 +1567,7 @@ fn scalar_str(value: &Value) -> Cow<'_, str> {
 fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<String> {
     let text = serde_json::to_string(value)?;
     if spelled_apart.get() {
-        return serialize_with_python_json(value, None, JsonSeparators::compact(), false)
+        return serialize_with_python_json_plain(value, None, JsonSeparators::compact(), false)
             .map_err(Into::into);
     }
     Ok(text)
@@ -1871,6 +1895,8 @@ mod tests {
     };
 
     use serde_json::json;
+
+    use crate::chat_template::PreparedTools;
 
     thread_local! {
         pub(super) static BORROWED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -2313,6 +2339,854 @@ mod tests {
             rendered.contains(r#"{"maximum":1e+16,"minimum":1e-05,"type":"number"}"#),
             "got: {rendered}"
         );
+    }
+
+    #[test]
+    fn kimi_k3_native_tools_text_bounds_errors_and_64_thread_race() {
+        use std::sync::Arc;
+
+        use crate::chat_template::MAX_NATIVE_TOOLS_TEXT_BYTES;
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<PreparedTools>(), 96);
+
+        let empty_prep = PreparedTools::new(vec![]);
+        let empty_out = empty_prep
+            .native_tools_text(&[], NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(empty_out, Cow::Borrowed("")));
+        assert!(!empty_prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+
+        fn fail_builder(tools: &[Value]) -> Result<String> {
+            if tools
+                .iter()
+                .any(|t| t.get("type").and_then(Value::as_str) == Some("bad"))
+            {
+                return Err(anyhow!("refused tool schema"));
+            }
+            render_tool_declare_json(tools)
+        }
+
+        let valid_tool = json!({
+            "type": "function",
+            "function": {"name": "ok_fn", "parameters": {"type": "object"}}
+        });
+        let bad_tool = json!({"type": "bad", "z": 1});
+        for (label, list) in [
+            ("alone", vec![bad_tool.clone()]),
+            ("after_valid", vec![valid_tool.clone(), bad_tool]),
+        ] {
+            let prep_err = PreparedTools::new(list);
+            for call_idx in 1usize..=2 {
+                let err = prep_err
+                    .native_tools_text_with_for_test(
+                        prep_err.tools(),
+                        NativeToolsFormat::KimiK3Declare,
+                        fail_builder,
+                    )
+                    .expect_err("failing builder must propagate error");
+                assert_eq!(
+                    err.to_string(),
+                    "refused tool schema",
+                    "{label} #{call_idx}"
+                );
+                assert_eq!(prep_err.native_builds(), call_idx, "{label} #{call_idx}");
+                assert!(
+                    !prep_err.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                    "{label} #{call_idx} must leave slot unset"
+                );
+                assert_eq!(prep_err.budget_used(), 0, "{label} #{call_idx} budget");
+            }
+            let want_recovered = render_tool_declare_json(prep_err.tools()).unwrap();
+            let recovered = prep_err
+                .native_tools_text(prep_err.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(recovered, Cow::Borrowed(_)), "{label} recovered");
+            assert_eq!(&*recovered, want_recovered, "{label} recovered text");
+            assert!(
+                prep_err.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "{label} slot populated after recovery"
+            );
+        }
+
+        // Cross-thread cache builder must ignore thread-local PRESERVE_MARKS even when
+        // combining a Python-spelled float (1e-6) with mark code points and escapes.
+        let marked_float_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "mark_float",
+                "description": "a \u{FDD0}\n\u{FDD1} b",
+                "parameters": {"minimum": 1e-6, "type": "number"}
+            }
+        })];
+        let prep_marks_off = PreparedTools::new(marked_float_tools.clone());
+        let prep_marks_on = PreparedTools::new(marked_float_tools.clone());
+        let text_marks_off = crate::chat_template::with_preserve_marks_for_test(false, || {
+            prep_marks_off
+                .native_tools_text(prep_marks_off.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap()
+                .into_owned()
+        });
+        let text_marks_on = crate::chat_template::with_preserve_marks_for_test(true, || {
+            prep_marks_on
+                .native_tools_text(prep_marks_on.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap()
+                .into_owned()
+        });
+        assert_eq!(text_marks_on, text_marks_off);
+        assert!(text_marks_on.contains("1e-06"));
+        assert_eq!(
+            prep_marks_on.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(text_marks_on.len())
+        );
+        assert_eq!(prep_marks_on.budget_used(), text_marks_on.len());
+
+        // Dynamic SystemTools and response_format also ignore thread-local PRESERVE_MARKS.
+        let dyn_msgs = [
+            json!({"role": "system", "tools": marked_float_tools}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let mut rf_kwargs = HashMap::new();
+        rf_kwargs.insert(
+            "response_format".to_string(),
+            json!({
+                "type": "json_schema",
+                "json_schema": {"schema": {"description": "a \u{FDD0}\n\u{FDD1} b", "min": 1e-6}}
+            }),
+        );
+        let dyn_off = crate::chat_template::with_preserve_marks_for_test(false, || {
+            apply_kimi_k3_xtml(&dyn_msgs, &params_kw(None, &rf_kwargs, true)).unwrap()
+        });
+        let dyn_on = crate::chat_template::with_preserve_marks_for_test(true, || {
+            apply_kimi_k3_xtml(&dyn_msgs, &params_kw(None, &rf_kwargs, true)).unwrap()
+        });
+        assert_eq!(dyn_on, dyn_off);
+
+        let make_n = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "parameters": {
+                                "required": ["q"],
+                                "properties": {"q": {"type": "string"}},
+                                "type": "object"
+                            },
+                            "name": format!("tool_{i}"),
+                            "description": format!("Tool {i} executes indexed operations.")
+                        }
+                    })
+                })
+                .collect()
+        };
+        for (count, expected_len) in [(4usize, 745usize), (64, 12_013)] {
+            let tools = make_n(count);
+            let want = render_tool_declare_json(&tools).unwrap();
+            assert_eq!(want.len(), expected_len, "{count} tools length");
+            let prep = PreparedTools::new(tools);
+            let got = prep
+                .native_tools_text(prep.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(got, Cow::Borrowed(_)), "{count} tools");
+            assert_eq!(&*got, want, "{count} tools text");
+            assert!(
+                prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "{count} tools slot filled"
+            );
+            assert_eq!(
+                prep.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+                Some(want.len()),
+                "{count} tools retained bytes"
+            );
+            assert_eq!(prep.budget_used(), want.len(), "{count} tools budget");
+            assert!(
+                prep.budget_used() <= prep.budget_cap_for_native(),
+                "{count} tools within budget cap"
+            );
+        }
+
+        let sized_tool = |desc_len: usize| -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "sized",
+                    "description": "z".repeat(desc_len),
+                    "parameters": {"type": "object"}
+                }
+            })]
+        };
+        let overhead = render_tool_declare_json(&sized_tool(0)).unwrap().len();
+        let at_slot_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead);
+        let at_slot_want = render_tool_declare_json(&at_slot_tools).unwrap();
+        assert_eq!(at_slot_want.len(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+        let prep_at_slot = PreparedTools::new(at_slot_tools);
+        let got_at_slot = prep_at_slot
+            .native_tools_text(prep_at_slot.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(got_at_slot, Cow::Borrowed(_)));
+        assert_eq!(&*got_at_slot, at_slot_want);
+        assert!(prep_at_slot.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(
+            prep_at_slot.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(MAX_NATIVE_TOOLS_TEXT_BYTES)
+        );
+        assert_eq!(prep_at_slot.budget_used(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        for (label, extra) in [
+            ("one_over_slot", MAX_NATIVE_TOOLS_TEXT_BYTES - overhead + 1),
+            ("200kib_tool", 200 * 1024),
+        ] {
+            let big_tools = sized_tool(extra);
+            let big_want = render_tool_declare_json(&big_tools).unwrap();
+            assert!(big_want.len() > MAX_NATIVE_TOOLS_TEXT_BYTES, "{label}");
+            let prep_big = PreparedTools::new(big_tools.clone());
+            let got_cold = prep_big
+                .native_tools_text(prep_big.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(got_cold, Cow::Owned(_)), "{label} cold");
+            assert_eq!(&*got_cold, big_want, "{label} cold text");
+            assert!(
+                !prep_big.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "{label} slot must stay uncached"
+            );
+            assert_eq!(
+                prep_big.budget_used(),
+                0,
+                "{label} slot limit before budget"
+            );
+
+            let want_flat = apply_kimi_k3_xtml(
+                &msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&big_tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let prep_render = PreparedTools::new(big_tools);
+            for pass in ["cold", "warm"] {
+                let got_flat = apply_kimi_k3_xtml(
+                    &msgs,
+                    &ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(prep_render.tools()),
+                        prepared_tools: Some(&prep_render),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(got_flat, want_flat, "{label} render {pass}");
+                assert!(
+                    !prep_render.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                    "{label} render slot uncached {pass}"
+                );
+                assert_eq!(prep_render.budget_used(), 0, "{label} render budget {pass}");
+            }
+        }
+
+        let boundary_tools = make_n(4);
+        let want_boundary = render_tool_declare_json(&boundary_tools).unwrap();
+        let prep_at_cap = PreparedTools::new(boundary_tools.clone());
+        let cap = prep_at_cap.budget_cap_for_native();
+        assert!(cap > want_boundary.len());
+        assert!(prep_at_cap.precharge_budget_for_test(cap - want_boundary.len()));
+        let got_at_cap = prep_at_cap
+            .native_tools_text(prep_at_cap.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(got_at_cap, Cow::Borrowed(_)));
+        assert_eq!(&*got_at_cap, want_boundary);
+        assert!(prep_at_cap.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(
+            prep_at_cap.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(want_boundary.len())
+        );
+        assert_eq!(prep_at_cap.budget_used(), cap);
+
+        let pre_over = cap - want_boundary.len() + 1;
+        let prep_over = PreparedTools::new(boundary_tools.clone());
+        assert!(prep_over.precharge_budget_for_test(pre_over));
+        let got_over = prep_over
+            .native_tools_text(prep_over.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(got_over, Cow::Owned(_)));
+        assert_eq!(&*got_over, want_boundary);
+        assert!(!prep_over.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_over.budget_used(), pre_over);
+
+        let want_over_flat = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&boundary_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prep_over_render = PreparedTools::new(boundary_tools.clone());
+        assert!(prep_over_render.precharge_budget_for_test(pre_over));
+        assert_eq!(prep_over_render.native_builds(), 0);
+        for pass in ["cold", "warm"] {
+            let got = apply_kimi_k3_xtml(
+                &msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(prep_over_render.tools()),
+                    prepared_tools: Some(&prep_over_render),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(got, want_over_flat, "over-budget render {pass}");
+            assert_eq!(
+                prep_over_render.native_builds(),
+                1,
+                "over-budget builds {pass}"
+            );
+            assert!(
+                !prep_over_render.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "over-budget slot uncached {pass}"
+            );
+            assert_eq!(
+                prep_over_render.budget_used(),
+                pre_over,
+                "over-budget used {pass}"
+            );
+        }
+
+        let prep_race = Arc::new(PreparedTools::new(boundary_tools.clone()));
+        let gate_in = RaceGate::new(64, GATE_TIMEOUT, "kimi k3 under-budget 64-thread race");
+        let direct: Vec<(usize, String)> = gate_in.run(|_, gate| {
+            gate.wait_start().unwrap();
+            let text = prep_race
+                .native_tools_text(prep_race.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(text, Cow::Borrowed(_)));
+            (text.as_ptr() as usize, text.into_owned())
+        });
+        assert_eq!(prep_race.native_builds(), 1);
+        assert_eq!(
+            prep_race.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(want_boundary.len())
+        );
+        assert_eq!(prep_race.budget_used(), want_boundary.len());
+        let (first_ptr, ref first_str) = direct[0];
+        assert_eq!(first_str, &want_boundary);
+        for (tid, (ptr, txt)) in direct.iter().enumerate() {
+            assert_eq!(*ptr, first_ptr, "thread {tid} pointer mismatch");
+            assert_eq!(txt, first_str, "thread {tid} text mismatch");
+        }
+        let warm_after_race = prep_race
+            .native_tools_text(prep_race.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert_eq!(&*warm_after_race, want_boundary);
+        assert_eq!(prep_race.budget_used(), want_boundary.len());
+
+        let prep_race_over = Arc::new(PreparedTools::new(boundary_tools));
+        assert!(prep_race_over.precharge_budget_for_test(pre_over));
+        let gate_over = RaceGate::new(64, GATE_TIMEOUT, "kimi k3 over-budget 64-thread race");
+        let over_texts: Vec<String> = gate_over.run(|_, gate| {
+            gate.wait_start().unwrap();
+            let text = prep_race_over
+                .native_tools_text(prep_race_over.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(text, Cow::Owned(_)));
+            text.into_owned()
+        });
+        assert_eq!(prep_race_over.native_builds(), 1);
+        assert!(!prep_race_over.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_race_over.budget_used(), pre_over);
+        for (tid, txt) in over_texts.iter().enumerate() {
+            assert_eq!(txt, &want_boundary, "over-budget race thread {tid}");
+        }
+    }
+
+    #[test]
+    fn kimi_k3_prepared_tools_cache_matches_uncached_guards_slices_and_isolates_slots() {
+        use crate::encoders::deepseek_v32::{self, EncodeParams, ThinkingMode};
+
+        let mk_fn = |name: &str, desc: &str| {
+            json!({
+                "type": "function",
+                "function": {
+                    "parameters": {
+                        "required": ["q"],
+                        "properties": {"q": {"type": "string"}},
+                        "type": "object"
+                    },
+                    "name": name,
+                    "description": desc
+                }
+            })
+        };
+        let unsorted_tool = json!({"z": 1, "a": 2, "m": {"y": 1e-6, "b": 2}});
+        let lookalike_tool = mk_fn(
+            "m\u{FDD0}ar\u{FDD1}ked",
+            "lit <|open|> <|end_of_msg|> <|media_pad|> \u{FDD0}hi\u{FDD1} \u{4e2d}\u{6587}",
+        );
+        let tool_lists: [(&str, Vec<Value>); 5] = [
+            ("empty", vec![]),
+            ("unsorted_float", vec![unsorted_tool]),
+            ("one", vec![mk_fn("alpha", "First tool")]),
+            (
+                "four",
+                (0..4)
+                    .map(|i| mk_fn(&format!("t_{i}"), &format!("Tool {i}")))
+                    .collect(),
+            ),
+            ("lookalike", vec![lookalike_tool]),
+        ];
+        let msgs_table: [(&str, Vec<Value>); 2] = [
+            ("user_only", vec![json!({"role": "user", "content": "hi"})]),
+            (
+                "system_and_history",
+                vec![
+                    json!({"role": "system", "content": "Be brief."}),
+                    json!({"role": "user", "content": "q1"}),
+                    json!({"role": "assistant", "content": "a1"}),
+                    json!({"role": "user", "content": "q2"}),
+                ],
+            ),
+        ];
+
+        for (tlabel, list) in &tool_lists {
+            let prep = PreparedTools::new(list.clone());
+            for model in [KimiXtml::K3, KimiXtml::K31] {
+                for thinking in [Some(true), Some(false)] {
+                    for (mlabel, msgs) in &msgs_table {
+                        let raw_p = ChatTemplateParams {
+                            add_generation_prompt: true,
+                            tools: Some(list),
+                            thinking,
+                            ..Default::default()
+                        };
+                        let prep_p = ChatTemplateParams {
+                            add_generation_prompt: true,
+                            tools: Some(prep.tools()),
+                            prepared_tools: Some(&prep),
+                            thinking,
+                            ..Default::default()
+                        };
+                        let want = render_kimi_k3_xtml_prompt(model, msgs, &raw_p, None).unwrap();
+                        let cold = render_kimi_k3_xtml_prompt(model, msgs, &prep_p, None).unwrap();
+                        let warm = render_kimi_k3_xtml_prompt_cow(
+                            model,
+                            Cow::Owned(msgs.clone()),
+                            &prep_p,
+                            None,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            cold.segments, want.segments,
+                            "cold segments {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            warm.segments, want.segments,
+                            "warm segments {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                            !list.is_empty(),
+                            "slot fill {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            prep.native_builds(),
+                            usize::from(!list.is_empty()),
+                            "shared PreparedTools rebuilt across {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        let flat_want = rendered(model, msgs, &raw_p).unwrap();
+                        let flat_warm = rendered(model, msgs, &prep_p).unwrap();
+                        assert_eq!(
+                            flat_warm, flat_want,
+                            "flat {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                    }
+                }
+            }
+            if *tlabel == "unsorted_float" {
+                let msgs = [json!({"role": "user", "content": "hi"})];
+                let out = render_kimi_k3_xtml_prompt(
+                    KimiXtml::K3,
+                    &msgs,
+                    &ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(prep.tools()),
+                        prepared_tools: Some(&prep),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    prep.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+                    Some(37)
+                );
+                assert_eq!(prep.budget_used(), 37);
+                let body_idx = out
+                    .segments
+                    .iter()
+                    .position(|s| s.text.as_str().starts_with("# Tools\n"))
+                    .expect("tool-declare body segment");
+                assert!(!out.segments[body_idx].allow_special);
+                assert_eq!(
+                    out.segments[body_idx].text.as_str(),
+                    concat!(
+                        "# Tools\nHere are the available tools, described in JSONSchema.\n\n",
+                        "```json\n[{\"a\":2,\"m\":{\"b\":2,\"y\":1e-06},\"z\":1}]\n```"
+                    )
+                );
+            }
+        }
+
+        // Prefix sub-slice shares as_ptr() with prep_four.tools() and differs only in len().
+        let four_tools = &tool_lists[3].1;
+        let prep_four = PreparedTools::new(four_tools.clone());
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        let want_prefix = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&four_tools[..1]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cold_prefix = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&prep_four.tools()[..1]),
+                prepared_tools: Some(&prep_four),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cold_prefix, want_prefix, "cold prefix sub-slice");
+        assert!(!prep_four.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let _ = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_four.tools()),
+                prepared_tools: Some(&prep_four),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(prep_four.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let warm_prefix = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&prep_four.tools()[..1]),
+                prepared_tools: Some(&prep_four),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(warm_prefix, want_prefix, "warm prefix sub-slice");
+        assert!(!warm_prefix.contains("\"name\":\"t_1\""));
+
+        let prep_cold = PreparedTools::new(vec![mk_fn("tool_a", "A")]);
+        let tools_b = vec![mk_fn("tool_b", "B")];
+        let cold_guarded = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&tools_b),
+                prepared_tools: Some(&prep_cold),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cold_guarded.contains("\"name\":\"tool_b\""));
+        assert!(!cold_guarded.contains("\"name\":\"tool_a\""));
+        assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+
+        let prep_a = PreparedTools::new(vec![mk_fn("tool_a", "A")]);
+        let _ = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_a.tools()),
+                prepared_tools: Some(&prep_a),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let guarded = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&tools_b),
+                prepared_tools: Some(&prep_a),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(guarded.contains("\"name\":\"tool_b\""));
+        assert!(!guarded.contains("\"name\":\"tool_a\""));
+
+        let embedded_msgs = [
+            json!({"role": "system", "tools": [mk_fn("embedded_fn", "Emb")]}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        for req_slice in [None, Some([].as_slice())] {
+            let prep_req = PreparedTools::new(vec![mk_fn("req_only", "Req")]);
+            let out = apply_kimi_k3_xtml(
+                &embedded_msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: req_slice,
+                    prepared_tools: Some(&prep_req),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                out.contains("## New Tools Available") && out.contains("\"name\":\"embedded_fn\""),
+                "embedded tools missing for req_slice={req_slice:?}"
+            );
+            assert!(
+                !out.contains("# Tools\n") && !out.contains("\"name\":\"req_only\""),
+                "request tools leaked for req_slice={req_slice:?}"
+            );
+            assert!(
+                !prep_req.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "cache filled for req_slice={req_slice:?}"
+            );
+        }
+
+        let prep_both = PreparedTools::new(vec![mk_fn("req_both", "Req")]);
+        let both_want = apply_kimi_k3_xtml(
+            &embedded_msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_both.tools()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let both_got = apply_kimi_k3_xtml(
+            &embedded_msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_both.tools()),
+                prepared_tools: Some(&prep_both),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(both_got, both_want);
+        let static_pos = both_got.find("# Tools\n").expect("static block");
+        let dyn_pos = both_got
+            .find("## New Tools Available")
+            .expect("dynamic block");
+        assert!(static_pos < dyn_pos);
+
+        let shared_tools = vec![mk_fn("shared_fn", "Shared")];
+        let v32_ep = EncodeParams::default();
+        let (v32_want, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(&shared_tools),
+            None,
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        let k3_want = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&shared_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let k3_len = render_tool_declare_json(&shared_tools).unwrap().len();
+        let v32_schemas = crate::encoders::render_request_tools_schemas(&shared_tools);
+        assert_eq!(
+            v32_schemas.capacity(),
+            v32_schemas.len(),
+            "DeepSeek schemas builder must return exact capacity"
+        );
+        let v32_len = v32_schemas.len();
+
+        let prep_k3_first = PreparedTools::new(shared_tools.clone());
+        let k3_out1 = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_k3_first.tools()),
+                prepared_tools: Some(&prep_k3_first),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_out1, k3_want);
+        assert!(prep_k3_first.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert!(!prep_k3_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let (v32_after_k3, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_k3_first.tools()),
+            Some(&prep_k3_first),
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_after_k3.text(), v32_want.text());
+        assert!(prep_k3_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_k3_first.budget_used(), k3_len + v32_len);
+        let k3_again = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_k3_first.tools()),
+                prepared_tools: Some(&prep_k3_first),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_again, k3_want);
+        assert_eq!(prep_k3_first.budget_used(), k3_len + v32_len);
+
+        let prep_v32_first = PreparedTools::new(shared_tools.clone());
+        let (v32_out1, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_v32_first.tools()),
+            Some(&prep_v32_first),
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_out1.text(), v32_want.text());
+        assert!(prep_v32_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(!prep_v32_first.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let k3_after_v32 = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_v32_first.tools()),
+                prepared_tools: Some(&prep_v32_first),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_after_v32, k3_want);
+        assert!(prep_v32_first.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_v32_first.budget_used(), k3_len + v32_len);
+
+        let prep_starved = PreparedTools::new(shared_tools.clone());
+        let cap_shared = prep_starved.budget_cap_for_native();
+        assert!(prep_starved.precharge_budget_for_test(cap_shared - v32_len));
+        let (v32_starved, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_starved.tools()),
+            Some(&prep_starved),
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_starved.text(), v32_want.text());
+        assert!(prep_starved.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_starved.budget_used(), cap_shared);
+        let k3_starved = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_starved.tools()),
+                prepared_tools: Some(&prep_starved),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_starved, k3_want);
+        assert!(!prep_starved.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_starved.budget_used(), cap_shared);
+
+        let seq1 = {
+            let p1 = PreparedTools::new(vec![mk_fn("seq_one", "1")]);
+            apply_kimi_k3_xtml(
+                &msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(p1.tools()),
+                    prepared_tools: Some(&p1),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let p2 = PreparedTools::new(vec![mk_fn("seq_two", "2")]);
+        let seq2 = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(p2.tools()),
+                prepared_tools: Some(&p2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(seq1.contains("\"name\":\"seq_one\""));
+        assert!(seq2.contains("\"name\":\"seq_two\""));
+        assert!(!seq2.contains("\"name\":\"seq_one\""));
+
+        let bad_turn_msgs = [
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "function": {"arguments": "{}"}}]}),
+        ];
+        let prep_bad_turn = PreparedTools::new(vec![mk_fn("bad_turn_tool", "b")]);
+        let bad_len = render_tool_declare_json(prep_bad_turn.tools())
+            .unwrap()
+            .len();
+        let want_err = apply_kimi_k3_xtml(
+            &bad_turn_msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_bad_turn.tools()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!prep_bad_turn.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_bad_turn.native_builds(), 0);
+        assert_eq!(prep_bad_turn.budget_used(), 0);
+        for pass in ["cold", "warm"] {
+            let got_err = apply_kimi_k3_xtml(
+                &bad_turn_msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(prep_bad_turn.tools()),
+                    prepared_tools: Some(&prep_bad_turn),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(got_err, want_err, "failing turn error parity {pass}");
+            assert!(
+                prep_bad_turn.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "slot must stay filled after failing turn {pass}"
+            );
+            assert_eq!(
+                prep_bad_turn.native_builds(),
+                1,
+                "failing turn must build slot once {pass}"
+            );
+            assert_eq!(
+                prep_bad_turn.budget_used(),
+                bad_len,
+                "failing turn must charge budget once {pass}"
+            );
+        }
     }
 
     #[test]
