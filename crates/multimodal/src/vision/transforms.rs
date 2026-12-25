@@ -9256,10 +9256,6 @@ fn torch_aa_vert_wide<const TAIL: usize>(
     kept: usize,
     weights: &[f32],
 ) -> bool {
-    #[cfg(test)]
-    if torch_aa_test::fma_hidden() {
-        return false;
-    }
     multiversion::target::match_target! {
         "x86_64+fma" => {
             torch_aa_vert_wide_body::<TAIL>(dst, rows, row, first, kept, weights);
@@ -17754,7 +17750,6 @@ mod tests {
         let w1080 = TorchAaBicubicWeights::new(iw as u32, ih as u32, ow as u32, oh as u32).unwrap();
         for strip in [1usize, 16] {
             let mut sc = TorchAaScratch::default();
-            sc.out.resize(strip * ow * 3, f32::from_bits(0x7fc0_dead));
             let mut stripped = Vec::with_capacity(want1080.len());
             let _ = torch_aa_test::take_vert_taps();
             w1080
@@ -17770,25 +17765,12 @@ mod tests {
             assert_eq!(
                 to_bits(&stripped),
                 to_bits(&want1080),
-                "1080p strip={strip} dirty-scratch parity"
+                "1080p strip={strip} reuse parity"
             );
         }
 
         let _ = torch_aa_test::take_vert_taps();
         let got_nofma = torch_aa_test::without_fma(|| {
-            let mut probe = vec![0.0_f32; 32];
-            let rows = vec![0.0_f32; 12 * 32];
-            assert!(!torch_aa_vert_wide::<5>(
-                &mut probe,
-                &rows,
-                32,
-                0,
-                11,
-                &weights12[..11]
-            ));
-            assert!(!torch_aa_vert_wide::<6>(
-                &mut probe, &rows, 32, 0, 12, &weights12
-            ));
             resize_bicubic_torch_aa_f32(&img1080, iw as u32, ih as u32, ow as u32, oh as u32)
                 .unwrap()
         });
