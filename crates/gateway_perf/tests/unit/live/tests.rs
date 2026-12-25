@@ -69,6 +69,7 @@ fn capacity_is_the_highest_holding_step_with_the_strict_reading_beside() {
     assert_eq!(cap.failing_steps_below_hold, [400.0]);
     assert!(!cap.at_ceiling);
     assert!(cap.rule.contains("highest offered step"));
+    assert!(cap.rule.contains("script counters clean"));
     assert!(capacity(vec![step(200.0, 5.0, None, 0), step(400.0, 5.0, None, 0)]).at_ceiling);
     assert_eq!(capacity(vec![step(100.0, 900.0, None, 0)]).hold, None);
 }
@@ -176,6 +177,38 @@ fn script_misses_and_unreadable_counters_keep_a_step_from_holding() {
     assert_eq!(
         capacity(vec![step(200.0, 5.0, None, 0), missed]).hold,
         Some(200.0)
+    );
+}
+
+#[test]
+fn script_delta_subtracts_startup_baseline_and_keeps_unreadable_or_reset_invalid() {
+    assert_eq!(
+        script_delta(&counts(0, 0, 0, Some(300)), &counts(100, 0, 0, Some(50))),
+        counts(100, 0, 0, Some(50))
+    );
+    assert_eq!(
+        script_delta(&counts(0, 1, 0, Some(300)), &counts(100, 1, 0, Some(50))),
+        counts(100, 0, 0, Some(50))
+    );
+    assert_eq!(
+        script_delta(&counts(7, 1, 0, Some(300)), &counts(105, 3, 0, Some(0))),
+        counts(98, 2, 0, Some(0))
+    );
+    assert_eq!(
+        script_delta(&counts(0, 0, 1, None), &counts(100, 0, 0, Some(50))).unreadable,
+        1
+    );
+    assert_eq!(
+        script_delta(&counts(0, 0, 0, Some(300)), &counts(100, 0, 2, None)).unreadable,
+        2
+    );
+    assert_eq!(
+        script_delta(&counts(10, 2, 0, Some(300)), &counts(5, 0, 0, Some(0))).unreadable,
+        1
+    );
+    assert_eq!(
+        script_delta(&counts(10, 2, 0, Some(300)), &counts(20, 1, 0, Some(0))).unreadable,
+        1
     );
 }
 
@@ -342,16 +375,15 @@ fn step_json_round_trips_script_counters_and_loads_old_live_json() {
 #[test]
 fn run_step_reads_script_counters_from_the_mock_admin_api() {
     use std::{
-        collections::BTreeMap,
-        io,
+        collections::{BTreeMap, VecDeque},
+        io::{self, Read, Write},
+        net::TcpListener,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        sync::{Arc, Mutex},
     };
 
-    use crate::{
-        bed::{BedConfig, BedScript, Ports},
-        http::tests::serve,
-    };
+    use crate::bed::{BedConfig, BedScript, Ports};
 
     struct WritesRecord(PathBuf, Value);
     impl BedScript for WritesRecord {
@@ -364,26 +396,98 @@ fn run_step_reads_script_counters_from_the_mock_admin_api() {
         }
     }
 
-    let answers = BTreeMap::from([
+    let serve_seq = |mut routes: BTreeMap<String, VecDeque<(u16, String)>>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut span = None;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if span.is_none() {
+                        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..split]);
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            span = Some((split + 4, len));
+                        }
+                    }
+                    if let Some((start, len)) = span {
+                        if raw.len() >= start + len {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw);
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let key = format!(
+                    "{} {}",
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default()
+                );
+                seen_in.lock().unwrap().push(key.clone());
+                let (status, body) = routes
+                    .get_mut(&key)
+                    .and_then(|q| {
+                        if q.len() > 1 {
+                            q.pop_front()
+                        } else {
+                            q.front().cloned()
+                        }
+                    })
+                    .unwrap_or_else(|| (404, "unknown".to_string()));
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    };
+
+    let (url, seen) = serve_seq(BTreeMap::from([
         (
             "DELETE /admin/script/all".to_string(),
-            (200, "{}".to_string()),
+            VecDeque::from([(200, "{}".to_string())]),
         ),
         (
             "POST /admin/script/all".to_string(),
-            (200, "{}".to_string()),
+            VecDeque::from([(200, "{}".to_string())]),
         ),
-        ("GET /metrics".to_string(), (200, String::new())),
+        (
+            "GET /metrics".to_string(),
+            VecDeque::from([(200, String::new())]),
+        ),
         (
             "GET /admin/script/grpc:40".to_string(),
-            (200, r#"{"hits": 98, "misses": 2}"#.to_string()),
+            VecDeque::from([
+                (200, r#"{"hits": 5, "misses": 1}"#.to_string()),
+                (200, r#"{"hits": 103, "misses": 3}"#.to_string()),
+            ]),
         ),
         (
             "GET /admin/script/all".to_string(),
-            (200, r#"{"queued": 50}"#.to_string()),
+            VecDeque::from([
+                (200, r#"{"queued": 259}"#.to_string()),
+                (200, r#"{"queued": 50}"#.to_string()),
+            ]),
         ),
-    ]);
-    let server = serve(answers, false);
+    ]));
     let dir = tempfile::tempdir().unwrap();
     let sdir = dir.path().join("step");
     fs::create_dir_all(&sdir).unwrap();
@@ -406,8 +510,8 @@ fn run_step_reads_script_counters_from_the_mock_admin_api() {
     let record = json!({
         "gateway_pid": std::process::id(),
         "gateway_url": "http://127.0.0.1:1",
-        "metrics_url": format!("{}/metrics", server.url),
-        "admin_url": server.url,
+        "metrics_url": format!("{url}/metrics"),
+        "admin_url": url,
     });
     let mut bed = Bed::with_script(
         &cfg,
@@ -441,15 +545,22 @@ fn run_step_reads_script_counters_from_the_mock_admin_api() {
         measured.reasons,
         ["2 script misses (answers served by the engine simulator)"]
     );
-    let seen = server.seen.lock().unwrap();
-    assert!(
-        seen.iter().any(|r| r == "GET /admin/script/grpc:40"),
-        "{seen:?}"
-    );
-    assert!(
-        seen.iter().any(|r| r == "GET /admin/script/all"),
-        "{seen:?}"
-    );
+    let seen = seen.lock().unwrap();
+    let first_scrape = seen.iter().position(|r| r == "GET /metrics").unwrap();
+    let last_scrape = seen.iter().rposition(|r| r == "GET /metrics").unwrap();
+    assert!(first_scrape < last_scrape, "{seen:?}");
+    for read in ["GET /admin/script/grpc:40", "GET /admin/script/all"] {
+        assert!(
+            seen[first_scrape + 1..last_scrape]
+                .iter()
+                .any(|r| r == read),
+            "baseline {read} missing between scrapes: {seen:?}"
+        );
+        assert!(
+            seen[last_scrape + 1..].iter().any(|r| r == read),
+            "end-of-step {read} not after last scrape: {seen:?}"
+        );
+    }
 }
 
 #[test]

@@ -267,7 +267,7 @@ the achieved rate is within 95 % of the offered one. The capacity is the HIGHEST
 at which the SLO holds; the strict reading (the last holding step before the first failing
 one) is printed beside it, with the failing steps below the hold named. Steps run on a fresh
 gateway each, so a step never inherits the previous step's queue. At the end of each step
-`live` reads the mock engines' script counters (hits, misses, unreadable workers, and queued
+`live` reads the mock engines' script counters (hits, misses, unreadable counters, and queued
 answers left): a step with script misses (answers served by the engine simulator instead of
 the script) or unreadable counters does not hold. When any step of any side has misses or
 unreadable counters, `live` writes `live.json` and `live.md` and exits 2, as `cpu`, `alloc`

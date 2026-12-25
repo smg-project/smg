@@ -172,7 +172,7 @@ pub fn capacity(mut steps: Vec<Step>) -> Capacity {
         None => Vec::new(),
     };
     Capacity {
-        rule: "hold: the highest offered step at which the SLO holds; \
+        rule: "hold: the highest offered step that holds (SLO met, script counters clean); \
                strict = the last holding step before the first failing one"
             .to_string(),
         hold,
@@ -191,6 +191,19 @@ pub struct Ramp {
     pub slo: Slo,
 }
 
+fn script_delta(before: &ScriptCounts, after: &ScriptCounts) -> ScriptCounts {
+    let reset = after.hits < before.hits || after.misses < before.misses;
+    ScriptCounts {
+        hits: after.hits.saturating_sub(before.hits),
+        misses: after.misses.saturating_sub(before.misses),
+        unreadable: before
+            .unreadable
+            .saturating_add(after.unreadable)
+            .saturating_add(u64::from(reset)),
+        queued_left: after.queued_left,
+    }
+}
+
 fn run_step(
     settings: &Settings,
     bed: &Bed,
@@ -206,6 +219,7 @@ fn run_step(
     )?;
     thread::sleep(Duration::from_secs(1));
     let s0 = snapshot(bed)?;
+    let script0 = bed.script_counts();
     let summary = run_client(
         settings,
         bed,
@@ -220,7 +234,8 @@ fn run_step(
         },
     )?;
     let s1 = snapshot(bed)?;
-    let script = bed.script_counts();
+    let script1 = bed.script_counts();
+    let script = script_delta(&script0, &script1);
     let mut step = judge_step(&summary, s1.cpu_s - s0.cpu_s, offered, &ramp.slo, script);
     step.rss_mb_end = s1.status.get("VmRSS").copied().unwrap_or(0) as f64 / 1024.0;
     step.loadavg = s1.loadavg;
@@ -239,13 +254,13 @@ fn script_cell(script: &ScriptCounts) -> String {
 }
 
 fn step_line(step: &Step) -> String {
-    let script = if step.script.misses > 0 || step.script.unreadable > 0 {
+    let script = if script_reasons(&step.script).is_empty() {
+        String::new()
+    } else {
         format!(
             ", script hits {} misses {} unreadable {}",
             step.script.hits, step.script.misses, step.script.unreadable
         )
-    } else {
-        String::new()
     };
     format!(
         "    achieved {:.0} req/s, TTFT p50/p99 {}/{} ms, e2e p99 {} ms, CPU {} ms/req{script}, {}",
@@ -279,11 +294,10 @@ pub fn script_warnings(path: &str, report: &[(&str, Capacity)]) -> Vec<String> {
 /// 2 when any step of any side had script misses or unreadable counters (as `cpu`, `alloc`
 /// and `mem` do); 0 otherwise, including when saturated steps fail their SLO with clean counters.
 pub fn live_exit_code(report: &[(&str, Capacity)]) -> i32 {
-    let invalid = report.iter().any(|(_, cap)| {
-        cap.steps
-            .iter()
-            .any(|s| s.script.misses > 0 || s.script.unreadable > 0)
-    });
+    let invalid = report
+        .iter()
+        .flat_map(|(_, cap)| &cap.steps)
+        .any(|s| !script_reasons(&s.script).is_empty());
     if invalid {
         2
     } else {
