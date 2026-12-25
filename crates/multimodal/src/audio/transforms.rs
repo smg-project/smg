@@ -6740,16 +6740,16 @@ mod tests {
                 assert_eq!(i128_checked, 133_280);
             }
 
-            // Saturating full-scale and stereo-downmix scalar parity across rates.
-            for (src, dst) in [
-                (22_050_usize, 24_000_usize),
-                (44_100, 24_000),
-                (88_200, 24_000),
+            // Saturating full-scale and stereo-downmix scalar parity and road counts across rates.
+            for (src, dst, expected_roads) in [
+                (22_050_usize, 24_000_usize, (141, 20, 0, 0, 159)),
+                (44_100, 24_000, (0, 0, 81, 0, 79)),
+                (88_200, 24_000, (0, 0, 0, 41, 39)),
             ] {
-                let sat_mono: Vec<f32> = (0..300)
+                let sat_mono: Vec<f32> = (0..1_176)
                     .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
                     .collect();
-                let sat_stereo_mix: Vec<f32> = (0..300)
+                let sat_stereo_mix: Vec<f32> = (0..1_176)
                     .map(|i| {
                         let l = if i % 3 == 0 { 1.0_f32 } else { -0.75 };
                         let r = if i % 5 == 0 { -1.0_f32 } else { 0.5 };
@@ -6757,6 +6757,8 @@ mod tests {
                     })
                     .collect();
                 for (label, sig) in [("mono", &sat_mono), ("stereo_mix", &sat_stereo_mix)] {
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    let (c0, g0) = (general_chunk_road_counts(), general_road_counts());
                     let got = bandlimited_resample_exact(sig, src, dst).unwrap();
                     let want = super::exact_resample_scalar_ref(sig, src, dst);
                     assert_eq!(
@@ -6764,7 +6766,35 @@ mod tests {
                         want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                         "saturating scalar parity mismatch {src}->{dst} ({label})"
                     );
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    {
+                        let (c3, c4, c6, cg) =
+                            general_chunk_road_delta(c0, general_chunk_road_counts());
+                        let (g_fast, g_fallback, g_empty) =
+                            general_road_delta(g0, general_road_counts());
+                        if exact_limbs_supported() {
+                            assert_eq!(
+                                (c3, c4, c6, cg, g_fallback),
+                                expected_roads,
+                                "saturating road counts mismatch {src}->{dst} ({label})"
+                            );
+                            assert_eq!(
+                                g_fast,
+                                c3 + c4 + c6 + cg,
+                                "saturating fast count sum mismatch {src}->{dst} ({label})"
+                            );
+                            assert_eq!(g_empty, 0, "unexpected empty road {src}->{dst} ({label})");
+                        } else {
+                            assert_eq!(
+                                (c3, c4, c6, cg, g_fast, g_fallback, g_empty),
+                                (0, 0, 0, 0, 0, 0, 0),
+                                "non-AVX2 host must stay off AVX2 general roads {src}->{dst} ({label})"
+                            );
+                        }
+                    }
                 }
+                #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+                let _ = expected_roads;
             }
         }
 
