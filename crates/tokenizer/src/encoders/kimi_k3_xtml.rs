@@ -432,21 +432,21 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 /// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
-/// Expected `render_xtml_cow` segment count, rounded up to a power of two (at
-/// least 4, capped at `MAX_INITIAL_SEGMENTS`): 16 per internal system message
-/// (tool-declare, thinking-effort), 10 for the generation opener, 1 for a
-/// prefill, 12 for a first turn, then the mean of a user (12) and an assistant
-/// turn (24 thinking, 18 chat), plus 60 per paired tool turn.
-fn initial_segment_capacity(
+/// Expected `render_xtml_cow` segment count before power-of-two rounding: 16
+/// each for tool-declare and effort, 10 for the generation opener, 1 for a
+/// prefill, 12 for a first turn, 15/18 per extra turn (chat/thinking), and +18
+/// per paired tool turn (capped at matching assistant calls).
+fn raw_segment_estimate(
     messages: &[Value],
     has_tools: bool,
-    tool_turns: usize,
+    has_effort: bool,
     thinking: bool,
+    tool_turns: usize,
     add_generation_prompt: bool,
     has_prefix: bool,
 ) -> usize {
     let fixed = usize::from(has_tools) * 16
-        + usize::from(thinking) * 16
+        + usize::from(has_effort) * 16
         + usize::from(add_generation_prompt) * 10
         + usize::from(has_prefix);
     let msg_segs = match messages.len() {
@@ -454,11 +454,34 @@ fn initial_segment_capacity(
             let per_extra = if thinking { 18 } else { 15 };
             12usize
                 .saturating_add((n - 1).saturating_mul(per_extra))
-                .saturating_add(tool_turns.saturating_mul(60))
+                .saturating_add(tool_turns.saturating_mul(18))
         }
         _ => 0,
     };
-    let raw = fixed.saturating_add(msg_segs).min(MAX_INITIAL_SEGMENTS);
+    fixed.saturating_add(msg_segs)
+}
+
+/// Rounds [`raw_segment_estimate`] up to a power of two (at least 4, capped at
+/// `MAX_INITIAL_SEGMENTS`) so growth past the estimate follows `Vec::new()`.
+fn initial_segment_capacity(
+    messages: &[Value],
+    has_tools: bool,
+    has_effort: bool,
+    thinking: bool,
+    tool_turns: usize,
+    add_generation_prompt: bool,
+    has_prefix: bool,
+) -> usize {
+    let raw = raw_segment_estimate(
+        messages,
+        has_tools,
+        has_effort,
+        thinking,
+        tool_turns,
+        add_generation_prompt,
+        has_prefix,
+    )
+    .min(MAX_INITIAL_SEGMENTS);
     if raw == 0 {
         0
     } else {
@@ -502,19 +525,28 @@ fn render_xtml_cow(
     let (mut messages, tool_turns) = match dirty_run {
         Some(at) => {
             let (normalized, tail_tool_turns) = normalize_from(&messages, at);
-            (Cow::Owned(normalized), prefix_tool_turns + tail_tool_turns)
+            (
+                Cow::Owned(normalized),
+                prefix_tool_turns.saturating_add(tail_tool_turns),
+            )
         }
         None => (messages, prefix_tool_turns),
     };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
     let has_tools = params.tools.is_some_and(|t| !t.is_empty());
+    let has_effort = thinking
+        && (default_effort.is_some()
+            || params
+                .template_kwargs
+                .is_some_and(|kw| kw.contains_key("thinking_effort")));
 
     let mut out: Vec<PromptSegment> = Vec::with_capacity(initial_segment_capacity(
         &messages,
         has_tools,
-        tool_turns,
+        has_effort,
         thinking,
+        tool_turns,
         params.add_generation_prompt,
         has_prefix,
     ));
@@ -1802,10 +1834,12 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
+type DirtyToolRun<'a> = (usize, ToolCallIndex<'a>, usize, usize);
+
 /// Finds the first `tool` run where normalization would reorder messages or
 /// change a resolved tool name, returning its start offset and the turn's
 /// already-built [`ToolCallIndex`] so the normalizer reuses it without rebuild.
-fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<(usize, ToolCallIndex<'a>)>) {
+fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<DirtyToolRun<'a>>) {
     if !messages.iter().any(|m| role_of(m) == Some("tool")) {
         return (0, None);
     }
@@ -1858,9 +1892,13 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<(usize, ToolCallI
             Some(changed)
         }) == Some(true)
         {
-            return (paired_tool_turns, current_index.map(|idx| (start, idx)));
+            return (
+                paired_tool_turns,
+                current_index.map(|idx| (start, idx, calls.len(), base)),
+            );
         }
-        paired_tool_turns += run_len;
+        paired_tool_turns =
+            paired_tool_turns.saturating_add(run_len.min(calls.len().saturating_sub(base)));
     }
     (paired_tool_turns, None)
 }
@@ -1873,12 +1911,9 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<(usize, ToolCallI
 /// authoritative call name. A run that cannot be fully matched is left
 /// untouched. `at` must come from [`scan_tool_runs`] on the same `messages`
 /// (earlier runs render the same unnormalized; `at.1` is the latest assistant turn).
-fn normalize_from<'a>(
-    messages: &'a [Value],
-    at: (usize, ToolCallIndex<'a>),
-) -> (Vec<Value>, usize) {
+fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value>, usize) {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
-    let (mut i, mut current_index) = at;
+    let (mut i, mut current_index, mut current_calls_len, mut tool_index) = at;
     output.extend_from_slice(&messages[..i]);
     let mut paired_tool_turns = 0usize;
     let n = messages.len();
@@ -1888,8 +1923,10 @@ fn normalize_from<'a>(
         let role = role_of(message);
 
         if role == Some("assistant") {
-            current_index = assistant_tool_calls(message)
-                .map_or(ToolCallIndex::Scan(&[]), ToolCallIndex::from_slice);
+            let calls = assistant_tool_calls(message);
+            current_calls_len = calls.map_or(0, <[Value]>::len);
+            current_index = calls.map_or(ToolCallIndex::Scan(&[]), ToolCallIndex::from_slice);
+            tool_index = 0;
             output.push(message.clone());
             i += 1;
             continue;
@@ -1920,9 +1957,10 @@ fn normalize_from<'a>(
             offset += 1;
             i += 1;
         }
-        if !matches!(current_index, ToolCallIndex::Scan(&[])) {
-            paired_tool_turns += offset;
-        }
+        let base = tool_index;
+        tool_index += offset;
+        paired_tool_turns =
+            paired_tool_turns.saturating_add(offset.min(current_calls_len.saturating_sub(base)));
 
         if unresolved {
             for item in &run {
@@ -2278,13 +2316,15 @@ mod tests {
     use super::*;
 
     fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
-        scan_tool_runs(messages).1
+        scan_tool_runs(messages)
+            .1
+            .map(|(start, idx, _, _)| (start, idx))
     }
 
     fn count_paired_tool_turns(messages: &[Value]) -> usize {
         let (prefix, dirty) = scan_tool_runs(messages);
         match dirty {
-            Some(at) => prefix + normalize_from(messages, at).1,
+            Some(at) => prefix.saturating_add(normalize_from(messages, at).1),
             None => prefix,
         }
     }
@@ -2294,7 +2334,7 @@ mod tests {
     }
 
     fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
-        normalize_from(messages, (0, ToolCallIndex::Scan(&[]))).0
+        normalize_from(messages, (0, ToolCallIndex::Scan(&[]), 0, 0)).0
     }
 
     fn params(thinking: Option<bool>, tools: Option<&[Value]>) -> ChatTemplateParams<'_> {
@@ -6888,8 +6928,9 @@ mod tests {
             let reserved = initial_segment_capacity(
                 msgs,
                 p.tools.is_some_and(|t| !t.is_empty()),
-                tool_turns,
                 thinking,
+                thinking,
+                tool_turns,
                 p.add_generation_prompt,
                 prefix.is_some_and(|s| !s.is_empty()),
             );
@@ -7002,8 +7043,9 @@ mod tests {
             let reserved = initial_segment_capacity(
                 msgs,
                 p.tools.is_some_and(|t| !t.is_empty()),
-                tool_turns,
                 thinking,
+                thinking,
+                tool_turns,
                 p.add_generation_prompt,
                 prefix.is_some_and(|s| !s.is_empty()),
             );
