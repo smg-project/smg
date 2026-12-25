@@ -61,6 +61,30 @@ pub enum ToolCallArgumentsPolicy {
     GlmObjectFallback,
 }
 
+/// Historical tool-call argument policies for requests without and with declared tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolCallArgumentsPolicies {
+    pub without_tools: ToolCallArgumentsPolicy,
+    pub with_tools: ToolCallArgumentsPolicy,
+}
+
+impl ToolCallArgumentsPolicies {
+    pub const fn uniform(policy: ToolCallArgumentsPolicy) -> Self {
+        Self {
+            without_tools: policy,
+            with_tools: policy,
+        }
+    }
+
+    pub const fn for_tools(self, has_tools: bool) -> ToolCallArgumentsPolicy {
+        if has_tools {
+            self.with_tools
+        } else {
+            self.without_tools
+        }
+    }
+}
+
 /// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
 /// message in request order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +122,8 @@ pub struct RendererCapabilities {
     /// must forward them as written instead of pre-parsing them.
     pub raw_tool_call_arguments: bool,
     /// How the gateway prepares historical tool-call arguments when `raw_tool_call_arguments` is
-    /// false.
-    pub tool_call_arguments_policy: ToolCallArgumentsPolicy,
+    /// false, scoped to whether the request declares tools.
+    pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
     /// at its position.

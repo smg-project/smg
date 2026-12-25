@@ -774,16 +774,11 @@ fn normalize_glm_tool_arguments(tool: &str, arguments: &mut Value) {
         *arguments = json!({});
         return;
     }
-    // Remove leading JSON whitespace once. The fallback keeps the entire
-    // original string, including its leading and trailing whitespace.
-    // Every skipped byte is ASCII, so the first other byte is a character boundary.
-    let object = text
+    let starts_with_brace = text
         .bytes()
-        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
-        .map_or("", |start| &text[start..]);
-    let parsed = object
-        .starts_with('{')
-        .then(|| serde_json::from_str::<Value>(object));
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        == Some(b'{');
+    let parsed = starts_with_brace.then(|| serde_json::from_str::<Value>(text));
     *arguments = match parsed {
         Some(Ok(object @ Value::Object(_))) => object,
         Some(Err(error)) => {
@@ -2516,7 +2511,12 @@ fn prepare_chat_template(
     // The Transformers contract gives renderers parsed objects for history
     // arguments. Some native renderers and Jinja templates read the raw string.
     if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(&mut messages, capabilities.tool_call_arguments_policy);
+        process_tool_call_arguments(
+            &mut messages,
+            capabilities
+                .tool_call_arguments_policies
+                .for_tools(request.tools.is_some()),
+        );
     }
 
     // Supply the empty description where the selected template requires one.

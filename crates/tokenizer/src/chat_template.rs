@@ -7035,18 +7035,6 @@ impl ChatTemplateState {
             .unwrap_or_else(|| tmpl.source())
     }
 
-    /// Pass the active default template's unlowered source, if any, to `f`.
-    pub(crate) fn with_template_source<R>(&self, f: impl FnOnce(Option<&str>) -> R) -> R {
-        if let Some(source) = self.original_source.as_deref() {
-            return f(Some(source));
-        }
-        let tmpl = self
-            .env
-            .as_ref()
-            .and_then(|env| env.get_template("chat").ok());
-        f(tmpl.as_ref().map(Template::source))
-    }
-
     /// Compiles the templates (this one, the `tool_use` one, the processor's)
     /// with every control spelling `controls` knows between the marks of
     /// `encoders::marks`, so a render tells the control tokens the template

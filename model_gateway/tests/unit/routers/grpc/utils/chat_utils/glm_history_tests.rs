@@ -183,8 +183,12 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
     let mut tokenizer =
         llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
     assert_eq!(
-        tokenizer.renderer_capabilities().tool_call_arguments_policy,
-        ToolCallArgumentsPolicy::GlmObjectFallback
+        tokenizer
+            .renderer_capabilities()
+            .tool_call_arguments_policies,
+        llm_tokenizer::traits::ToolCallArgumentsPolicies::uniform(
+            ToolCallArgumentsPolicy::GlmObjectFallback
+        )
     );
 
     tokenizer
@@ -196,8 +200,12 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
         )
         .unwrap();
     assert_eq!(
-        tokenizer.renderer_capabilities().tool_call_arguments_policy,
-        ToolCallArgumentsPolicy::StrictJson
+        tokenizer
+            .renderer_capabilities()
+            .tool_call_arguments_policies,
+        llm_tokenizer::traits::ToolCallArgumentsPolicies::uniform(
+            ToolCallArgumentsPolicy::StrictJson
+        )
     );
 
     let request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
@@ -215,11 +223,140 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
 }
 
 #[test]
-fn glm_fallback_warns_only_when_wrapping_non_object_or_malformed_arguments() {
-    use crate::observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove};
+fn named_default_and_tool_use_templates_select_policy_per_request_tools() {
+    const TOJSON_TEMPLATE: &str =
+        "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
+        tool={{ tc.function.name }};args={{ tc.function.arguments | tojson }};\
+        {% endfor %}{% endfor %}";
+    const ITEMS_TEMPLATE: &str =
+        "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
+        tool={{ tc.function.name }};\
+        {% for k, v in tc.function.arguments.items() %}{{ k }}={{ v | tojson }};{% endfor %}\
+        {% endfor %}{% endfor %}";
 
-    let warnings = LinesAtWarnOrAbove::default();
-    let _subscriber = test_subscriber(warnings.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": [
+                {"name": "default", "template": TOJSON_TEMPLATE},
+                {"name": "tool_use", "template": ITEMS_TEMPLATE}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        tokenizer
+            .renderer_capabilities()
+            .tool_call_arguments_policies,
+        llm_tokenizer::traits::ToolCallArgumentsPolicies {
+            without_tools: ToolCallArgumentsPolicy::StrictJson,
+            with_tools: ToolCallArgumentsPolicy::GlmObjectFallback,
+        }
+    );
+
+    let without_tools = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+    let rendered_without = process_chat_messages_with_placeholders(
+        &without_tools,
+        &tokenizer,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&without_tools.model),
+    )
+    .unwrap()
+    .0
+    .text;
+    assert_eq!(rendered_without, "tool=weather_lookup;args={};");
+
+    for tools in [
+        json!([]),
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "weather_lookup",
+                "description": "Look up weather.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }]),
+    ] {
+        let with_tools: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "arbitrary-alias",
+            "tools": tools,
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "call_weather", "type": "function",
+                    "function": {"name": "weather_lookup", "arguments": "not-json"}}]},
+                {"role": "tool", "tool_call_id": "call_weather", "content": "晴朗"}
+            ]
+        }))
+        .unwrap();
+        let rendered_with = process_chat_messages_with_placeholders(
+            &with_tools,
+            &tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::for_model(&with_tools.model),
+        )
+        .unwrap()
+        .0
+        .text;
+        assert_eq!(rendered_with, "tool=weather_lookup;arguments=\"not-json\";");
+    }
+}
+
+#[test]
+fn generation_prompt_gated_object_template_preserves_non_object_arguments() {
+    let template = concat!(
+        "{% if add_generation_prompt %}",
+        "{% for message in messages %}{% for call in message.tool_calls | default([]) %}",
+        "tool={{ call.function.name }};",
+        "{% for key, value in call.function.arguments.items() %}",
+        "{{ key }}={{ value | tojson }};{% endfor %}",
+        "{% endfor %}{% endfor %}",
+        "{% endif %}",
+    );
+    let tokenizer = build_tokenizer(
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+        template,
+        false,
+    );
+    assert_eq!(
+        tokenizer
+            .renderer_capabilities()
+            .tool_call_arguments_policies,
+        llm_tokenizer::traits::ToolCallArgumentsPolicies::uniform(
+            ToolCallArgumentsPolicy::GlmObjectFallback
+        )
+    );
+
+    let request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+    let rendered = process_chat_messages_with_placeholders(
+        &request,
+        tokenizer.as_ref(),
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&request.model),
+    )
+    .unwrap()
+    .0
+    .text;
+    assert_eq!(rendered, "tool=weather_lookup;arguments=\"not-json\";");
+}
+
+#[test]
+fn glm_fallback_warns_only_when_wrapping_non_object_or_malformed_arguments() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
 
     for silent in [
         json!(""),
@@ -235,24 +372,36 @@ fn glm_fallback_warns_only_when_wrapping_non_object_or_malformed_arguments() {
         })];
         process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::GlmObjectFallback);
     }
-    assert!(
-        warnings.lines().is_empty(),
-        "blank, null, and object arguments must not warn: {:?}",
-        warnings.lines()
-    );
+    logs.assert(|lines| {
+        if lines.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "blank, null, and object arguments must not warn: {lines:?}"
+            ))
+        }
+    });
 
-    for (seen, (raw, expected_substring)) in [
+    for (seen, (raw, expected_substrings)) in [
         (
             json!(" {broken"),
-            "not valid JSON; wrapped under arguments key",
+            &["WARN", "not valid JSON; wrapped under arguments key"][..],
+        ),
+        (
+            json!("\n{broken"),
+            &[
+                "WARN",
+                "not valid JSON; wrapped under arguments key",
+                "line 2",
+            ][..],
         ),
         (
             json!("[]"),
-            "not a JSON object; wrapped under arguments key",
+            &["WARN", "not a JSON object; wrapped under arguments key"][..],
         ),
         (
             json!([1, 2]),
-            "not a JSON object; wrapped under arguments key",
+            &["WARN", "not a JSON object; wrapped under arguments key"][..],
         ),
     ]
     .into_iter()
@@ -263,14 +412,23 @@ fn glm_fallback_warns_only_when_wrapping_non_object_or_malformed_arguments() {
             "tool_calls": [{"function": {"name": "lookup", "arguments": raw}}]
         })];
         process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::GlmObjectFallback);
-        let captured = warnings.lines();
-        assert_eq!(captured.len(), seen + 1, "expected one warning for {raw:?}");
-        assert_eq!(captured[seen].0, tracing::Level::WARN);
-        assert!(
-            captured[seen].1.contains(expected_substring),
-            "expected warning containing {expected_substring:?}, got {:?}",
-            captured[seen].1
-        );
+        logs.assert(|lines| {
+            if lines.len() != seen + 1 {
+                return Err(format!(
+                    "expected {} warnings for {raw:?}, got {lines:?}",
+                    seen + 1
+                ));
+            }
+            for expected_substring in expected_substrings {
+                if !lines[seen].contains(expected_substring) {
+                    return Err(format!(
+                        "expected warning containing {expected_substring:?}, got {:?}",
+                        lines[seen]
+                    ));
+                }
+            }
+            Ok(())
+        });
     }
 }
 

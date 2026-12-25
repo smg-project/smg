@@ -332,7 +332,8 @@ fn v41_like() -> llm_tokenizer::MockTokenizer {
             thinking_mode_words: false,
             native_assistant_continuation: true,
             raw_tool_call_arguments: true,
-            tool_call_arguments_policy: llm_tokenizer::traits::ToolCallArgumentsPolicy::StrictJson,
+            tool_call_arguments_policies: llm_tokenizer::traits::ToolCallArgumentsPolicies::default(
+            ),
             leading_system_only: false,
             json_requires_separate_reasoning: false,
             json_requires_empty_assistant_prefix: false,
