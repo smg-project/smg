@@ -455,6 +455,13 @@ impl KvCacheGroup {
             .unwrap_or(0)
     }
 
+    pub(crate) fn is_single_main(groups: &[Self]) -> bool {
+        matches!(
+            groups,
+            [group] if Self::MAIN_KINDS.contains(&group.kind.as_str())
+        )
+    }
+
     pub(crate) fn validate(groups: &[Self]) -> Result<(), String> {
         if !(1..=8).contains(&groups.len()) {
             return Err(format!("takes one to eight groups, got {}", groups.len()));
@@ -1550,6 +1557,10 @@ impl Engine {
 
     pub(crate) fn kv_groups(&self) -> &[KvCacheGroup] {
         &self.shared.kv_cache_groups
+    }
+
+    pub(crate) fn block_size(&self) -> u32 {
+        self.shared.block_size
     }
 
     /// Subscribing to the live channel before snapshotting the replay buffer leaves no batch
@@ -3425,13 +3436,6 @@ fn unrecorded_mask(groups: &[KvCacheGroup]) -> u8 {
         .map_or(0, |index| 1u8 << index)
 }
 
-fn single_main_group(groups: &[KvCacheGroup]) -> bool {
-    matches!(
-        groups,
-        [group] if KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str())
-    )
-}
-
 fn match_blocks_in_groups(
     main: usize,
     keys: &[u64],
@@ -3443,7 +3447,7 @@ fn match_blocks_in_groups(
 ) -> (usize, bool) {
     let bs = block_size.max(1);
     let step = hit_step_blocks(bs, prefix_hit_step);
-    if single_main_group(groups) {
+    if KvCacheGroup::is_single_main(groups) {
         return (main.min(keys.len()), false);
     }
     if step > 1 {
