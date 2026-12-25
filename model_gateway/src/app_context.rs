@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use llm_multimodal::MediaConnector;
 use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::profile::ProviderProfile;
@@ -173,6 +173,8 @@ pub struct AppContext {
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub rate_limit_manager: Option<Arc<RateLimitManager>>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
+    /// Per-name locks held by a running bundle parse on the blocking pool.
+    pub(crate) tokenizer_bundle_parses: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
     /// Written under the registry's per-name lock before the entry is published, so a reader that
     /// sees the entry sees the record.
@@ -756,6 +758,7 @@ impl AppContextBuilder {
             tokenizer_registry,
             multimodal_config_registry,
             media_connector: OnceLock::new(),
+            tokenizer_bundle_parses: Arc::new(DashMap::new()),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
             worker_registry,
@@ -2927,6 +2930,7 @@ pub(crate) mod testing {
             tokenizer_registry,
             multimodal_config_registry,
             media_connector: std::sync::OnceLock::new(),
+            tokenizer_bundle_parses: Arc::default(),
             tokenizer_load_failures: Arc::default(),
             worker_loaded_tokenizers: Arc::default(),
             wasm_manager: None,
