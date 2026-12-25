@@ -3852,21 +3852,11 @@ mod tests {
         }
     }
 
-    fn assert_wire_bytes_eq(got: &[u8], want: &[u8], label: &str) {
-        assert_eq!(got.len(), want.len(), "{label}: wire byte length mismatch");
-        let diff = got.iter().zip(want).position(|(a, b)| a != b);
-        assert!(
-            diff.is_none(),
-            "{label}: first differing byte at {:?} (got={:?}, want={:?})",
-            diff,
-            diff.map(|i| got[i]),
-            diff.map(|i| want[i]),
-        );
-    }
-
     #[test]
     fn glm53_f32_fused_band_writer_matches_reference_counts_bands_and_falls_back() {
-        use crate::pixel_convert::patch_grid_probe;
+        use crate::{pixel_convert::patch_grid_probe, test_support::assert_same_bytes};
+
+        const F32_TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
 
         let can_dispatch = {
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -3878,15 +3868,12 @@ mod tests {
                 false
             }
         };
-        assert!(WireWriter::uses_f32_twin(
-            14,
-            2,
-            WireWriter::F32_TWIN_MAX_WIRE_BYTES
-        ));
+        assert_eq!(WireWriter::F32_TWIN_MAX_WIRE_BYTES, F32_TWIN_MAX_WIRE_BYTES);
+        assert!(WireWriter::uses_f32_twin(14, 2, F32_TWIN_MAX_WIRE_BYTES));
         assert!(!WireWriter::uses_f32_twin(
             14,
             2,
-            WireWriter::F32_TWIN_MAX_WIRE_BYTES + 1
+            F32_TWIN_MAX_WIRE_BYTES + 1
         ));
 
         let cfg = PreProcessorConfig::from_json(
@@ -3903,6 +3890,7 @@ mod tests {
             (112, 112, 4),
             (336, 252, 8),
             (756, 924, 1),
+            (757, 896, 1),
             (784, 896, 1),
             (29, 29, 1),
             (225, 197, 1),
@@ -3929,7 +3917,7 @@ mod tests {
             write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &writer, &mut want, 1)
                 .unwrap();
 
-            let (probe_calls, twin_calls, copy_calls, snap, got) = if tasks == 1 {
+            let (road_counts, snap, got) = if tasks == 1 {
                 execution::on_caller(|| {
                     let (b_all, b_twin, b_copy) = (
                         patch_grid_probe::f32_count(),
@@ -3943,24 +3931,28 @@ mod tests {
                         out
                     });
                     (
-                        patch_grid_probe::f32_count() - b_all,
-                        patch_grid_probe::f32_twin_count() - b_twin,
-                        patch_grid_probe::f32_copy_count() - b_copy,
+                        Some((
+                            patch_grid_probe::f32_count() - b_all,
+                            patch_grid_probe::f32_twin_count() - b_twin,
+                            patch_grid_probe::f32_copy_count() - b_copy,
+                        )),
                         snap,
                         out,
                     )
                 })
             } else {
+                // `patch_grid_probe` road counters are thread-local so pool tasks are tallied by
+                // `WireBandStats::fused_calls` while twin/copy selection is pinned at `tasks == 1`.
                 let (snap, out) = with_wire_band_stats(&F32_STATS, || {
                     let mut out = vec![0xA5u8; len];
                     write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks)
                         .unwrap();
                     out
                 });
-                (snap.fused_calls, 0, 0, snap, out)
+                (None, snap, out)
             };
 
-            assert_wire_bytes_eq(
+            assert_same_bytes(
                 &got,
                 &want,
                 &format!("GLM f32 parity {w}x{h} tasks={tasks}"),
@@ -3968,7 +3960,7 @@ mod tests {
             let plane_bytes = params.patch * params.patch * writer.element_size();
             let chan_bytes = params.temporal * plane_bytes;
             for (idx, ch) in got.chunks_exact(chan_bytes).enumerate() {
-                assert_wire_bytes_eq(
+                assert_same_bytes(
                     &ch[..plane_bytes],
                     &ch[plane_bytes..],
                     &format!("GLM f32 twin mismatch {w}x{h} tasks={tasks} ch={idx}"),
@@ -3983,19 +3975,50 @@ mod tests {
                 snap.fused_blocks, expect_fused_blocks,
                 "GLM f32 fused blocks {w}x{h} tasks={tasks}"
             );
-            if tasks == 1 {
-                let expect_calls = if !can_dispatch || !has_full {
-                    0
-                } else if full_br == block_rows && full_bc == block_cols {
+            let expect_calls = if !can_dispatch || !has_full {
+                0
+            } else if tasks <= 1 {
+                if full_br == block_rows && full_bc == block_cols {
                     1
                 } else {
                     full_br
-                };
+                }
+            } else {
+                let blocks = block_rows * block_cols;
+                let band_blocks = block_band_size(blocks, tasks);
+                if full_br == block_rows && full_bc == block_cols {
+                    blocks.div_ceil(band_blocks)
+                } else {
+                    let mut calls = 0usize;
+                    let mut start = 0usize;
+                    while start < blocks {
+                        let mut rem = (blocks - start).min(band_blocks);
+                        let mut br = start / block_cols;
+                        let mut c0 = start % block_cols;
+                        while rem > 0 && br < full_br {
+                            let seg = (block_cols - c0).min(rem);
+                            if c0 < (c0 + seg).min(full_bc) {
+                                calls += 1;
+                            }
+                            rem -= seg;
+                            br += 1;
+                            c0 = 0;
+                        }
+                        start += band_blocks;
+                    }
+                    calls
+                }
+            };
+            assert_eq!(
+                snap.fused_calls, expect_calls,
+                "GLM f32 fused calls {w}x{h} tasks={tasks}"
+            );
+            if let Some((probe_calls, twin_calls, copy_calls)) = road_counts {
                 assert_eq!(
                     probe_calls, expect_calls,
                     "GLM f32 probe calls {w}x{h} tasks=1"
                 );
-                let expect_twin = WireWriter::uses_f32_twin(14, 2, len);
+                let expect_twin = len <= F32_TWIN_MAX_WIRE_BYTES;
                 assert_eq!(
                     twin_calls,
                     if expect_twin { expect_calls } else { 0 },
@@ -4006,6 +4029,14 @@ mod tests {
                     if expect_twin { 0 } else { expect_calls },
                     "GLM f32 copy road calls {w}x{h} wire={len}"
                 );
+                if w == 757 && h == 896 {
+                    assert_eq!(len, 16_859_136);
+                    assert_eq!(
+                        (twin_calls, copy_calls),
+                        if can_dispatch { (0, 32) } else { (0, 0) },
+                        "757x896 padded above 16 MiB must use copy road on AVX2 and fall back otherwise"
+                    );
+                }
             } else if w == 336 && h == 252 && tasks == 8 && can_dispatch {
                 assert_eq!(
                     (snap.tasks, snap.max_task_blocks, snap.fused_calls),
@@ -4044,7 +4075,7 @@ mod tests {
                     .unwrap();
                 (patch_grid_probe::f32_count() - before, out)
             });
-            assert_wire_bytes_eq(&got, &want, &format!("GLM f32 {label} parity"));
+            assert_same_bytes(&got, &want, &format!("GLM f32 {label} parity"));
             assert_eq!(calls > 0, can_dispatch, "GLM f32 {label} dispatch");
         }
 
@@ -4071,7 +4102,7 @@ mod tests {
             (patch_grid_probe::f32_count() - before, out)
         });
         assert_eq!(tbl_calls, 0, "table-only f32 writer must fall back");
-        assert_wire_bytes_eq(&got_tbl, &want_tbl, "table-only f32 bytes mismatch");
+        assert_same_bytes(&got_tbl, &want_tbl, "table-only f32 bytes mismatch");
 
         for (label, json, side) in [
             (
@@ -4106,7 +4137,7 @@ mod tests {
                 (patch_grid_probe::f32_count() - before, out)
             });
             assert_eq!(calls, 0, "GLM f32 {label} must fall back");
-            assert_wire_bytes_eq(&got, &want, &format!("GLM f32 {label} bytes mismatch"));
+            assert_same_bytes(&got, &want, &format!("GLM f32 {label} bytes mismatch"));
         }
     }
 
@@ -4213,7 +4244,7 @@ mod tests {
                     out
                 })
             });
-            assert_wire_bytes_eq(
+            crate::test_support::assert_same_bytes(
                 &got,
                 &want,
                 &format!("{label} fallback parity without AVX2"),

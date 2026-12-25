@@ -6259,18 +6259,6 @@ pub(crate) mod tests {
                 .collect()
         };
 
-        let check_bytes = |got: &[u8], want: &[u8], label: &str| {
-            assert_eq!(got.len(), want.len(), "{label}: length mismatch");
-            let diff = got.iter().zip(want).position(|(a, b)| a != b);
-            assert!(
-                diff.is_none(),
-                "{label}: first differing byte at {:?} (got={:?}, want={:?})",
-                diff,
-                diff.map(|i| got[i]),
-                diff.map(|i| want[i]),
-            );
-        };
-
         for (merge, pc, pr, start, count) in [
             (1usize, 1usize, 1usize, 0usize, 1usize),
             (2, 1, 1, 0, 1),
@@ -6305,7 +6293,7 @@ pub(crate) mod tests {
                     patch_grid_probe::f32_copy_count() - b_copy,
                     usize::from(!use_twin)
                 );
-                check_bytes(
+                crate::test_support::assert_same_bytes(
                     &got,
                     &want_14_2,
                     &format!("f32 <14,2,{use_twin}> merge={merge} start={start}"),
@@ -6325,7 +6313,7 @@ pub(crate) mod tests {
                 formula,
             ));
             assert_eq!(patch_grid_probe::f32_count() - before, 1);
-            check_bytes(
+            crate::test_support::assert_same_bytes(
                 &got_14_1,
                 &want_14_1,
                 &format!("f32 <14,1> merge={merge} start={start}"),
@@ -6348,7 +6336,7 @@ pub(crate) mod tests {
                 };
                 assert!(ok, "f32 <16,2,twin={use_twin}> declined");
                 assert_eq!(patch_grid_probe::f32_count() - before, 1);
-                check_bytes(
+                crate::test_support::assert_same_bytes(
                     &got,
                     &want_16_2,
                     &format!("f32 <16,2,{use_twin}> merge={merge} start={start}"),
@@ -6368,7 +6356,7 @@ pub(crate) mod tests {
                 formula,
             ));
             assert_eq!(patch_grid_probe::f32_count() - before, 1);
-            check_bytes(
+            crate::test_support::assert_same_bytes(
                 &got_16_1,
                 &want_16_1,
                 &format!("f32 <16,1> merge={merge} start={start}"),
