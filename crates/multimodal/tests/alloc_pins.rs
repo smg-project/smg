@@ -3440,7 +3440,7 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
 }
 
 #[test]
-fn llava_next_overview_reuse_canvas_oom_returns_reserve_refused() {
+fn llava_next_overview_reuse_buffer_oom_behavior_by_dtype() {
     use llm_multimodal::vision::{LlavaNextProcessor, TransformError};
 
     let _window = window();
