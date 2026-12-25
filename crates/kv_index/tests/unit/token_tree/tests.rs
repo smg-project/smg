@@ -38,12 +38,30 @@ fn repair_does_not_make_old_token_paths_hot() {
     let tree = TokenTree::new();
     let old = make_tokens(1, 1);
     let hot = make_tokens(100, 1);
-    tree.insert_tokens_with_hash(&old, "w", 1);
-    tree.insert_tokens_with_hash(&hot, "w", 2);
-    tree.insert_tokens_with_hash_unless_named(&old, "w", 3);
+    let old_hash = crate::hash_token_path(&old);
+    let hot_hash = crate::hash_token_path(&hot);
+    tree.insert_tokens_with_hash(&old, "w", old_hash);
+    tree.insert_tokens_with_hash(&hot, "w", hot_hash);
+    tree.insert_tokens_with_hash_unless_named(&old, "w", old_hash);
     tree.evict_tenant_by_size(PAGE_SIZE);
-    assert!(!tree.insert_tenant_by_hash(1, "w"));
-    assert!(tree.insert_tenant_by_hash(2, "w"));
+    assert!(!tree.insert_tenant_by_hash(old_hash, "w"));
+    assert!(tree.insert_tenant_by_hash(hot_hash, "w"));
+}
+
+#[test]
+fn shared_prefix_keeps_local_owner() {
+    let tree = TokenTree::new();
+    let xy = make_tokens(1, 2);
+    let x = &xy[..PAGE_SIZE];
+    let xy_hash = crate::hash_token_path(&xy);
+    tree.insert_tokens_with_hash(&xy, "A", xy_hash);
+    tree.insert_tokens_with_hash_unless_named(x, "B", crate::hash_token_path(x));
+    tree.insert_tokens_with_hash_unless_named(&xy, "B", xy_hash);
+    assert_eq!(tree.total_token_size(), 4 * PAGE_SIZE);
+
+    tree.evict_tenant_by_size(PAGE_SIZE);
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!((counts["A"], counts["B"]), (PAGE_SIZE, 0));
 }
 
 #[test]
