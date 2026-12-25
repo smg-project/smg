@@ -458,6 +458,7 @@ struct RequestGuard {
     state: Arc<AppState>,
     abort_id: Option<String>,
     engine_abort: Option<String>,
+    cut_at_end: bool,
     admitted: bool,
 }
 
@@ -469,8 +470,9 @@ impl RequestGuard {
         }
     }
 
-    fn track_engine(&mut self, request_id: String) {
+    fn track_engine(&mut self, request_id: String, cut_at_end: bool) {
         self.engine_abort = Some(request_id);
+        self.cut_at_end = cut_at_end;
     }
 
     async fn admit_canned(&mut self) {
@@ -500,6 +502,9 @@ impl RequestGuard {
 
     fn finish_cut(mut self) {
         self.abort_id = None;
+        if self.cut_at_end {
+            self.engine_abort = None;
+        }
     }
 
     fn watch(self, response: Response) -> Response {
@@ -542,16 +547,17 @@ impl RequestGuard {
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        if let Some(id) = self.engine_abort.take() {
-            if let Some(engine) = &self.state.engine {
-                engine.abort(id);
-            }
-        }
         if self.admitted {
             self.state.concurrency.finish();
         }
         if let Some(id) = &self.abort_id {
             self.state.ops.record_abort(id);
+        }
+        // Last, so a reader that sees the engine release also sees the counts above.
+        if let Some(id) = self.engine_abort.take() {
+            if let Some(engine) = &self.state.engine {
+                engine.abort(id);
+            }
         }
     }
 }
@@ -574,6 +580,7 @@ async fn receive(
         state: Arc::clone(&state),
         abort_id: Some(rid.or(x_request_id).unwrap_or_default().to_string()),
         engine_abort: None,
+        cut_at_end: false,
         admitted: false,
     };
     let response = match incoming(&state, parsed) {
@@ -660,7 +667,10 @@ async fn submit_realistic(
         choice: 0,
         events: tx,
     });
-    request.track_engine(request_id.clone());
+    let cut_at_end = cut
+        .as_ref()
+        .is_some_and(|&(after, _, _)| max_new.saturating_sub(1) <= after);
+    request.track_engine(request_id.clone(), cut_at_end);
     Ok(Submitted {
         request_id,
         rx,
@@ -4269,6 +4279,7 @@ mod tests {
                     state: Arc::clone(&state),
                     abort_id: None,
                     engine_abort: None,
+                    cut_at_end: false,
                     admitted: false,
                 };
                 completion_response(route, state, input, &mut guard, Instant::now()).await
@@ -4309,6 +4320,7 @@ mod tests {
             state: Arc::clone(&state),
             abort_id: None,
             engine_abort: None,
+            cut_at_end: false,
             admitted: false,
         };
         let msg = super::handle_messages(Arc::clone(&state), msg_in, &mut guard).await;
