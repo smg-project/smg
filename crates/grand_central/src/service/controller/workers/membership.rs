@@ -294,7 +294,7 @@ impl MembershipCalls {
         self.check_term(admitted).err().unwrap_or_else(moved)
     }
 
-    fn in_turn<T>(&self, call: impl FnOnce() -> T) -> T {
+    pub(crate) fn in_turn<T>(&self, call: impl FnOnce() -> T) -> T {
         let _turn = self.turn.lock();
         call()
     }

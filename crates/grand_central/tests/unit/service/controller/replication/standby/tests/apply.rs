@@ -789,6 +789,7 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
         Arc::clone(&objects),
         fence,
         lag,
+        None,
     );
     let follower = Follower::new(store, log, Arc::clone(&objects)).through(Arc::new(following));
     let object = |url: &str| objects.registry().get_by_url(url).expect("an object");

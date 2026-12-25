@@ -138,7 +138,7 @@ pub(super) fn after_outside_warm() {
     }
 }
 
-fn on_outside_warm(hook: impl FnOnce() + 'static) {
+pub(super) fn on_outside_warm(hook: impl FnOnce() + 'static) {
     OUTSIDE_WARM.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
@@ -147,7 +147,14 @@ fn stating() -> (Arc<MemoryStore>, Arc<Objects<Members>>, Generations) {
     let holder =
         Arc::new(Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(START));
     let lag = Lag::new(Duration::ZERO).1;
-    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), None, lag);
+    let door = Generations::stating(
+        Arc::clone(&store),
+        stock(),
+        Arc::clone(&holder),
+        None,
+        lag,
+        None,
+    );
     (store, holder, door)
 }
 
