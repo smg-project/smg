@@ -1145,8 +1145,9 @@ impl LlavaNextProcessor {
             let best_resolution = self.select_best_resolution(original_size);
             feature_token_counts.push(self.validate_image_tokens(image, best_resolution)?);
             let overview = resize_as_reference(image, target_size, target_size, filter);
-            let ((new_w, new_h), paste) = padded_placement(original_size, best_resolution);
-            let image_padded = if (new_w, new_h) == (target_size, target_size) {
+            let image_padded = if let Some(paste) =
+                overview_canvas_paste(original_size, best_resolution, target_size)
+            {
                 #[cfg(test)]
                 record_wire_road(|c| c.next_samples_overview_reuse += 1);
                 pad_dynamic_into_canvas(&overview, best_resolution, paste)
@@ -1250,8 +1251,9 @@ impl LlavaNextProcessor {
                 write(overview_dst, overview.as_slice(), None);
                 let (tiles_dst, pad_dst) =
                     rest.split_at_mut(plan.grid.0 * plan.grid.1 * patch_bytes);
-                let ((new_w, new_h), paste) = padded_placement(image.dimensions(), plan.target);
-                let canvas = if (new_w, new_h) == overview_size {
+                let canvas = if let Some(paste) =
+                    overview_canvas_paste(image.dimensions(), plan.target, batch.side)
+                {
                     #[cfg(test)]
                     record_wire_road(|c| c.next_overview_reuse += 1);
                     if paste == (0, 0) && plan.target == overview_size {
@@ -1259,7 +1261,7 @@ impl LlavaNextProcessor {
                     } else {
                         let c = pad_rgb_into_canvas(
                             overview.as_slice(),
-                            (new_w, new_h),
+                            overview_size,
                             paste,
                             plan.target,
                         )?;
@@ -1702,6 +1704,13 @@ fn padded_placement(
     ((new_width, new_height), (paste_x, paste_y))
 }
 
+#[inline(always)]
+fn overview_canvas_paste(size: (u32, u32), target: (u32, u32), side: u32) -> Option<(u32, u32)> {
+    let (scaled, paste) = padded_placement(size, target);
+    (scaled == (side, side)).then_some(paste)
+}
+
+/// Converts a pre-resized image to RGB8 and centers it on a black canvas without resampling.
 fn pad_dynamic_into_canvas(
     resized: &DynamicImage,
     (target_width, target_height): (u32, u32),
@@ -1779,13 +1788,21 @@ fn resize_to_rgb_pooled<'a>(
     Ok(RgbBuf::Recycled(out))
 }
 
-/// Copies pre-resized RGB bytes into a black-padded pooled canvas at `(paste_x, paste_y)`.
+/// Writes every byte of a black-padded pooled RGB canvas from a pre-resized image; pooled buffers
+/// arrive unzeroed, so all four margin bands are filled explicitly.
 fn pad_rgb_into_canvas(
     src: &[u8],
     (new_w, new_h): (u32, u32),
     (paste_x, paste_y): (u32, u32),
     target: (u32, u32),
 ) -> Result<RgbBuf<'static>, TransformError> {
+    assert_eq!(
+        Some(src.len()),
+        (new_w as usize)
+            .checked_mul(new_h as usize)
+            .and_then(|pixels| pixels.checked_mul(3)),
+        "canvas RGB slice length mismatch"
+    );
     let canvas_bytes = checked_rgb_len(target, "LLaVA-NeXT canvas")?;
     let mut canvas = take_pooled(canvas_bytes, "LLaVA-NeXT canvas")?;
     let row_bytes = target.0 as usize * 3;
@@ -1825,30 +1842,23 @@ fn resize_and_pad_canvas(
         canvas.fill(0);
         return Ok(RgbBuf::Recycled(canvas));
     }
-    let row_bytes = target.0 as usize * 3;
-    let (top_bytes, pic_bytes) = (paste_y as usize * row_bytes, new_h as usize * row_bytes);
-    let mut canvas = if paste_x == 0 && new_w == target.0 && filter == FilterType::CatmullRom {
+    if paste_x == 0 && new_w == target.0 && filter == FilterType::CatmullRom {
+        let row_bytes = target.0 as usize * 3;
+        let (top_bytes, pic_bytes) = (paste_y as usize * row_bytes, new_h as usize * row_bytes);
         let mut canvas = take_pooled(canvas_bytes, "LLaVA-NeXT canvas")?;
         let dst = &mut canvas[top_bytes..top_bytes + pic_bytes];
         resize_bicubic_torch_aa_into(image, new_w, new_h, dst);
-        canvas
-    } else {
-        let resized = resize_to_rgb_pooled(image, (new_w, new_h), filter, "LLaVA-NeXT resize")?;
-        let mut canvas = take_pooled(canvas_bytes, "LLaVA-NeXT canvas")?;
-        let (src_row_bytes, left_bytes) = (new_w as usize * 3, paste_x as usize * 3);
-        for (dst_row, src_row) in canvas[top_bytes..top_bytes + pic_bytes]
-            .chunks_exact_mut(row_bytes)
-            .zip(resized.as_slice().chunks_exact(src_row_bytes))
-        {
-            dst_row[..left_bytes].fill(0);
-            dst_row[left_bytes..left_bytes + src_row_bytes].copy_from_slice(src_row);
-            dst_row[left_bytes + src_row_bytes..].fill(0);
-        }
-        canvas
-    };
-    canvas[..top_bytes].fill(0);
-    canvas[top_bytes + pic_bytes..].fill(0);
-    Ok(RgbBuf::Recycled(canvas))
+        canvas[..top_bytes].fill(0);
+        canvas[top_bytes + pic_bytes..].fill(0);
+        return Ok(RgbBuf::Recycled(canvas));
+    }
+    let resized = resize_to_rgb_pooled(image, (new_w, new_h), filter, "LLaVA-NeXT resize")?;
+    pad_rgb_into_canvas(
+        resized.as_slice(),
+        (new_w, new_h),
+        (paste_x, paste_y),
+        target,
+    )
 }
 
 /// The long side is `size * long / short` truncated (the reference's `int()`), not rounded; one
@@ -6828,8 +6838,6 @@ mod tests {
             };
 
         buffer_pool::with_pool(&OVERVIEW_REUSE_POOL, || {
-            // Direct parity across all 10 color types, asymmetric odd bands, and both filters.
-            // 211x422x3 = 267,126 B (>= buffer_pool::SMALLEST) so bands come from poisoned pool.
             let odd_targets: &[(u32, (u32, u32))] = &[
                 (211, (422, 211)),
                 (211, (211, 422)),
@@ -6848,7 +6856,7 @@ mod tests {
                         let ((nw, nh), paste) = padded_placement(img.dimensions(), target);
                         assert_eq!((nw, nh), (side, side), "{color_name} {target:?}");
                         poison_pool(&[512 << 10, 1 << 20]);
-                        assert!(OVERVIEW_REUSE_POOL.held() >= 512 << 10);
+                        assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20));
                         let overview =
                             resize_to_rgb_pooled(&img, (side, side), filter, "LLaVA-NeXT overview")
                                 .unwrap();
@@ -6864,7 +6872,6 @@ mod tests {
                 }
             }
 
-            // Odd-side asymmetric bands catch swapped left/right bands and off-by-one paste.
             let make_proc = |side: u32, pinpoints: Vec<(u32, u32)>| {
                 let cfg = PreProcessorConfig {
                     size: Some(std::collections::HashMap::from([(
@@ -6882,11 +6889,11 @@ mod tests {
                 proc
             };
             let odd_cases = [
-                (15_u32, (30_u32, 15_u32), (15_u32, 15_u32), true),
-                (15, (15, 30), (15, 15), true),
-                (15, (15, 15), (15, 15), true),
-                (15, (30, 15), (14, 15), false),
-                (15, (15, 30), (15, 14), false),
+                (211_u32, (422_u32, 211_u32), (100_u32, 100_u32), true),
+                (211, (211, 422), (100, 100), true),
+                (211, (211, 211), (100, 100), true),
+                (211, (422, 211), (99, 100), false),
+                (211, (211, 422), (100, 99), false),
                 (336, (672, 336), (256, 256), true),
                 (336, (336, 336), (256, 256), true),
             ];
@@ -6899,11 +6906,8 @@ mod tests {
                     EncoderDtype::Float32,
                     EncoderDtype::Uint8,
                 ] {
-                    if side == 336 {
-                        poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
-                    } else {
-                        poison_pool(&[4096, 16384, 65536]);
-                    }
+                    poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
+                    assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20) + (2 << 20));
                     let _ = take_wire_road_counts();
                     let got = on_caller(|| {
                         match proc.preprocess_wire(&[&img], dtype) {
@@ -6932,7 +6936,6 @@ mod tests {
                 }
             }
 
-            // Default side=336 hits plus 1-px boundary misses (300x300 ceils to 336x337).
             let default_proc = LlavaNextProcessor::new();
             let boundary_cases: &[((u32, u32), bool)] = &[
                 ((1, 1), true),
@@ -6959,6 +6962,7 @@ mod tests {
                     EncoderDtype::Uint8,
                 ] {
                     poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
+                    assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20) + (2 << 20));
                     let _ = take_wire_road_counts();
                     let got = on_caller(|| {
                         match default_proc.preprocess_wire(&[&img], dtype) {
@@ -6987,6 +6991,13 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "canvas RGB slice length mismatch")]
+    fn llava_next_pad_rgb_into_canvas_refuses_short_source() {
+        let short = vec![7_u8; 16 * 15 * 3];
+        let _ = pad_rgb_into_canvas(&short, (16, 16), (8, 0), (32, 16));
     }
 
     #[test]
