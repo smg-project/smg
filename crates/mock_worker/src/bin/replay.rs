@@ -218,6 +218,9 @@ struct ReqResult {
     prompt_tokens: u32,
     completion_tokens: u32,
     completion_tokens_stated: bool,
+    finish_reason_stated: bool,
+    saw_done: bool,
+    cached_above_prompt: bool,
     cached_tokens: u32,
     oracle_tokens: Option<u32>,
     queued_ms: Option<f64>,
@@ -655,6 +658,7 @@ async fn run_one(job: Job) -> ReqResult {
         }
     }
     result.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    result.saw_done = reader.saw_done();
     observer.finish(started, &mut result);
     result
 }
@@ -677,6 +681,7 @@ struct StreamObserver {
     cached_tokens: u32,
     sse_error: Option<String>,
     failed_finish: Option<&'static str>,
+    finish_reason_stated: bool,
 }
 
 fn sse_error_status(err: &Value) -> String {
@@ -741,6 +746,9 @@ impl StreamObserver {
             self.failed_finish = failed_finish_status(reason);
         }
         let finished = finish_reason.is_some();
+        if finished {
+            self.finish_reason_stated = true;
+        }
         if has_content || has_reasoning {
             if has_content {
                 self.tokens_seen += 1;
@@ -787,6 +795,9 @@ impl StreamObserver {
         result.worker = self.worker;
         result.prompt_tokens = self.prompt_tokens;
         result.cached_tokens = self.cached_tokens;
+        result.finish_reason_stated = self.finish_reason_stated;
+        result.cached_above_prompt =
+            self.prompt_tokens > 0 && self.cached_tokens > self.prompt_tokens;
         result.tokens_seen = self.tokens_seen;
         result.reasoning_tokens = self.reasoning_tokens;
         let shown = self.tokens_seen + self.reasoning_tokens;
@@ -1040,6 +1051,47 @@ fn warn_unstated_completion_tokens(count: usize) {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StreamShapeCounts {
+    unstated_finish_reason: usize,
+    missing_done: usize,
+    cached_above_prompt: usize,
+}
+
+fn stream_shape_counts<'a>(rows: impl IntoIterator<Item = &'a ReqResult>) -> StreamShapeCounts {
+    let mut counts = StreamShapeCounts::default();
+    for r in rows {
+        if r.status != "ok" {
+            continue;
+        }
+        counts.unstated_finish_reason += usize::from(!r.finish_reason_stated);
+        counts.missing_done += usize::from(!r.saw_done);
+        counts.cached_above_prompt += usize::from(r.cached_above_prompt);
+    }
+    counts
+}
+
+fn stream_shape_notices(counts: StreamShapeCounts) -> Vec<String> {
+    [
+        (
+            counts.unstated_finish_reason,
+            "stated no non-null choices[0].finish_reason",
+        ),
+        (counts.missing_done, "ended without data: [DONE]"),
+        (
+            counts.cached_above_prompt,
+            "stated cached_tokens above prompt_tokens",
+        ),
+    ]
+    .into_iter()
+    .filter(|&(n, _)| n > 0)
+    .map(|(n, msg)| {
+        let noun = if n == 1 { "request" } else { "requests" };
+        format!("requests.csv: {n} ok {noun} {msg}")
+    })
+    .collect()
+}
+
 /// The per-request decision table (`t4.md`): `implied overlap` is the
 /// gateway's stated credit when its log carries one, `-` otherwise (then
 /// `agree` compares the branch's claim of an overlap with the engine).
@@ -1103,6 +1155,7 @@ struct SseReader {
     frame: String,
     frame_lines: usize,
     failed: Option<SseReadError>,
+    saw_done: bool,
 }
 
 impl Default for SseReader {
@@ -1112,11 +1165,16 @@ impl Default for SseReader {
             frame: String::new(),
             frame_lines: 0,
             failed: None,
+            saw_done: false,
         }
     }
 }
 
 impl SseReader {
+    fn saw_done(&self) -> bool {
+        self.saw_done
+    }
+
     fn clear_frame(&mut self) {
         self.frame.clear();
         self.frame_lines = 0;
@@ -1188,23 +1246,37 @@ impl SseReader {
         if self.frame_lines == 0 {
             return;
         }
-        if let Some(v) = parse_sse_json(&self.frame) {
-            on_value(v);
-        } else if self.frame_lines > 1 {
-            for line in self.frame.split('\n') {
-                if let Some(v) = parse_sse_json(line) {
-                    on_value(v);
+        match parse_sse_payload(&self.frame) {
+            Some(SsePayload::Done) => self.saw_done = true,
+            Some(SsePayload::Json(v)) => on_value(v),
+            None if self.frame_lines > 1 => {
+                for line in self.frame.split('\n') {
+                    match parse_sse_payload(line) {
+                        Some(SsePayload::Done) => self.saw_done = true,
+                        Some(SsePayload::Json(v)) => on_value(v),
+                        None => {}
+                    }
                 }
             }
+            None => {}
         }
         self.clear_frame();
     }
 }
 
-fn parse_sse_json(data: &str) -> Option<Value> {
-    (data != "[DONE]")
-        .then(|| serde_json::from_str::<Value>(data).ok())
-        .flatten()
+enum SsePayload {
+    Done,
+    Json(Value),
+}
+
+fn parse_sse_payload(data: &str) -> Option<SsePayload> {
+    if data.trim() == "[DONE]" {
+        Some(SsePayload::Done)
+    } else {
+        serde_json::from_str::<Value>(data)
+            .ok()
+            .map(SsePayload::Json)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -1427,6 +1499,7 @@ fn build_summary(
     } else {
         counts.iter().copied().fold(0.0, f64::max) / mean(&counts)
     };
+    let stream_shape = stream_shape_counts(ok.iter().copied());
     json!({
         "label": args.label,
         "rows": row_count,
@@ -1435,6 +1508,9 @@ fn build_summary(
         "errors": scored.len() - ok.len(),
         "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
         "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
+        "unstated_finish_reason_requests": stream_shape.unstated_finish_reason,
+        "missing_done_requests": stream_shape.missing_done,
+        "cached_above_prompt_requests": stream_shape.cached_above_prompt,
         "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
         "speedup": args.speedup,
         "wall_s": wall_s,
@@ -1645,6 +1721,9 @@ async fn main() -> Result<()> {
     fs::write(args.out.join("requests.csv"), csv)?;
     warn_sanitized("requests.csv", altered_csv);
     warn_unstated_completion_tokens(unstated_completion_token_requests(&results));
+    for line in stream_shape_notices(stream_shape_counts(&results)) {
+        eprintln!("{line}");
+    }
     let (table, altered_t4) = decision_table(&results, args.t4_rows);
     fs::write(args.out.join("t4.md"), table)?;
     warn_sanitized("t4.md", altered_t4);
@@ -2172,6 +2251,39 @@ mod tests {
     }
 
     #[test]
+    fn stream_shape_observer_tracks_non_null_choice_zero_finish_reason() {
+        let c = |s| delta_chunk("content", s);
+        let check = |chunks: &[Value], stated: bool| {
+            let r = observe_ok(chunks);
+            assert_eq!((r.status.as_str(), r.finish_reason_stated), ("ok", stated));
+        };
+        check(
+            &[
+                c("a"),
+                finish_stop(),
+                finish_reason_chunk(Value::Null),
+                usage_full(10, 4, 1),
+            ],
+            true,
+        );
+        let missing_key =
+            json!({"id": "chatcmpl-m", "choices": [{"index": 0, "delta": {"content": "a"}}]});
+        check(&[missing_key, usage_full(10, 0, 1)], false);
+        for reason in [json!({"type": "stop"}), json!(1), json!(true)] {
+            check(&[c("a"), finish_reason_chunk(reason), usage_ct(1)], true);
+        }
+        check(
+            &[c("a"), finish_reason_chunk(Value::Null), usage_ct(1)],
+            false,
+        );
+        let choice_one = json!({"id": "chatcmpl-c", "choices": [
+            {"index": 0, "delta": {"content": "a"}, "finish_reason": null},
+            {"index": 1, "delta": {}, "finish_reason": "stop"}
+        ]});
+        check(&[choice_one, usage_ct(1)], false);
+    }
+
+    #[test]
     fn visible_tokens_give_ttft_and_itl() {
         let tok = |s: &str| -> Value {
             serde_json::from_str(&format!(
@@ -2651,6 +2763,51 @@ mod tests {
     }
 
     #[test]
+    fn stream_shape_observer_flags_cached_tokens_above_stated_prompt() {
+        let check = |usages: &[Value], want: bool| {
+            let mut chunks = vec![delta_chunk("content", "a"), finish_stop()];
+            chunks.extend_from_slice(usages);
+            let r = observe_ok(&chunks);
+            assert_eq!((r.status.as_str(), r.cached_above_prompt), ("ok", want));
+        };
+        check(&[usage_full(16, 16, 1)], false);
+        check(&[usage_full(16, 8, 1)], false);
+        check(&[usage_full(16, 17, 1)], true);
+        check(
+            &[usage_chunk(
+                json!({"prompt_tokens": 16, "cached_tokens": 20, "completion_tokens": 1}),
+            )],
+            true,
+        );
+        check(
+            &[usage_chunk(
+                json!({"cached_tokens": 5, "completion_tokens": 1}),
+            )],
+            false,
+        );
+        check(
+            &[usage_chunk(
+                json!({"prompt_tokens_details": {"cached_tokens": 5}, "completion_tokens": 1}),
+            )],
+            false,
+        );
+        check(
+            &[usage_chunk(
+                json!({"prompt_tokens": 0, "cached_tokens": 5, "completion_tokens": 1}),
+            )],
+            false,
+        );
+        check(&[], false);
+        check(
+            &[
+                usage_full(32, 16, 1),
+                usage_chunk(json!({"prompt_tokens": 8})),
+            ],
+            true,
+        );
+    }
+
+    #[test]
     fn usage_followed_by_output_uses_chunk_count_unless_later_usage_arrives() {
         let r = |s| delta_chunk("reasoning_content", s);
         let c = |s| delta_chunk("content", s);
@@ -2782,6 +2939,109 @@ mod tests {
             (parsed[&0].ok, parsed[&1].ok, parsed[&2].ok),
             (Some(true), Some(false), Some(true))
         );
+    }
+
+    #[test]
+    fn stream_shape_summary_counts_only_scored_ok_rows_without_changing_status() {
+        let row = |idx: usize, status: &str, fin: bool, done: bool, cached: bool| ReqResult {
+            row: idx,
+            trace_row: idx,
+            status: status.to_string(),
+            completion_tokens_stated: true,
+            finish_reason_stated: fin,
+            saw_done: done,
+            cached_above_prompt: cached,
+            ..Default::default()
+        };
+        let rows = [
+            row(0, "ok", false, false, true),
+            row(1, "ok", true, true, false),
+            row(2, "ok", false, true, false),
+            row(3, "ok", true, false, false),
+            row(4, "ok", true, true, true),
+            row(5, "ok", false, false, false),
+            row(6, "ok", false, true, false),
+            row(7, "finish-abort", false, false, true),
+            row(8, "stream-error: eof", false, false, true),
+        ];
+        let args = Args::try_parse_from(["replay", "--trace", "t.jsonl", "--warmup", "1"]).unwrap();
+        let s = build_summary(&args, &rows, rows.len(), 2.0, 0, &Value::Null);
+        assert_eq!(
+            (&s["rows"], &s["scored"], &s["ok"], &s["errors"]),
+            (&json!(9), &json!(8), &json!(6), &json!(2))
+        );
+        assert_eq!(
+            (
+                &s["unstated_finish_reason_requests"],
+                &s["missing_done_requests"],
+                &s["cached_above_prompt_requests"],
+            ),
+            (&json!(3), &json!(2), &json!(1))
+        );
+        assert_eq!(
+            stream_shape_counts(&rows),
+            StreamShapeCounts {
+                unstated_finish_reason: 4,
+                missing_done: 3,
+                cached_above_prompt: 2,
+            }
+        );
+        assert_eq!(
+            stream_shape_counts(&rows[7..]),
+            StreamShapeCounts::default()
+        );
+    }
+
+    #[test]
+    fn stream_shape_notices_formats_zero_one_and_several() {
+        let cases: &[(usize, usize, usize, &[&str])] = &[
+            (0, 0, 0, &[]),
+            (
+                1,
+                0,
+                0,
+                &["requests.csv: 1 ok request stated no non-null choices[0].finish_reason"],
+            ),
+            (
+                0,
+                1,
+                0,
+                &["requests.csv: 1 ok request ended without data: [DONE]"],
+            ),
+            (
+                0,
+                0,
+                1,
+                &["requests.csv: 1 ok request stated cached_tokens above prompt_tokens"],
+            ),
+            (
+                3,
+                0,
+                2,
+                &[
+                    "requests.csv: 3 ok requests stated no non-null choices[0].finish_reason",
+                    "requests.csv: 2 ok requests stated cached_tokens above prompt_tokens",
+                ],
+            ),
+            (
+                2,
+                4,
+                5,
+                &[
+                    "requests.csv: 2 ok requests stated no non-null choices[0].finish_reason",
+                    "requests.csv: 4 ok requests ended without data: [DONE]",
+                    "requests.csv: 5 ok requests stated cached_tokens above prompt_tokens",
+                ],
+            ),
+        ];
+        for &(f, d, c, want) in cases {
+            let counts = StreamShapeCounts {
+                unstated_finish_reason: f,
+                missing_done: d,
+                cached_above_prompt: c,
+            };
+            assert_eq!(stream_shape_notices(counts), want);
+        }
     }
 
     #[test]
@@ -3147,6 +3407,80 @@ mod tests {
             vec![json!({"n": 1}), json!({"n": 2})]
         );
         assert!(reader.feed_vec(b"data: {\"n\":4}").is_empty());
+    }
+
+    #[test]
+    fn stream_shape_sse_reader_tracks_done_payload() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let stream = format!("data: {{\"n\":1}}{eol}{eol}data: [DONE]{eol}{eol}");
+            let bytes = stream.as_bytes();
+            let mut whole = SseReader::default();
+            assert_eq!(whole.feed_vec(bytes), vec![json!({"n": 1})]);
+            assert!(whole.saw_done(), "whole ({eol:?})");
+
+            for split in 0..=bytes.len() {
+                let mut reader = SseReader::default();
+                let mut got = reader.feed_vec(&bytes[..split]);
+                got.extend(reader.feed_vec(&bytes[split..]));
+                assert_eq!(got, vec![json!({"n": 1})], "split {split} ({eol:?})");
+                assert!(reader.saw_done(), "split {split} ({eol:?})");
+            }
+        }
+
+        for raw in [
+            &b"data:[DONE]\n\n"[..],
+            b"data: [DONE]\n\n",
+            b"data: [DONE] \n\n",
+            b"data:  [DONE]\n\n",
+            b"data:\t[DONE]\t\n\n",
+            b"data: {\"n\":3}\ndata: [DONE]\n\n",
+            b"data:\ndata: [DONE]\n\n",
+            b"data: [DONE]\n\ndata: {\"after\":1}\n\n",
+        ] {
+            let mut reader = SseReader::default();
+            let vals = reader.feed_vec(raw);
+            assert!(
+                reader.saw_done(),
+                "expected done for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            if raw.ends_with(b"{\"after\":1}\n\n") {
+                assert_eq!(vals, vec![json!({"after": 1})]);
+            }
+        }
+
+        for padded in ["[DONE] ", "  [DONE]", "\t[DONE]\t"] {
+            assert!(
+                matches!(parse_sse_payload(padded), Some(SsePayload::Done)),
+                "expected done for {padded:?}"
+            );
+        }
+        for bad in ["[done]", " [done] ", "[DONE] extra", "\"[DONE]\""] {
+            assert!(
+                !matches!(parse_sse_payload(bad), Some(SsePayload::Done)),
+                "did not expect done for {bad:?}"
+            );
+        }
+
+        for raw in [
+            &b"data: [DONE]"[..],
+            b"data: [DONE]\n",
+            b"data: {\"delta\":{\"content\":\"[DONE]\"}}\n\n",
+            b"data: \"[DONE]\"\n\n",
+            b"data: [done]\n\n",
+            b"data: [DONE] extra\n\n",
+            b": [DONE]\n\n",
+            b"event: [DONE]\n\n",
+            b"data: {\"n\":1}\n\n",
+        ] {
+            let mut reader = SseReader::default();
+            let _ = reader.feed_vec(raw);
+            assert!(
+                !reader.saw_done(),
+                "did not expect done for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 
     #[test]
@@ -3748,6 +4082,95 @@ mod tests {
             .expect("server timed out")
             .expect("server task")
             .expect("server join");
+    }
+
+    #[tokio::test]
+    async fn stream_shape_run_one_tracks_done_and_excludes_stream_errors() {
+        const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+        let sse = concat!(
+            "data: {\"id\":\"c\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+        );
+        let http_200 = |body: String| {
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let cut_body = "data: {\"id\":\"cut\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{cut_body}\r\n",
+            cut_body.len(),
+        )
+        .into_bytes();
+        let (u_done, mut s1) = serve_raw_http(http_200(format!("{sse}data: [DONE]\n\n"))).await;
+        let (u_nodone, mut s2) = serve_raw_http(http_200(sse.to_string())).await;
+        let (u_cut, mut s3) = serve_raw_http(cut_resp).await;
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let run_row = |url: String, row_index: usize| {
+            run_one(Job {
+                client: client.clone(),
+                url,
+                model: "mock-model".to_string(),
+                row_index,
+                trace_row: row_index,
+                row: TraceRow {
+                    timestamp: 0,
+                    input_length: 16,
+                    output_length: 4,
+                    hash_ids: vec![1],
+                },
+                body_prompt: "hello".to_string(),
+                max_output: 4,
+                sent_at_ms: 0.0,
+                chat_template_kwargs: None,
+            })
+        };
+
+        let [done_row, no_done_row, cut_row] = tokio::time::timeout(TEST_TIMEOUT, async {
+            [
+                run_row(u_done, 0).await,
+                run_row(u_nodone, 1).await,
+                run_row(u_cut, 2).await,
+            ]
+        })
+        .await
+        .expect("requests timed out");
+
+        fn shape(r: &ReqResult) -> (&str, bool, bool, bool) {
+            (
+                r.status.as_str(),
+                r.saw_done,
+                r.finish_reason_stated,
+                r.cached_above_prompt,
+            )
+        }
+        assert_eq!(shape(&done_row), ("ok", true, true, false));
+        assert_eq!(shape(&no_done_row), ("ok", false, true, false));
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "{}",
+            cut_row.status
+        );
+        assert_eq!(
+            (cut_row.saw_done, cut_row.finish_reason_stated),
+            (false, false)
+        );
+        assert_eq!(
+            stream_shape_counts(&[done_row, no_done_row, cut_row]),
+            StreamShapeCounts {
+                unstated_finish_reason: 0,
+                missing_done: 1,
+                cached_above_prompt: 0
+            }
+        );
+
+        for srv in [&mut s1, &mut s2, &mut s3] {
+            tokio::time::timeout(TEST_TIMEOUT, srv.join_next())
+                .await
+                .expect("server timed out")
+                .expect("server task")
+                .expect("server join");
+        }
     }
 
     #[tokio::test]

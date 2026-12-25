@@ -1424,7 +1424,8 @@ distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
 hit-over-oracle, per-worker request and uncached-token counts, balance,
-`unstated_completion_token_requests`) and
+`unstated_completion_token_requests`, `unstated_finish_reason_requests`,
+`missing_done_requests`, `cached_above_prompt_requests`) and
 `requests.csv` with one row per request (ending with `trace_row`, the 0-based
 index in the trace file including `--skip`, while `row` stays the 0-based index
 inside the replayed window used by `--warmup`).
@@ -1441,6 +1442,20 @@ the scored `ok` rows that used the fallback as
 `unstated_completion_token_requests` (the `--warmup` rows are left out, as in
 `invisible_token_requests`), and `replay` prints one notice on stderr with the
 count over every `ok` row of `requests.csv` when that is above `0`.
+Three additive `summary.json` counters track stream-shape and usage anomalies
+across scored `ok` rows in the same way (leaving `--warmup` and non-`ok` rows
+out, with one stderr notice per counter over every `ok` row of `requests.csv`
+when above `0`; a single row may increment more than one counter):
+`unstated_finish_reason_requests` (no chunk carried a non-null
+`choices[0].finish_reason` of any JSON type), `missing_done_requests` (the
+stream ended without a `data: [DONE]` payload; spaces around `[DONE]` are
+ignored, as around a JSON payload, and a final `data: [DONE]` line not closed
+by the blank line ending an SSE event is not seen because the reader drops an
+unclosed final event, JSON or not), and `cached_above_prompt_requests` (the
+stream stated a positive `prompt_tokens` and a `cached_tokens` strictly above
+it; rows whose stream stated no prompt count are not counted). None of the three
+changes `status` or adds a `requests.csv` column, and the counts say nothing
+about why a stream omitted a signal or stated that count.
 `prompt_tokens` reads `usage.prompt_tokens` (positive 32-bit unsigned integers
 only) and `cached_tokens` reads the first of
 `usage.prompt_tokens_details.cached_tokens` and `usage.cached_tokens` that holds
@@ -1460,7 +1475,11 @@ when the error object states a non-empty string). Otherwise, when the stream's
 last non-null string `choices[0].finish_reason` is `abort`, `error`, or
 `failed`, the row is marked `finish-abort`, `finish-error`, or `finish-failed`.
 Both keep the observed columns, count the row in `errors`, and leave it out of
-the `ok`-only figures, `t4.md`, and `unstated_completion_token_requests`.
+the `ok`-only figures, `t4.md`, `unstated_completion_token_requests`, and the
+three stream-shape counters. An `ok` status does not say that the stream stated
+a non-null `choices[0].finish_reason`, ended with `data: [DONE]`, stated a final
+`usage.completion_tokens`, or kept `cached_tokens <= prompt_tokens`; read those
+four `summary.json` counters instead.
 The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
 frame's `data:` lines with a line feed (falling back to parsing each `data:`
 line individually when the joined payload is not one JSON value), and ignores
