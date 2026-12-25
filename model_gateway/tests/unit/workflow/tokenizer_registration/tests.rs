@@ -4149,6 +4149,10 @@ async fn a_running_bundle_parse_survives_its_attempt_and_holds_the_name() {
     let first = {
         let app_context = Arc::clone(&app_context);
         let running = Arc::clone(&running);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test aborts and awaits the task it spawns"
+        )]
         tokio::spawn(async move {
             with_bundle_parse_lock(&app_context, "m", move || {
                 running.fetch_add(1, Ordering::SeqCst);
@@ -4168,6 +4172,10 @@ async fn a_running_bundle_parse_survives_its_attempt_and_holds_the_name() {
     let (retry_ran_tx, retry_ran_rx) = std::sync::mpsc::channel();
     let retry = {
         let app_context = Arc::clone(&app_context);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test awaits the task it spawns"
+        )]
         tokio::spawn(async move {
             with_bundle_parse_lock(&app_context, "m", move || {
                 let _ = retry_ran_tx.send(());
