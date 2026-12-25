@@ -1098,7 +1098,7 @@ mod tests {
             .unwrap();
         assert!(matches!(out.encoding, PromptEncoding::FromText));
 
-        let tekken_custom = with_tool_use(
+        let mut tekken_custom = with_tool_use(
             "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}",
             true,
         );
@@ -1125,6 +1125,13 @@ mod tests {
             .unwrap();
         assert!(custom_cont.continued_final_message);
         assert_eq!(custom_cont.text, "user:hiassistant:</think></think>");
+
+        tekken_custom.set_chat_template(FLASH.into()).unwrap();
+        assert!(tekken_custom.glm_flash_marked && tekken_custom.kept.is_some());
+        tekken_custom
+            .set_chat_template("{% for m in messages %}{{ m.content }}{% endfor %}".into())
+            .unwrap();
+        assert!(!tekken_custom.glm_flash_marked && tekken_custom.kept.is_none());
     }
 
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.

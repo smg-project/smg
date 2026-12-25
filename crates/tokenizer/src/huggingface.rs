@@ -4759,6 +4759,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 self.special_tokens_marked =
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
+        } else {
+            self.kept = None;
         }
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
