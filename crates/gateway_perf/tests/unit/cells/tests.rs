@@ -228,7 +228,7 @@ fn a_cell_whose_requests_the_drain_cut_off_warns_like_one_with_failed_requests()
     fill_record(
         &mut cut,
         true,
-        &measured(json!({"sent": 10, "ok": 8, "failed": 0, "unfinished": 2})),
+        &measured(json!({"sent": 10, "ok": 8, "failed": 0, "skipped": 0, "unfinished": 2})),
         "",
     );
     assert_eq!(
@@ -240,7 +240,7 @@ fn a_cell_whose_requests_the_drain_cut_off_warns_like_one_with_failed_requests()
     fill_record(
         &mut whole,
         true,
-        &measured(json!({"sent": 10, "ok": 10, "failed": 0, "unfinished": 0})),
+        &measured(json!({"sent": 10, "ok": 10, "failed": 0, "skipped": 0, "unfinished": 0})),
         "",
     );
     assert_eq!(whole.unfinished, 0);
@@ -249,11 +249,27 @@ fn a_cell_whose_requests_the_drain_cut_off_warns_like_one_with_failed_requests()
         "{:?}",
         whole.warnings
     );
+    assert!(
+        !whole
+            .warnings
+            .iter()
+            .any(|w| w.contains("client summary counters unreadable")),
+        "{:?}",
+        whole.warnings
+    );
     let mut idle = CellRecord::default();
     fill_record(&mut idle, false, &measured(json!({"unfinished": 2})), "");
     assert!(
         !idle.warnings.contains(&drain_warning),
         "an idle cell sends nothing: {:?}",
+        idle.warnings
+    );
+    assert!(
+        !idle
+            .warnings
+            .iter()
+            .any(|w| w.contains("client summary counters unreadable")),
+        "an idle cell does not read a client summary: {:?}",
         idle.warnings
     );
 }

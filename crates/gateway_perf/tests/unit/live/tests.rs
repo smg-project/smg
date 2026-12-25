@@ -70,6 +70,7 @@ fn capacity_is_the_highest_holding_step_with_the_strict_reading_beside() {
     assert_eq!(cap.failing_steps_below_hold, [400.0]);
     assert!(!cap.at_ceiling);
     assert!(cap.rule.contains("highest offered step"));
+    assert!(cap.rule.contains("client summary counters readable"));
     assert!(cap.rule.contains("script counters clean"));
     assert!(capacity(vec![step(200.0, 5.0, None, 0), step(400.0, 5.0, None, 0)]).at_ceiling);
     assert_eq!(capacity(vec![step(100.0, 900.0, None, 0)]).hold, None);
@@ -121,6 +122,26 @@ fn a_request_the_drain_cut_off_counts_as_an_error() {
         cut.reasons[0].starts_with("errors 1/1000 > "),
         "{:?}",
         cut.reasons
+    );
+
+    let skipped_summary = json!({
+        "sent": 1_000,
+        "ok": 1_000,
+        "failed": 0,
+        "skipped": 1,
+        "unfinished": 0,
+        "achieved_rps": 400.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let skipped = judge_step(&skipped_summary, 0.5, 400.0, &slo(), clean_script());
+    assert!(!skipped.holds);
+    assert_eq!(skipped.failed, 1);
+    assert_eq!(skipped.reasons.len(), 1, "{:?}", skipped.reasons);
+    assert!(
+        skipped.reasons[0].starts_with("errors 1/1000 > "),
+        "{:?}",
+        skipped.reasons
     );
 }
 

@@ -229,8 +229,8 @@ or hub id>`.
   exits 2 with its tables on disk; read `cells.json` before using its row. Every loaded cell,
   soak window and `bed smoke` path requires the client's `summary.json` to state `sent`, `ok`,
   `failed`, `skipped` and `unfinished` as unsigned integers: any missing or non-unsigned-integer
-  counter warns on the cell or soak record (and fails the `bed smoke` path) instead of reading
-  as 0. `cpu`, `alloc`, `mem` and `bed smoke`
+  counter is recorded as 0 but warns on the cell or soak record (and fails the `bed smoke` path).
+  `cpu`, `alloc`, `mem` and `bed smoke`
   read the mock engines' script counters before and after their load and judge each worker's
   difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
   smoke` one path's miss is not charged to the next; a worker unreadable at either point (or

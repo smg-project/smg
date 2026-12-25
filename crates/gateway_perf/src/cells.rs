@@ -136,7 +136,7 @@ pub struct CellRecord {
 
 pub(crate) const SUMMARY_COUNTERS: [&str; 5] = ["sent", "ok", "failed", "skipped", "unfinished"];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SummaryCounters {
     pub(crate) sent: u64,
     pub(crate) ok: u64,
@@ -332,7 +332,7 @@ fn measure_with(
         )?,
         None => {
             wait(Duration::from_secs(seconds));
-            json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "statuses": {}, "errors": {}})
+            json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "unfinished": 0, "statuses": {}, "errors": {}})
         }
     };
     wait(Duration::from_secs(1));
@@ -803,7 +803,7 @@ pub fn soak_record(
     let mut ok = 0u64;
     let mut failed = 0u64;
     let mut unfinished = 0u64;
-    let mut unreadable_mask = [false; 5];
+    let mut unreadable_mask = [false; SUMMARY_COUNTERS.len()];
     for summary in &summaries {
         let counters = read_summary_counters(summary);
         sent = sent.saturating_add(counters.sent);

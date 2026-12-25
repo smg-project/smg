@@ -182,7 +182,8 @@ pub fn capacity(mut steps: Vec<Step>) -> Capacity {
         None => Vec::new(),
     };
     Capacity {
-        rule: "hold: the highest offered step that holds (SLO met, script counters clean); \
+        rule: "hold: the highest offered step that holds (SLO met, client summary counters \
+               readable, script counters clean); \
                strict = the last holding step before the first failing one"
             .to_string(),
         hold,
