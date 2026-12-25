@@ -2474,9 +2474,47 @@ mod tests {
         servicer.shutdown().await;
     }
 
+    // Matches `engine::MAX_SCHEDULE_LAG` (50 ms): each pass may catch up by at most that much
+    // between arming the schedule on wake and stamping `Scheduled` at `pass_start`.
+    const MAX_PASS_CATCHUP_SECS: f64 = 0.050;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test assertion comparing servicer rate, engine rate, and wall bounds"
+    )]
+    fn assert_servicer_prefill_rate(
+        label: &str,
+        rate: f64,
+        engine_rate: f64,
+        tokens: f64,
+        samples: usize,
+        modeled_tps: f64,
+        wall_secs: f64,
+        overhead_secs: f64,
+    ) {
+        assert!(
+            (engine_rate - modeled_tps).abs() < 1e-6,
+            "{label}: engine modeled prefill rate {engine_rate} != {modeled_tps}"
+        );
+        assert!(
+            rate.is_finite() && rate > 0.0,
+            "{label}: servicer rate {rate} must be finite and positive"
+        );
+        let implied_secs = tokens / rate;
+        let min_secs = (tokens / modeled_tps - samples as f64 * MAX_PASS_CATCHUP_SECS).max(0.0);
+        assert!(
+            implied_secs + 1e-3 >= min_secs,
+            "{label}: implied prefill {implied_secs:.4}s below modeled minus catch-up {min_secs:.4}s (rate={rate})"
+        );
+        assert!(
+            implied_secs <= wall_secs - overhead_secs + 1e-3,
+            "{label}: implied prefill {implied_secs:.4}s exceeded wall {wall_secs:.4}s minus overhead {overhead_secs:.4}s (rate={rate})"
+        );
+    }
+
     #[tokio::test]
     async fn a_servicer_publishes_modeled_prefill_throughput_with_and_without_request_overhead() {
-        let prompt: Vec<u32> = (1..=800).collect();
+        let prompt: Vec<u32> = (1..=1_600).collect();
         for (index, overhead_ms) in [(4_315, 0.0), (4_316, 400.0)] {
             let mut cfg = test_config();
             cfg.engine = EngineParams {
@@ -2490,25 +2528,40 @@ mod tests {
                 ..Default::default()
             };
             let mut servicer = ServicerRank::start(cfg, index).await;
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
+            let t1 = Instant::now();
             servicer
                 .generate(&format!("ov-{index}-1"), &prompt, 2)
                 .await;
+            let wall1 = t1.elapsed().as_secs_f64();
             assert_eq!(
                 servicer.prefill_throughput().await,
                 None,
                 "overhead={overhead_ms}: one sample must not publish prefill_throughput"
             );
+            let t2 = Instant::now();
             servicer
                 .generate(&format!("ov-{index}-2"), &prompt, 2)
                 .await;
+            let wall2 = t2.elapsed().as_secs_f64();
             let rate = servicer
                 .prefill_throughput()
                 .await
                 .unwrap_or_else(|| panic!("overhead={overhead_ms}: expected prefill_throughput"));
+            let engine_rate = engine
+                .load()
+                .prefill_throughput
+                .unwrap_or_else(|| panic!("overhead={overhead_ms}: expected engine rate"));
             servicer.shutdown().await;
-            assert!(
-                (4_000.0..=12_000.0).contains(&rate),
-                "overhead={overhead_ms}: rate {rate} outside [4000, 12000] around modeled 8000"
+            assert_servicer_prefill_rate(
+                &format!("overhead={overhead_ms}"),
+                rate,
+                engine_rate,
+                (prompt.len() * 2) as f64,
+                2,
+                8_000.0,
+                wall1 + wall2,
+                2.0 * overhead_ms / 1_000.0,
             );
         }
     }
@@ -2528,19 +2581,34 @@ mod tests {
     #[tokio::test]
     async fn a_servicer_publishes_prefill_throughput_for_a_prefill_rank_only_under_prefill_engine()
     {
-        let prompt: Vec<u32> = (1..=800).collect();
+        let prompt: Vec<u32> = (1..=1_600).collect();
         let mut on = ServicerRank::start(prefill_engine_cfg(false, 8_000.0), 4_330).await;
+        let engine = find_rank_engine("zmq:4330").await;
+        let t1 = Instant::now();
         on.generate("pe-srv-1", &prompt, 1).await;
+        let wall1 = t1.elapsed().as_secs_f64();
         assert_eq!(on.prefill_throughput().await, None);
+        let t2 = Instant::now();
         on.generate("pe-srv-2", &prompt, 1).await;
+        let wall2 = t2.elapsed().as_secs_f64();
         let rate = on
             .prefill_throughput()
             .await
             .expect("prefill_throughput after two prefill-engine requests");
+        let engine_rate = engine
+            .load()
+            .prefill_throughput
+            .expect("engine prefill_throughput after two prefill-engine requests");
         on.shutdown().await;
-        assert!(
-            (4_000.0..=12_000.0).contains(&rate),
-            "rate {rate} outside [4000, 12000] around modeled 8000"
+        assert_servicer_prefill_rate(
+            "prefill_engine",
+            rate,
+            engine_rate,
+            (prompt.len() * 2) as f64,
+            2,
+            8_000.0,
+            wall1 + wall2,
+            0.0,
         );
 
         let mut off_cfg = prefill_engine_cfg(false, 8_000.0);

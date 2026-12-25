@@ -21,8 +21,8 @@
 //! `extra_keys` when any block carries non-empty text keys (the salt on block 0,
 //! nil for later blocks), `group_idx`, `kv_cache_spec_kind`, and for a window
 //! group `kv_cache_spec_sliding_window` (a sparse group's store carries the
-//! step's whole token span while its hashes name only the blocks the group
-//! retains, as the engine's `cache_full_blocks` writes a masked group; a hybrid
+//! step's prompt full-block span while its hashes name only the blocks the
+//! group retains, as `cache_full_blocks` writes a masked group; a hybrid
 //! engine publishes one store per cache group, see `crate::engine::KvCacheGroup`);
 //! a `BlockRemoved` carries `block_hashes`, `medium`, `group_idx`; hashes are
 //! unsigned 64-bit integers; replay replies are `[routing…, topic, seq, payload]`
@@ -1845,22 +1845,26 @@ mod tests {
             }
         }
 
-        run_one(&engine, "win-keep-b0", vec![7; 8], 1, "tenant-a").await;
+        run_one(&engine, "win-keep-b0", (1..=8).collect(), 1, "tenant-a").await;
         let item1 = timeout(Duration::from_secs(60), published.next())
             .await
             .expect("published 1")
             .expect("open");
-        assert!(!item1.spans.is_empty(), "[7; 8] carries a span");
+        assert!(
+            item1.spans.is_empty(),
+            "(1..=8) keeps all prompt blocks densely"
+        );
         let Some(common::kv_cache_event::Data::Stored(eng1)) = &item1.batch.events[0].data else {
             panic!("stored 1");
         };
-        assert_eq!(eng1.blocks.len(), 1);
+        assert_eq!(eng1.blocks.len(), 2);
         assert_eq!(
             eng1.blocks[0].extra_keys,
             vec![common::KvBlockExtraKey {
                 key: Some(Key::Text("tenant-a".to_string())),
             }]
         );
+        assert!(eng1.blocks[1].extra_keys.is_empty());
         let bytes1 = encode_batch(&item1.batch, Some(0), Wire::Vllm, &item1.spans);
         let Value::Array(root1) =
             rmpv::decode::read_value(&mut bytes1.as_slice()).expect("msgpack")
@@ -1870,8 +1874,11 @@ mod tests {
         let ev1 = &root1[1].as_array().expect("events")[0];
         assert_eq!(
             field(ev1, "extra_keys"),
-            &Value::Array(vec![Value::Array(vec![Value::from("tenant-a")])]),
-            "sparse store keeping block 0 writes extra_keys even with a span"
+            &Value::Array(vec![
+                Value::Array(vec![Value::from("tenant-a")]),
+                Value::Nil
+            ]),
+            "store keeping block 0 writes extra_keys on block 0 only"
         );
         let wire1: WireBatch = rmp_serde::from_slice(&bytes1).expect("decodes");
         let mut relay1 = Normalizer::new();
@@ -1883,19 +1890,25 @@ mod tests {
         };
         assert_eq!(rel1.cache_salt, eng1.cache_salt);
         assert_eq!(rel1.cache_salt.as_deref(), Some("tenant-a"));
+        assert_eq!(rel1.blocks.len(), eng1.blocks.len());
         assert_eq!(rel1.blocks[0].extra_keys, eng1.blocks[0].extra_keys);
+        assert!(rel1.blocks[1].extra_keys.is_empty());
+        for (eng_b, rel_b) in eng1.blocks.iter().zip(&rel1.blocks) {
+            assert_eq!(rel_b.block_hash, eng_b.block_hash);
+            assert_eq!(rel_b.token_ids, eng_b.token_ids);
+        }
 
-        run_one(&engine, "win-drop-b0", vec![7; 12], 1, "tenant-b").await;
+        run_one(&engine, "win-drop-b0", (101..=112).collect(), 1, "tenant-b").await;
         let item2 = timeout(Duration::from_secs(60), published.next())
             .await
             .expect("published 2")
             .expect("open");
-        assert!(!item2.spans.is_empty(), "[7; 12] carries a span");
+        assert!(!item2.spans.is_empty(), "(101..=112) carries a span");
         let Some(common::kv_cache_event::Data::Stored(eng2)) = &item2.batch.events[0].data else {
             panic!("stored 2");
         };
-        assert_eq!(eng2.blocks.len(), 1);
-        assert!(eng2.blocks[0].extra_keys.is_empty());
+        assert_eq!(eng2.blocks.len(), 2);
+        assert!(eng2.blocks.iter().all(|b| b.extra_keys.is_empty()));
         let bytes2 = encode_batch(&item2.batch, Some(0), Wire::Vllm, &item2.spans);
         let Value::Array(root2) =
             rmpv::decode::read_value(&mut bytes2.as_slice()).expect("msgpack")
@@ -1916,7 +1929,12 @@ mod tests {
             panic!("relayed 2");
         };
         assert_eq!(rel2.cache_salt, None);
-        assert!(rel2.blocks[0].extra_keys.is_empty());
+        assert_eq!(rel2.blocks.len(), eng2.blocks.len());
+        assert!(rel2.blocks.iter().all(|b| b.extra_keys.is_empty()));
+        for (eng_b, rel_b) in eng2.blocks.iter().zip(&rel2.blocks) {
+            assert_eq!(rel_b.block_hash, eng_b.block_hash);
+            assert_eq!(rel_b.token_ids, eng_b.token_ids);
+        }
 
         let full_engine = Engine::spawn(EngineParams {
             block_size: 4,
@@ -1943,6 +1961,110 @@ mod tests {
         assert_eq!(rel3.cache_salt, eng3.cache_salt);
         assert_eq!(rel3.cache_salt.as_deref(), Some("short-s"));
         assert_eq!(rel3.blocks[0].extra_keys, eng3.blocks[0].extra_keys);
+    }
+
+    #[test]
+    fn vllm_sparse_group_stores_align_with_relay_tail_rule() {
+        let grp = |kind: &str, sliding_window| KvCacheGroup {
+            kind: kind.to_string(),
+            sliding_window,
+        };
+        fn pairs(s: &common::KvBlocksStored) -> Vec<(u64, &[u32])> {
+            s.blocks
+                .iter()
+                .map(|b| (b.block_hash as u64, b.token_ids.as_slice()))
+                .collect()
+        }
+        let check_case = |name: &str,
+                          groups: &[KvCacheGroup],
+                          p_len: u32,
+                          max_new: u32,
+                          salt: Option<&str>,
+                          chunk: u32,
+                          failures: &mut Vec<String>| {
+            let p = EngineParams {
+                block_size: 4,
+                max_batched_tokens: chunk,
+                kv_cache_groups: groups.to_vec(),
+                ..EngineParams::default()
+            };
+            let batches = crate::engine::step_batches_for_test(
+                &p,
+                (1..=p_len).collect(),
+                max_new,
+                salt.map(str::to_string),
+            );
+            let ctx = format!("{name} P={p_len} max_new={max_new} salt={salt:?} chunk={chunk}");
+            let (mut relay, mut eid, mut stores) = (Normalizer::new(), 0_u64, 0_usize);
+            for (seq, (batch, spans)) in batches.iter().enumerate() {
+                let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+                let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                let norm = relay.normalize_batch(wire, seq as u64 + 1, &mut eid);
+                if relay.counts().dropped != [0; 9] || norm.events.len() != batch.events.len() {
+                    failures.push(format!(
+                        "{ctx} seq={seq}: dropped={:?} events={}/{}",
+                        relay.counts().dropped,
+                        norm.events.len(),
+                        batch.events.len()
+                    ));
+                    continue;
+                }
+                for (eng_ev, rel_ev) in batch.events.iter().zip(&norm.events) {
+                    let (
+                        Some(common::kv_cache_event::Data::Stored(eng)),
+                        Some(common::kv_cache_event::Data::Stored(rel)),
+                    ) = (&eng_ev.data, &rel_ev.data)
+                    else {
+                        continue;
+                    };
+                    stores += 1;
+                    if pairs(rel) != pairs(eng) {
+                        failures.push(format!(
+                            "{ctx} group={:?}: got {:?}, want {:?}",
+                            eng.group_idx,
+                            pairs(rel),
+                            pairs(eng)
+                        ));
+                    }
+                }
+            }
+            if stores == 0 {
+                failures.push(format!("{ctx}: no stores emitted"));
+            }
+        };
+
+        let configs = [
+            ("window4", vec![grp("sliding_window", 4)]),
+            ("window8", vec![grp("sliding_window", 8)]),
+            ("window_mla4", vec![grp("sliding_window_mla", 4)]),
+            (
+                "window4_mamba",
+                vec![grp("sliding_window", 4), grp("mamba", 0)],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, groups) in &configs {
+            for p_len in 5..=20 {
+                for max_new in [0, 1] {
+                    for salt in [None, Some("tenant-a")] {
+                        for chunk in [8192, 6, 10] {
+                            check_case(name, groups, p_len, max_new, salt, chunk, &mut failures);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches (first 10):\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     #[test]

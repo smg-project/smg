@@ -145,17 +145,62 @@ pub(crate) mod twin14_probe {
 
 #[cfg(test)]
 pub(crate) mod patch_grid_probe {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[cfg(target_arch = "x86_64")]
     use std::cell::Cell;
 
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[cfg(target_arch = "x86_64")]
     thread_local! {
+        #[cfg(not(target_feature = "avx2"))]
         static CALLS: Cell<usize> = const { Cell::new(0) };
+        #[cfg(not(target_feature = "avx2"))]
+        static F32_CALLS: Cell<usize> = const { Cell::new(0) };
+        static F32_TWIN_CALLS: Cell<usize> = const { Cell::new(0) };
+        static F32_COPY_CALLS: Cell<usize> = const { Cell::new(0) };
+        #[cfg(not(target_feature = "avx2"))]
+        static AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static F32_BROADCAST_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     pub(super) fn record() {
         CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record_f32() {
+        F32_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn record_f32_broadcast() {
+        F32_BROADCAST_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn record_f32_twin() {
+        F32_TWIN_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn record_f32_copy() {
+        F32_COPY_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn avx2_hidden() -> bool {
+        AVX2_HIDDEN.with(Cell::get)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(crate) fn without_avx2<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AVX2_HIDDEN.with(|c| c.set(self.0));
+            }
+        }
+        let _reset = Reset(AVX2_HIDDEN.with(|c| c.replace(true)));
+        run()
     }
 
     pub(crate) fn count() -> usize {
@@ -164,6 +209,50 @@ pub(crate) mod patch_grid_probe {
             CALLS.with(Cell::get)
         }
         #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn f32_count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            F32_CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn f32_twin_count() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            F32_TWIN_CALLS.with(Cell::get)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn f32_copy_count() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            F32_COPY_CALLS.with(Cell::get)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn f32_broadcast_count() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            F32_BROADCAST_CALLS.with(Cell::get)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         {
             0
         }
@@ -410,6 +499,15 @@ impl WireWriter {
     /// The fused twin writer loses its win once its dual strided write streams spill L3, so images
     /// above this, a margin below that point, take the write-then-copy path.
     pub(crate) const BF16_AFFINE_TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+
+    #[cfg(any(test, all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    pub(crate) const F32_TWIN_MAX_WIRE_BYTES: usize = Self::BF16_AFFINE_TWIN_MAX_WIRE_BYTES;
+
+    #[cfg(any(test, all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    #[inline]
+    pub(crate) fn uses_f32_twin(patch: usize, temporal: usize, wire_bytes: usize) -> bool {
+        patch == 14 && temporal == 2 && wire_bytes <= Self::F32_TWIN_MAX_WIRE_BYTES
+    }
 
     #[inline]
     #[cfg_attr(
@@ -931,6 +1029,7 @@ pub(crate) struct F32PatchFormula {
     slope: [f32; 3],
     intercept: [f32; 3],
     pad: [[u8; 4]; 3],
+    mul_add_ok: bool,
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -947,10 +1046,19 @@ impl F32PatchFormula {
         let _ = (mean, std, levels);
         #[cfg(target_arch = "x86_64")]
         if avx2::detected() {
+            let slope = std::array::from_fn(|c| (2.0_f64.powi(-30) / std[c]) as f32);
+            let intercept = std::array::from_fn(|c| (-mean[c] / std[c]) as f32);
+            let mul_add_ok = (0..3).all(|c| {
+                (0..=255u8).all(|v| {
+                    avx2::f32_broadcast_scalar(v, slope[c], intercept[c])
+                        == levels[c][usize::from(v)]
+                })
+            });
             let formula = Self {
-                slope: std::array::from_fn(|c| (2.0_f64.powi(-30) / std[c]) as f32),
-                intercept: std::array::from_fn(|c| (-mean[c] / std[c]) as f32),
+                slope,
+                intercept,
                 pad: std::array::from_fn(|c| levels[c][0]),
+                mul_add_ok,
             };
             let (input, mut out): ([u8; 256], _) = (std::array::from_fn(|i| i as u8), [0u8; 1024]);
             let ok = (0..3).all(|c| {
@@ -960,6 +1068,12 @@ impl F32PatchFormula {
             return ok.then_some(formula);
         }
         None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn mul_add_params(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.mul_add_ok.then_some((self.slope, self.intercept))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1814,7 +1928,11 @@ pub(crate) mod avx2 {
     use super::PatchGrid;
     use crate::vision::rgb_runs::avx2::kernel_or_plain;
 
-    pub(super) fn detected() -> bool {
+    pub(crate) fn detected() -> bool {
+        #[cfg(all(test, not(target_feature = "avx2")))]
+        if super::patch_grid_probe::avx2_hidden() {
+            return false;
+        }
         std::arch::is_x86_feature_detected!("avx2")
     }
 
@@ -2223,6 +2341,323 @@ pub(crate) mod avx2 {
                 false
             }
         }
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn f32_bcast_words_mul_add(
+        chunk: [u8; 16],
+        one: __m256i,
+        [lo_m, hi_m]: [__m256i; 2],
+        slope: __m256,
+        intercept: __m256,
+    ) -> [u8; 64] {
+        let c: __m128i = bytemuck::must_cast(chunk);
+        let v = _mm256_set_m128i(c, c);
+        let u0 = _mm256_shuffle_epi8(v, lo_m);
+        let u1 = _mm256_shuffle_epi8(v, hi_m);
+        let f0 = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32::<2>(u0), one));
+        let f1 = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32::<2>(u1), one));
+        bytemuck::must_cast([
+            _mm256_add_ps(_mm256_mul_ps(f0, slope), intercept),
+            _mm256_add_ps(_mm256_mul_ps(f1, slope), intercept),
+        ])
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[inline(always)]
+    fn f32_bcast_rgb48_plain(
+        rgb48: [u8; 48],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) -> [[u8; 64]; 3] {
+        let mut planes = [[0u8; 16]; 3];
+        for (i, p) in rgb48.as_chunks::<3>().0.iter().enumerate() {
+            planes[0][i] = p[0];
+            planes[1][i] = p[1];
+            planes[2][i] = p[2];
+        }
+        std::array::from_fn(|ch| {
+            let out: [[u8; 4]; 16] = std::array::from_fn(|i| {
+                f32_broadcast_scalar(planes[ch][i], slope[ch], intercept[ch])
+            });
+            bytemuck::must_cast(out)
+        })
+    }
+
+    #[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
+    fn write_f32_patch_grid_avx2<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+        const BROADCAST: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        (scale, a, b): (f32, [f32; 3], [f32; 3]),
+    ) {
+        const {
+            assert!(
+                PATCH == 14 || PATCH == 16,
+                "supported patch sizes are 14 and 16"
+            );
+        };
+        const {
+            assert!(
+                TEMPORAL == 1 || TEMPORAL == 2,
+                "supported temporal sizes are 1 and 2"
+            );
+        };
+        const {
+            assert!(
+                !TWIN || TEMPORAL == 2,
+                "twin store requires temporal size 2"
+            );
+        };
+        #[cfg(not(target_feature = "avx2"))]
+        use crate::vision::rgb_runs::avx2::deinterleave16;
+
+        #[cfg(not(target_feature = "avx2"))]
+        let sc = _mm256_set1_ps(scale);
+        #[cfg(not(target_feature = "avx2"))]
+        let va = [
+            _mm256_set1_ps(a[0]),
+            _mm256_set1_ps(a[1]),
+            _mm256_set1_ps(a[2]),
+        ];
+        #[cfg(not(target_feature = "avx2"))]
+        let vb = [
+            _mm256_set1_ps(b[0]),
+            _mm256_set1_ps(b[1]),
+            _mm256_set1_ps(b[2]),
+        ];
+        #[cfg(not(target_feature = "avx2"))]
+        let (one, bcast_masks): (_, [__m256i; 2]) =
+            (_mm256_set1_epi32(1), bytemuck::must_cast(BCAST_RUN));
+        let merged_patch = merge_size * PATCH;
+        let row_bytes = PATCH * 4;
+        let plane_bytes = PATCH * row_bytes;
+        let chan_bytes = TEMPORAL * plane_bytes;
+        let sub_bytes = 3 * chan_bytes;
+        let block_bytes = merge_size * merge_size * sub_bytes;
+        let row_stride = width * 3;
+        assert_eq!(
+            band.len() % block_bytes,
+            0,
+            "band length must be a multiple of block_bytes"
+        );
+        for (bi, chunk) in band.chunks_exact_mut(block_bytes).enumerate() {
+            let blk = block_start + bi;
+            let y0 = (blk / pc_blocks) * merged_patch;
+            let x0 = (blk % pc_blocks) * merged_patch;
+            for mh in 0..merge_size {
+                for mw in 0..merge_size {
+                    let sub_y = y0 + mh * PATCH;
+                    let col_byte = (x0 + mw * PATCH) * 3;
+                    let sub_start = (mh * merge_size + mw) * sub_bytes;
+                    let (r_ch, rest) =
+                        chunk[sub_start..sub_start + sub_bytes].split_at_mut(chan_bytes);
+                    let (g_ch, b_ch) = rest.split_at_mut(chan_bytes);
+                    let (r0, r1) = r_ch.split_at_mut(plane_bytes);
+                    let (g0, g1) = g_ch.split_at_mut(plane_bytes);
+                    let (b0, b1) = b_ch.split_at_mut(plane_bytes);
+                    for dy in 0..PATCH {
+                        let row_start = (sub_y + dy) * row_stride;
+                        let row_slice = &raw[row_start + col_byte..row_start + row_stride];
+                        let rgb48 = if let Some(c) = row_slice.first_chunk::<48>() {
+                            *c
+                        } else {
+                            load_head::<48>(&row_slice[..PATCH * 3])
+                        };
+                        let ro = dy * row_bytes;
+                        let [rw, gw, bw] = {
+                            #[cfg(not(target_feature = "avx2"))]
+                            {
+                                let [pr, pg, pb] = deinterleave16(rgb48);
+                                if BROADCAST {
+                                    [
+                                        f32_bcast_words_mul_add(pr, one, bcast_masks, va[0], vb[0]),
+                                        f32_bcast_words_mul_add(pg, one, bcast_masks, va[1], vb[1]),
+                                        f32_bcast_words_mul_add(pb, one, bcast_masks, va[2], vb[2]),
+                                    ]
+                                } else {
+                                    [
+                                        f32_words(pr, sc, va[0], vb[0]),
+                                        f32_words(pg, sc, va[1], vb[1]),
+                                        f32_words(pb, sc, va[2], vb[2]),
+                                    ]
+                                }
+                            }
+                            #[cfg(target_feature = "avx2")]
+                            {
+                                const {
+                                    assert!(BROADCAST, "static AVX2 has only the broadcast form");
+                                };
+                                let _ = scale;
+                                f32_bcast_rgb48_plain(rgb48, a, b)
+                            }
+                        };
+                        r0[ro..ro + row_bytes].copy_from_slice(&rw[..row_bytes]);
+                        g0[ro..ro + row_bytes].copy_from_slice(&gw[..row_bytes]);
+                        b0[ro..ro + row_bytes].copy_from_slice(&bw[..row_bytes]);
+                        if TEMPORAL == 2 && TWIN {
+                            r1[ro..ro + row_bytes].copy_from_slice(&rw[..row_bytes]);
+                            g1[ro..ro + row_bytes].copy_from_slice(&gw[..row_bytes]);
+                            b1[ro..ro + row_bytes].copy_from_slice(&bw[..row_bytes]);
+                        }
+                    }
+                    if TEMPORAL == 2 && !TWIN {
+                        r1.copy_from_slice(r0);
+                        g1.copy_from_slice(g0);
+                        b1.copy_from_slice(b0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes `merge_size`x`merge_size` RGB sub-patches (`PATCH` 14/16, `TEMPORAL` 1/2, `TWIN`) to
+    /// `f32` wire bytes; caller ensures `raw` fits `width` and `pc_blocks >= 1`, and `band.len()`
+    /// is a block multiple (else panics). Returns `false` leaving `band` untouched without AVX2.
+    #[cfg(not(target_feature = "avx2"))]
+    #[must_use]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(crate) fn write_f32_patch_grid<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        formula: super::F32Formula,
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => {
+                #[cfg(test)]
+                if super::patch_grid_probe::avx2_hidden() {
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    super::patch_grid_probe::record_f32();
+                    if TEMPORAL == 2 {
+                        if TWIN {
+                            super::patch_grid_probe::record_f32_twin();
+                        } else {
+                            super::patch_grid_probe::record_f32_copy();
+                        }
+                    }
+                }
+                write_f32_patch_grid_avx2::<PATCH, TEMPORAL, TWIN, false>(
+                    raw, width, merge_size, pc_blocks, block_start, band, formula.params(),
+                );
+                true
+            }
+            _ => {
+                let _ = (raw, width, merge_size, pc_blocks, block_start, band, formula);
+                false
+            }
+        }
+    }
+
+    /// Writes full `PATCH`x`PATCH` RGB patches (`TEMPORAL` 1/2, `TWIN`) to `float32` wire bytes by
+    /// separate multiply then add (no FMA), so `slope`/`intercept` must come from
+    /// `F32PatchFormula::mul_add_params`. Returns `false` leaving `band` untouched without AVX2;
+    /// panics unless `band.len()` is a multiple of the patch block.
+    #[cfg(not(target_feature = "avx2"))]
+    #[must_use]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(crate) fn write_f32_broadcast_patch_grid<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => {
+                #[cfg(test)]
+                if super::patch_grid_probe::avx2_hidden() {
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    super::patch_grid_probe::record_f32_broadcast();
+                    if TEMPORAL == 2 {
+                        if TWIN {
+                            super::patch_grid_probe::record_f32_twin();
+                        } else {
+                            super::patch_grid_probe::record_f32_copy();
+                        }
+                    }
+                }
+                write_f32_patch_grid_avx2::<PATCH, TEMPORAL, TWIN, true>(
+                    raw, width, 1, pc_blocks, block_start, band, (0.0, slope, intercept),
+                );
+                true
+            }
+            _ => {
+                let _ = (raw, width, pc_blocks, block_start, band, slope, intercept);
+                false
+            }
+        }
+    }
+
+    /// Static-AVX2 (`+avx2` / `x86-64-v3`) entry writing full `PATCH`x`PATCH` RGB patches to
+    /// `float32` wire bytes by separate multiply then add (`slope`/`intercept` from
+    /// `F32PatchFormula::mul_add_params`); panics unless `band.len()` is a block multiple.
+    #[cfg(target_feature = "avx2")]
+    #[must_use]
+    #[inline(never)]
+    pub(crate) fn write_f32_broadcast_patch_grid<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) -> bool {
+        #[cfg(test)]
+        {
+            super::patch_grid_probe::record_f32_broadcast();
+            if TEMPORAL == 2 {
+                if TWIN {
+                    super::patch_grid_probe::record_f32_twin();
+                } else {
+                    super::patch_grid_probe::record_f32_copy();
+                }
+            }
+        }
+        write_f32_patch_grid_avx2::<PATCH, TEMPORAL, TWIN, true>(
+            raw,
+            width,
+            1,
+            pc_blocks,
+            block_start,
+            band,
+            (0.0, slope, intercept),
+        );
+        true
     }
 
     #[cfg(all(test, not(target_feature = "avx2")))]
@@ -3886,7 +4321,7 @@ pub(crate) mod avx2 {
     }
 
     #[inline]
-    fn f32_broadcast_scalar(value: u8, slope: f32, intercept: f32) -> [u8; 4] {
+    pub(super) fn f32_broadcast_scalar(value: u8, slope: f32, intercept: f32) -> [u8; 4] {
         ((((u32::from(value) * 0x0101_0101) >> 2) + 1) as f32 * slope + intercept).to_le_bytes()
     }
 
@@ -5948,6 +6383,204 @@ pub(crate) mod tests {
         assert!(bad_len.is_err(), "partial trailing band must panic");
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    fn f32_patch_grid_matches_scalar_across_patch_temporal_and_rejects_partial_band() {
+        let clip_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [
+                0.481_454_66_f64 as f32,
+                0.457_827_5,
+                0.408_210_73_f64 as f32,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32,
+                0.261_302_58_f64 as f32,
+                0.275_777_11_f64 as f32,
+            ],
+            channel_block: 196,
+        };
+        let writer = WireWriter::new(&clip_norm, EncoderDtype::Float32).unwrap();
+        let Some(formula) = writer.f32_formula() else {
+            return;
+        };
+        let tables = clip_norm.table_f32().map(|ch| ch.map(f32::to_le_bytes));
+
+        let scalar_ref = |raw: &[u8],
+                          width: usize,
+                          patch: usize,
+                          merge_size: usize,
+                          temporal: usize,
+                          pc_blocks: usize,
+                          block_start: usize,
+                          n_blocks: usize|
+         -> Vec<u8> {
+            let plane = patch * patch;
+            let chan = temporal * plane;
+            let sub = 3 * chan;
+            let block_bytes = merge_size * merge_size * sub * 4;
+            let mut out = vec![0x5Au8; n_blocks * block_bytes];
+            for bi in 0..n_blocks {
+                let blk = block_start + bi;
+                let y0 = (blk / pc_blocks) * merge_size * patch;
+                let x0 = (blk % pc_blocks) * merge_size * patch;
+                let chunk = &mut out[bi * block_bytes..(bi + 1) * block_bytes];
+                for mh in 0..merge_size {
+                    for mw in 0..merge_size {
+                        let sub_off = (mh * merge_size + mw) * sub * 4;
+                        for (ch, ch_table) in tables.iter().enumerate() {
+                            for dy in 0..patch {
+                                for dx in 0..patch {
+                                    let px = ((y0 + mh * patch + dy) * width
+                                        + (x0 + mw * patch + dx))
+                                        * 3
+                                        + ch;
+                                    let w = ch_table[usize::from(raw[px])];
+                                    for t in 0..temporal {
+                                        let pos =
+                                            sub_off + (ch * chan + t * plane + dy * patch + dx) * 4;
+                                        chunk[pos..pos + 4].copy_from_slice(&w);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        for (merge, pc, pr, start, count) in [
+            (1usize, 1usize, 1usize, 0usize, 1usize),
+            (2, 1, 1, 0, 1),
+            (2, 3, 2, 1, 5),
+        ] {
+            let (w14, h14) = (pc * merge * 14, pr * merge * 14);
+            let raw14 = lcg_bytes(w14 * h14 * 3, (w14 * 31 + h14) as u32);
+            let want_14_2 = scalar_ref(&raw14, w14, 14, merge, 2, pc, start, count);
+            for use_twin in [true, false] {
+                let mut got = vec![0xA5u8; want_14_2.len()];
+                let (b_all, b_twin, b_copy) = (
+                    patch_grid_probe::f32_count(),
+                    patch_grid_probe::f32_twin_count(),
+                    patch_grid_probe::f32_copy_count(),
+                );
+                let ok = if use_twin {
+                    avx2::write_f32_patch_grid::<14, 2, true>(
+                        &raw14, w14, merge, pc, start, &mut got, formula,
+                    )
+                } else {
+                    avx2::write_f32_patch_grid::<14, 2, false>(
+                        &raw14, w14, merge, pc, start, &mut got, formula,
+                    )
+                };
+                assert!(ok, "f32 <14,2,twin={use_twin}> declined");
+                assert_eq!(patch_grid_probe::f32_count() - b_all, 1);
+                assert_eq!(
+                    patch_grid_probe::f32_twin_count() - b_twin,
+                    usize::from(use_twin)
+                );
+                assert_eq!(
+                    patch_grid_probe::f32_copy_count() - b_copy,
+                    usize::from(!use_twin)
+                );
+                crate::test_support::assert_same_bytes(
+                    &got,
+                    &want_14_2,
+                    &format!("f32 <14,2,{use_twin}> merge={merge} start={start}"),
+                );
+            }
+
+            let want_14_1 = scalar_ref(&raw14, w14, 14, merge, 1, pc, start, count);
+            let mut got_14_1 = vec![0xA5u8; want_14_1.len()];
+            let before = patch_grid_probe::f32_count();
+            assert!(avx2::write_f32_patch_grid::<14, 1, false>(
+                &raw14,
+                w14,
+                merge,
+                pc,
+                start,
+                &mut got_14_1,
+                formula,
+            ));
+            assert_eq!(patch_grid_probe::f32_count() - before, 1);
+            crate::test_support::assert_same_bytes(
+                &got_14_1,
+                &want_14_1,
+                &format!("f32 <14,1> merge={merge} start={start}"),
+            );
+
+            let (w16, h16) = (pc * merge * 16, pr * merge * 16);
+            let raw16 = lcg_bytes(w16 * h16 * 3, (w16 * 17 + h16) as u32);
+            let want_16_2 = scalar_ref(&raw16, w16, 16, merge, 2, pc, start, count);
+            for use_twin in [true, false] {
+                let mut got = vec![0xA5u8; want_16_2.len()];
+                let before = patch_grid_probe::f32_count();
+                let ok = if use_twin {
+                    avx2::write_f32_patch_grid::<16, 2, true>(
+                        &raw16, w16, merge, pc, start, &mut got, formula,
+                    )
+                } else {
+                    avx2::write_f32_patch_grid::<16, 2, false>(
+                        &raw16, w16, merge, pc, start, &mut got, formula,
+                    )
+                };
+                assert!(ok, "f32 <16,2,twin={use_twin}> declined");
+                assert_eq!(patch_grid_probe::f32_count() - before, 1);
+                crate::test_support::assert_same_bytes(
+                    &got,
+                    &want_16_2,
+                    &format!("f32 <16,2,{use_twin}> merge={merge} start={start}"),
+                );
+            }
+
+            let want_16_1 = scalar_ref(&raw16, w16, 16, merge, 1, pc, start, count);
+            let mut got_16_1 = vec![0xA5u8; want_16_1.len()];
+            let before = patch_grid_probe::f32_count();
+            assert!(avx2::write_f32_patch_grid::<16, 1, false>(
+                &raw16,
+                w16,
+                merge,
+                pc,
+                start,
+                &mut got_16_1,
+                formula,
+            ));
+            assert_eq!(patch_grid_probe::f32_count() - before, 1);
+            crate::test_support::assert_same_bytes(
+                &got_16_1,
+                &want_16_1,
+                &format!("f32 <16,1> merge={merge} start={start}"),
+            );
+        }
+
+        let raw14 = lcg_bytes(14 * 14 * 3, 71);
+        let mut untouched = vec![0xA5u8; 14 * 14 * 3 * 2 * 4];
+        let before = patch_grid_probe::f32_count();
+        let ran = patch_grid_probe::without_avx2(|| {
+            avx2::write_f32_patch_grid::<14, 2, true>(&raw14, 14, 1, 1, 0, &mut untouched, formula)
+        });
+        assert!(!ran, "without_avx2 must decline");
+        assert_eq!(patch_grid_probe::f32_count() - before, 0);
+        assert!(untouched.iter().all(|&b| b == 0xA5));
+
+        let bad_len = std::panic::catch_unwind(|| {
+            let mut short = vec![0u8; 14 * 14 * 3 * 2 * 4 - 4];
+            let _ =
+                avx2::write_f32_patch_grid::<14, 2, true>(&raw14, 14, 1, 1, 0, &mut short, formula);
+        });
+        let payload = bad_len.expect_err("partial trailing band must panic");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("band length must be a multiple of block_bytes"),
+            "unexpected panic message: {msg:?}"
+        );
+    }
+
     #[test]
     fn f32_steps_patches_matches_table_across_sizes_and_padding() {
         let distinct_channels = Bf16Steps {
@@ -7435,6 +8068,11 @@ pub(crate) mod tests {
             };
             let formula = F32PatchFormula::reproducing(fma_mean, fma_std, accepted)
                 .expect("active AVX2 kernel must reproduce its own rounding table");
+            assert_eq!(
+                formula.mul_add_params().is_some(),
+                !has_fma,
+                "mul+add gate follows the separate-rounding table"
+            );
             assert!(
                 F32PatchFormula::reproducing(fma_mean, fma_std, rejected).is_none(),
                 "mismatched FMA vs separate rounding table must be rejected"
@@ -7488,9 +8126,225 @@ pub(crate) mod tests {
             slope: [1.0; 3],
             intercept: [0.0; 3],
             pad: [[0; 4]; 3],
+            mul_add_ok: true,
         };
         let src = [0u8; 17];
         let mut dst = vec![0u8; (src.len() + 4) * 4];
         formula.write_run(&mut dst, &src, 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn f32_broadcast_patch_grid_uses_uncontracted_mul_add_across_all_patch_temporal_forms() {
+        use crate::test_support::assert_same_bytes;
+
+        const F32_TWIN_BOUND: usize = 16 << 20;
+
+        if !avx2::detected() {
+            return;
+        }
+        let mean = [0.481_454_66_f64, 0.457_827_5, 0.408_210_73];
+        let std = [0.268_629_54_f64, 0.261_302_58, 0.275_777_11];
+        let slope: [f32; 3] = std::array::from_fn(|c| (2.0_f64.powi(-30) / std[c]) as f32);
+        let intercept: [f32; 3] = std::array::from_fn(|c| (-mean[c] / std[c]) as f32);
+
+        let fma_diffs: usize = (0..3)
+            .map(|c| {
+                (0..=255u8)
+                    .filter(|&v| {
+                        let f = (((u32::from(v) * 0x0101_0101) >> 2) + 1) as f32;
+                        avx2::f32_broadcast_scalar(v, slope[c], intercept[c])
+                            != f.mul_add(slope[c], intercept[c]).to_le_bytes()
+                    })
+                    .count()
+            })
+            .sum();
+        assert!(
+            fma_diffs >= 300,
+            "non-power-of-two fixture must separate mul+add from FMA, got {fma_diffs}"
+        );
+
+        fn check_form<const PATCH: usize, const TEMPORAL: usize, const TWIN: bool>(
+            slope: [f32; 3],
+            intercept: [f32; 3],
+            expect_twin_hits: usize,
+            expect_copy_hits: usize,
+        ) {
+            let (cols, rows, block_start) = (3usize, 2usize, 1usize);
+            let width = cols * PATCH;
+            let height = rows * PATCH;
+            let raw = lcg_bytes(width * height * 3, (PATCH * 31 + TEMPORAL * 7) as u32);
+            let plane_bytes = PATCH * PATCH * 4;
+            let block_bytes = 3 * TEMPORAL * plane_bytes;
+            let blocks = cols * rows - block_start;
+
+            let mut got = vec![0xA5u8; blocks * block_bytes];
+            let (before, b_twin, b_copy) = (
+                patch_grid_probe::f32_broadcast_count(),
+                patch_grid_probe::f32_twin_count(),
+                patch_grid_probe::f32_copy_count(),
+            );
+            assert!(
+                avx2::write_f32_broadcast_patch_grid::<PATCH, TEMPORAL, TWIN>(
+                    &raw,
+                    width,
+                    cols,
+                    block_start,
+                    &mut got,
+                    slope,
+                    intercept,
+                ),
+                "broadcast grid must dispatch on AVX2 for <{PATCH}, {TEMPORAL}, {TWIN}>"
+            );
+            assert_eq!(
+                (
+                    patch_grid_probe::f32_broadcast_count() - before,
+                    patch_grid_probe::f32_twin_count() - b_twin,
+                    patch_grid_probe::f32_copy_count() - b_copy,
+                ),
+                (1, expect_twin_hits, expect_copy_hits),
+                "probe counts for <{PATCH}, {TEMPORAL}, {TWIN}>"
+            );
+
+            let mut want = Vec::with_capacity(got.len());
+            for blk in block_start..cols * rows {
+                let (y0, x0) = ((blk / cols) * PATCH, (blk % cols) * PATCH);
+                for ch in 0..3 {
+                    let mut plane = Vec::with_capacity(plane_bytes);
+                    for dy in 0..PATCH {
+                        for dx in 0..PATCH {
+                            let v = raw[((y0 + dy) * width + (x0 + dx)) * 3 + ch];
+                            plane.extend_from_slice(&avx2::f32_broadcast_scalar(
+                                v,
+                                slope[ch],
+                                intercept[ch],
+                            ));
+                        }
+                    }
+                    for _ in 0..TEMPORAL {
+                        want.extend_from_slice(&plane);
+                    }
+                }
+            }
+            assert_same_bytes(
+                &got,
+                &want,
+                &format!("mul+add parity <{PATCH}, {TEMPORAL}, {TWIN}>"),
+            );
+
+            #[cfg(not(target_feature = "avx2"))]
+            patch_grid_probe::without_avx2(|| {
+                let mut untouched = vec![0xA5u8; block_bytes];
+                let b0 = patch_grid_probe::f32_broadcast_count();
+                assert!(
+                    !avx2::write_f32_broadcast_patch_grid::<PATCH, TEMPORAL, TWIN>(
+                        &raw,
+                        width,
+                        cols,
+                        0,
+                        &mut untouched,
+                        slope,
+                        intercept,
+                    )
+                );
+                assert_eq!(patch_grid_probe::f32_broadcast_count() - b0, 0);
+                assert!(untouched.iter().all(|&b| b == 0xA5));
+            });
+
+            let bad = std::panic::catch_unwind(|| {
+                let mut short = vec![0u8; block_bytes - 4];
+                let _ = avx2::write_f32_broadcast_patch_grid::<PATCH, TEMPORAL, TWIN>(
+                    &raw, width, cols, 0, &mut short, slope, intercept,
+                );
+            });
+            let err = bad.expect_err("partial trailing band must panic");
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("band length must be a multiple of block_bytes"),
+                "unexpected panic for <{PATCH}, {TEMPORAL}, {TWIN}>: {msg}"
+            );
+        }
+
+        check_form::<14, 1, false>(slope, intercept, 0, 0);
+        check_form::<14, 2, true>(slope, intercept, 1, 0);
+        check_form::<14, 2, false>(slope, intercept, 0, 1);
+        check_form::<16, 1, false>(slope, intercept, 0, 0);
+        check_form::<16, 2, true>(slope, intercept, 1, 0);
+        check_form::<16, 2, false>(slope, intercept, 0, 1);
+
+        assert_eq!(WireWriter::F32_TWIN_MAX_WIRE_BYTES, F32_TWIN_BOUND);
+        assert!(WireWriter::uses_f32_twin(14, 2, F32_TWIN_BOUND));
+        assert!(!WireWriter::uses_f32_twin(14, 2, F32_TWIN_BOUND + 1));
+        assert!(!WireWriter::uses_f32_twin(14, 1, 2_352));
+        for (cols, rows, expect_wire_bytes, expect_twin, expect_twin_hits, expect_copy_hits) in [
+            (60usize, 59usize, 16_652_160usize, true, 1usize, 0usize),
+            (60, 60, 16_934_400, false, 0, 1),
+        ] {
+            let block_bytes = 3 * 2 * 14 * 14 * 4;
+            let wire_bytes = cols * rows * block_bytes;
+            assert_eq!(wire_bytes, expect_wire_bytes);
+            assert_eq!(
+                WireWriter::uses_f32_twin(14, 2, wire_bytes),
+                expect_twin,
+                "bound side cols={cols} rows={rows}"
+            );
+            let (w, h) = (cols * 14, rows * 14);
+            let raw = lcg_bytes(w * h * 3, (rows * 17) as u32);
+            let mut got = vec![0xA5u8; wire_bytes];
+            let (b_twin, b_copy) = (
+                patch_grid_probe::f32_twin_count(),
+                patch_grid_probe::f32_copy_count(),
+            );
+            let ok = if expect_twin {
+                avx2::write_f32_broadcast_patch_grid::<14, 2, true>(
+                    &raw, w, cols, 0, &mut got, slope, intercept,
+                )
+            } else {
+                avx2::write_f32_broadcast_patch_grid::<14, 2, false>(
+                    &raw, w, cols, 0, &mut got, slope, intercept,
+                )
+            };
+            assert!(ok, "bound dispatch cols={cols} rows={rows}");
+            assert_eq!(
+                (
+                    patch_grid_probe::f32_twin_count() - b_twin,
+                    patch_grid_probe::f32_copy_count() - b_copy,
+                ),
+                (expect_twin_hits, expect_copy_hits),
+                "bound counters cols={cols} rows={rows}"
+            );
+            let plane_bytes = 14 * 14 * 4;
+            for blk in [0usize, cols * rows / 2, cols * rows - 1] {
+                let chunk = &got[blk * block_bytes..(blk + 1) * block_bytes];
+                let (y0, x0) = ((blk / cols) * 14, (blk % cols) * 14);
+                for (ch, ch_slice) in chunk.chunks_exact(2 * plane_bytes).enumerate() {
+                    assert_same_bytes(
+                        &ch_slice[..plane_bytes],
+                        &ch_slice[plane_bytes..],
+                        &format!("bound twins blk={blk} ch={ch} twin={expect_twin}"),
+                    );
+                    let mut want_plane = Vec::with_capacity(plane_bytes);
+                    for dy in 0..14 {
+                        for dx in 0..14 {
+                            let v = raw[((y0 + dy) * w + (x0 + dx)) * 3 + ch];
+                            want_plane.extend_from_slice(&avx2::f32_broadcast_scalar(
+                                v,
+                                slope[ch],
+                                intercept[ch],
+                            ));
+                        }
+                    }
+                    assert_same_bytes(
+                        &ch_slice[..plane_bytes],
+                        &want_plane,
+                        &format!("bound parity blk={blk} ch={ch} twin={expect_twin}"),
+                    );
+                }
+            }
+        }
     }
 }

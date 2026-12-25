@@ -400,6 +400,21 @@ impl RequestPipeline {
         Ok(())
     }
 
+    pub(super) fn check_responses_validation_scope(
+        &self,
+        tenant: &TenantRequestMeta,
+        model: &str,
+    ) -> Result<(), Response> {
+        if scope_of_meta(Some(tenant)).is_some() {
+            return self.check_inference_pool_scope(Some(tenant), model);
+        }
+        self.stages.worker_selection.check_chat_roles(
+            model,
+            helpers::middleware_request_id(Some(tenant)),
+            || false,
+        )
+    }
+
     pub(super) fn check_chat_validation_scope(
         &self,
         tenant: &TenantRequestMeta,

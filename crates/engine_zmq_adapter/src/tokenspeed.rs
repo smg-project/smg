@@ -857,8 +857,8 @@ pub(crate) fn translate_tokenspeed_multimodal(
             if grid_tensors == GridTensors::Positions && model_specific_data.contains_key(key) {
                 return Err(format!(
                     "multimodal item carries {key:?}: MRoPE position tensors of this model are \
-                     not derivable over the TokenSpeed ZMQ wire (the Qwen3.5 lineage's and \
-                     Qwen3-Omni's are); use the gRPC transport for this model"
+                     not derivable over the TokenSpeed ZMQ wire (the Qwen3.5 lineage's, \
+                     Qwen3-Omni's and GLM-5.4's are); use the gRPC transport for this model"
                 ));
             }
         }

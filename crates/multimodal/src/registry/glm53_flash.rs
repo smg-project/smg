@@ -210,7 +210,7 @@ impl ModelProcessorSpec for Glm53FlashSpec {
         let id = metadata.model_id.to_ascii_lowercase();
         matches!(
             metadata.config_model_type(),
-            Some("glm53_flash" | "glm5_next")
+            Some("glm53_flash" | "glm5_next" | "glm_loop")
         ) || ["glm-5.3-flash", "glm5.3-flash", "glm-5-next", "glm5-next"]
             .iter()
             .any(|name| id.contains(name))
@@ -529,12 +529,14 @@ mod tests {
         let timestamp = metadata.encode_plain("glm53_flash", "0.0 seconds").unwrap();
         assert_eq!(&replacement.tokens[4..15], timestamp.as_slice());
 
-        let legacy = json!({"model_type":"glm5_next"});
-        assert!(Glm53FlashSpec.matches(&ModelMetadata {
-            model_id: "legacy",
-            tokenizer: &tokenizer,
-            config: &legacy,
-        }));
+        for model_type in ["glm5_next", "glm_loop"] {
+            let config = json!({"model_type":model_type});
+            assert!(Glm53FlashSpec.matches(&ModelMetadata {
+                model_id: "served-name",
+                tokenizer: &tokenizer,
+                config: &config,
+            }));
+        }
     }
 
     #[test]
