@@ -1888,9 +1888,10 @@ impl HuggingFaceTokenizer {
             .parent()
             .is_some_and(|dir| dir.join("tekken.json").is_file());
         let mut kept = None;
-        let glm_flash_marked =
-            glm::Checkpoint::mark_outputs(glm.as_ref(), || core.added(), &mut chat_template)?;
-        let special_tokens_marked = if glm_flash_marked {
+        let special_tokens_marked = if let Some(written) =
+            glm::Checkpoint::mark_outputs(glm.as_ref(), || core.added(), &mut chat_template)?
+        {
+            kept = core.kept(&written);
             Some(marks::marked_special_tokens(&special_tokens))
         } else if structural_controls {
             if let Some(controls) = core.added() {
@@ -2908,29 +2909,33 @@ impl HuggingFaceTokenizer {
     ) -> Result<(String, bool)> {
         // MiniJinja permits kwargs to replace the base context. Preserve that
         // uncommon API escape hatch rather than silently ignoring an override.
-        if params.template_kwargs.is_some_and(|kwargs| {
+        let use_jinja = params.template_kwargs.is_some_and(|kwargs| {
             ["messages", "tools", "add_generation_prompt"]
                 .iter()
                 .any(|key| kwargs.contains_key(*key))
-        }) {
-            self.apply_jinja_with_controls(Cow::Borrowed(messages), params, control_spans)
-        } else if self.chat_template.marked() {
-            let (messages, inputs) = marks::TemplateInputs::new(
-                Cow::Borrowed(messages),
-                &params,
-                self.special_tokens_marked.as_ref(),
-                &self.special_tokens,
-                control_spans,
-                self.core.added(),
-            )?;
-            glm53::render_with_controls(
-                &messages,
-                inputs.split(params),
-                template,
-                self.core.added(),
-            )
+        });
+        if !self.chat_template.marked() {
+            return if use_jinja {
+                self.apply_jinja_with_controls(Cow::Borrowed(messages), params, control_spans)
+            } else {
+                glm53::render(messages, params, template)
+            };
+        }
+        let (messages, inputs) = marks::TemplateInputs::new(
+            Cow::Borrowed(messages),
+            &params,
+            self.special_tokens_marked.as_ref(),
+            &self.special_tokens,
+            control_spans,
+            self.core.added(),
+        )?;
+        let messages = glm53::prepare_marked_messages(messages);
+        let params = inputs.split(params);
+        if use_jinja {
+            self.chat_template
+                .apply_messages(messages, params, WideOwnedMessage::Lazy)
         } else {
-            glm53::render(messages, params, template)
+            glm53::render_with_controls(&messages, params, template, self.core.added())
         }
     }
 }
@@ -4330,27 +4335,22 @@ impl HuggingFaceTokenizer {
             marked.push_str(&marks::strip(prefix));
         }
         let (text, controls) = marks::flatten(&marked)?;
-        // Under templates marked for the spellings they build, a typed added
-        // token of `kept` is cut out by the flat encode and by the segment
+        // Under templates marked for the spellings they build or write, a typed
+        // added token of `kept` is cut out by the flat encode and by the segment
         // encode alike. The kept tokens are the templates' own: they count
         // where the template renders the prompt.
-        let kept = self
-            .kept
-            .as_deref()
-            .filter(|_| matches!(self.renderer, Renderer::Jinja));
+        let is_marked_template = matches!(self.renderer, Renderer::Jinja | Renderer::Glm53(_));
+        let kept = self.kept.as_deref().filter(|_| is_marked_template);
         // The matchers read the raw text: under a pipeline that matches an
         // added token after normalization the prompt is encoded by segments.
-        let flat_encode_is_segment_encode = self.core.can_encode_from_text(
-            &text,
-            &controls,
-            matches!(self.renderer, Renderer::Jinja),
-            kept,
-        );
+        let flat_encode_is_segment_encode =
+            self.core
+                .can_encode_from_text(&text, &controls, is_marked_template, kept);
         let encoding = if flat_encode_is_segment_encode {
             PromptEncoding::FromText
         } else {
             let mut segments = marks::segments(&marked)?;
-            if matches!(self.renderer, Renderer::Jinja) {
+            if is_marked_template {
                 if let Some((idx, bad)) = segments.iter().enumerate().find(|(_, s)| {
                     s.allow_special
                         && (self.core.token_to_id(&s.text).is_none()
@@ -4691,9 +4691,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .then(|| self.core.added())
             .flatten();
         let mut fresh = ChatTemplateState::new(Some(template))?;
-        let glm_flash_marked =
+        let glm_flash_written =
             glm::Checkpoint::mark_outputs(self.glm.as_ref(), || self.core.added(), &mut fresh)?;
-        if !glm_flash_marked {
+        if glm_flash_written.is_none() {
             if let Some(controls) = controls {
                 fresh.mark_controls(controls)?;
             }
@@ -4703,8 +4703,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         // checkpoint's own was at load: one that builds its control spellings
         // is marked, any other renders plain.
         let core = &self.core;
-        if glm_flash_marked {
-            self.kept = None;
+        if let Some(written) = glm_flash_written {
+            self.kept = core.kept(&written);
             self.special_tokens_marked = Some(marks::marked_special_tokens(&self.special_tokens));
         } else if !self.structural_controls {
             let written = self.chat_template.mark_built_controls(

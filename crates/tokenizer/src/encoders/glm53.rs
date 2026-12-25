@@ -6,6 +6,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::{
+    borrow::Cow,
     cell::{Cell, OnceCell},
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -428,6 +429,99 @@ pub(crate) fn render(
     template: Template,
 ) -> Result<(String, bool)> {
     render_with_controls(messages, params, template, None)
+}
+
+/// Splits legacy assistant `content` containing `</think>` into explicit
+/// `reasoning_content` and `content` before marked GLM Flash rendering.
+///
+/// Unwrapping marks tightly bracketing the consumed `<think>` / `</think>`
+/// delimiters avoids nested marks when a trusted `ControlSpan` covered them,
+/// and splitting ahead of `continue_final_message` lets the continuation cut
+/// match the trimmed answer suffix even when whitespace follows `</think>`.
+pub(crate) fn prepare_marked_messages<'a>(messages: Cow<'a, [Value]>) -> Cow<'a, [Value]> {
+    let mut out = messages;
+    for idx in 0..out.len() {
+        let needs_split = {
+            let msg = &out[idx];
+            msg.get("role").and_then(Value::as_str) == Some("assistant")
+                && msg
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .is_none()
+                && msg
+                    .get("content")
+                    .and_then(legacy_text_with_think_close)
+                    .is_some()
+        };
+        if !needs_split {
+            continue;
+        }
+        let Some(obj) = out.to_mut()[idx].as_object_mut() else {
+            continue;
+        };
+        let Some(text) = obj.get("content").and_then(legacy_text_with_think_close) else {
+            continue;
+        };
+        let Some((reasoning, answer)) = split_legacy_reasoning(&text) else {
+            continue;
+        };
+        obj.insert("reasoning_content".into(), Value::String(reasoning));
+        obj.insert("content".into(), Value::String(answer));
+    }
+    out
+}
+
+fn legacy_text_with_think_close(content: &Value) -> Option<Cow<'_, str>> {
+    match content {
+        Value::String(text) => text
+            .contains(THINK_CLOSE)
+            .then_some(Cow::Borrowed(text.as_str())),
+        Value::Array(parts) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(text) = part.as_str() {
+                    joined.push_str(text);
+                } else if part.get("type").and_then(Value::as_str) == Some("text") {
+                    joined.push_str(part.get("text").and_then(Value::as_str)?);
+                } else {
+                    return None;
+                }
+            }
+            joined.contains(THINK_CLOSE).then_some(Cow::Owned(joined))
+        }
+        _ => None,
+    }
+}
+
+fn split_legacy_reasoning(text: &str) -> Option<(String, String)> {
+    let first_close = text.find(THINK_CLOSE)?;
+    let before_close = if text[..first_close].ends_with(marks::START)
+        && text[first_close + THINK_CLOSE.len()..].starts_with(marks::END)
+    {
+        &text[..first_close - marks::START.len_utf8()]
+    } else {
+        &text[..first_close]
+    };
+    let reasoning = match before_close.rfind(THINK_OPEN) {
+        Some(open) => {
+            let after_open = &before_close[open + THINK_OPEN.len()..];
+            if before_close[..open].ends_with(marks::START) && after_open.starts_with(marks::END) {
+                &after_open[marks::END.len_utf8()..]
+            } else {
+                after_open
+            }
+        }
+        None => before_close,
+    };
+    let last_close = text.rfind(THINK_CLOSE)?;
+    let after_close = &text[last_close + THINK_CLOSE.len()..];
+    let answer =
+        if text[..last_close].ends_with(marks::START) && after_close.starts_with(marks::END) {
+            &after_close[marks::END.len_utf8()..]
+        } else {
+            after_close
+        };
+    Some((reasoning.to_owned(), answer.to_owned()))
 }
 
 /// Renders through the native GLM-5.3 path, bracketing template-emitted controls when given.

@@ -7094,53 +7094,110 @@ impl ChatTemplateState {
         Ok(())
     }
 
-    /// GLM Flash compares and splits on unmarked delimiters in its statements.
-    /// In the official Flash template, a delimiter spelled in raw output or a
-    /// string literal of a print expression is written to the prompt.
-    pub(crate) fn mark_glm_flash_outputs(&mut self, controls: &AddedTokens) -> Result<bool> {
+    /// Returns whether this template and every present secondary template
+    /// (`tool_use`, `processor`) match the official GLM Flash template.
+    fn is_glm_flash_only(&self) -> Result<bool> {
         use crate::encoders::glm53;
 
         let Some(env) = &self.env else {
             return Ok(false);
         };
         let template = env.get_template("chat")?;
-        let source = self.source_of(&template);
-        if glm53::Template::detect(source) != Some(glm53::Template::Flash) {
+        if glm53::Template::detect(self.source_of(&template)) != Some(glm53::Template::Flash) {
             return Ok(false);
         }
-        if self.tool_use.is_some() || self.processor.is_some() {
-            tracing::debug!(
-                has_tool_use = self.tool_use.is_some(),
-                has_processor = self.processor.is_some(),
-                "skipping GLM Flash control output marking because secondary templates are present"
-            );
-            return Ok(false);
-        }
-        let mut marked = String::with_capacity(source.len());
-        let mut cursor = 0;
-        let mut printing = false;
-        for item in tokenize(source, false, SyntaxConfig, WhitespaceConfig::default()) {
-            let (token, span) = item?;
-            match token {
-                Token::VariableStart => printing = true,
-                Token::VariableEnd => printing = false,
-                _ => {}
-            }
-            if matches!(token, Token::TemplateData(_))
-                || (printing && matches!(token, Token::Str(_) | Token::String(_)))
-            {
-                let start = span.start_offset as usize;
-                let end = span.end_offset as usize;
-                marked.push_str(&source[cursor..start]);
-                marks::write_controls(&mut marked, &source[start..end], controls);
-                cursor = end;
+        for secondary in [&self.tool_use, &self.processor].into_iter().flatten() {
+            if !secondary.is_glm_flash_only()? {
+                return Ok(false);
             }
         }
-        marked.push_str(&source[cursor..]);
-        self.env = Some(build_environment(marked)?);
-        self.original_source = None;
-        self.marked = true;
         Ok(true)
+    }
+
+    /// GLM Flash compares and splits on unmarked delimiters in its statements.
+    /// In the official Flash template, a delimiter spelled in raw output or a
+    /// string literal of a print expression is written to the prompt.
+    pub(crate) fn mark_glm_flash_outputs(
+        &mut self,
+        controls: &AddedTokens,
+    ) -> Result<Option<Vec<String>>> {
+        use crate::encoders::glm53;
+
+        let Some(env) = &self.env else {
+            return Ok(None);
+        };
+        let template = env.get_template("chat")?;
+        if glm53::Template::detect(self.source_of(&template)) != Some(glm53::Template::Flash) {
+            return Ok(None);
+        }
+        for secondary in [&self.tool_use, &self.processor].into_iter().flatten() {
+            if !secondary.is_glm_flash_only()? {
+                tracing::debug!(
+                    has_tool_use = self.tool_use.is_some(),
+                    has_processor = self.processor.is_some(),
+                    "skipping GLM Flash control output marking because a distinct secondary template is present"
+                );
+                return Ok(None);
+            }
+        }
+        let mut written = Vec::new();
+        self.mark_glm_flash_outputs_unchecked(controls, &mut written)?;
+        Ok(Some(written))
+    }
+
+    fn mark_glm_flash_outputs_unchecked(
+        &mut self,
+        controls: &AddedTokens,
+        written: &mut Vec<String>,
+    ) -> Result<()> {
+        if let Some(env) = &self.env {
+            let template = env.get_template("chat")?;
+            let source = self.source_of(&template);
+            let mut marked = String::with_capacity(source.len());
+            let mut cursor = 0;
+            let mut printing = false;
+            for item in tokenize(source, false, SyntaxConfig, WhitespaceConfig::default()) {
+                let (token, span) = item?;
+                match token {
+                    Token::VariableStart => printing = true,
+                    Token::VariableEnd => printing = false,
+                    _ => {}
+                }
+                if matches!(token, Token::TemplateData(_))
+                    || (printing && matches!(token, Token::Str(_) | Token::String(_)))
+                {
+                    let start = span.start_offset as usize;
+                    let end = span.end_offset as usize;
+                    marked.push_str(&source[cursor..start]);
+                    let slice = &source[start..end];
+                    let mut pos = 0;
+                    for range in controls.ranges(slice) {
+                        marked.push_str(&slice[pos..range.start]);
+                        let spelling = &slice[range.clone()];
+                        if !written.iter().any(|s| s == spelling) {
+                            written.push(spelling.to_owned());
+                        }
+                        marked.push(marks::START);
+                        marked.push_str(spelling);
+                        marked.push(marks::END);
+                        pos = range.end;
+                    }
+                    marked.push_str(&slice[pos..]);
+                    cursor = end;
+                }
+            }
+            marked.push_str(&source[cursor..]);
+            self.env = Some(build_environment(marked)?);
+            self.original_source = None;
+        }
+        self.marked = true;
+        for secondary in [&mut self.tool_use, &mut self.processor]
+            .into_iter()
+            .flatten()
+        {
+            secondary.mark_glm_flash_outputs_unchecked(controls, written)?;
+        }
+        Ok(())
     }
 
     /// Whether the templates are compiled marked (see [`Self::mark_controls`]).
