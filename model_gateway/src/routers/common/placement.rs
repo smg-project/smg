@@ -67,7 +67,7 @@ use crate::{
         metrics::{intern_model_label, metrics_labels, Metrics},
     },
     policies::{
-        as_consistent_hashing,
+        as_cache_aware, as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
         policy_reads_hash_ring,
@@ -1277,8 +1277,14 @@ fn classic_over(
     snapshot: &ModelWorkerSnapshot,
     pool: RoutingPool,
     wire: Option<WireConstraint>,
-    inputs: PlacementInputs<'_>,
+    mut inputs: PlacementInputs<'_>,
 ) -> Result<Arc<dyn Worker>, ClassicMiss> {
+    // Single placement on HttpPrefill counts tokens. It cannot warm the worker's KV cache.
+    if pool == RoutingPool::HttpPrefill
+        && as_cache_aware(policies.get_policy_or_default(model_id).as_ref()).is_some()
+    {
+        inputs.text = None;
+    }
     // A placement pinned to its retained plan's wire draws the pool's part on
     // it unnamed: that part may be the pool's own list, and naming it would
     // share one rotation between a pool's placements and their retries.
