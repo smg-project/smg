@@ -23,7 +23,7 @@ use base64::engine::{general_purpose::STANDARD, GeneralPurpose};
 use base64::Engine;
 use bytes::Bytes;
 use image::{
-    codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
+    codecs::{jpeg::JpegDecoder, png::PngDecoder},
     ImageDecoder as _,
 };
 #[cfg(feature = "opencv-video")]
@@ -5659,8 +5659,7 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// way: their decoders are left out of the build.
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
-/// bytes, when the caller holds it: the JPEG path then applies it without
-/// parsing the header again.
+/// bytes, when the caller holds it.
 pub(crate) fn decode_frame_bytes(
     bytes: &[u8],
     max_long_side_pixel: Option<u32>,
@@ -5696,8 +5695,11 @@ pub(crate) fn decode_frame_bytes(
             match decode_webp(bytes) {
                 Some(image) => {
                     // libwebp yields pixels only; the tag comes from the file's
-                    // metadata chunk, read as the fallback decoder reads it.
-                    oriented(image, webp_orientation(bytes))
+                    // metadata chunks.
+                    oriented(
+                        image,
+                        header_orientation.unwrap_or_else(|| webp_orientation(bytes)),
+                    )
                 }
                 None if bytes.starts_with(&PNG_SIGNATURE) => {
                     // A PNG goes to its decoder directly, as it reads it
@@ -5707,9 +5709,7 @@ pub(crate) fn decode_frame_bytes(
                     let mut limits = image::Limits::default();
                     limits.reserve(decoder.total_bytes())?;
                     decoder.set_limits(limits)?;
-                    let orientation = decoder
-                        .orientation()
-                        .unwrap_or(image::metadata::Orientation::NoTransforms);
+                    let orientation = header_orientation.unwrap_or_else(|| png_orientation(bytes));
                     oriented(eight_bit_into_pool(decoder, false)?, orientation)
                 }
                 None if bytes.starts_with(&ICO_SIGNATURE) => {
@@ -5755,9 +5755,13 @@ pub(crate) fn decode_frame_bytes(
                         .unwrap_or(u64::MAX)
                         .saturating_sub(total_bytes);
                     decoder.set_limits(limits)?;
-                    let orientation = decoder
-                        .orientation()
-                        .unwrap_or(image::metadata::Orientation::NoTransforms);
+                    let orientation = header_orientation.unwrap_or_else(|| match format {
+                        Some(image::ImageFormat::Jpeg) => jpeg_orientation(bytes),
+                        Some(image::ImageFormat::WebP) => webp_orientation(bytes),
+                        _ => decoder
+                            .orientation()
+                            .unwrap_or(image::metadata::Orientation::NoTransforms),
+                    });
                     // Plain BMP and uncompressed baseline RGB TIFF are read here,
                     // behind the decoder's header parse and allocation limit; any
                     // other file stays with the crate's decoder.
@@ -6763,6 +6767,14 @@ fn png_colour_type(bytes: &[u8]) -> Option<u8> {
     }
 }
 
+fn png_chunk_at(bytes: &[u8], at: usize) -> Option<([u8; 4], usize)> {
+    let (length, rest) = bytes.get(at..)?.split_first_chunk::<4>()?;
+    let kind = *rest.first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+    let end = at.checked_add(12)?.checked_add(len)?;
+    (end <= bytes.len()).then_some((kind, end))
+}
+
 fn next_chunk(
     bytes: &[u8],
     start: usize,
@@ -6776,15 +6788,10 @@ fn next_chunk(
     {
         return None;
     }
-    while let Some(&[l0, l1, l2, l3, k0, k1, k2, k3]) = bytes.get(at..at.checked_add(8)?) {
-        let found = [k0, k1, k2, k3];
+    while let Some((found, end)) = png_chunk_at(bytes, at) {
         if (at == header && &found != b"IHDR") || &found == b"IDAT" || &found == b"IEND" {
             return None;
         }
-        let end = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3]))
-            .ok()
-            .and_then(|length| at.checked_add(12)?.checked_add(length))
-            .filter(|&end| end <= bytes.len())?;
         if found == kind {
             return Some(at..end);
         }
@@ -7505,13 +7512,10 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     // A PNG goes to its decoder directly, as it reads it (`PngInput`), with
     // the limits the image reader gives it.
     if bytes.starts_with(&PNG_SIGNATURE) {
-        let mut decoder = PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
-        let orientation = decoder
-            .orientation()
-            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let decoder = PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
         return Ok(ImageHeader {
             size: decoder.dimensions(),
-            orientation,
+            orientation: png_orientation(bytes),
             color: decoder.color_type(),
             coefficient_bytes: Some(0),
             decode_frame: None,
@@ -7535,7 +7539,8 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     // rules its decoder parses by, the walk states what that decoder would
     // and the decoder is not built: it copies what it is handed and builds a
     // lookup table for each Huffman definition, which no decode here reads.
-    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let format = reader.format();
+    let jpeg = format == Some(image::ImageFormat::Jpeg);
     let walked = if jpeg {
         walked_jpeg_header(bytes)
     } else {
@@ -7581,10 +7586,14 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     let mut decoder = reader.into_decoder()?;
     // The decoder has parsed a JPEG's header by now; its own orientation call
     // would parse every table of it a second time.
-    let orientation = walked
-        .map(|header| header.orientation)
-        .or_else(|| decoder.orientation().ok())
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = if format == Some(image::ImageFormat::WebP) {
+        webp_orientation(bytes)
+    } else {
+        walked
+            .map(|header| header.orientation)
+            .or_else(|| decoder.orientation().ok())
+            .unwrap_or(image::metadata::Orientation::NoTransforms)
+    };
     let size = decoder.dimensions();
     Ok(ImageHeader {
         size,
@@ -7645,8 +7654,8 @@ struct WalkedJpegHeader {
 }
 
 fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
-    use image::metadata::Orientation;
     let mut exif = None;
+    let mut xmp = None;
     let mut parses = bytes.starts_with(&[0xFF, 0xD8]);
     let mut frame: Option<JpegFrame> = None;
     let mut frame_end = None;
@@ -7668,8 +7677,9 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                 let scan = bytes.get(at..).unwrap_or_default();
                 return Some(WalkedJpegHeader {
                     orientation: exif
-                        .and_then(Orientation::from_exif_chunk)
-                        .unwrap_or(Orientation::NoTransforms),
+                        .and_then(tiff_orientation)
+                        .or_else(|| xmp.and_then(xmp_orientation))
+                        .unwrap_or(image::metadata::Orientation::NoTransforms),
                     size: frame
                         .filter(|frame| parses && frame.takes_scan(scan))
                         .map(|frame| frame.size),
@@ -7690,6 +7700,10 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                 if let Some(payload) = body.strip_prefix(b"Exif\0\0") {
                     if !payload.is_empty() {
                         exif = Some(payload);
+                    }
+                } else if let Some(payload) = body.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0") {
+                    if !payload.is_empty() {
+                        xmp = Some(payload);
                     }
                 }
             }
@@ -7901,10 +7915,203 @@ fn quantization_tables_parse(mut body: &[u8]) -> bool {
     true
 }
 
+const MAX_PNG_TEXT_BYTES: usize = 1024 * 1024;
+
+enum PngText<'a> {
+    Plain(&'a [u8]),
+    Zlib(&'a [u8]),
+}
+
+impl<'a> PngText<'a> {
+    fn decode(self) -> Option<std::borrow::Cow<'a, [u8]>> {
+        use std::io::Read as _;
+        match self {
+            Self::Plain(bytes) => Some(std::borrow::Cow::Borrowed(bytes)),
+            Self::Zlib(compressed) => {
+                let mut out = Vec::new();
+                flate2::read::ZlibDecoder::new(compressed)
+                    .take(MAX_PNG_TEXT_BYTES as u64 + 1)
+                    .read_to_end(&mut out)
+                    .ok()?;
+                (out.len() <= MAX_PNG_TEXT_BYTES).then_some(std::borrow::Cow::Owned(out))
+            }
+        }
+    }
+}
+
+fn tiff_orientation(tiff: &[u8]) -> Option<image::metadata::Orientation> {
+    use image::metadata::Orientation;
+    if let Some(orientation) = Orientation::from_exif_chunk(tiff) {
+        return Some(orientation);
+    }
+    let endian = match tiff.get(..4)? {
+        b"II*\0" => TiffEndian::Little,
+        b"MM\0*" => TiffEndian::Big,
+        _ => return None,
+    };
+    let offset = usize::try_from(endian.read_u32(tiff, 4)?).ok()?;
+    let (count, entries) = tiff.get(offset..)?.split_first_chunk::<2>()?;
+    entries
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .take(usize::from(endian.u16(*count)))
+        .any(|entry| endian.read_u16(entry, 0) == Some(0x0112))
+        .then_some(Orientation::NoTransforms)
+}
+
+fn exif_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    tiff_orientation(bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes))
+}
+
+fn png_chunk_crc_ok(kind: [u8; 4], data: &[u8], stored: &[u8]) -> bool {
+    let mut crc = flate2::Crc::new();
+    crc.update(&kind);
+    crc.update(data);
+    stored == crc.sum().to_be_bytes()
+}
+
+fn raw_profile_exif(text: &[u8]) -> Option<Vec<u8>> {
+    let hex = text.splitn(4, |&b| b == b'\n').nth(3)?;
+    let mut out = Vec::with_capacity((hex.len() / 2).min(MAX_PNG_TEXT_BYTES));
+    let mut high = None;
+    for &byte in hex {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let nibble = char::from(byte).to_digit(16)? as u8;
+        if let Some(hi) = high.take() {
+            if out.len() >= MAX_PNG_TEXT_BYTES {
+                return None;
+            }
+            out.push((hi << 4) | nibble);
+        } else {
+            high = Some(nibble);
+        }
+    }
+    (high.is_none() && !out.is_empty()).then_some(out)
+}
+
+fn xmp_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    const TAG: &[u8] = b"tiff:Orientation";
+    let mut offset = 0;
+    while let Some(pos) = bytes
+        .get(offset..)?
+        .windows(TAG.len())
+        .position(|w| w == TAG)
+    {
+        let start = offset + pos;
+        offset = start + TAG.len();
+        let prev = start.checked_sub(1).and_then(|i| bytes.get(i).copied());
+        let rest = bytes.get(offset..)?;
+        let digit = if prev.is_some_and(|b| b.is_ascii_whitespace()) {
+            match rest {
+                [b'=', q @ (b'"' | b'\''), d, c, ..] if c == q && d.is_ascii_digit() => Some(*d),
+                _ => None,
+            }
+        } else if prev == Some(b'<') {
+            rest.strip_prefix(b">").and_then(|s| {
+                let end = s.iter().position(|&b| b == b'<')?;
+                match s.get(..end)?.trim_ascii() {
+                    [d] if d.is_ascii_digit() => Some(*d),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(d) = digit {
+            return image::metadata::Orientation::from_exif(d - b'0');
+        }
+    }
+    None
+}
+
+fn png_text_chunk<'a>(kind: [u8; 4], data: &'a [u8]) -> Option<(&'a [u8], PngText<'a>)> {
+    let nul = data.iter().position(|&b| b == 0)?;
+    let (keyword, rest) = (data.get(..nul)?, data.get(nul + 1..)?);
+    let payload = match &kind {
+        b"tEXt" => PngText::Plain(rest),
+        b"zTXt" => PngText::Zlib(rest.strip_prefix(&[0])?),
+        b"iTXt" => {
+            let (&[flag, method], rest) = rest.split_first_chunk::<2>()?;
+            let text = rest.splitn(3, |&b| b == 0).nth(2)?;
+            match (flag, method) {
+                (0, _) => PngText::Plain(text),
+                (1, 0) => PngText::Zlib(text),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((keyword, payload))
+}
+
+fn png_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    use image::metadata::Orientation;
+    if png_colour_type(bytes).is_none() {
+        return Orientation::NoTransforms;
+    }
+    let (mut exif, mut raw_exif, mut xmp) = (None, None, None);
+    let mut at = PNG_SIGNATURE.len();
+    while let Some((kind, end)) = png_chunk_at(bytes, at) {
+        let data = &bytes[at + 8..end - 4];
+        let crc = &bytes[end - 4..end];
+        at = end;
+        match &kind {
+            b"IEND" => break,
+            b"eXIf" if png_chunk_crc_ok(kind, data, crc) => exif = Some(data),
+            b"tEXt" | b"zTXt" | b"iTXt" if png_chunk_crc_ok(kind, data, crc) => {
+                match png_text_chunk(kind, data) {
+                    Some((b"Raw profile type exif", p)) => raw_exif = Some(p),
+                    Some((b"XML:com.adobe.xmp", p)) => xmp = Some(p),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let orientation = match exif {
+        Some(data) => exif_orientation(data),
+        None => raw_exif
+            .and_then(PngText::decode)
+            .as_deref()
+            .and_then(raw_profile_exif)
+            .as_deref()
+            .and_then(exif_orientation),
+    };
+    orientation
+        .or_else(|| xmp?.decode().as_deref().and_then(xmp_orientation))
+        .unwrap_or(Orientation::NoTransforms)
+}
+
 fn webp_orientation(bytes: &[u8]) -> image::metadata::Orientation {
-    WebPDecoder::new(std::io::Cursor::new(bytes))
-        .and_then(|mut decoder| decoder.orientation())
-        .unwrap_or(image::metadata::Orientation::NoTransforms)
+    use image::metadata::Orientation;
+    if !crate::webp_native::is_webp(bytes) {
+        return Orientation::NoTransforms;
+    }
+    let size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let len = (size as usize).saturating_sub(4).min(bytes.len() - 12);
+    let mut chunks = &bytes[12..12 + len];
+    let (mut exif, mut xmp) = (None, None);
+    while let Some((kind, rest)) = chunks.split_first_chunk::<4>() {
+        let Some((length, rest)) = rest.split_first_chunk::<4>() else {
+            break;
+        };
+        let len = u32::from_le_bytes(*length) as usize;
+        let Some((data, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        match kind {
+            b"EXIF" if exif.is_none() => exif = Some(data),
+            b"XMP " if xmp.is_none() => xmp = Some(data),
+            _ => {}
+        }
+        chunks = rest.get(len & 1..).unwrap_or_default();
+    }
+    exif.and_then(exif_orientation)
+        .or_else(|| xmp.and_then(xmp_orientation))
+        .unwrap_or(Orientation::NoTransforms)
 }
 
 fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bool {
