@@ -8574,9 +8574,9 @@ pub(crate) mod tests {
                 "half",
                 true,
                 PixelNorm {
-                    scale: 1.0 / 255.0,
-                    offset: [0.5, 0.5, 0.5],
-                    divisor: [0.5, 0.5, 0.5],
+                    scale: 1.0,
+                    offset: [127.5, 127.5, 127.5],
+                    divisor: [127.5, 127.5, 127.5],
                     channel_block: 196,
                 },
             ),
@@ -8642,10 +8642,45 @@ pub(crate) mod tests {
             out
         };
 
+        let vector_detected = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                avx2::detected()
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                true
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                false
+            }
+        };
+
         for (norm_name, expect_affine, norm) in norms {
             let table = norm.table_f32();
             let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
-            let Some(formula) = PatchFormula::of_table(&table, &norm) else {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            patch_grid_probe::without_avx2(|| {
+                assert!(
+                    PatchFormula::of_table(&table, &norm).is_none(),
+                    "{norm_name}: hidden AVX2 must decline PatchFormula::of_table"
+                );
+            });
+            let formula = if vector_detected {
+                PatchFormula::of_table(&table, &norm)
+                    .unwrap_or_else(|| panic!("{norm_name}: detected host must build PatchFormula"))
+            } else {
+                assert!(
+                    PatchFormula::of_table(&table, &norm).is_none(),
+                    "{norm_name}: host without vector kernel must decline PatchFormula::of_table"
+                );
+                let writer = WireWriter::of_table(&table, EncoderDtype::BFloat16)
+                    .expect("bf16 table WireWriter must exist without SIMD");
+                let mut row = [0u8; 4];
+                writer.write_run(&mut row, &[0, 128], 0);
+                assert_eq!(&row[..2], &bf16_tables[0][0]);
+                assert_eq!(&row[2..4], &bf16_tables[0][128]);
                 continue;
             };
             #[cfg(target_arch = "x86_64")]
