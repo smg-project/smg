@@ -1,4 +1,4 @@
-//! Allocation pins for the AVX2 stride-2 exact audio resampling strip scratch.
+//! Allocation pins for Muse Spark exact stride-2 resampling scratch and first-clip buffer moves.
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -157,7 +157,6 @@ fn muse_spark_first_resampled_clip_moves_without_copy_allocation() {
         .preprocess_decoded(std::slice::from_ref(&warm))
         .expect("warm 16 kHz");
 
-    // 10 s at 16 kHz -> 240,000 samples (exact 125 tokens, 960,000 B output buffer).
     let clip_10s = DecodedAudio {
         samples: (0..160_000)
             .map(|i| (i as f32 * 0.011).sin() * 0.45)
@@ -168,7 +167,7 @@ fn muse_spark_first_resampled_clip_moves_without_copy_allocation() {
     let (out_10s, count_10s) =
         counted(|| processor.preprocess_decoded(std::slice::from_ref(&clip_10s)));
     drop(recording);
-    let (sizes_10s, _) = recorded();
+    let (sizes_10s, seen_10s) = recorded();
     let out_10s = out_10s.expect("10 s resampled clip");
     let flat_10s = out_10s.encoder_input.flat_f32();
     assert_eq!(flat_10s.len(), 240_000);
@@ -185,20 +184,38 @@ fn muse_spark_first_resampled_clip_moves_without_copy_allocation() {
         "16 kHz clip must run the resampler"
     );
     let output_buf_bytes = 240_000 * size_of::<f32>();
-    let output_buf_allocs = sizes_10s
-        .iter()
-        .filter(|&&sz| sz == output_buf_bytes)
-        .count();
+    // 16 -> 24 kHz strip buffer: runtime AVX2 adds stride-2 deinterleave scratch (524,568 B);
+    // static AVX2 keeps 3 limb-pad lanes without deinterleave scratch (262,280 B); portable
+    // non-AVX2 / non-x86 allocates 262,256 B.
+    let want_strip_bytes: usize = {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                524_568
+            } else {
+                262_256
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            262_280
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            262_256
+        }
+    };
     assert_eq!(
-        output_buf_allocs, 1,
-        "moving resampled clip 0 must allocate the {output_buf_bytes}-byte output buffer once, got {output_buf_allocs} (sizes={sizes_10s:?}, count={count_10s:?})"
+        (seen_10s, sizes_10s.as_slice()),
+        (2, &[want_strip_bytes, output_buf_bytes][..]),
+        "moving resampled clip 0 must allocate only the strip ({want_strip_bytes} B) and output ({output_buf_bytes} B), got seen={seen_10s} sizes={sizes_10s:?} count={count_10s:?}"
     );
+    let max_bytes = want_strip_bytes + output_buf_bytes + 4_096;
     assert!(
-        count_10s.bytes < 2 * output_buf_bytes + 512 * 1024,
-        "moving clip 0 must not allocate a second {output_buf_bytes}-byte buffer: count={count_10s:?}"
+        count_10s.bytes <= max_bytes,
+        "moving clip 0 exceeded {max_bytes} B byte budget (no second output copy allowed): count={count_10s:?}"
     );
 
-    // Native 24 kHz clip (no resampling): only the single output copy buffer is >= LARGE.
     let native_10s = DecodedAudio {
         samples: (0..240_000)
             .map(|i| (i as f32 * 0.007).cos() * 0.3)

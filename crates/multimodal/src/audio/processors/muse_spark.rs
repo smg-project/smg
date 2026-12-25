@@ -441,7 +441,6 @@ mod tests {
 
         let bits = |slice: &[f32]| -> Vec<u32> { slice.iter().map(|v| v.to_bits()).collect() };
 
-        // Single resampled clip: moved buffer matches exact resample + zero padding bit-for-bit.
         let single = processor
             .preprocess_decoded(std::slice::from_ref(&clip_16k))
             .unwrap();
@@ -451,7 +450,6 @@ mod tests {
         assert_eq!(bits(&single_flat[..24_000]), bits(&expected_16k));
         assert!(single_flat[24_000..].iter().all(|&s| s.to_bits() == 0));
 
-        // First clip resampled (moved), second clip native (extended).
         let resampled_then_native = processor
             .preprocess_decoded(&[clip_16k.clone(), clip_native.clone()])
             .unwrap();
@@ -462,7 +460,6 @@ mod tests {
         assert!(rtn_flat[24_000..24_960].iter().all(|&s| s.to_bits() == 0));
         assert_eq!(bits(&rtn_flat[24_960..]), bits(&clip_native.samples));
 
-        // First clip native (no move), second clip resampled (must extend, never overwrite).
         let native_then_resampled = processor
             .preprocess_decoded(&[clip_native.clone(), clip_48k.clone()])
             .unwrap();
@@ -472,7 +469,6 @@ mod tests {
         assert_eq!(bits(&ntr_flat[..1_920]), bits(&clip_native.samples));
         assert_eq!(bits(&ntr_flat[1_920..]), bits(&expected_48k));
 
-        // Two resampled clips: clip 0 moves, clip 1 extends without losing clip 0.
         let both_resampled = processor
             .preprocess_decoded(&[clip_16k.clone(), clip_48k])
             .unwrap();
@@ -483,7 +479,6 @@ mod tests {
         assert!(br_flat[24_000..24_960].iter().all(|&s| s.to_bits() == 0));
         assert_eq!(bits(&br_flat[24_960..]), bits(&expected_48k));
 
-        // Faulty batch after a valid resampled clip 0 preserves exact error variant and message.
         let mut nan_clip = decoded(100, 24_000);
         nan_clip.samples[11] = f32::NAN;
         let err = processor
