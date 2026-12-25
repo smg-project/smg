@@ -7502,6 +7502,43 @@ fn placement_regression_removed_or_ineligible_holder_is_not_a_candidate() {
     }
 }
 
+#[tokio::test]
+async fn placement_regression_stale_snapshot_cannot_advertise_a_reused_url() {
+    use crate::{mesh::MeshAdapters, routers::common::snapshot::WorkerRegistry};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mesh = smg_mesh::MeshKV::new("test".into());
+    let adapters = MeshAdapters::start(
+        &mesh,
+        "test".into(),
+        registry.clone(),
+        Default::default(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+    );
+    let tree = adapters.tree();
+    let old = make_worker("http://w1:8000");
+    let id = registry.register(old.clone()).unwrap();
+    let tokens = vec![3; 4096];
+    let model = normalize_model_key(old.model_id());
+    // The selection snapshot already admitted this handle before the registry changed.
+    let recorded = |worker: &Arc<dyn Worker>| {
+        let probe = placement::Probe::new(model, WorkerRole::Single, 16, &tokens, 0).unwrap();
+        tree.record_dispatch(&probe, worker);
+        tree.hints
+            .as_ref()
+            .unwrap()
+            .lookup(&probe, &tokens, 0, 0.6, [old.url()].into_iter())
+            .is_some()
+    };
+
+    registry.remove(&id).unwrap();
+    assert!(!recorded(&old));
+    let replacement = make_worker(old.url());
+    registry.register(replacement.clone()).unwrap();
+    assert!(!recorded(&old));
+    assert!(recorded(&replacement));
+}
+
 #[test]
 fn placement_regression_spill_credits_only_final_worker() {
     let adapter = isolated_token_adapter();

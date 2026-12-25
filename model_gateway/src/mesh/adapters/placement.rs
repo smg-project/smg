@@ -7,7 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use kv_index::TenantId;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use smg_mesh::StreamNamespace;
 
@@ -66,7 +66,8 @@ struct Tip {
     digest: Id,
 }
 
-/// A previous turn covering over half the request can cross at most one power of two.
+/// Two precomputed bands cover all matches above half the request.
+/// For lower thresholds, lookup hashes smaller bands on demand.
 /// The aligned input already includes namespace and prefill markers.
 pub(crate) struct Probe {
     tip: Tip,
@@ -164,6 +165,8 @@ impl Hit {
 /// One fixed directory per mesh. Reads skip contended buckets and never promote entries.
 pub(crate) struct Directory {
     rows: Box<[Mutex<[Option<Record>; WAYS]>]>,
+    // Order local hint publication against removal without blocking concurrent publishers.
+    publication: RwLock<()>,
     // Barrier collisions can suppress another worker's hint but never revive a stale one.
     removed: Box<[AtomicU64]>,
 }
@@ -172,6 +175,7 @@ impl Directory {
     pub(crate) fn new() -> Self {
         Self {
             rows: (0..ROWS).map(|_| Mutex::new([None; WAYS])).collect(),
+            publication: RwLock::new(()),
             removed: (0..ROWS).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -183,15 +187,16 @@ impl Directory {
 
     pub(crate) fn forget(&self, model: Option<&str>, worker: &str) {
         let model = model.map(|key| id(blake3::hash(key.as_bytes())));
-        self.barrier(model, id(blake3::hash(worker.as_bytes())))
-            .fetch_max(now_ms(), Ordering::Release);
+        let barrier = self.barrier(model, id(blake3::hash(worker.as_bytes())));
+        let _exclusive = self.publication.write();
+        barrier.fetch_max(now_ms(), Ordering::Release);
     }
 
     fn current(&self, wire: Wire, local: bool) -> bool {
         let cut = |model| self.barrier(model, wire.worker).load(Ordering::Acquire);
         let removed = cut(None).max(cut(Some(wire.tip.scope.model)));
-        // Allow for skew in the peer's clock, including late arrivals after
-        // the URL has been removed and re-registered.
+        // A sender clock more than MAX_TRANSIT_MS ahead can make a delayed
+        // pre-removal hint look new, even within the receive-time window.
         wire.sent_ms
             > if local {
                 removed
@@ -255,6 +260,9 @@ impl Directory {
             worker: id(blake3::hash(url.as_bytes())),
             sent_ms: probe.started,
         };
+        let Some(_publishing) = self.publication.try_read() else {
+            return;
+        };
         if !self.store(wire, true, Instant::now()) {
             return;
         }
@@ -298,26 +306,43 @@ impl Directory {
         let input = keyed.len().checked_sub(marker)?;
         let now = Instant::now();
         let mut records = Vec::new();
-        for band in [probe.tip.band, probe.previous] {
+        let qualifies = |len: usize| {
+            let units = len.saturating_sub(marker);
+            units >= MIN_TOKENS && units as f32 / input as f32 > threshold
+        };
+        let mut scan = |band: u64| {
             let Some(row) = self.rows[band as usize % ROWS].try_lock() else {
-                continue;
+                return;
             };
             for r in row.iter().flatten() {
                 let tip = r.wire.tip;
-                let units = (tip.len as usize).saturating_sub(marker);
                 if tip.scope == probe.tip.scope
                     && tip.band == band
                     && tip.len <= probe.tip.len
-                    && units >= MIN_TOKENS
-                    && units as f32 / input as f32 > threshold
+                    && qualifies(tip.len as usize)
                     && now.saturating_duration_since(r.seen) < TTL
                     && self.current(r.wire, r.local)
                 {
                     records.push(*r);
                 }
             }
-            if probe.previous == probe.tip.band {
-                break;
+        };
+        scan(probe.tip.band);
+        if probe.previous != probe.tip.band {
+            scan(probe.previous);
+        }
+        if threshold < 0.5 {
+            let page = probe.tip.scope.page as usize;
+            let mut h = blake3::Hasher::new();
+            let mut pos = 0;
+            for power in MIN_TOKENS.ilog2()..probe.tip.len.ilog2() - 1 {
+                let boundary = 1usize << power;
+                let longest = (2 * boundary - 1) / page * page;
+                if qualifies(longest) {
+                    extend(&mut h, &keyed[pos..boundary]);
+                    scan(low(&id(h.finalize())));
+                    pos = boundary;
+                }
             }
         }
         if records.is_empty() {

@@ -3202,7 +3202,7 @@ impl CacheAwarePolicy {
         let idx = selected_idx?;
         if let (Some(node_hash), Some(adapter)) = (path_hash, adapter) {
             if let Some(probe) = &probe {
-                adapter.record_dispatch(probe, workers[idx].url());
+                adapter.record_dispatch(probe, &workers[idx]);
             }
             adapter.on_local_insert(
                 model_id,

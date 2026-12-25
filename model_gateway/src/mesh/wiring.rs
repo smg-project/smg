@@ -78,7 +78,7 @@ impl MeshAdapters {
         );
         let worker = WorkerSyncAdapter::new(
             worker_ns,
-            worker_registry,
+            worker_registry.clone(),
             node_name.clone(),
             cluster_state.clone(),
         );
@@ -97,13 +97,14 @@ impl MeshAdapters {
         worker.start();
         tree.start();
         if tree.hints.is_some() {
-            tree.attach_hints(mesh_kv.configure_stream_prefix(
+            let hints = mesh_kv.configure_stream_prefix(
                 placement::PREFIX,
                 StreamConfig {
                     max_buffer_bytes: 0, // No targeted FIFO: bounded live ring only.
                     routing: StreamRouting::Broadcast,
                 },
-            ));
+            );
+            tree.attach_hints(hints, worker_registry);
         }
         // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
         // delta races the subscription setup and is dropped.

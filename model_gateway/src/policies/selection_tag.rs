@@ -6,6 +6,7 @@ use std::{cell::RefCell, future::Future, sync::Arc};
 use smg_worker::identity::basic::Worker;
 
 /// One pick's class, as `smg_selection_decisions_total` labels it.
+/// Tree routing can infer holders from recent mesh dispatches without confirming KV residency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PickClass {
     pub selection: &'static str,
@@ -14,7 +15,7 @@ pub struct PickClass {
 
 /// No worker the decision read holds a prefix of the request.
 pub const MISS: &str = "miss";
-/// The pick holds the deepest prefix the decision read.
+/// The pick matches the deepest indexed or predicted prefix the decision read.
 pub const DEEPEST_HOLDER: &str = "deepest_holder";
 /// The pick holds a shorter prefix than the deepest the decision read.
 pub const SHALLOWER_HOLDER: &str = "shallower_holder";

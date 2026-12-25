@@ -85,6 +85,44 @@ fn placement_crosses_band_but_never_trusts_the_band_alone() {
 }
 
 #[test]
+fn placement_low_threshold_finds_verified_eligible_tips_across_bands() {
+    let d = Directory::new();
+    let mut tokens = vec![42; 2048];
+    d.record(&probe(&tokens[..256]), "b", None);
+    d.record(&probe(&tokens[..768]), "a", None);
+    d.record(&probe(&tokens[..1536]), "c", None);
+    let lookup = |input: &[u32], threshold| {
+        d.lookup(&probe(input), input, 0, threshold, ["a", "b"].into_iter())
+    };
+    let hit = lookup(&tokens, 0.25).unwrap();
+    assert_eq!(hit.units, 768);
+    assert_eq!(hit.holders, [TenantId::from("a")]);
+    assert!(lookup(&tokens, 0.375).is_none());
+    tokens[767] += 1;
+    assert!(lookup(&tokens, 0.25).is_none());
+    assert_eq!(lookup(&tokens, 0.0).unwrap().units, 256);
+}
+
+#[test]
+fn placement_low_threshold_excludes_marker_and_counts_partial_page() {
+    let d = Directory::new();
+    let input = vec![23; 3025];
+    let p = Probe::new("m", WorkerRole::Single, 16, &input[..768], 16).unwrap();
+    let q = Probe::new("m", WorkerRole::Single, 16, &input[..3024], 16).unwrap();
+    d.record(&p, "a", None);
+    let threshold = 752.0 / 3009.0;
+    assert_eq!(
+        d.lookup(&q, &input[..3024], 16, threshold, ["a"].into_iter())
+            .unwrap()
+            .units,
+        752
+    );
+    assert!(d
+        .lookup(&q, &input, 16, threshold, ["a"].into_iter())
+        .is_none());
+}
+
+#[test]
 fn placement_scope_includes_model_role_page_and_the_full_marked_prefix() {
     let d = Directory::new();
     let mut tokens = vec![101; 4096];
@@ -218,4 +256,18 @@ fn placement_hot_record_is_coalesced_and_busy_bucket_is_best_effort() {
     let _guard = d.rows[p.tip.band as usize % ROWS].lock();
     assert!(!d.store(wire, true, now));
     assert!(get(&d, &tokens).is_none());
+}
+
+#[test]
+fn placement_dispatch_skips_a_removal_in_progress() {
+    let d = Directory::new();
+    let tokens = [7; 512];
+    let p = probe(&tokens);
+    {
+        let _removing = d.publication.write();
+        d.record(&p, "a", None);
+    }
+    assert!(get(&d, &tokens).is_none());
+    d.record(&p, "a", None);
+    assert!(get(&d, &tokens).is_some());
 }
