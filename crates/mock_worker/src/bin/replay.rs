@@ -676,7 +676,7 @@ struct StreamObserver {
     stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
     sse_error: Option<String>,
-    finish_reason: Option<String>,
+    failed_finish: Option<&'static str>,
 }
 
 fn sse_error_status(err: &Value) -> String {
@@ -738,7 +738,7 @@ impl StreamObserver {
             .and_then(|c| c.get("finish_reason"))
             .filter(|f| !f.is_null());
         if let Some(reason) = finish_reason.and_then(Value::as_str) {
-            self.finish_reason = Some(reason.to_string());
+            self.failed_finish = failed_finish_status(reason);
         }
         let finished = finish_reason.is_some();
         if has_content || has_reasoning {
@@ -815,9 +815,7 @@ impl StreamObserver {
         if result.status == "ok" {
             if let Some(status) = self.sse_error {
                 result.status = status;
-            } else if let Some(status) =
-                self.finish_reason.as_deref().and_then(failed_finish_status)
-            {
+            } else if let Some(status) = self.failed_finish {
                 result.status = status.to_string();
             } else if result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0) {
                 result.status = "no-tokens".to_string();
@@ -2099,6 +2097,18 @@ mod tests {
         let check = |chunks: &[Value], want: &str| assert_eq!(observe_ok(chunks).status, want);
         check(&[c("a"), finish_stop(), f(json!("abort"))], "finish-abort");
         check(&[c("a"), f(json!("abort")), finish_stop()], "ok");
+        check(
+            &[c("a"), content_usage("b", Some("abort"), 2)],
+            "finish-abort",
+        );
+        check(
+            &[
+                c("a"),
+                f(json!("abort")),
+                content_usage("b", Some("stop"), 2),
+            ],
+            "ok",
+        );
         check(
             &[c("a"), f(json!("abort")), f(json!("failed"))],
             "finish-failed",
