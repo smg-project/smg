@@ -14,6 +14,21 @@ pub(crate) struct FakeServer {
 }
 
 pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> FakeServer {
+    serve_with(
+        move |key| {
+            answers
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| (404, "unknown".to_string()))
+        },
+        chunked,
+    )
+}
+
+pub(crate) fn serve_with(
+    mut answer: impl FnMut(&str) -> (u16, String) + Send + 'static,
+    chunked: bool,
+) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -67,10 +82,7 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
                 .unwrap_or_default();
             seen_in.lock().unwrap().push(key.clone());
             bodies_in.lock().unwrap().push(req_body);
-            let (status, body) = answers
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| (404, "unknown".to_string()));
+            let (status, body) = answer(&key);
             let reply = if chunked {
                 format!(
                     "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
