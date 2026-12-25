@@ -192,7 +192,9 @@ pub struct Ramp {
 }
 
 fn script_delta(before: &ScriptCounts, after: &ScriptCounts) -> ScriptCounts {
-    let reset = after.hits < before.hits || after.misses < before.misses;
+    let reset = before.unreadable == 0
+        && after.unreadable == 0
+        && (after.hits < before.hits || after.misses < before.misses);
     ScriptCounts {
         hits: after.hits.saturating_sub(before.hits),
         misses: after.misses.saturating_sub(before.misses),
