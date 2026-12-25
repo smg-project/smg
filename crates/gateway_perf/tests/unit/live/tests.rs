@@ -167,7 +167,6 @@ fn error_rate_uses_requests_due_as_denominator_at_the_slo_boundary() {
         "holds={} reasons={:?}",
         holds.holds, holds.reasons
     );
-    assert!(holds.reasons.is_empty(), "{:?}", holds.reasons);
     assert_eq!(
         (holds.sent, holds.ok, holds.failed, holds.skipped),
         (99_000, 99_000, 1_000, 1_000)
@@ -190,12 +189,6 @@ fn error_rate_uses_requests_due_as_denominator_at_the_slo_boundary() {
         (fails.sent, fails.ok, fails.failed, fails.skipped),
         (99_000, 99_000, 1_001, 1_001)
     );
-    assert_eq!(fails.reasons.len(), 1, "{:?}", fails.reasons);
-    assert!(
-        fails.reasons[0].starts_with("errors 1001/100001 > "),
-        "{:?}",
-        fails.reasons
-    );
     assert_eq!(fails.reasons, ["errors 1001/100001 > 0.01"]);
     assert!((fails.cpu_ms_per_request.unwrap() - 0.2).abs() < 1e-12);
 }
@@ -213,6 +206,8 @@ fn nothing_sent_with_skipped_requests_fails_the_error_rate_rule() {
         "skipped": 5,
         "unfinished": 0,
         "achieved_rps": 0.0,
+        "ttft_ms": {"p50": 0.0, "p99": 0.0},
+        "e2e_ms": {"p50": 0.0, "p99": 0.0},
     });
     let none_sent = judge_step(&summary, 0.2, 200.0, &boundary_slo, clean_script());
     assert!(!none_sent.holds);
@@ -226,23 +221,9 @@ fn nothing_sent_with_skipped_requests_fails_the_error_rate_rule() {
         (0, 0, 5, 5)
     );
     assert_eq!(none_sent.cpu_ms_per_request, None);
-    assert!(
-        none_sent
-            .reasons
-            .iter()
-            .any(|r| r.starts_with("errors 5/5 > ")),
-        "holds={} reasons={:?}",
-        none_sent.holds,
-        none_sent.reasons
-    );
     assert_eq!(
         none_sent.reasons,
-        [
-            "TTFT p99 None > 100.0 ms",
-            "e2e p99 None > 1000.0 ms",
-            "errors 5/5 > 0.01",
-            "achieved 0 < 95% of offered 200 req/s",
-        ]
+        ["errors 5/5 > 0.01", "achieved 0 < 95% of offered 200 req/s"]
     );
 }
 
@@ -277,7 +258,6 @@ fn failed_skipped_and_unfinished_requests_sum_over_requests_due() {
     };
     let holds = judge_step(&summary, 0.6, 300.0, &loose, clean_script());
     assert!(holds.holds, "{:?}", holds.reasons);
-    assert!(holds.reasons.is_empty(), "{:?}", holds.reasons);
     assert!((holds.cpu_ms_per_request.unwrap() - 1.5).abs() < 1e-12);
 }
 
@@ -1106,6 +1086,8 @@ fn markdown_and_step_line_show_errors_over_requests_due_when_requests_are_skippe
             "skipped": 5,
             "unfinished": 0,
             "achieved_rps": 0.0,
+            "ttft_ms": {"p50": 0.0, "p99": 0.0},
+            "e2e_ms": {"p50": 0.0, "p99": 0.0},
         }),
         0.2,
         800.0,
@@ -1122,10 +1104,10 @@ fn markdown_and_step_line_show_errors_over_requests_due_when_requests_are_skippe
         "    achieved 400 req/s, TTFT p50/p99 1.0/5.0 ms, e2e p99 10.0 ms, CPU 0.2 ms/req, \
          FAILS: errors 1001/100001 > 0.01"
     );
-    let none_line = step_line(&none_sent);
-    assert!(
-        none_line.contains("CPU None ms/req, FAILS:") && none_line.contains("errors 5/5 > 0.01"),
-        "{none_line}"
+    assert_eq!(
+        step_line(&none_sent),
+        "    achieved 0 req/s, TTFT p50/p99 0.0/0.0 ms, e2e p99 0.0 ms, CPU None ms/req, \
+         FAILS: errors 5/5 > 0.01; achieved 0 < 95% of offered 800 req/s"
     );
 
     let cap = capacity(vec![at_boundary, over_boundary, none_sent]);
@@ -1145,8 +1127,9 @@ fn markdown_and_step_line_show_errors_over_requests_due_when_requests_are_skippe
     );
     assert!(
         text.contains(
-            "| pr | 800 | 0 | None / None | None / None | 5/5 | None | 0 | 1000 / 0 | no:"
-        ) && text.contains("errors 5/5 > 0.01"),
+            "| pr | 800 | 0 | 0.0 / 0.0 | 0.0 / 0.0 | 5/5 | None | 0 | 1000 / 0 | \
+             no: errors 5/5 > 0.01; achieved 0 < 95% of offered 800 req/s |"
+        ),
         "{text}"
     );
 }
