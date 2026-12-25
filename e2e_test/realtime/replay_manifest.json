@@ -5,7 +5,7 @@
   "frame_ms": 20.0,
   "speed": 1.0,
   "normalization": {
-    "strip_asr_tags": "regex (?i)language\\s+[^<]*<asr_text>; replaced with space between non-whitespace non-CJK chars",
+    "strip_asr_tags": "regex (?i:language)[ \\t]+(?!(?i:language)\\b)[A-Z][A-Za-z0-9_-]*(?:[ \\t]+(?!(?i:language)\\b)[A-Z][A-Za-z0-9_-]*){0,2}(?i:<asr_text>); replaced with space between non-whitespace non-CJK chars",
     "unicode": "NFKC + casefold",
     "apostrophes": "removed strictly between word characters",
     "punctuation_symbols": "Unicode categories P* and S* replaced with space",

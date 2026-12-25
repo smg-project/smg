@@ -25,6 +25,7 @@ Usage:
         --manifest e2e_test/realtime/replay_manifest.json \\
         --audio-dir /tmp/rt_audio \\
         --driver vllm \\
+        --label vllm_direct \\
         --url ws://127.0.0.1:8000/v1/realtime?model=Qwen/Qwen3-ASR-1.7B \\
         --model Qwen/Qwen3-ASR-1.7B \\
         --output /tmp/vllm_direct.json
@@ -58,7 +59,14 @@ from typing import Any
 # Text stripping, normalization, and WER / CER scoring
 # ---------------------------------------------------------------------------
 
-_ASR_TAG_RE = re.compile(r"language\s+[^<]*<asr_text>", re.IGNORECASE)
+# Match Qwen3-ASR ``language <Name><asr_text>`` headers (1-3 capitalized
+# identifier tokens such as ``English``, ``None``, or ``Mandarin Chinese``)
+# without spanning newlines, punctuation, or lowercase prose containing the
+# word "language".
+_ASR_TAG_RE = re.compile(
+    r"(?i:language)[ \t]+(?!(?i:language)\b)[A-Z][A-Za-z0-9_-]*"
+    r"(?:[ \t]+(?!(?i:language)\b)[A-Z][A-Za-z0-9_-]*){0,2}(?i:<asr_text>)"
+)
 _APOSTROPHE_RE = re.compile(r"(?<=\w)['\u2019](?=\w)")
 
 
@@ -334,6 +342,7 @@ class TurnTrace:
     num_frames: int
     total_bytes: int
     last_frame_bytes: int
+    source_sample_rate: int | None = None
     status: str = "pending"
     turn_start_commit_ns: int | None = None
     first_audio_ns: int | None = None
@@ -514,6 +523,49 @@ def _redact_url(url: str) -> str:
     return re.sub(r"(api_key|token|key)=[^&]+", r"\1=REDACTED", url, flags=re.IGNORECASE)
 
 
+_VLLM_SAMPLE_RATE = 16000
+
+
+def _prepare_vllm_clip(clip: LoadedClip) -> tuple[LoadedClip, int | None]:
+    """Return a 16 kHz clip for vLLM along with its original rate when resampled."""
+    if clip.sample_rate == _VLLM_SAMPLE_RATE:
+        return clip, None
+    pcm = resample_pcm16(clip.pcm, clip.sample_rate, _VLLM_SAMPLE_RATE)
+    resampled = LoadedClip(
+        clip_id=clip.clip_id,
+        pcm=pcm,
+        sample_rate=_VLLM_SAMPLE_RATE,
+        duration_s=(len(pcm) // 2) / _VLLM_SAMPLE_RATE,
+        language=clip.language,
+        metric=clip.metric,
+        reference_text=clip.reference_text,
+    )
+    return resampled, clip.sample_rate
+
+
+def _handle_reader_closed(
+    reason: str,
+    *,
+    ready_ev: asyncio.Event,
+    setup_err_ev: asyncio.Event,
+    active_turn: dict[str, TurnTrace | None],
+    turn_done_ev: asyncio.Event,
+    ws_closed_err: list[str],
+    turn_status: str = "closed_early",
+    always_set_setup_err: bool = False,
+) -> None:
+    """Record reader termination and wake any unfinished setup or turn waiter."""
+    if not ws_closed_err:
+        ws_closed_err.append(reason)
+    if always_set_setup_err or not ready_ev.is_set():
+        setup_err_ev.set()
+    cur = active_turn["turn"]
+    if cur is not None and not turn_done_ev.is_set():
+        cur.status = turn_status
+        cur.errors.append(ws_closed_err[-1])
+        turn_done_ev.set()
+
+
 # ---------------------------------------------------------------------------
 # Driver 1: vLLM (start commit -> paced append -> final=true commit)
 # ---------------------------------------------------------------------------
@@ -543,7 +595,10 @@ class VllmRealtimeDriver:
         import websockets
         import websockets.exceptions
 
-        sample_rate = clips[0].sample_rate
+        # vLLM's realtime endpoint has no sample-rate negotiation and reads
+        # incoming PCM16 as 16 kHz. Resample before opening the socket so
+        # open_to_ready telemetry excludes resampling overhead.
+        prepared_clips = [_prepare_vllm_clip(clip) for clip in clips]
         session = SessionTrace(
             case_id=case_id,
             driver=self.name,
@@ -551,7 +606,7 @@ class VllmRealtimeDriver:
             rep=rep,
             warmup=warmup,
             model=model,
-            sample_rate=sample_rate,
+            sample_rate=_VLLM_SAMPLE_RATE,
             url_redacted=_redact_url(url),
             connect_start_ns=time.monotonic_ns(),
         )
@@ -619,25 +674,34 @@ class VllmRealtimeDriver:
                                     )
                                     session.error_detail = event
                                     setup_err_ev.set()
-                    except websockets.exceptions.ConnectionClosed as exc:
-                        ws_closed_err.append(
-                            f"ConnectionClosed(code={exc.code}, reason={exc.reason!r})"
+                        _handle_reader_closed(
+                            "ConnectionClosed(clean EOF)",
+                            ready_ev=created_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
                         )
-                        if not created_ev.is_set():
-                            setup_err_ev.set()
-                        cur = active_turn["turn"]
-                        if cur is not None and not turn_done_ev.is_set():
-                            cur.status = "closed_early"
-                            cur.errors.append(ws_closed_err[-1])
-                            turn_done_ev.set()
+                    except websockets.exceptions.ConnectionClosed as exc:
+                        _handle_reader_closed(
+                            f"ConnectionClosed(code={exc.code}, reason={exc.reason!r})",
+                            ready_ev=created_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
+                        )
                     except Exception as exc:
-                        ws_closed_err.append(f"{type(exc).__name__}: {exc}")
-                        setup_err_ev.set()
-                        cur = active_turn["turn"]
-                        if cur is not None and not turn_done_ev.is_set():
-                            cur.status = "reader_error"
-                            cur.errors.append(ws_closed_err[-1])
-                            turn_done_ev.set()
+                        _handle_reader_closed(
+                            f"{type(exc).__name__}: {exc}",
+                            ready_ev=created_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
+                            turn_status="reader_error",
+                            always_set_setup_err=True,
+                        )
 
                 reader_task = asyncio.create_task(reader())
                 try:
@@ -664,44 +728,60 @@ class VllmRealtimeDriver:
                     # vLLM does not emit session.updated after session.update.
                     await ws.send(json.dumps({"type": "session.update", "model": model}))
 
-                    for t_idx, clip in enumerate(clips):
-                        turn, frames = _make_turn_trace(clip, t_idx, frame_ms, speed)
+                    for t_idx, (send_clip, source_sr) in enumerate(prepared_clips):
+                        turn, frames = _make_turn_trace(send_clip, t_idx, frame_ms, speed)
+                        turn.source_sample_rate = source_sr
                         session.turns.append(turn)
                         active_deltas.clear()
                         turn_done_ev.clear()
                         active_turn["turn"] = turn
 
-                        turn.turn_start_commit_ns = time.monotonic_ns()
-                        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                        if ws_closed_err:
+                            turn.status = "closed_early"
+                            turn.errors.append(ws_closed_err[-1])
+                        else:
+                            turn.turn_start_commit_ns = time.monotonic_ns()
+                            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
 
-                        await _paced_send_frames(
-                            frames,
-                            frame_ms=frame_ms,
-                            speed=speed,
-                            turn=turn,
-                            send_b64=lambda b64: ws.send(
-                                json.dumps({"type": "input_audio_buffer.append", "audio": b64})
-                            ),
-                            abort_event=turn_done_ev,
-                        )
-                        if not turn_done_ev.is_set():
-                            turn.commit_ns = time.monotonic_ns()
-                            await ws.send(
-                                json.dumps({"type": "input_audio_buffer.commit", "final": True})
+                            await _paced_send_frames(
+                                frames,
+                                frame_ms=frame_ms,
+                                speed=speed,
+                                turn=turn,
+                                send_b64=lambda b64: ws.send(
+                                    json.dumps({"type": "input_audio_buffer.append", "audio": b64})
+                                ),
+                                abort_event=turn_done_ev,
                             )
-                            try:
-                                await asyncio.wait_for(turn_done_ev.wait(), timeout=recv_timeout_s)
-                            except TimeoutError:
-                                turn.status = "timeout"
-                                turn.errors.append(
-                                    f"timeout waiting for transcription.done after {recv_timeout_s}s"
-                                )
+                            if not turn_done_ev.is_set():
+                                if ws_closed_err:
+                                    turn.status = "closed_early"
+                                    turn.errors.append(ws_closed_err[-1])
+                                else:
+                                    turn.commit_ns = time.monotonic_ns()
+                                    await ws.send(
+                                        json.dumps(
+                                            {"type": "input_audio_buffer.commit", "final": True}
+                                        )
+                                    )
+                                    try:
+                                        await asyncio.wait_for(
+                                            turn_done_ev.wait(), timeout=recv_timeout_s
+                                        )
+                                    except TimeoutError:
+                                        turn.status = "timeout"
+                                        turn.errors.append(
+                                            "timeout waiting for transcription.done "
+                                            f"after {recv_timeout_s}s"
+                                        )
 
-                        turn.finalize_metrics(clip.reference_text, clip.metric)
+                        turn.finalize_metrics(send_clip.reference_text, send_clip.metric)
                         active_turn["turn"] = None
                         if turn.status != "ok":
                             session.status = "error"
-                            session.error = f"turn {t_idx} ({clip.clip_id}) status={turn.status}"
+                            session.error = (
+                                f"turn {t_idx} ({send_clip.clip_id}) status={turn.status}"
+                            )
                             session.error_detail = turn.errors
                             break
                     else:
@@ -856,25 +936,34 @@ class SglangRealtimeDriver:
                                     session.error = f"server_error: {err_obj.get('code')}: {err_obj.get('message')}"
                                     session.error_detail = event
                                     setup_err_ev.set()
-                    except websockets.exceptions.ConnectionClosed as exc:
-                        ws_closed_err.append(
-                            f"ConnectionClosed(code={exc.code}, reason={exc.reason!r})"
+                        _handle_reader_closed(
+                            "ConnectionClosed(clean EOF)",
+                            ready_ev=updated_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
                         )
-                        if not updated_ev.is_set():
-                            setup_err_ev.set()
-                        cur = active_turn["turn"]
-                        if cur is not None and not turn_done_ev.is_set():
-                            cur.status = "closed_early"
-                            cur.errors.append(ws_closed_err[-1])
-                            turn_done_ev.set()
+                    except websockets.exceptions.ConnectionClosed as exc:
+                        _handle_reader_closed(
+                            f"ConnectionClosed(code={exc.code}, reason={exc.reason!r})",
+                            ready_ev=updated_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
+                        )
                     except Exception as exc:
-                        ws_closed_err.append(f"{type(exc).__name__}: {exc}")
-                        setup_err_ev.set()
-                        cur = active_turn["turn"]
-                        if cur is not None and not turn_done_ev.is_set():
-                            cur.status = "reader_error"
-                            cur.errors.append(ws_closed_err[-1])
-                            turn_done_ev.set()
+                        _handle_reader_closed(
+                            f"{type(exc).__name__}: {exc}",
+                            ready_ev=updated_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
+                            turn_status="reader_error",
+                            always_set_setup_err=True,
+                        )
 
                 reader_task = asyncio.create_task(reader())
                 try:
@@ -944,26 +1033,37 @@ class SglangRealtimeDriver:
                         turn_done_ev.clear()
                         active_turn["turn"] = turn
 
-                        await _paced_send_frames(
-                            frames,
-                            frame_ms=frame_ms,
-                            speed=speed,
-                            turn=turn,
-                            send_b64=lambda b64: ws.send(
-                                json.dumps({"type": "input_audio_buffer.append", "audio": b64})
-                            ),
-                            abort_event=turn_done_ev,
-                        )
-                        if not turn_done_ev.is_set():
-                            turn.commit_ns = time.monotonic_ns()
-                            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-                            try:
-                                await asyncio.wait_for(turn_done_ev.wait(), timeout=recv_timeout_s)
-                            except TimeoutError:
-                                turn.status = "timeout"
-                                turn.errors.append(
-                                    f"timeout waiting for transcription.completed after {recv_timeout_s}s"
-                                )
+                        if ws_closed_err:
+                            turn.status = "closed_early"
+                            turn.errors.append(ws_closed_err[-1])
+                        else:
+                            await _paced_send_frames(
+                                frames,
+                                frame_ms=frame_ms,
+                                speed=speed,
+                                turn=turn,
+                                send_b64=lambda b64: ws.send(
+                                    json.dumps({"type": "input_audio_buffer.append", "audio": b64})
+                                ),
+                                abort_event=turn_done_ev,
+                            )
+                            if not turn_done_ev.is_set():
+                                if ws_closed_err:
+                                    turn.status = "closed_early"
+                                    turn.errors.append(ws_closed_err[-1])
+                                else:
+                                    turn.commit_ns = time.monotonic_ns()
+                                    await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                                    try:
+                                        await asyncio.wait_for(
+                                            turn_done_ev.wait(), timeout=recv_timeout_s
+                                        )
+                                    except TimeoutError:
+                                        turn.status = "timeout"
+                                        turn.errors.append(
+                                            "timeout waiting for transcription.completed "
+                                            f"after {recv_timeout_s}s"
+                                        )
 
                         turn.finalize_metrics(clip.reference_text, clip.metric)
                         active_turn["turn"] = None
@@ -1166,27 +1266,37 @@ class OpenAISdkRealtimeDriver:
                                     session.error = f"server_error: {msg}"
                                     session.error_detail = event
                                     setup_err_ev.set()
-                    except websockets.exceptions.ConnectionClosed as exc:
-                        ws_closed_err.append(
-                            f"ConnectionClosed(code={exc.code}, reason={exc.reason!r})"
+                        _handle_reader_closed(
+                            "ConnectionClosed(clean EOF)",
+                            ready_ev=updated_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
                         )
-                        if not updated_ev.is_set():
-                            setup_err_ev.set()
-                        cur = active_turn["turn"]
-                        if cur is not None and not turn_done_ev.is_set():
-                            cur.status = "closed_early"
-                            cur.errors.append(ws_closed_err[-1])
-                            turn_done_ev.set()
+                    except websockets.exceptions.ConnectionClosed as exc:
+                        _handle_reader_closed(
+                            f"ConnectionClosed(code={exc.code}, reason={exc.reason!r})",
+                            ready_ev=updated_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
+                        )
                     except Exception as exc:
-                        ws_closed_err.append(f"{type(exc).__name__}: {exc}")
+                        err_msg = f"{type(exc).__name__}: {exc}"
                         if not session.error:
-                            session.error = ws_closed_err[-1]
-                        setup_err_ev.set()
-                        cur = active_turn["turn"]
-                        if cur is not None and not turn_done_ev.is_set():
-                            cur.status = "sdk_error"
-                            cur.errors.append(ws_closed_err[-1])
-                            turn_done_ev.set()
+                            session.error = err_msg
+                        _handle_reader_closed(
+                            err_msg,
+                            ready_ev=updated_ev,
+                            setup_err_ev=setup_err_ev,
+                            active_turn=active_turn,
+                            turn_done_ev=turn_done_ev,
+                            ws_closed_err=ws_closed_err,
+                            turn_status="sdk_error",
+                            always_set_setup_err=True,
+                        )
 
                 reader_task = asyncio.create_task(reader())
                 try:
@@ -1249,24 +1359,35 @@ class OpenAISdkRealtimeDriver:
                         turn_done_ev.clear()
                         active_turn["turn"] = turn
 
-                        await _paced_send_frames(
-                            frames,
-                            frame_ms=frame_ms,
-                            speed=speed,
-                            turn=turn,
-                            send_b64=lambda b64: conn.input_audio_buffer.append(audio=b64),
-                            abort_event=turn_done_ev,
-                        )
-                        if not turn_done_ev.is_set():
-                            turn.commit_ns = time.monotonic_ns()
-                            await conn.input_audio_buffer.commit()
-                            try:
-                                await asyncio.wait_for(turn_done_ev.wait(), timeout=recv_timeout_s)
-                            except TimeoutError:
-                                turn.status = "timeout"
-                                turn.errors.append(
-                                    f"timeout waiting for transcription.completed after {recv_timeout_s}s"
-                                )
+                        if ws_closed_err:
+                            turn.status = "closed_early"
+                            turn.errors.append(ws_closed_err[-1])
+                        else:
+                            await _paced_send_frames(
+                                frames,
+                                frame_ms=frame_ms,
+                                speed=speed,
+                                turn=turn,
+                                send_b64=lambda b64: conn.input_audio_buffer.append(audio=b64),
+                                abort_event=turn_done_ev,
+                            )
+                            if not turn_done_ev.is_set():
+                                if ws_closed_err:
+                                    turn.status = "closed_early"
+                                    turn.errors.append(ws_closed_err[-1])
+                                else:
+                                    turn.commit_ns = time.monotonic_ns()
+                                    await conn.input_audio_buffer.commit()
+                                    try:
+                                        await asyncio.wait_for(
+                                            turn_done_ev.wait(), timeout=recv_timeout_s
+                                        )
+                                    except TimeoutError:
+                                        turn.status = "timeout"
+                                        turn.errors.append(
+                                            "timeout waiting for transcription.completed "
+                                            f"after {recv_timeout_s}s"
+                                        )
 
                         turn.finalize_metrics(clip.reference_text, clip.metric)
                         active_turn["turn"] = None
@@ -1307,6 +1428,22 @@ class OpenAISdkRealtimeDriver:
 # ---------------------------------------------------------------------------
 
 
+def _validate_clip_audio(clip_meta: dict[str, Any], pcm: bytes, sample_rate: int) -> None:
+    """Validate loaded PCM16 audio against a manifest clip's sample rate and digest."""
+    clip_id = clip_meta["id"]
+    expected_sr = int(clip_meta["sample_rate"])
+    errors: list[str] = []
+    if sample_rate != expected_sr:
+        errors.append(f"sample_rate {sample_rate} != {expected_sr}")
+    expected_pcm_sha = clip_meta.get("pcm_sha256")
+    if expected_pcm_sha:
+        actual_pcm_sha = _sha256_bytes(pcm)
+        if actual_pcm_sha != expected_pcm_sha:
+            errors.append(f"pcm_sha256 {actual_pcm_sha} != {expected_pcm_sha}")
+    if errors:
+        raise ValueError(f"{clip_id}: " + "; ".join(errors))
+
+
 def prepare_audio(manifest_path: Path, audio_dir: Path, *, repo_root: Path) -> dict[str, Any]:
     """Download pinned HF clips and synthesize derived WAV files per manifest."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1325,8 +1462,12 @@ def prepare_audio(manifest_path: Path, audio_dir: Path, *, repo_root: Path) -> d
                 shutil.copyfile(fixture_path, dst)
         elif src["kind"] == "hf_parquet":
             if dst.exists() and clip.get("pcm_sha256"):
-                pcm, _ = load_pcm16_wav(dst)
-                if _sha256_bytes(pcm) == clip["pcm_sha256"]:
+                pcm, sr = load_pcm16_wav(dst)
+                try:
+                    _validate_clip_audio(clip, pcm, sr)
+                except ValueError:
+                    pass
+                else:
                     continue
             key = (src["dataset"], src["revision"], src["file"])
             hf_groups.setdefault(key, []).append(clip)
@@ -1407,17 +1548,15 @@ def prepare_audio(manifest_path: Path, audio_dir: Path, *, repo_root: Path) -> d
             report["parent_id"] = parent["id"]
             resampling_reports.append(report)
 
-    # Step 3: verify SHA-256 digests when pinned.
+    # Step 3: verify sample rates and SHA-256 digests when pinned.
     mismatches: list[str] = []
     for clip in manifest["clips"]:
         dst = audio_dir / clip["filename"]
         pcm, sr = load_pcm16_wav(dst)
-        if sr != int(clip["sample_rate"]):
-            mismatches.append(f"{clip['id']}: sample_rate {sr} != {clip['sample_rate']}")
-        actual_pcm_sha = _sha256_bytes(pcm)
-        expected_pcm_sha = clip.get("pcm_sha256")
-        if expected_pcm_sha and actual_pcm_sha != expected_pcm_sha:
-            mismatches.append(f"{clip['id']}: pcm_sha256 {actual_pcm_sha} != {expected_pcm_sha}")
+        try:
+            _validate_clip_audio(clip, pcm, sr)
+        except ValueError as exc:
+            mismatches.append(str(exc))
     if mismatches:
         raise RuntimeError("Audio verification failed:\n  " + "\n  ".join(mismatches))
     return {"clip_count": len(manifest["clips"]), "resampling": resampling_reports}
@@ -1549,9 +1688,12 @@ def summarize_sessions(sessions: list[SessionTrace]) -> dict[str, Any]:
             ],
         }
 
-    # Labeled accuracy: deduplicate by clip_id (rep 0) so repeated core clips
-    # do not overweight micro-averaged WER/CER, and separate resampled 24 kHz
-    # duplicates when the 16 kHz source clip is also present.
+    # Accuracy: deduplicate by clip_id (rep 0) so repeated core clips do not
+    # overweight micro-averaged WER/CER, and separate resampled 24 kHz
+    # duplicates when the 16 kHz source clip is also present. Empty-reference
+    # clips (e.g. silence_3s) are retained in accuracy_by_language and
+    # accuracy_overall so insertion hallucinations are never dropped (with
+    # rate=None whenever ref_len == 0); accuracy_labeled_overall excludes them.
     seen_clips: dict[str, TurnTrace] = {}
     for s in sorted(ok_sessions, key=lambda x: x.rep):
         for t in s.turns:
@@ -1568,8 +1710,6 @@ def summarize_sessions(sessions: list[SessionTrace]) -> dict[str, Any]:
     for t in primary_clips.values():
         acc = t.accuracy
         assert acc is not None
-        if acc["ref_len"] == 0:
-            continue
         group_key = f"{t.language or 'unknown'}_{acc['metric']}"
         bucket = acc_by_group.setdefault(
             group_key,
@@ -1590,21 +1730,45 @@ def summarize_sessions(sessions: list[SessionTrace]) -> dict[str, Any]:
         bucket["dels"] += acc["deletions"]
         bucket["ins"] += acc["insertions"]
     for bucket in acc_by_group.values():
-        bucket["rate"] = round(bucket["edits"] / bucket["ref_len"], 6) if bucket["ref_len"] else 0.0
+        bucket["rate"] = (
+            round(bucket["edits"] / bucket["ref_len"], 6) if bucket["ref_len"] else None
+        )
 
     overall_acc: dict[str, dict[str, Any]] = {}
+    labeled_overall_acc: dict[str, dict[str, Any]] = {}
     for t in primary_clips.values():
         acc = t.accuracy
         assert acc is not None
-        if acc["ref_len"] == 0:
-            continue
         m = acc["metric"]
-        bucket = overall_acc.setdefault(m, {"clips": 0, "edits": 0, "ref_len": 0})
+        bucket = overall_acc.setdefault(
+            m,
+            {
+                "clips": 0,
+                "edits": 0,
+                "ref_len": 0,
+                "empty_ref_clips": 0,
+                "empty_ref_insertions": 0,
+            },
+        )
         bucket["clips"] += 1
         bucket["edits"] += acc["edits"]
         bucket["ref_len"] += acc["ref_len"]
+        if acc["ref_len"] == 0:
+            bucket["empty_ref_clips"] += 1
+            bucket["empty_ref_insertions"] += acc["insertions"]
+        else:
+            lb = labeled_overall_acc.setdefault(m, {"clips": 0, "edits": 0, "ref_len": 0})
+            lb["clips"] += 1
+            lb["edits"] += acc["edits"]
+            lb["ref_len"] += acc["ref_len"]
     for bucket in overall_acc.values():
-        bucket["rate"] = round(bucket["edits"] / bucket["ref_len"], 6) if bucket["ref_len"] else 0.0
+        bucket["rate"] = (
+            round(bucket["edits"] / bucket["ref_len"], 6) if bucket["ref_len"] else None
+        )
+    for bucket in labeled_overall_acc.values():
+        bucket["rate"] = (
+            round(bucket["edits"] / bucket["ref_len"], 6) if bucket["ref_len"] else None
+        )
 
     return {
         "n_sessions_total": len(measured),
@@ -1626,6 +1790,7 @@ def summarize_sessions(sessions: list[SessionTrace]) -> dict[str, Any]:
         "duplicate_item_id_count": sum(1 for t in ok_turns if t.duplicate_item_id),
         "accuracy_by_language": acc_by_group,
         "accuracy_overall": overall_acc,
+        "accuracy_labeled_overall": labeled_overall_acc,
         "by_case": case_summary,
         "failures": [
             {
@@ -1657,15 +1822,37 @@ async def run_suite(args: argparse.Namespace) -> dict[str, Any]:
     audio_dir = Path(args.audio_dir)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    # Load referenced audio clips.
+    suites = manifest["suites"]
+    if args.suite not in suites:
+        raise ValueError(f"Unknown suite {args.suite!r}; available: {sorted(suites)}")
+    suite_cases = suites[args.suite]
+    clips_by_id = {c["id"]: c for c in manifest["clips"]}
+
+    # Collect every selected clip (warmup + suite) and validate sample rate and
+    # pinned PCM16 digest before scraping metrics or opening any session.
+    selected_ids: list[str] = []
+    seen_ids: set[str] = set()
+    if args.warmup_clip and not args.no_warmup:
+        selected_ids.append(args.warmup_clip)
+        seen_ids.add(args.warmup_clip)
+    for case in suite_cases:
+        for cid in case["clips"]:
+            if cid not in seen_ids:
+                selected_ids.append(cid)
+                seen_ids.add(cid)
+
     loaded_clips: dict[str, LoadedClip] = {}
-    for clip in manifest["clips"]:
+    for cid in selected_ids:
+        clip = clips_by_id.get(cid)
+        if clip is None:
+            raise ValueError(f"Unknown clip {cid!r} referenced by suite or warmup")
         path = audio_dir / clip["filename"]
         if not path.exists():
-            continue
+            raise FileNotFoundError(f"Missing audio file for clip {cid!r}: {path}")
         pcm, sr = load_pcm16_wav(path)
-        loaded_clips[clip["id"]] = LoadedClip(
-            clip_id=clip["id"],
+        _validate_clip_audio(clip, pcm, sr)
+        loaded_clips[cid] = LoadedClip(
+            clip_id=cid,
             pcm=pcm,
             sample_rate=sr,
             duration_s=(len(pcm) // 2) / sr,
@@ -1673,11 +1860,6 @@ async def run_suite(args: argparse.Namespace) -> dict[str, Any]:
             metric=clip.get("metric"),
             reference_text=clip.get("reference_text"),
         )
-
-    suites = manifest["suites"]
-    if args.suite not in suites:
-        raise ValueError(f"Unknown suite {args.suite!r}; available: {sorted(suites)}")
-    suite_cases = suites[args.suite]
 
     headers: dict[str, str] = {}
     if args.bearer_token:
