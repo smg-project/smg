@@ -508,17 +508,18 @@ fn render_xtml_cow(
     };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
+    let has_tools = params.tools.is_some_and(|t| !t.is_empty());
 
     let mut out: Vec<PromptSegment> = Vec::with_capacity(initial_segment_capacity(
         &messages,
-        tools.is_some(),
+        has_tools,
         tool_turns,
         thinking,
         params.add_generation_prompt,
         has_prefix,
     ));
 
-    if params.tools.is_some_and(|t| !t.is_empty()) {
+    if has_tools {
         push_request_tool_declare(&mut out, params)?;
     }
 
