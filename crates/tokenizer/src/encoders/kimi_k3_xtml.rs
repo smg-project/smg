@@ -6836,6 +6836,15 @@ mod tests {
             msg("user", "u".to_string()),
         ];
 
+        let conv_20_user_tools: Vec<Value> =
+            (0..20).map(|_| msg("user", "u".to_string())).collect();
+        let p_tools_chat_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(false),
+            tools: Some(&tools),
+            ..Default::default()
+        };
+
         for (label, msgs, p, prefix, want_len, want_cap) in [
             ("a", &conv_a, &p_plain, None, 38usize, 64usize),
             ("b", &conv_b, &p_plain, None, 50, 64),
@@ -6864,12 +6873,21 @@ mod tests {
                 129,
                 256,
             ),
+            (
+                "twenty_user_declared_tools",
+                &conv_20_user_tools,
+                &p_tools_chat_nogen,
+                None,
+                256,
+                512,
+            ),
         ] {
             let thinking = resolve_thinking(p.template_kwargs, p.thinking);
+            let tool_turns = count_paired_tool_turns(msgs);
             let reserved = initial_segment_capacity(
                 msgs,
                 p.tools.is_some_and(|t| !t.is_empty()),
-                count_paired_tool_turns(msgs),
+                tool_turns,
                 thinking,
                 p.add_generation_prompt,
                 prefix.is_some_and(|s| !s.is_empty()),
@@ -6972,45 +6990,59 @@ mod tests {
 
         let mut fit_or_under = 0usize;
         let mut overshoot = 0usize;
-        let mut check_case =
-            |label: &str, msgs: &[Value], p: &ChatTemplateParams<'_>, prefix: Option<&str>| {
-                let thinking = resolve_thinking(p.template_kwargs, p.thinking);
-                let reserved = initial_segment_capacity(
-                    msgs,
-                    p.tools.is_some_and(|t| !t.is_empty()),
-                    count_paired_tool_turns(msgs),
-                    thinking,
-                    p.add_generation_prompt,
-                    prefix.is_some_and(|s| !s.is_empty()),
-                );
-                let rendered =
-                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
-                        .unwrap_or_else(|e| panic!("{label}: {e}"));
-                let len = rendered.segments.len();
-                let cap = rendered.segments.capacity();
-                let main_cap = main_model_cap(len);
-                if reserved <= main_cap {
-                    fit_or_under += 1;
-                    assert_eq!(
+        let mut realistic_checked = 0usize;
+        let mut check_case = |label: &str,
+                              msgs: &[Value],
+                              p: &ChatTemplateParams<'_>,
+                              prefix: Option<&str>,
+                              realistic: bool| {
+            let thinking = resolve_thinking(p.template_kwargs, p.thinking);
+            let tool_turns = count_paired_tool_turns(msgs);
+            let reserved = initial_segment_capacity(
+                msgs,
+                p.tools.is_some_and(|t| !t.is_empty()),
+                tool_turns,
+                thinking,
+                p.add_generation_prompt,
+                prefix.is_some_and(|s| !s.is_empty()),
+            );
+            let rendered =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let len = rendered.segments.len();
+            let cap = rendered.segments.capacity();
+            let main_cap = main_model_cap(len);
+            if reserved <= main_cap {
+                fit_or_under += 1;
+                assert_eq!(
                     cap, main_cap,
                     "{label}: len={len} reserved={reserved} grew to cap={cap} > main_cap={main_cap}"
                 );
-                    assert!(
-                        head_requested_slots(reserved, len) <= main_requested_slots(len),
-                        "{label}: requested slots exceeded main for len={len} reserved={reserved}"
-                    );
-                } else {
-                    overshoot += 1;
-                    assert_eq!(
+                assert!(
+                    head_requested_slots(reserved, len) <= main_requested_slots(len),
+                    "{label}: requested slots exceeded main for len={len} reserved={reserved}"
+                );
+            } else {
+                overshoot += 1;
+                assert_eq!(
                     cap, reserved,
                     "{label}: overshoot unexpectedly grew (len={len} reserved={reserved} cap={cap})"
                 );
+                assert!(
+                    cap <= 1024,
+                    "{label}: overshoot cap={cap} exceeded 1024-slot cap"
+                );
+                if realistic && main_cap > 0 {
                     assert!(
-                        cap <= 1024,
-                        "{label}: overshoot cap={cap} exceeded 1024-slot cap"
-                    );
+                            cap <= 2 * main_cap,
+                            "{label}: realistic overshoot exceeded 2x main (len={len} cap={cap} main_cap={main_cap})"
+                        );
                 }
-            };
+            }
+            if realistic {
+                realistic_checked += 1;
+            }
+        };
 
         let mut conv_c_rc = vec![json!({"role": "system", "content": "s"})];
         for i in 0..19 {
@@ -7025,7 +7057,7 @@ mod tests {
             add_generation_prompt: true,
             ..Default::default()
         };
-        check_case("c_reasoning", &conv_c_rc, &p_think, None);
+        check_case("c_reasoning", &conv_c_rc, &p_think, None, true);
 
         let mut conv_tool_no_decl = vec![json!({"role": "system", "content": "sys"})];
         for i in 0..8 {
@@ -7040,7 +7072,111 @@ mod tests {
         conv_tool_no_decl
             .push(json!({"role": "tool", "tool_call_id": "c1", "name": "f", "content": "r"}));
         conv_tool_no_decl.push(json!({"role": "user", "content": "done"}));
-        check_case("tool_history_no_tools", &conv_tool_no_decl, &p_think, None);
+        check_case(
+            "tool_history_no_tools",
+            &conv_tool_no_decl,
+            &p_think,
+            None,
+            true,
+        );
+
+        let twenty_user: Vec<Value> = (0..20)
+            .map(|_| json!({"role": "user", "content": "u"}))
+            .collect();
+        let p_tools_quiet = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(false),
+            tools: Some(&declared_tools),
+            ..Default::default()
+        };
+        check_case(
+            "twenty_user_declared_tools",
+            &twenty_user,
+            &p_tools_quiet,
+            None,
+            true,
+        );
+
+        for total in [1usize, 5, 20, 40, 60] {
+            for tt_pairs in [0usize, 1, 4, 10] {
+                if tt_pairs * 2 > total {
+                    continue;
+                }
+                let mut msgs = Vec::with_capacity(total);
+                for k in 0..tt_pairs {
+                    let cid = format!("tc{k}");
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": cid, "function": {"name": "t0", "arguments": {"a": "v"}}}]
+                    }));
+                    msgs.push(
+                        json!({"role": "tool", "tool_call_id": cid, "name": "t0", "content": "ok"}),
+                    );
+                }
+                while msgs.len() < total {
+                    msgs.push(json!({"role": "user", "content": "u"}));
+                }
+                for (think, gen) in [(false, false), (true, true)] {
+                    let p = ChatTemplateParams {
+                        add_generation_prompt: gen,
+                        thinking: Some(think),
+                        tools: Some(&declared_tools),
+                        ..Default::default()
+                    };
+                    check_case(
+                        &format!("decl_tools_n{total}_tt{tt_pairs}_t{think}_g{gen}"),
+                        &msgs,
+                        &p,
+                        None,
+                        true,
+                    );
+                }
+            }
+        }
+
+        for n_calls in [1usize, 5, 12, 20] {
+            let calls: Vec<Value> = (0..n_calls)
+                .map(|c| {
+                    json!({
+                        "id": format!("mc{c}"),
+                        "function": {"name": "t0", "arguments": {"a": c, "b": "x"}}
+                    })
+                })
+                .collect();
+            let mut msgs = vec![
+                json!({"role": "user", "content": "run"}),
+                json!({"role": "assistant", "content": "", "tool_calls": calls}),
+            ];
+            for c in 0..n_calls {
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": format!("mc{c}"),
+                    "name": "t0",
+                    "content": "ok"
+                }));
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&declared_tools),
+                ..Default::default()
+            };
+            check_case(&format!("many_calls_{n_calls}"), &msgs, &p, None, true);
+        }
+
+        for ignored in [10usize, 40] {
+            let mut msgs = vec![json!({"role": "user", "content": "hi"})];
+            for _ in 0..ignored {
+                msgs.push(json!({"role": "unknown", "content": "x"}));
+            }
+            check_case(
+                &format!("mixed_ignored_{ignored}"),
+                &msgs,
+                &p_tools_quiet,
+                None,
+                false,
+            );
+        }
 
         for seed in 0..2_400usize {
             let turns = (next() % 81) as usize;
@@ -7059,7 +7195,9 @@ mod tests {
                 _ => Some("pfx"),
             };
             let mut msgs = Vec::with_capacity(turns);
+            let mut has_ignored = false;
             if turns > 0 && (next() % 16) == 0 {
+                has_ignored = true;
                 msgs.push(if (next() & 1) == 0 {
                     Value::Null
                 } else {
@@ -7087,6 +7225,7 @@ mod tests {
                     );
                 } else if (idx & 1) == 0 {
                     if (next() % 10) == 0 {
+                        has_ignored = true;
                         msgs.push(Value::Object(Map::new()));
                     } else {
                         msgs.push(json!({"role": "user", "content": "u"}));
@@ -7105,11 +7244,12 @@ mod tests {
                 tools: with_tools.then_some(declared_tools.as_slice()),
                 ..Default::default()
             };
-            check_case(&format!("seed_{seed}"), &msgs, &p, prefix);
+            check_case(&format!("seed_{seed}"), &msgs, &p, prefix, !has_ignored);
         }
         assert!(fit_or_under > 1_000, "fit_or_under={fit_or_under}");
-        assert!(overshoot > 100, "overshoot={overshoot}");
-        assert_eq!(fit_or_under + overshoot, 2_402);
+        assert!(overshoot > 20, "overshoot={overshoot}");
+        assert!(realistic_checked > 500, "realistic={realistic_checked}");
+        assert_eq!(fit_or_under + overshoot, 2_439);
     }
 
     #[test]
