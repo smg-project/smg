@@ -19,7 +19,6 @@ pub(super) struct ReadWindow {
 pub(super) struct Window {
     pub(super) block: u32,
     pub(super) base: u32,
-    pub(super) engine: u32,
     pub(super) len: u32,
     pub(super) children: u32,
     pub(super) partials: u32,
@@ -46,7 +45,6 @@ pub(super) struct Run {
 pub(super) struct RunWriter {
     /// Run id of the parent (the root's parent is itself).
     pub(super) parent: AtomicU32,
-    pub(super) engine: AtomicU32,
     pub(super) forwards: AtomicU32,
     /// A writer that replaces the child table or hands it to a suffix waits for this to drain
     /// inside its version step.
@@ -56,7 +54,7 @@ pub(super) struct RunWriter {
 
 const _: () = assert!(MAX_WORDS * 64 <= u16::MAX as usize);
 const _: () = assert!(size_of::<Run>() == 32);
-const _: () = assert!(size_of::<RunWriter>() == 16);
+const _: () = assert!(size_of::<RunWriter>() == 12);
 
 #[repr(C, align(64))]
 pub(super) struct RootRun {
@@ -110,7 +108,6 @@ impl RunWriter {
     pub(super) fn blank() -> Self {
         Self {
             parent: AtomicU32::new(ROOT),
-            engine: AtomicU32::new(NONE),
             forwards: AtomicU32::new(NONE),
             inflight: AtomicU16::new(0),
             meta: Mutex::new(RunMeta::default()),
@@ -182,13 +179,12 @@ impl Run {
         })
     }
 
-    /// Full window including writer-side `engine` and `forwards`, under this run's seqlock.
+    /// Full window including writer-side `forwards`, under this run's seqlock.
     #[inline]
     pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, u64) {
         self.read_stable(|| Window {
             block: self.block.load(Ordering::Relaxed),
             base: self.base.load(Ordering::Relaxed),
-            engine: writer.engine.load(Ordering::Relaxed),
             len: self.len.load(Ordering::Acquire),
             children: self.children.load(Ordering::Relaxed),
             partials: self.partials.load(Ordering::Relaxed),
@@ -239,7 +235,6 @@ impl Run {
         writer.parent.store(parent, Ordering::Relaxed);
         self.block.store(window.block, Ordering::Relaxed);
         self.base.store(window.base, Ordering::Relaxed);
-        writer.engine.store(window.engine, Ordering::Relaxed);
         self.len.store(window.len, Ordering::Relaxed);
         self.children.store(window.children, Ordering::Relaxed);
         self.partials.store(window.partials, Ordering::Relaxed);
@@ -257,7 +252,7 @@ pub(super) struct RunArrays {
 }
 
 const _: () = assert!(align_of::<RunArrays>() >= 64);
-const _: () = assert!(size_of::<RunArrays>() == RUN_CHUNK * 48);
+const _: () = assert!(size_of::<RunArrays>() == RUN_CHUNK * 44);
 
 pub(super) struct RunChunk {
     pub(super) arrays: Box<RunArrays>,
@@ -481,7 +476,6 @@ impl RunSlab {
         writer.parent.store(parent, Ordering::Relaxed);
         run.block.store(window.block, Ordering::Relaxed);
         run.base.store(window.base, Ordering::Relaxed);
-        writer.engine.store(window.engine, Ordering::Relaxed);
         run.len.store(window.len, Ordering::Relaxed);
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);

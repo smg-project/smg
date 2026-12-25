@@ -32,7 +32,6 @@ pub(super) fn slots_for(needed: usize) -> usize {
 /// An allocation never crosses a chunk, so any array is one slice.
 #[repr(C)]
 pub(super) struct WordArena {
-    /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
     pub(super) free_arrays: Box<[SegQueue<u32>]>,
     pub(super) free_tables: Box<[SegQueue<u32>]>,
     pub(super) free_partials: Box<[SegQueue<u32>]>,
@@ -50,7 +49,7 @@ pub(super) struct WordArena {
 impl WordArena {
     pub(super) fn new() -> Self {
         Self {
-            free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
+            free_arrays: (0..ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
             free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
@@ -163,7 +162,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (2 + (MIN_TABLE_SLOTS << class)))
             .sum();
-        arrays + self.free_pair_words() + tables + partials
+        arrays + tables + partials
     }
 
     pub(super) fn alloc_array(
@@ -196,11 +195,12 @@ impl WordArena {
         self.word(data - 1)
     }
 
+    #[cfg(test)]
     pub(super) fn array_capacity(&self, data: u32) -> usize {
         class_capacity(unpack_array(self.array_header(data).load(Ordering::Relaxed)).1)
     }
 
-    /// One more run shares this array (and its pair's engine array).
+    /// One more run shares this array.
     pub(super) fn array_retain(&self, data: u32) {
         self.array_header(data)
             .fetch_add(ARRAY_REF_ONE, Ordering::Relaxed);
