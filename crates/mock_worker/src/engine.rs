@@ -2297,6 +2297,8 @@ struct Step {
     snapshot: LoadSnapshot,
     inserted: Vec<(u64, u8)>,
     evicted: Vec<u64>,
+    #[cfg(test)]
+    raw_evicted: Vec<u64>,
     cleared: bool,
     admitted: Vec<Admitted>,
     restored_tokens: u32,
@@ -2957,11 +2959,14 @@ impl SchedulerState {
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
         // Reconcile against the post-pass pool so a key inserted and evicted in
         // one pass never appears in both mirror deltas.
+        let mut seen_inserted = KeySet::default();
         let inserted = inserted
             .into_iter()
-            .filter(|key| self.pool.refs.contains_key(key))
+            .filter(|key| seen_inserted.insert(*key) && self.pool.refs.contains_key(key))
             .map(|key| (key, self.pool.groups_of(key, unrecorded)))
             .collect();
+        #[cfg(test)]
+        let raw_evicted = evicted.clone();
         evicted.retain(|key| !self.pool.refs.contains_key(key));
         Step {
             duration,
@@ -2971,6 +2976,8 @@ impl SchedulerState {
             snapshot: self.snapshot(p),
             inserted,
             evicted,
+            #[cfg(test)]
+            raw_evicted,
             cleared,
             admitted,
             restored_tokens,
@@ -3248,7 +3255,6 @@ impl SchedulerState {
         let resend_boundary = (prompt_tokens.max(1) - 1) / block_size;
         let prompt_full_blocks = prompt_tokens / block_size;
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
-        let has_main = unrecorded != 0;
         let blocks: Vec<CompletedBlock> = completed
             .into_iter()
             .map(|c| {
@@ -3281,7 +3287,6 @@ impl SchedulerState {
             })
             .collect();
         let prompt_end = blocks.partition_point(|b| b.index < prompt_full_blocks);
-        let mut gained = vec![false; prompt_end];
         let mut emit = |group_idx: usize,
                         group: &KvCacheGroup,
                         kept: Vec<common::KvBlock>,
@@ -3361,18 +3366,12 @@ impl SchedulerState {
                     } else {
                         span_base
                     };
-                let parent = prompt[span_start]
-                    .index
-                    .checked_sub(1)
-                    .map(|pos| held[pos])
-                    .filter(|&k| has_main || pool.groups_of(k, unrecorded) & bit != 0);
+                let parent = prompt[span_start].index.checked_sub(1).map(|pos| held[pos]);
                 let kept = prompt[s..e]
                     .iter()
-                    .enumerate()
-                    .map(|(offset, b)| {
+                    .map(|b| {
                         pool.mark_stored(b.key, group_idx);
-                        if !b.fresh && !gained[s + offset] {
-                            gained[s + offset] = true;
+                        if !b.fresh {
                             inserted.push(b.key);
                         }
                         b.block.clone()
@@ -8343,6 +8342,29 @@ mod tests {
         let (c3, _) = drain_req(&mut st, &p, "r3", r3, 0);
         let (c4, _) = drain_req(&mut st, &p, "r4", r4, 0);
         assert_eq!((c3, c4), (16, 24));
+
+        let p_two = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 4),
+            ],
+            ..Default::default()
+        };
+        let q1_prompt: Vec<u32> = (401..=416).collect();
+        let q2_prompt: Vec<u32> = (401..=408).collect();
+        let kq = Engine::block_keys(&q1_prompt, 4);
+        let mut st_two = SchedulerState::new();
+        let (q1, _rx1) = req("q1", q1_prompt, 0);
+        let (q2, _rx2) = req("q2", q2_prompt, 0);
+        st_two.enqueue(q1, &p_two);
+        st_two.enqueue(q2, &p_two);
+        let step = st_two.step(&p_two);
+        assert_eq!(
+            step.inserted,
+            vec![(kq[0], 0b11), (kq[1], 0b11), (kq[2], 0b11), (kq[3], 0b11),],
+            "two requests in one pass deduplicate fresh + gained keys"
+        );
     }
 
     #[test]
@@ -12381,7 +12403,6 @@ mod tests {
                 );
                 assert_eq!(b.sequence_number, seq + 1, "{ctx}: sequence_number jump");
                 seq = b.sequence_number;
-                let mut removed_in_batch = KeySet::default();
                 for (ev_idx, ev) in b.events.iter().enumerate() {
                     assert!(
                         ev.event_id > eid,
@@ -12398,7 +12419,6 @@ mod tests {
                             cov |= COV_REMOVED;
                             let g = r.group_idx.expect("group_idx") as usize;
                             for &h in &r.block_hashes {
-                                removed_in_batch.insert(h as u64);
                                 assert!(
                                     sets[g].remove(&(h as u64)),
                                     "{ctx}: Removed absent hash {h:#x} in g={g}"
@@ -12407,14 +12427,6 @@ mod tests {
                         }
                         Some(common::kv_cache_event::Data::Stored(s)) => {
                             let g = s.group_idx.expect("group_idx") as usize;
-                            if main_idx.is_none() {
-                                if let Some(parent) = s.parent_block_hash {
-                                    assert!(
-                                        sets[g].contains(&(parent as u64)),
-                                        "{ctx}: Stored under unpublished parent {parent:#x} in g={g}"
-                                    );
-                                }
-                            }
                             if let Some((_, span)) = step.spans.iter().find(|(at, _)| *at == ev_idx)
                             {
                                 let want: Vec<u32> = s
@@ -12434,7 +12446,7 @@ mod tests {
                                 if !step.cleared
                                     && main_idx != Some(g)
                                     && mirror.contains_key(&key)
-                                    && !removed_in_batch.contains(&key)
+                                    && !step.raw_evicted.contains(&key)
                                 {
                                     cov |= COV_GAINED;
                                 }

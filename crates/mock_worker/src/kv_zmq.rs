@@ -2072,6 +2072,7 @@ mod tests {
     fn relay_window_only_sequence(
         p: &EngineParams,
         requests: &[(&str, Vec<u32>, u32)],
+        check_parents: bool,
     ) -> (Vec<u32>, Vec<Vec<RelayedWindowStore>>) {
         use std::collections::BTreeSet;
         let out = crate::engine::step_sequence_for_test(p, requests);
@@ -2096,12 +2097,14 @@ mod tests {
                             Some(common::kv_cache_event::Data::Stored(eng)),
                             Some(common::kv_cache_event::Data::Stored(rel)),
                         ) => {
-                            if let Some(parent) = rel.parent_block_hash {
-                                assert!(
-                                    published.contains(&(rel.group_idx, parent)),
-                                    "{id}: unpublished parent {parent:#x} in {:?}",
-                                    rel.group_idx
-                                );
+                            if check_parents {
+                                if let Some(parent) = rel.parent_block_hash {
+                                    assert!(
+                                        published.contains(&(rel.group_idx, parent)),
+                                        "{id}: unpublished parent {parent:#x} in {:?}",
+                                        rel.group_idx
+                                    );
+                                }
                             }
                             let got: Vec<(u64, Vec<u32>)> = rel
                                 .blocks
@@ -2157,7 +2160,7 @@ mod tests {
             ..EngineParams::default()
         };
         let (cached, stores) =
-            relay_window_only_sequence(&p, &[("r1", p1, 4), ("r2", p2, 0), ("r3", p3, 0)]);
+            relay_window_only_sequence(&p, &[("r1", p1, 4), ("r2", p2, 0), ("r3", p3, 0)], true);
         assert_eq!(cached, vec![0, 8, 16]);
         assert_eq!(
             stores[0],
@@ -2184,18 +2187,85 @@ mod tests {
         };
         let p_chunk: Vec<u32> = (601..=616).collect();
         let k_chunk = Engine::block_keys(&p_chunk, 4);
-        let (_, c_stores) = relay_window_only_sequence(&chunked, &[("chunk", p_chunk, 0)]);
+        let (_, c_stores) = relay_window_only_sequence(&chunked, &[("chunk", p_chunk, 0)], false);
         assert_eq!(
             c_stores[0],
             vec![(
-                None,
+                Some(k_chunk[1] as i64),
                 vec![
                     (k_chunk[2], vec![609, 610, 611, 612]),
                     (k_chunk[3], vec![613, 614, 615, 616]),
                 ]
             )],
-            "chunked window-only store after masked chunk has no unpublished parent"
+            "chunked window-only store keeps sequence predecessor k1 as vLLM cache_full_blocks does"
         );
+    }
+
+    #[test]
+    fn vllm_window_mamba_chunked_salted_store_keeps_parent_and_inherits_salt() {
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup {
+                    kind: "sliding_window".to_string(),
+                    sliding_window: 8,
+                },
+                KvCacheGroup {
+                    kind: "mamba".to_string(),
+                    sliding_window: 0,
+                },
+            ],
+            ..EngineParams::default()
+        };
+        let batches = crate::engine::step_batches_for_test(
+            &p,
+            (701..=712).collect(),
+            0,
+            Some("tenant-s".to_string()),
+        );
+        let (mut relay, mut eid) = (Normalizer::new(), 0u64);
+        let mut relayed = Vec::new();
+        for (seq, (batch, spans)) in batches.iter().enumerate() {
+            let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, seq as u64 + 1, &mut eid);
+            assert_eq!(relay.counts().dropped, [0; 9]);
+            for ev in norm.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    relayed.push((
+                        s.group_idx,
+                        s.parent_block_hash,
+                        s.cache_salt,
+                        s.blocks
+                            .iter()
+                            .map(|b| (b.block_hash, b.token_ids.clone()))
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(relayed.len(), 5, "b0(g0), b1(g0,g1), b2(g0,g1)");
+        let h0 = relayed[0].3[0].0;
+        let h1 = relayed[1].3[0].0;
+        let want_parents = [None, Some(h0), Some(h0), Some(h1), Some(h1)];
+        let want_tokens: &[&[u32]] = &[
+            &[701, 702, 703, 704],
+            &[705, 706, 707, 708],
+            &[705, 706, 707, 708],
+            &[709, 710, 711, 712],
+            &[709, 710, 711, 712],
+        ];
+        for (i, ((_, parent, salt, blocks), (&wp, &wt))) in relayed
+            .iter()
+            .zip(want_parents.iter().zip(want_tokens))
+            .enumerate()
+        {
+            assert_eq!(*parent, wp, "store {i} parent");
+            assert_eq!(salt.as_deref(), Some("tenant-s"), "store {i} salt");
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].1.as_slice(), wt, "store {i} tokens");
+        }
     }
 
     #[test]
@@ -2212,8 +2282,11 @@ mod tests {
         let r2_a: Vec<u32> = (1..=8).chain(301..=304).collect();
         let r3_a: Vec<u32> = r2_a.iter().copied().chain([305]).collect();
         let ka = Engine::block_keys(&r2_a, 4);
-        let (cached_a, stores_a) =
-            relay_window_only_sequence(&p, &[("r1a", r1_a, 0), ("r2a", r2_a, 0), ("r3a", r3_a, 0)]);
+        let (cached_a, stores_a) = relay_window_only_sequence(
+            &p,
+            &[("r1a", r1_a, 0), ("r2a", r2_a, 0), ("r3a", r3_a, 0)],
+            true,
+        );
         assert_eq!(cached_a[1], 0);
         assert_eq!(cached_a[2], 12);
         assert_eq!(
@@ -2228,8 +2301,11 @@ mod tests {
         let r2_b: Vec<u32> = (11..=22).chain(501..=504).collect();
         let r3_b: Vec<u32> = r2_b.iter().copied().chain([505]).collect();
         let kb = Engine::block_keys(&r2_b, 4);
-        let (cached_b, stores_b) =
-            relay_window_only_sequence(&p, &[("r1b", r1_b, 0), ("r2b", r2_b, 0), ("r3b", r3_b, 0)]);
+        let (cached_b, stores_b) = relay_window_only_sequence(
+            &p,
+            &[("r1b", r1_b, 0), ("r2b", r2_b, 0), ("r3b", r3_b, 0)],
+            true,
+        );
         assert_eq!(cached_b[2], 16);
         assert_eq!(
             stores_b[1],
