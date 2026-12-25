@@ -436,13 +436,15 @@ impl ModelProcessorSpec for MuseSparkSpec {
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
             Modality::Image | Modality::Video => {
-                MuseSparkVisionSettings::video_pool_factor(preprocessor_config).map_err(
-                    |reason| ModelRegistryError::InvalidPreprocessorConfig {
-                        spec: self.name(),
-                        modality,
-                        reason,
-                    },
-                )?;
+                if modality == Modality::Video {
+                    MuseSparkVisionSettings::video_pool_factor(preprocessor_config).map_err(
+                        |reason| ModelRegistryError::InvalidPreprocessorConfig {
+                            spec: self.name(),
+                            modality,
+                            reason,
+                        },
+                    )?;
+                }
                 Ok(Box::new(
                     MuseSparkVisionProcessor::from_preprocessor_config(preprocessor_config),
                 ))
@@ -736,13 +738,13 @@ mod tests {
 
     #[test]
     fn a_video_compression_ratio_must_be_a_positive_perfect_square() {
-        let build = |ratio: Value| {
+        let build = |ratio: &Value, modality| {
             let config =
                 PreProcessorConfig::from_value(json!({"video_compression_ratio": ratio})).unwrap();
-            MuseSparkSpec.vision_processor(&json!({}), &config, Modality::Video)
+            MuseSparkSpec.vision_processor(&json!({}), &config, modality)
         };
         for ratio in [json!(1), json!(4), json!(4.0), json!(16)] {
-            assert!(build(ratio.clone()).is_ok(), "{ratio}");
+            assert!(build(&ratio, Modality::Video).is_ok(), "{ratio}");
         }
         for ratio in [
             json!(0),
@@ -754,12 +756,13 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    build(ratio.clone()),
+                    build(&ratio, Modality::Video),
                     Err(ModelRegistryError::InvalidPreprocessorConfig { reason, .. })
                         if reason.contains("positive perfect square")
                 ),
                 "{ratio}"
             );
+            assert!(build(&ratio, Modality::Image).is_ok(), "{ratio}: unused");
         }
     }
 
