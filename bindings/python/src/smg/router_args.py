@@ -755,6 +755,7 @@ class RouterArgs:
     selection_policy: str = "cache-aware-default"
     selection_temperature: float = 0.0
     selector: dict[str, str] = dataclasses.field(default_factory=dict)
+    served_model_name: str | None = None
     # Server TLS configuration
     server_cert_path: str | None = None
     server_key_path: str | None = None
@@ -2972,6 +2973,15 @@ class RouterArgs:
                 " (gRPC worker URLs, IGW mode, worker discovery)"
                 " and refused otherwise). Not read as a tokenizer source when tokenizer_path"
                 " is set."
+            ),
+        )
+        tokenizer_group.add_argument(
+            f"--{prefix}served-model-name",
+            type=str,
+            default=None,
+            help=(
+                "Model ID of a ZMQ worker that names no model, in place of --model-path, which"
+                " stays the source of the model's files"
             ),
         )
         tokenizer_group.add_argument(

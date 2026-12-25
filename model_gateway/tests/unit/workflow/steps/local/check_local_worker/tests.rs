@@ -57,6 +57,43 @@ async fn the_check_uses_the_created_workers_handshake_address() {
         .is_none());
 }
 
+async fn unnamed_zmq_worker_models(router_config: RouterConfig) -> Vec<ModelCard> {
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new("/tmp/worker-served-name.ipc"),
+        WorkerRegistrationMode::Upsert,
+        app_context_with(router_config),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Zmq);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    ctx.data.actual_workers.as_ref().unwrap()[0].models()
+}
+
+#[tokio::test]
+async fn a_served_model_name_is_the_one_id_of_a_zmq_worker_that_names_none() {
+    let config = |served: Option<&str>| {
+        RouterConfig::builder()
+            .model_path("/models/example")
+            .maybe_served_model_name(served)
+            .worker_startup_timeout_secs(1)
+            .build_unchecked()
+    };
+
+    let models = unnamed_zmq_worker_models(config(Some("served-name"))).await;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "served-name");
+    assert!(models[0].aliases.is_empty(), "{:?}", models[0].aliases);
+
+    let models = unnamed_zmq_worker_models(config(None)).await;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "/models/example");
+}
+
 #[test]
 fn the_media_warning_reads_each_new_workers_labels() {
     use crate::observability::logging::test_support::every_line;

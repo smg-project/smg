@@ -128,6 +128,7 @@ const PLAIN: &[&str] = &[
     "enable_igw",
     "rl",
     "model_path",
+    "served_model_name",
     "tokenizer_path",
     "chat_template",
     "trust_remote_code",

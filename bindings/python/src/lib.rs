@@ -725,6 +725,7 @@ struct Router {
     selection_policy: String,
     selection_temperature: f32,
     selector: HashMap<String, String>,
+    served_model_name: Option<String>,
     server_cert_path: Option<String>,
     server_key_path: Option<String>,
     service_discovery: bool,
@@ -1588,6 +1589,7 @@ impl Router {
             .max_background_responses(self.max_background_responses)
             .sse_keepalive_secs(self.sse_keepalive_secs)
             .maybe_model_path(self.model_path.as_ref())
+            .maybe_served_model_name(self.served_model_name.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
             .trust_remote_code(self.trust_remote_code)
@@ -1872,6 +1874,7 @@ impl Router {
         selection_policy = String::from("cache-aware-default"),
         selection_temperature = 0.0,
         selector = HashMap::new(),
+        served_model_name = None,
         server_cert_path = None,
         server_key_path = None,
         service_discovery = false,
@@ -2127,6 +2130,7 @@ impl Router {
         selection_policy: String,
         selection_temperature: f32,
         selector: HashMap<String, String>,
+        served_model_name: Option<String>,
         server_cert_path: Option<String>,
         server_key_path: Option<String>,
         service_discovery: bool,
@@ -2417,6 +2421,7 @@ impl Router {
             selection_policy,
             selection_temperature,
             selector,
+            served_model_name,
             server_cert_path,
             server_key_path,
             service_discovery,

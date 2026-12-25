@@ -1647,6 +1647,15 @@ class TestParseRouterArgs:
 
         assert router_args.model_aliases == {"GLM-5.2-Coding": "GLM-5.2"}
 
+    def test_parse_served_model_name_beside_model_path(self):
+        router_args = parse_router_args(
+            ["--model-path", "/models/example", "--served-model-name", "served-name"]
+        )
+
+        assert router_args.model_path == "/models/example"
+        assert router_args.served_model_name == "served-name"
+        assert parse_router_args([]).served_model_name is None
+
     def test_parse_retry_and_circuit_breaker_args(self):
         """Test parsing retry and circuit breaker arguments."""
         args = [
