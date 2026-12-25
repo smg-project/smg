@@ -6471,4 +6471,110 @@ mod tests {
         };
         assert_eq!(ids, [301, 304, 303, 302]);
     }
+    #[test]
+    fn kimi_k3_coalesced_message_tags_match_uncoalesced_token_ids() {
+        use crate::encoders::kimi_k3_xtml::tests::push_coalesced_and_piecewise_message_tags;
+        let make_dir = |custom_pattern: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut model = full_byte_tiktoken_model();
+            // Two-byte merges built directly from single bytes (0..=255) spanning every
+            // seam of all 10 coalesced message-open and internal-system tags so NativeEncoder
+            // accepts the vocabulary and unseamed encoding produces different token IDs.
+            let merges: &[&[u8]] = &[
+                b"e ", b"e=", b"\"u", b"r\"", b"\"s", b"m\"", b"\"a", b"t\"", b"\" ", b"\"t",
+                b"e\"", b"\"r",
+            ];
+            for (i, m) in merges.iter().enumerate() {
+                model.push_str(&format!("{} {}\n", STANDARD.encode(m), 256 + i));
+            }
+            std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
+            let mut cfg = serde_json::json!({
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": false},
+                    "401": {"content": "<|close|>", "special": false},
+                    "402": {"content": "<|sep|>", "special": false},
+                    "403": {"content": "<|end_of_msg|>", "special": true},
+                }
+            });
+            if let Some(pat) = custom_pattern {
+                cfg["pretokenize_regex"] = serde_json::json!(pat);
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"model_type": "kimi_k3", "architectures": ["KimiK3ForConditionalGeneration"]}"#,
+                )
+                .unwrap();
+            }
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+
+        for (label, pat, expect_unseamed_diff) in [
+            ("adversarial_no_split", Some(r"[^\n]+"), true),
+            ("kimi_k2_pattern", None, false),
+        ] {
+            let dir = make_dir(pat);
+            let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            assert!(
+                tok.uses_native_encoder(),
+                "{label}: test vocabulary must exercise NativeEncoder"
+            );
+            for (enc_label, native) in [("native", tok.native.as_deref()), ("fallback", None)] {
+                if enc_label == "native" {
+                    assert!(
+                        native.is_some(),
+                        "{label}: native arm must hold NativeEncoder"
+                    );
+                }
+                for role in ["user", "system", "assistant"] {
+                    for name in [None, Some(""), Some("alice"), Some("a&\"b")] {
+                        let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                        push_coalesced_and_piecewise_message_tags(
+                            role, name, &mut coal, &mut piece,
+                        );
+                        let c_ids =
+                            encode_segments(&tok.tokenizer, native, &coal, tok.checkpoint_pieces)
+                                .unwrap();
+                        let u_ids =
+                            encode_segments(&tok.tokenizer, native, &piece, tok.checkpoint_pieces)
+                                .unwrap();
+                        assert_eq!(
+                            c_ids, u_ids,
+                            "{label}/{enc_label} role={role} name={name:?}"
+                        );
+                        if expect_unseamed_diff {
+                            // Verify every coalesced tag merges across seams when unseamed.
+                            for seg in coal.iter().filter(|s| s.has_seams()) {
+                                let unseamed = [PromptSegment::text(seg.text.as_str())];
+                                let seamed_one = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    std::slice::from_ref(seg),
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                let unseamed_one = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    &unseamed,
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                assert_ne!(
+                                    unseamed_one, seamed_one,
+                                    "{label}/{enc_label}: stripping seams from {:?} must change IDs",
+                                    seg.text.as_str()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -2019,7 +2019,7 @@ fn role_of(message: &Value) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cell::Cell,
         collections::HashMap,
@@ -2342,15 +2342,22 @@ mod tests {
     use super::*;
 
     fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
-        scan_tool_runs(messages).1.map(|d| (d.start, d.index))
+        scan_tool_runs(messages).2.map(|d| (d.start, d.index))
     }
 
     fn count_paired_tool_turns(messages: &[Value]) -> usize {
-        let (prefix, dirty) = scan_tool_runs(messages);
-        match dirty {
-            Some(at) => prefix.saturating_add(normalize_from(messages, at).1),
+        let tool_msgs = messages
+            .iter()
+            .filter(|m| role_of(m) == Some("tool"))
+            .count();
+        let (_, prefix, dirty) = scan_tool_runs(messages);
+        let total_bonus = match dirty {
+            Some(at) => prefix.saturating_add(normalize_from(messages, at).1.saturating_mul(36)),
             None => prefix,
-        }
+        };
+        let extra = total_bonus - tool_msgs * 10;
+        assert_eq!(extra % 36, 0);
+        extra / 36
     }
 
     fn needs_tool_result_normalization(messages: &[Value]) -> bool {
@@ -3649,11 +3656,7 @@ mod tests {
             .segments;
         let expected = [
             PromptSegment::control(OPEN_TOKEN),
-            PromptSegment::text("message"),
-            PromptSegment::text(" role"),
-            PromptSegment::text("=\""),
-            PromptSegment::text("user"),
-            PromptSegment::text("\""),
+            PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN),
             PromptSegment::control(SEP_TOKEN),
             PromptSegment::text("Hi"),
             PromptSegment::control(CLOSE_TOKEN),
@@ -3675,7 +3678,7 @@ mod tests {
             .unwrap()
             .segments;
         assert_eq!(
-            segments[7..9].to_vec(),
+            segments[3..5].to_vec(),
             vec![
                 PromptSegment::text("see <|media_pad|> here"),
                 PromptSegment::control(CLOSE_TOKEN),
@@ -3699,7 +3702,7 @@ mod tests {
             json!({"type": "image"}),
         ]);
         assert_eq!(
-            text_first[6..10].to_vec(),
+            text_first[2..6].to_vec(),
             vec![
                 PromptSegment::control(SEP_TOKEN),
                 PromptSegment::text(text),
@@ -3713,7 +3716,7 @@ mod tests {
             json!({"type": "text", "text": text}),
         ]);
         assert_eq!(
-            image_first[7..9].to_vec(),
+            image_first[3..5].to_vec(),
             vec![
                 PromptSegment::control(MEDIA_ANCHOR),
                 PromptSegment::text(text),
@@ -3729,7 +3732,7 @@ mod tests {
             json!({"type": "image"}),
         ]);
         assert_eq!(
-            mixed[7..12].to_vec(),
+            mixed[3..8].to_vec(),
             vec![
                 PromptSegment::control(MEDIA_ANCHOR),
                 PromptSegment::text("a"),
@@ -4496,9 +4499,13 @@ mod tests {
                 .as_array()
                 .unwrap_or_else(|| panic!("fixture `{case}` has no segments"))
                 .iter()
-                .map(|s| PromptSegment {
-                    text: s["text"].as_str().unwrap().to_string().into(),
-                    allow_special: s["allow_special"].as_bool().unwrap(),
+                .map(|s| {
+                    let t = s["text"].as_str().unwrap();
+                    if s["allow_special"].as_bool().unwrap() {
+                        PromptSegment::control(t)
+                    } else {
+                        PromptSegment::text(t)
+                    }
                 })
                 .collect()
         };
@@ -4558,12 +4565,39 @@ mod tests {
                 Some(true),
             ),
         ];
+        let expand = |segs: &[PromptSegment]| -> Vec<PromptSegment> {
+            let mut out = Vec::new();
+            for s in segs {
+                let text = s.text.as_str();
+                let seams = s.seam_offsets();
+                if seams.is_empty() {
+                    out.push(if s.allow_special {
+                        PromptSegment::control(text)
+                    } else {
+                        PromptSegment::text(text)
+                    });
+                } else {
+                    let mut pos = 0usize;
+                    for &end in seams {
+                        let end = usize::from(end);
+                        out.push(PromptSegment::text(&text[pos..end]));
+                        pos = end;
+                    }
+                    out.push(PromptSegment::text(&text[pos..]));
+                }
+            }
+            out
+        };
         for model in [KimiXtml::K3, KimiXtml::K31] {
             for (case, messages, tools, thinking) in &cases {
                 let got = render_xtml(model, messages, &params(*thinking, *tools), None)
                     .unwrap()
                     .segments;
-                assert_eq!(got, segments(&k3_fixtures, case), "{model:?} case {case}");
+                assert_eq!(
+                    expand(&got),
+                    segments(&k3_fixtures, case),
+                    "{model:?} case {case}"
+                );
             }
         }
 
@@ -4578,7 +4612,11 @@ mod tests {
                 .unwrap()
                 .segments;
             let case = format!("thinking_effort_{effort}");
-            assert_eq!(got, segments(fixtures, &case), "{model:?} case {case}");
+            assert_eq!(
+                expand(&got),
+                segments(fixtures, &case),
+                "{model:?} case {case}"
+            );
         }
     }
 
@@ -5321,7 +5359,7 @@ mod tests {
                 small_map::count_lookups(|| apply_kimi_k3_xtml(&shaped, &p_think).unwrap());
             assert_eq!(got, small_out, "len={len}");
             if expect_wide {
-                assert_eq!((lin, hash), (0, 33), "len={len}");
+                assert_eq!((lin, hash), (0, 34), "len={len}");
             } else {
                 assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
             }
@@ -5345,7 +5383,7 @@ mod tests {
                 if expect_wide {
                     assert_eq!(
                         (owned_lin, owned_hash),
-                        (0, 33),
+                        (0, 34),
                         "owned len={len} think={think}"
                     );
                 } else {
@@ -6547,7 +6585,7 @@ mod tests {
             render_xtml(KimiXtml::K3, &messages, &params(Some(false), None), None).unwrap();
         let expected_escaped = "a&amp;b&quot;c<d>\n日本語<|open|><|media_pad|>";
         // User message open-tag segments: exact kind + bytes for every piece.
-        let user_head: Vec<(bool, &str)> = rendered.segments[..11]
+        let user_head: Vec<(bool, &str)> = rendered.segments[..5]
             .iter()
             .map(|s| (s.allow_special, s.text.as_str()))
             .collect();
@@ -6555,13 +6593,7 @@ mod tests {
             user_head,
             vec![
                 (true, "<|open|>"),
-                (false, "message"),
-                (false, " role"),
-                (false, "=\""),
-                (false, "user"),
-                (false, "\""),
-                (false, " name"),
-                (false, "=\""),
+                (false, "message role=\"user\" name=\""),
                 (false, expected_escaped),
                 (false, "\""),
                 (true, "<|sep|>"),
@@ -6633,8 +6665,25 @@ mod tests {
         .expect("render static-segment turn");
         assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
         assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
-        assert_eq!(rendered.segments[1].text.as_str(), "message");
-        for key in [" role", " name", " type", " tool", " index", " key"] {
+        assert_eq!(
+            rendered.segments[1].text.as_str(),
+            "message role=\"user\" name=\""
+        );
+        for piece in [
+            "message role=\"user\" name=\"",
+            "message role=\"assistant\"",
+            "message role=\"system\" type=\"tool-choice\"",
+            "message role=\"system\" type=\"response-format\"",
+        ] {
+            assert!(
+                rendered
+                    .segments
+                    .iter()
+                    .any(|s| s.text == piece && !s.allow_special && s.text.is_borrowed()),
+                "missing borrowed coalesced message tag {piece:?}"
+            );
+        }
+        for key in [" type", " tool", " index", " key"] {
             assert!(
                 rendered
                     .segments
@@ -6901,12 +6950,19 @@ mod tests {
             "content": "res"
         }));
         conv_tool_no_decl.push(msg("user", "done".to_string()));
+        // 9 user/system + 2 chat assistant + gen => raw 128 without prefix (cap 128),
+        // raw 129 with prefix (cap 256), straddling the power-of-two boundary.
         let conv_prefix_boundary = vec![
             json!({"role": "system", "name": "s", "content": "x"}),
             msg("user", "u".to_string()),
-            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            msg("assistant", "a".to_string()),
             msg("user", "u".to_string()),
-            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            msg("assistant", "a".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
             msg("user", "u".to_string()),
         ];
 
@@ -6947,30 +7003,38 @@ mod tests {
         };
 
         for (label, msgs, p, prefix, want_len, want_cap) in [
-            ("a", &conv_a, &p_plain, None, 38usize, 64usize),
-            ("b", &conv_b, &p_plain, None, 50, 64),
-            ("c", &conv_c, &p_plain, None, 374, 512),
-            ("e", &conv_e, &p_plain, None, 38, 64),
-            ("a_chat", &conv_a, &p_chat, None, 22, 32),
-            ("c_chat", &conv_c, &p_chat, None, 304, 512),
-            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 39, 64),
-            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 38, 64),
-            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 23, 32),
-            ("c_reasoning", &conv_c_reasoning, &p_plain, None, 383, 512),
+            ("a", &conv_a, &p_plain, None, 22usize, 32usize),
+            ("b", &conv_b, &p_plain, None, 30, 64),
+            ("c", &conv_c, &p_plain, None, 282, 512),
+            ("e", &conv_e, &p_plain, None, 22, 32),
+            ("a_chat", &conv_a, &p_chat, None, 14, 16),
+            ("c_chat", &conv_c, &p_chat, None, 220, 512),
+            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 23, 32),
+            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 22, 32),
+            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 15, 32),
+            ("c_reasoning", &conv_c_reasoning, &p_plain, None, 291, 512),
             (
                 "tool_history_no_tools",
                 &conv_tool_no_decl,
                 &p_plain,
                 None,
-                431,
+                343,
                 512,
+            ),
+            (
+                "prefix_pow2_boundary_none",
+                &conv_prefix_boundary,
+                &p_chat,
+                None,
+                108,
+                128,
             ),
             (
                 "prefix_pow2_boundary",
                 &conv_prefix_boundary,
-                &p_plain,
+                &p_chat,
                 Some("pfx"),
-                129,
+                109,
                 256,
             ),
             (
@@ -6978,17 +7042,17 @@ mod tests {
                 &conv_20_user_tools,
                 &p_tools_chat_nogen,
                 None,
+                168,
                 256,
-                512,
             ),
-            ("thirty_five_turns", &conv_35, &p_plain, None, 650, 1024),
+            ("thirty_five_turns", &conv_35, &p_plain, None, 498, 1024),
             (
                 "par_7_zero_arg_calls",
                 &conv_par_7_zero_arg,
                 &p_chat_nogen,
                 None,
-                254,
-                256,
+                250,
+                512,
             ),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
@@ -7012,15 +7076,29 @@ mod tests {
                 rendered.segments.capacity(),
                 rendered.segments.len()
             );
+            match label {
+                "a_prefix" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 25),
+                "prefix_pow2_boundary_none" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 128);
+                }
+                "prefix_pow2_boundary" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 129),
+                "twenty_user_declared_tools" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 208);
+                }
+                "c_chat" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 260),
+                "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
+                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 408),
+                _ => {}
+            }
         }
 
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let d_rendered =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_d), &p_tools, None)
                 .expect("shape d");
-        assert_eq!(d_rendered.segments.len(), 534);
+        assert_eq!(d_rendered.segments.len(), 442);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 512);
-        assert_eq!(d_rendered.segments.capacity(), 1024);
+        assert_eq!(d_rendered.segments.capacity(), 512);
 
         let empty_tools: [Value; 0] = [];
         for model in [KimiXtml::K3, KimiXtml::K31] {
@@ -7066,8 +7144,8 @@ mod tests {
             ..Default::default()
         };
         let r_null = render_xtml(KimiXtml::K3, &one_user, &p_null_nogen, None).expect("null te");
-        assert_eq!(r_null.segments.len(), 12);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 12);
+        assert_eq!(r_null.segments.len(), 8);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 10);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 16);
         assert_eq!(r_null.segments.capacity(), 16);
 
@@ -7079,10 +7157,10 @@ mod tests {
             ..Default::default()
         };
         let r_re = render_xtml(KimiXtml::K3, &one_user, &p_re_gen, None).expect("re high");
-        assert_eq!(r_re.segments.len(), 38);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 38);
-        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
-        assert_eq!(r_re.segments.capacity(), 64);
+        assert_eq!(r_re.segments.len(), 22);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 24);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 32);
+        assert_eq!(r_re.segments.capacity(), 32);
 
         for (label, model, kw, default_eff, want_eff) in [
             ("absent_bare", KimiXtml::K3, vec![], None, None),
@@ -7188,12 +7266,13 @@ mod tests {
                 ..Default::default()
             };
             let rendered = render_xtml(model, &one_user, &p_case, default_eff).expect(label);
-            let want_len = if want_eff.is_some() { 28 } else { 12 };
+            let want_len = if want_eff.is_some() { 16 } else { 8 };
+            let want_raw = if want_eff.is_some() { 18 } else { 10 };
             let want_start = if want_eff.is_some() { 32 } else { 16 };
             assert_eq!(rendered.segments.len(), want_len, "effort len {label}");
             assert_eq!(
                 RAW_SEGMENT_ESTIMATE.with(Cell::get),
-                want_len,
+                want_raw,
                 "effort raw {label}"
             );
             assert_eq!(
@@ -7237,9 +7316,140 @@ mod tests {
             None,
         )
         .expect("dirty 10");
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 180);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 252);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
         assert_eq!(r_dirty_10.segments.capacity(), 256);
+
+        // Named alternating turns straddle 128/256 (chat) and 256/512 (thinking).
+        let mut named_chat_10 = Vec::with_capacity(10);
+        for _ in 0..5 {
+            named_chat_10.push(json!({"role": "user", "name": "u", "content": "hi"}));
+            named_chat_10.push(json!({"role": "assistant", "name": "a", "content": "ok"}));
+        }
+        let r_named_chat = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&named_chat_10),
+            &p_chat_nogen,
+            None,
+        )
+        .expect("named chat 10");
+        assert_eq!(r_named_chat.segments.len(), 130);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
+        assert_eq!(r_named_chat.segments.capacity(), 256);
+
+        let mut named_think_16 = Vec::with_capacity(16);
+        for _ in 0..8 {
+            named_think_16.push(json!({"role": "user", "name": "u", "content": "hi"}));
+            named_think_16.push(json!({
+                "role": "assistant",
+                "name": "a",
+                "reasoning_content": "plan",
+                "content": "ok"
+            }));
+        }
+        let p_think_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let r_named_think =
+            render_xtml(KimiXtml::K3, &named_think_16, &p_think_nogen, None).expect("named think");
+        assert_eq!(r_named_think.segments.len(), 264);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 264);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 512);
+        assert_eq!(r_named_think.segments.capacity(), 512);
+
+        // Short chat with active and ignored `tool_choice` / `response_format` kwargs.
+        let named_pair = [
+            json!({"role": "user", "name": "u", "content": "hi"}),
+            json!({"role": "assistant", "name": "a", "content": "ok"}),
+        ];
+        for (label, kw, want_len, want_raw, want_cap) in [
+            (
+                "tc_req",
+                vec![("tool_choice", json!("required"))],
+                34usize,
+                34usize,
+                64usize,
+            ),
+            ("tc_none", vec![("tool_choice", json!("none"))], 34, 34, 64),
+            ("tc_auto", vec![("tool_choice", json!("auto"))], 26, 26, 32),
+            (
+                "rf_obj",
+                vec![("response_format", json!({"type": "json_object"}))],
+                34,
+                34,
+                64,
+            ),
+            (
+                "rf_text",
+                vec![("response_format", json!({"type": "text"}))],
+                26,
+                26,
+                32,
+            ),
+            (
+                "rf_null",
+                vec![("response_format", Value::Null)],
+                26,
+                26,
+                32,
+            ),
+            (
+                "tc_and_rf_schema",
+                vec![
+                    ("tool_choice", json!("required")),
+                    (
+                        "response_format",
+                        json!({"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}),
+                    ),
+                ],
+                42,
+                42,
+                64,
+            ),
+        ] {
+            let map: HashMap<String, Value> =
+                kw.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let p_kw = ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(false),
+                template_kwargs: Some(&map),
+                ..Default::default()
+            };
+            let out = render_kimi_k3_xtml_prompt_cow(
+                KimiXtml::K3,
+                Cow::Borrowed(&named_pair),
+                &p_kw,
+                None,
+            )
+            .expect(label);
+            assert_eq!(out.segments.len(), want_len, "{label} len");
+            assert_eq!(
+                RAW_SEGMENT_ESTIMATE.with(Cell::get),
+                want_raw,
+                "{label} raw"
+            );
+            assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), want_cap, "{label} cap");
+            assert_eq!(out.segments.capacity(), want_cap, "{label} no realloc");
+        }
+
+        // Standalone tool results reserve 20 slots each without pairing.
+        let standalone_tools: Vec<Value> = (0..3)
+            .map(|i| json!({"role": "tool", "tool": "fn_x", "content": format!("r{i}")}))
+            .collect();
+        let r_tools_only = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&standalone_tools),
+            &p_chat_nogen,
+            None,
+        )
+        .expect("standalone tools");
+        assert_eq!(r_tools_only.segments.len(), 60);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 60);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
+        assert_eq!(r_tools_only.segments.capacity(), 64);
 
         let p_quiet = ChatTemplateParams {
             thinking: Some(false),
@@ -7989,6 +8199,102 @@ mod tests {
                 .expect_err("chat bad call name")
                 .to_string(),
             CALL_NAME_ERR
+        );
+    }
+    pub(crate) fn push_coalesced_and_piecewise_message_tags(
+        role: &str,
+        name: Option<&str>,
+        coalesced: &mut Vec<PromptSegment>,
+        piecewise: &mut Vec<PromptSegment>,
+    ) {
+        let (role_tags, role_attr) = match role {
+            "user" => (ROLE_USER, static_attr!("user")),
+            "system" => (ROLE_SYSTEM, static_attr!("system")),
+            "assistant" => (ROLE_ASSISTANT, static_attr!("assistant")),
+            other => panic!("unexpected role {other}"),
+        };
+        push_open_message(coalesced, role_tags, name);
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            push_open_tag(
+                piecewise,
+                "message",
+                &[
+                    ("role", AttrVal::Static(role_attr)),
+                    ("name", AttrVal::Dynamic(n)),
+                ],
+            );
+        } else {
+            push_open_tag(
+                piecewise,
+                "message",
+                &[("role", AttrVal::Static(role_attr))],
+            );
+        }
+        for (sys_tag, sys_attr) in [
+            (k3_tags::SYS_TOOL_DECLARE, static_attr!("tool-declare")),
+            (
+                k3_tags::SYS_THINKING_EFFORT,
+                static_attr!("thinking-effort"),
+            ),
+            (k3_tags::SYS_TOOL_CHOICE, static_attr!("tool-choice")),
+            (
+                k3_tags::SYS_RESPONSE_FORMAT,
+                static_attr!("response-format"),
+            ),
+        ] {
+            push_static_open_tag(coalesced, sys_tag);
+            push_open_tag(
+                piecewise,
+                "message",
+                &[
+                    ("role", AttrVal::Static(static_attr!("system"))),
+                    ("type", AttrVal::Static(sys_attr)),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn coalesced_message_open_tags_preserve_piecewise_seams_and_counts() {
+        fn expand_pieces(segments: &[PromptSegment]) -> Vec<(bool, &str)> {
+            let mut out = Vec::new();
+            for s in segments {
+                let text = s.text.as_str();
+                let seams = s.seam_offsets();
+                if seams.is_empty() {
+                    out.push((s.allow_special, text));
+                } else {
+                    let mut pos = 0usize;
+                    for &end in seams {
+                        let end = usize::from(end);
+                        out.push((s.allow_special, &text[pos..end]));
+                        pos = end;
+                    }
+                    out.push((s.allow_special, &text[pos..]));
+                }
+            }
+            out
+        }
+        for role in ["user", "system", "assistant"] {
+            for name in [None, Some(""), Some("alice"), Some("a&\"b")] {
+                let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                push_coalesced_and_piecewise_message_tags(role, name, &mut coal, &mut piece);
+                assert_eq!(
+                    expand_pieces(&coal),
+                    expand_pieces(&piece),
+                    "role={role} name={name:?}"
+                );
+            }
+        }
+        let mut empty_val = Vec::new();
+        push_open_tag_dyn(&mut empty_val, k3_tags::ROLE_USER_NAME, "", k3_tags::QUOTE);
+        assert_eq!(empty_val.len(), 4);
+        assert_eq!(empty_val[1].text.as_str(), "message role=\"user\" name=\"");
+        assert_eq!(empty_val[2].text.as_str(), "\"");
+        assert!(!PromptSegment::from_static_tag(k3_tags::THINK).has_seams());
+        assert_eq!(
+            PromptSegment::from_static_tag(k3_tags::THINK).seam_offsets(),
+            &[] as &[u8]
         );
     }
 }
