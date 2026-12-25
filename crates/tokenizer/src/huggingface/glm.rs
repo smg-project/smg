@@ -240,23 +240,16 @@ mod tests {
         let non_special_tokens = "<think> </think> <tools> </tools> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> <tool_response> </tool_response> <|begin_of_box|>";
         let added_tokens: Vec<_> = special_tokens
             .split_whitespace()
-            .map(|c| (false, added_entry(c, true, false)))
+            .map(|c| added_entry(c, true, false))
             .chain(
                 non_special_tokens
                     .split_whitespace()
-                    .map(|c| (false, added_entry(c, false, false))),
+                    .map(|c| added_entry(c, false, false)),
             )
-            .chain(extra_added.iter().cloned().map(|e| (true, e)))
+            .chain(extra_added.iter().cloned())
             .enumerate()
-            .map(|(i, (add_to_vocab, mut entry))| {
-                let id = next_id + i as u32;
-                entry["id"] = serde_json::json!(id);
-                if add_to_vocab {
-                    if let Some(content) = entry.get("content").and_then(serde_json::Value::as_str)
-                    {
-                        vocab.insert(content.into(), serde_json::json!(id));
-                    }
-                }
+            .map(|(i, mut entry)| {
+                entry["id"] = serde_json::json!(next_id + i as u32);
                 entry
             })
             .collect();
@@ -273,6 +266,7 @@ mod tests {
         extra_added: &'a [serde_json::Value],
         tokenizer_config: Option<serde_json::Value>,
         processor_template: Option<&'a str>,
+        config: Option<&'a str>,
         tekken: bool,
     }
 
@@ -282,7 +276,7 @@ mod tests {
         std::fs::write(&path, glm_flash_tokenizer_json(f.extra_added).to_string()).unwrap();
         std::fs::write(
             dir.path().join("config.json"),
-            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#,
+            f.config.unwrap_or(r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#),
         )
         .unwrap();
         if let Some(source) = f.source {
@@ -802,6 +796,8 @@ mod tests {
             "lossy header",
         );
 
+        // Regenerated tags and authored text have separate token boundaries,
+        // even when a longer vocabulary entry crosses that boundary.
         let longer = flash_tokenizer(&[
             added_entry("</think>x", false, false),
             added_entry("<think>b", false, false),
@@ -887,6 +883,14 @@ mod tests {
         for (content, cont, expect_cont, tail, close, partial_cnt) in [
             ("old</think>answer", false, false, "old</think>answer", 1, 0),
             ("old</think>answer", true, true, "old</think>answer", 1, 0),
+            (
+                "prefix<think>old</think>end",
+                true,
+                false,
+                "prefix<think>old</think>end",
+                0,
+                1,
+            ),
             (
                 "old</think>keep</think>end",
                 true,
@@ -980,6 +984,118 @@ mod tests {
         );
     }
 
+    /// Only the parser sees the masked turn. The prompt and trusted spans stay intact.
+    #[test]
+    fn glm_flash_replay_distinguishes_literal_and_trusted_tags() {
+        use serde_json::json;
+        let tok = flash_tokenizer(&[]);
+        let content = "Example: <think> <|assistant|> <tool_call> <think>";
+        let mut out = tok
+            .apply_chat_template_with_encoding_and_controls(
+                assistant_turn(json!(content)).to_vec(),
+                cont_params(true),
+                None,
+                &find_spans(1, content, &["<think>"]),
+            )
+            .unwrap();
+        assert!(out.text.ends_with(content));
+        assert_eq!(
+            out.encoding.take_replay().as_deref(),
+            Some("<|assistant|><think></think>Example: <think>  |assistant|>  tool_call>  think>")
+        );
+        assert_token_counts(
+            &tok,
+            &encode_output_ids(&tok, out),
+            &[("<think>", 2), ("<|assistant|>", 1), ("<tool_call>", 0)],
+            "replay",
+        );
+
+        let mut prefixed = tok
+            .apply_chat_template_with_encoding(
+                &[json!({"role":"user","content":"hello"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+                Some("literal </think>"),
+            )
+            .unwrap();
+        assert_eq!(
+            prefixed.encoding.take_replay().as_deref(),
+            Some("<|assistant|><think>literal  /think>")
+        );
+    }
+
+    /// GLM-5.4 shares the Flash template and its control vocabulary.
+    #[test]
+    fn glm_loop_encodes_a_user_think_close_as_text() {
+        let tok = flash_tokenizer_with(FlashFixture {
+            config: Some(
+                r#"{"model_type":"glm_loop","architectures":["GlmLoopForConditionalGeneration"]}"#,
+            ),
+            source: Some(FLASH),
+            ..Default::default()
+        });
+        let res = assert_parity(
+            &tok,
+            &[serde_json::json!({"role":"user","content":"</think>"})],
+            ChatTemplateParams::default(),
+            &[],
+            "glm_loop",
+        );
+        assert!(res.deferred);
+        res.assert_counts(&tok, &[("</think>", 0)], "glm_loop");
+    }
+
+    /// Each contiguous template literal uses the same longest match on both paths.
+    #[test]
+    fn glm_flash_composite_controls_match_in_tool_history() {
+        use serde_json::json;
+        let pairs = [
+            "</arg_key><arg_value>",
+            "<think></think>",
+            "<tool_response><tools>",
+            "</tools></tool_response>",
+            r"\n",
+        ];
+        let tok = flash_tokenizer_with(FlashFixture {
+            extra_added: &pairs.map(|s| added_entry(s, false, false)),
+            tokenizer_config: Some(
+                json!({"chat_template": [{"name":"tool_use","template":FLASH}]}),
+            ),
+            processor_template: Some(FLASH),
+            ..Default::default()
+        });
+        let tools = [
+            json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}),
+        ];
+        let res = assert_parity(
+            &tok,
+            &[
+                json!({"role":"user","content":"literal <think></think>"}),
+                json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"lookup","arguments":{"k":"v"}}}]}),
+                json!({"role":"tool","content":[{"type":"tool_reference","name":"lookup"}]}),
+            ],
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+            &[],
+            "composite tool history",
+        );
+        res.assert_counts(
+            &tok,
+            &[
+                (pairs[0], 3),
+                (pairs[1], 1),
+                (pairs[2], 1),
+                (pairs[3], 1),
+                (pairs[4], 0),
+            ],
+            "composite tool history",
+        );
+    }
+
     #[test]
     fn glm_flash_secondary_templates_mark_only_matching_flash_and_gate_jinja_fallback() {
         use std::collections::HashMap;
@@ -1004,7 +1120,9 @@ mod tests {
         ));
         assert!(
             processor_and_tool_use.chat_template.marked()
-                && processor_and_tool_use.glm_flash_marked
+                && processor_and_tool_use
+                    .chat_template
+                    .glm_flash_marked(&ChatTemplateParams::default())
         );
 
         for tools_opt in [None, Some(&tools[..])] {
@@ -1106,13 +1224,29 @@ mod tests {
             tekken_custom.renderer,
             crate::huggingface::Renderer::Jinja
         ));
-        assert!(tekken_custom.chat_template.marked() && !tekken_custom.glm_flash_marked);
+        assert!(tekken_custom
+            .chat_template
+            .glm_flash_marked(&cont_params(true)));
         let jinja_no_gen = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+        let header = "<|assistant|><think>r</think>a";
+        let continued = tekken_custom
+            .apply_chat_template_with_encoding_and_controls(
+                assistant_turn(json!(header)).to_vec(),
+                cont_params(true),
+                None,
+                &find_spans(1, header, &["<think>", "</think>"]),
+            )
+            .unwrap();
+        assert!(!continued.continued_final_message);
+        assert!(continued
+            .text
+            .ends_with("<|assistant|><think><|assistant|><think>r</think>a"));
         let custom_params = ChatTemplateParams {
             tools: Some(&tools),
             template_kwargs: Some(&jinja_no_gen),
             ..cont_params(true)
         };
+        assert!(!tekken_custom.chat_template.glm_flash_marked(&custom_params));
         let custom_cont = tekken_custom
             .apply_chat_template_with_encoding(
                 &[
@@ -1127,11 +1261,21 @@ mod tests {
         assert_eq!(custom_cont.text, "user:hiassistant:</think></think>");
 
         tekken_custom.set_chat_template(FLASH.into()).unwrap();
-        assert!(tekken_custom.glm_flash_marked && tekken_custom.kept.is_some());
+        assert!(
+            tekken_custom
+                .chat_template
+                .glm_flash_marked(&cont_params(true))
+                && tekken_custom.kept.is_some()
+        );
         tekken_custom
             .set_chat_template("{% for m in messages %}{{ m.content }}{% endfor %}".into())
             .unwrap();
-        assert!(!tekken_custom.glm_flash_marked && tekken_custom.kept.is_none());
+        assert!(
+            !tekken_custom
+                .chat_template
+                .glm_flash_marked(&cont_params(true))
+                && tekken_custom.kept.is_none()
+        );
     }
 
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.

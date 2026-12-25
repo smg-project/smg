@@ -106,6 +106,50 @@ pub(crate) const FLASH_CONTROL_SPELLINGS: &[&str] = &[
     "<|end_of_audio|>",
 ];
 
+/// Hide literal GLM terminals from the text parser, stopping at the last
+/// structural assistant header. A single control can cover several tags.
+pub(crate) fn replay_turn(
+    text: &str,
+    controls: &[std::ops::Range<usize>],
+    is_added: impl Fn(&str) -> bool,
+) -> Option<Box<str>> {
+    let mut spans = controls.iter().rev().peekable();
+    let mut start = 0;
+    let mut literals = Vec::new();
+    for (at, _) in text.rmatch_indices('<') {
+        let Some(tag) = [
+            ASSISTANT,
+            THINK_OPEN,
+            THINK_CLOSE,
+            TOOL_CALL_OPEN,
+            TOOL_CALL_CLOSE,
+        ]
+        .into_iter()
+        .find(|tag| text[at..].starts_with(tag)) else {
+            continue;
+        };
+        while spans.peek().is_some_and(|span| span.start > at) {
+            spans.next();
+        }
+        if spans.peek().is_some_and(|span| span.end >= at + tag.len()) || !is_added(tag) {
+            if tag == ASSISTANT {
+                start = at;
+                break;
+            }
+        } else {
+            literals.push(at);
+        }
+    }
+    if literals.is_empty() {
+        return None;
+    }
+    let mut replay = text[start..].to_owned();
+    for at in literals {
+        replay.replace_range(at - start..at - start + 1, " ");
+    }
+    Some(replay.into_boxed_str())
+}
+
 /// The tool instruction text around the tool definitions, built once from the
 /// tags at first use.
 static TOOLS_PREFIX: LazyLock<String> = LazyLock::new(|| {
@@ -118,6 +162,16 @@ static TOOLS_SUFFIX: LazyLock<String> = LazyLock::new(|| {
         "{TOOLS_CLOSE}\n\nFor each function call, output the function name and arguments within the following XML format:\n{TOOL_CALL_OPEN}{{function-name}}{ARG_KEY_OPEN}{{arg-key-1}}{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{arg-value-1}}{ARG_VALUE_CLOSE}{ARG_KEY_OPEN}{{arg-key-2}}{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{arg-value-2}}{ARG_VALUE_CLOSE}...{TOOL_CALL_CLOSE}"
     )
 });
+
+// Keep the same literal boundaries as the Flash template so a vocabulary
+// entry spanning adjacent tags wins the same longest match on both paths.
+static REFERENCE_OPEN: LazyLock<String> =
+    LazyLock::new(|| format!("{TOOL_RESPONSE_OPEN}{TOOLS_OPEN}\n"));
+static REFERENCE_CLOSE: LazyLock<String> =
+    LazyLock::new(|| format!("{TOOLS_CLOSE}{TOOL_RESPONSE_CLOSE}"));
+static ARG_SEPARATOR: LazyLock<String> =
+    LazyLock::new(|| format!("{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}"));
+static EMPTY_THOUGHT: LazyLock<String> = LazyLock::new(|| format!("{THINK_OPEN}{THINK_CLOSE}"));
 
 fn text(value: &Value) -> String {
     match value {
@@ -295,14 +349,11 @@ fn reference_response(
         bail!("Rendering a tool_reference requires tools");
     }
     let mut out = String::new();
-    context.literal(&mut out, TOOL_RESPONSE_OPEN);
-    context.literal(&mut out, TOOLS_OPEN);
-    out.push('\n');
+    context.literal(&mut out, &REFERENCE_OPEN);
     for reference in refs.as_array().into_iter().flatten() {
         tools.write_named(reference.get("name"), &mut out)?;
     }
-    context.literal(&mut out, TOOLS_CLOSE);
-    context.literal(&mut out, TOOL_RESPONSE_CLOSE);
+    context.literal(&mut out, &REFERENCE_CLOSE);
     Ok(out)
 }
 
@@ -430,8 +481,7 @@ fn tool_call(out: &mut String, call: &Value, context: &RenderContext<'_>) -> Res
     for (key, value) in arguments {
         context.literal(out, ARG_KEY_OPEN);
         out.push_str(key);
-        context.literal(out, ARG_KEY_CLOSE);
-        context.literal(out, ARG_VALUE_OPEN);
+        context.literal(out, &ARG_SEPARATOR);
         if let Some(value) = value.as_str() {
             out.push_str(value);
         } else {
@@ -712,7 +762,6 @@ fn render_inner(
             }
             "assistant" => {
                 context.literal(&mut out, ASSISTANT);
-                context.literal(&mut out, THINK_OPEN);
                 let mut content = visible_text(&message["content"], context);
                 let mut reasoning = message["reasoning_content"].as_str().map(str::to_owned);
                 if reasoning.is_none() && content.contains(THINK_CLOSE) {
@@ -732,12 +781,15 @@ fn render_inner(
                         .unwrap_or_default()
                         .to_owned();
                 }
-                if !clear_thinking || last_user.is_none_or(|last| index > last) {
-                    if let Some(reasoning) = reasoning {
-                        out.push_str(&reasoning);
-                    }
+                if let Some(reasoning) = reasoning
+                    .filter(|_| !clear_thinking || last_user.is_none_or(|last| index > last))
+                {
+                    context.literal(&mut out, THINK_OPEN);
+                    out.push_str(&reasoning);
+                    context.literal(&mut out, THINK_CLOSE);
+                } else {
+                    context.literal(&mut out, &EMPTY_THOUGHT);
                 }
-                context.literal(&mut out, THINK_CLOSE);
                 // Match MiniJinja pycompat's str.strip (Rust whitespace); the
                 // shared continuation cut separately follows Python whitespace.
                 out.push_str(content.trim());

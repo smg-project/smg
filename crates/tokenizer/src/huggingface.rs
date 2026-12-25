@@ -176,8 +176,6 @@ pub struct HuggingFaceTokenizer {
     /// template renders the prompt: a renderer with an encoder of its own
     /// writes controls no template holds.
     kept: Option<Box<[u32]>>,
-    /// Whether `chat_template` was marked as the official GLM Flash template.
-    glm_flash_marked: bool,
 }
 
 /// Load-time constructor for [`Decoder::sequence_decoder`].
@@ -1890,19 +1888,20 @@ impl HuggingFaceTokenizer {
             .parent()
             .is_some_and(|dir| dir.join("tekken.json").is_file());
         let mut kept = None;
-        let mut glm_flash_marked = false;
         let special_tokens_marked = if let Some(written) = glm::Checkpoint::mark_outputs(
             glm.as_ref(),
             || core.added(),
             &mut chat_template,
             &special_tokens,
         )? {
-            glm_flash_marked = true;
             kept = core.kept(&written);
             Some(marks::marked_special_tokens(&special_tokens))
         } else if structural_controls {
             if let Some(controls) = core.added() {
-                chat_template.mark_controls(controls)?;
+                chat_template.mark_structural_controls(
+                    controls,
+                    matches!(glm, Some(glm::Checkpoint::Flash)),
+                )?;
             }
             Some(marks::marked_special_tokens(&special_tokens))
         } else {
@@ -1950,7 +1949,6 @@ impl HuggingFaceTokenizer {
             structural_controls,
             special_tokens_marked,
             kept,
-            glm_flash_marked,
         })
     }
 
@@ -2692,7 +2690,6 @@ impl HuggingFaceTokenizer {
             structural_controls: false,
             special_tokens_marked: None,
             kept: None,
-            glm_flash_marked: false,
         }
     }
 
@@ -2845,7 +2842,7 @@ impl HuggingFaceTokenizer {
             if marked_jinja { control_spans } else { &[] },
             marked_jinja.then(|| self.core.added()).flatten(),
         )?;
-        let (messages, force_fallback) = if self.glm_flash_marked {
+        let (messages, force_fallback) = if self.chat_template.glm_flash_marked(&params) {
             glm53::prepare_marked_messages(
                 messages,
                 params.continue_final_message,
@@ -4345,6 +4342,7 @@ impl HuggingFaceTokenizer {
         // header read from the marked render after preprocessing.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
+        let flash = self.chat_template.glm_flash_marked(&params);
         let (mut marked, continued_final_message) =
             self.render_marked_with_controls(messages, params, control_spans)?;
         let generation_prompt = match self.renderer {
@@ -4392,9 +4390,12 @@ impl HuggingFaceTokenizer {
                 segments = marks::with_kept(segments, added, kept);
             }
             let core = Arc::clone(&self.core);
-            PromptEncoding::Deferred(EncodeJob::new(move || {
-                core.encode_segments(&segments).map(Encoding::Plain)
-            }))
+            let mut job =
+                EncodeJob::new(move || core.encode_segments(&segments).map(Encoding::Plain));
+            if flash {
+                job.replay = glm53::replay_turn(&text, &controls, |tag| self.core.is_added(tag));
+            }
+            PromptEncoding::Deferred(job)
         };
         Ok(ChatTemplateOutput {
             text,
@@ -4742,7 +4743,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         // checkpoint's own was at load: one that builds its control spellings
         // is marked, any other renders plain.
         let core = &self.core;
-        self.glm_flash_marked = glm_flash_written.is_some();
         if let Some(written) = glm_flash_written {
             self.kept = core.kept(&written);
             self.special_tokens_marked = Some(marks::marked_special_tokens(&self.special_tokens));

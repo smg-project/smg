@@ -226,6 +226,8 @@ pub(crate) struct ProcessingState {
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
     /// endpoint's preparation reads no prompt; a decision then replays itself.
     pub prompt_thought: Option<PromptReplay>,
+    /// Parser-only view of the last turn, consumed when assigning the response reader.
+    pub replay_turn: Option<Box<str>>,
     /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 

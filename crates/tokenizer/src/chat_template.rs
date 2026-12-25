@@ -6553,6 +6553,8 @@ pub struct ChatTemplateState {
     /// The templates are compiled with their control spellings marked (see
     /// [`Self::mark_controls`]).
     marked: bool,
+    /// This template uses the Flash output literals and legacy reasoning split.
+    glm_flash_marked: bool,
     /// Every name the default template reads (see [`Self::reads`]); `None`
     /// where the template did not parse, the names being unknown.
     names_read: Option<HashSet<String>>,
@@ -6621,6 +6623,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read,
             writes_built_constants,
             original_source,
@@ -6839,6 +6842,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read: None,
             writes_built_constants: false,
             original_source: None,
@@ -7140,7 +7144,18 @@ impl ChatTemplateState {
     /// than in its output would compare against the marked spelling; the
     /// templates of such a family write their spellings only.
     pub(crate) fn mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
-        if let Some(env) = &self.env {
+        self.mark_structural_controls(controls, false)
+    }
+
+    /// Mixed checkpoints may select Flash for just one of the two tool modes.
+    pub(crate) fn mark_structural_controls(
+        &mut self,
+        controls: &AddedTokens,
+        flash: bool,
+    ) -> Result<()> {
+        if flash && self.is_glm_flash()? {
+            self.mark_flash_literals(controls, &mut Vec::new())?;
+        } else if let Some(env) = &self.env {
             let tmpl = env.get_template("chat")?;
             let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
@@ -7153,60 +7168,53 @@ impl ChatTemplateState {
             .into_iter()
             .flatten()
         {
-            nested.mark_controls(controls)?;
+            nested.mark_structural_controls(controls, flash)?;
         }
         Ok(())
     }
 
-    /// Returns whether this template and every present secondary template
-    /// (`tool_use`, `processor`) match the official GLM Flash template.
-    fn is_glm_flash_only(&self) -> Result<bool> {
-        use crate::encoders::glm53;
+    /// Whether the selected template needs the Flash continuation rules.
+    pub(crate) fn glm_flash_marked(&self, params: &ChatTemplateParams) -> bool {
+        self.template_for(params).glm_flash_marked
+    }
 
+    /// Match the original template before compiling the marked copy.
+    fn is_glm_flash(&self) -> Result<bool> {
+        use crate::encoders::glm53;
         let Some(env) = &self.env else {
             return Ok(false);
         };
         let template = env.get_template("chat")?;
-        if glm53::Template::detect(self.source_of(&template)) != Some(glm53::Template::Flash) {
-            return Ok(false);
-        }
-        for secondary in [&self.tool_use, &self.processor].into_iter().flatten() {
-            if !secondary.is_glm_flash_only()? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(glm53::Template::detect(self.source_of(&template)) == Some(glm53::Template::Flash))
     }
 
-    /// GLM Flash compares and splits on unmarked delimiters in its statements.
-    /// In the official Flash template, a delimiter spelled in raw output or a
-    /// string literal of a print expression is written to the prompt.
+    /// Only an all-Flash checkpoint shares the same retained vocabulary across templates.
     pub(crate) fn mark_glm_flash_outputs(
         &mut self,
         controls: &AddedTokens,
         special_tokens: &SpecialTokens,
     ) -> Result<Option<Vec<String>>> {
         use crate::encoders::glm53;
-
-        let Some(env) = &self.env else {
-            return Ok(None);
-        };
-        let template = env.get_template("chat")?;
-        if glm53::Template::detect(self.source_of(&template)) != Some(glm53::Template::Flash) {
-            return Ok(None);
-        }
-        for secondary in [&self.tool_use, &self.processor].into_iter().flatten() {
-            if !secondary.is_glm_flash_only()? {
-                tracing::debug!(
-                    has_tool_use = self.tool_use.is_some(),
-                    has_processor = self.processor.is_some(),
-                    "skipping GLM Flash control output marking because a distinct secondary template is present"
-                );
+        for state in [
+            Some(&*self),
+            self.tool_use.as_deref(),
+            self.processor.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !state.is_glm_flash()? {
                 return Ok(None);
             }
         }
         let mut written = Vec::new();
-        self.mark_glm_flash_outputs_unchecked(controls, &mut written)?;
+        self.mark_flash_literals(controls, &mut written)?;
+        for secondary in [&mut self.tool_use, &mut self.processor]
+            .into_iter()
+            .flatten()
+        {
+            secondary.mark_flash_literals(controls, &mut written)?;
+        }
         let named = [
             &special_tokens.bos_token,
             &special_tokens.eos_token,
@@ -7226,7 +7234,9 @@ impl ChatTemplateState {
         Ok(Some(written))
     }
 
-    fn mark_glm_flash_outputs_unchecked(
+    /// Flash compares unmarked delimiters in statements. Mark only output data
+    /// and the decoded strings in print expressions, then quote those strings again.
+    fn mark_flash_literals(
         &mut self,
         controls: &AddedTokens,
         written: &mut Vec<String>,
@@ -7244,40 +7254,35 @@ impl ChatTemplateState {
                     Token::VariableEnd => printing = false,
                     _ => {}
                 }
-                if matches!(token, Token::TemplateData(_))
-                    || (printing && matches!(token, Token::Str(_) | Token::String(_)))
-                {
-                    let start = span.start_offset as usize;
-                    let end = span.end_offset as usize;
-                    marked.push_str(&source[cursor..start]);
-                    let slice = &source[start..end];
-                    let mut pos = 0;
-                    for range in controls.ranges(slice) {
-                        marked.push_str(&slice[pos..range.start]);
-                        let spelling = &slice[range.clone()];
-                        if !written.iter().any(|s| s == spelling) {
-                            written.push(spelling.to_owned());
-                        }
-                        marked.push(marks::START);
-                        marked.push_str(spelling);
-                        marked.push(marks::END);
-                        pos = range.end;
+                let slice = match &token {
+                    Token::TemplateData(data) => *data,
+                    Token::Str(s) if printing => *s,
+                    Token::String(s) if printing => s.as_ref(),
+                    _ => continue,
+                };
+                let Cow::Owned(literal) = marks::mark_controls(slice, controls) else {
+                    continue;
+                };
+                for range in controls.ranges(slice) {
+                    let spelling = &slice[range];
+                    if !written.iter().any(|s| s == spelling) {
+                        written.push(spelling.to_owned());
                     }
-                    marked.push_str(&slice[pos..]);
-                    cursor = end;
                 }
+                marked.push_str(&source[cursor..span.start_offset as usize]);
+                if printing {
+                    marked.push_str(&serde_json::to_string(&literal)?);
+                } else {
+                    marked.push_str(&literal);
+                }
+                cursor = span.end_offset as usize;
             }
             marked.push_str(&source[cursor..]);
             self.env = Some(build_environment(marked)?);
             self.original_source = None;
         }
         self.marked = true;
-        for secondary in [&mut self.tool_use, &mut self.processor]
-            .into_iter()
-            .flatten()
-        {
-            secondary.mark_glm_flash_outputs_unchecked(controls, written)?;
-        }
+        self.glm_flash_marked = true;
         Ok(())
     }
 
@@ -7450,6 +7455,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read: None,
             writes_built_constants: false,
             original_source: None,
@@ -7831,6 +7837,7 @@ impl ChatTemplateState {
         self.tool_use = None;
         self.processor = None;
         self.marked = false;
+        self.glm_flash_marked = false;
         self.settle_by_behaviour(boolean_toggle);
         Ok(())
     }
