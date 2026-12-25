@@ -9,8 +9,8 @@ use std::time::Duration;
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
 
 use crate::{
-    ServicerError, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
-    DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
+    ServicerError, ServicerTlsConfig, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
+    DEFAULT_ENGINE_SILENCE_TIMEOUT, DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
 };
 
 /// The settings of a servicer that do not depend on its engine: where it binds, where its engines
@@ -41,6 +41,9 @@ pub struct ServicerConfig {
     /// `smg-warmup-<ordinal>`, the form of a launcher that draws no nonce.
     /// ASCII letters and digits.
     pub warmup_nonce: Option<String>,
+    /// `None` serves plain HTTP/2. The metrics listener is plain either way, and so is the
+    /// listener of the SGLang `EncoderServer`, which has its own config.
+    pub tls: Option<ServicerTlsConfig>,
 }
 
 impl ServicerConfig {
@@ -63,6 +66,7 @@ impl ServicerConfig {
             engine_prefill_tokens_per_sec: DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
             metrics_bind_address: None,
             warmup_nonce: None,
+            tls: None,
         }
     }
 

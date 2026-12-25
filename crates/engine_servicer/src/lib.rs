@@ -33,6 +33,7 @@ mod stream;
 #[cfg(test)]
 #[path = "../tests/unit/testing.rs"]
 mod testing;
+mod tls;
 mod tokenizer_bundle;
 pub mod tokenspeed;
 mod trace_context;
@@ -60,6 +61,7 @@ pub use servicer_config::ServicerConfig;
 pub use sglang::{
     SglangMediaProcessor, SglangModelInfo, SglangServicerConfig, SglangServicerServer,
 };
+pub use tls::ServicerTlsConfig;
 pub use tokenspeed::{TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer};
 use tonic::Status;
 pub use trtllm::{TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer};

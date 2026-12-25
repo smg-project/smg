@@ -49,6 +49,12 @@ pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     }
 }
 
+pub(crate) fn set_nodelay(stream: &tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+    }
+}
+
 /// The proto integers a handshake figure is read into, each with the value
 /// it saturates at.
 pub(crate) trait ProtoInt: Copy + Default + PartialEq + TryFrom<u64> {
@@ -496,6 +502,7 @@ impl Server {
             engine_count,
             engine_startup_timeout,
             engine_startup_ceiling,
+            tls,
             ..
         } = config;
         let thread = ServerThread::start(
@@ -526,13 +533,13 @@ impl Server {
                     silence,
                     last_error,
                 }));
-                info!(%address, "{engine} gRPC servicer listening");
+                info!(%address, tls = tls.is_some(), "{engine} gRPC servicer listening");
                 // Graceful first: stop accepting, let open streams finish. A
                 // connected client's idle keepalive connection would hold a
                 // purely graceful shutdown forever, so the drain grace bounds
                 // it and the server future is dropped (connections closed)
                 // after.
-                let graceful = transport::Server::builder()
+                let router = transport::Server::builder()
                     // Router-preprocessed media arrives as multi-megabyte
                     // inline tensors; hyper's server defaults (1 MiB stream
                     // and connection windows, 16 KiB frames) would stall each
@@ -543,22 +550,28 @@ impl Server {
                     .initial_connection_window_size(Some(64 * 1024 * 1024))
                     .max_frame_size(Some(1024 * 1024))
                     .add_routes(routes)
-                    .add_service(HealthServer::new(health))
-                    .serve_with_incoming_shutdown(
+                    .add_service(HealthServer::new(health));
+                let stop_accepting = shutdown.clone().map(|_| ());
+                let result = match tls {
+                    Some(tls) => {
+                        let graceful = router
+                            .serve_with_incoming_shutdown(tls.incoming(listener), stop_accepting);
+                        serve_with_grace(graceful, shutdown).await
+                    }
+                    None => {
                         // tonic sets TCP_NODELAY only on listeners it owns; on
                         // this one Nagle would coalesce per-token frames into
                         // bursts whenever a connection is lightly loaded.
-                        TcpListenerStream::new(listener).map(|conn| {
+                        let plain = TcpListenerStream::new(listener).map(|conn| {
                             if let Ok(stream) = &conn {
-                                if let Err(error) = stream.set_nodelay(true) {
-                                    warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-                                }
+                                set_nodelay(stream);
                             }
                             conn
-                        }),
-                        shutdown.clone().map(|_| ()),
-                    );
-                let result = serve_with_grace(graceful, shutdown).await;
+                        });
+                        let graceful = router.serve_with_incoming_shutdown(plain, stop_accepting);
+                        serve_with_grace(graceful, shutdown).await
+                    }
+                };
                 // The handshake endpoint goes with the server, not with the
                 // runtime: a connect still waiting for its engine is ended
                 // here, so its socket drops while the runtime can still run
