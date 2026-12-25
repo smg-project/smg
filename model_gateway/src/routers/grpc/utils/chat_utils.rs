@@ -2517,8 +2517,8 @@ fn prepare_chat_template(
     needs_tool_descriptions: &dyn Fn() -> bool,
     clamps_effort: &dyn Fn() -> bool,
 ) -> Result<PreparedChat, PromptError> {
-    let content_format =
-        tokenizer.chat_template_content_format_for_request(request.tools.is_some());
+    let has_tools = request.tools.is_some();
+    let content_format = tokenizer.chat_template_content_format_for_request(has_tools);
     let (mut messages, mut split_index_map) = process_content_format_keyed(
         &request.messages,
         content_format,
@@ -2527,7 +2527,7 @@ fn prepare_chat_template(
         call_turns,
         message_index_map,
     )?;
-    let capabilities = tokenizer.renderer_capabilities();
+    let capabilities = tokenizer.renderer_capabilities_for_request(has_tools);
     // The Transformers contract gives renderers parsed objects for history
     // arguments. Some native renderers and Jinja templates read the raw string.
     if !capabilities.raw_tool_call_arguments {
@@ -2535,7 +2535,7 @@ fn prepare_chat_template(
             &mut messages,
             capabilities
                 .tool_call_arguments_policies
-                .for_tools(request.tools.is_some()),
+                .for_tools(has_tools),
         );
     }
 

@@ -993,9 +993,18 @@ pub trait Tokenizer: Encoder + Decoder {
         self.think_in_prefill()
     }
 
-    /// Renderer behaviours the gateway mirrors when it prepares a request.
+    /// General renderer capabilities. For a named pair, the raw argument flag
+    /// describes the with-tools template. Use [`Self::renderer_capabilities_for_request`]
+    /// when preparing a specific request.
     fn renderer_capabilities(&self) -> RendererCapabilities {
         RendererCapabilities::default()
+    }
+
+    /// Capabilities of the template selected for this request. An empty tools list
+    /// selects the same template as a populated one.
+    fn renderer_capabilities_for_request(&self, has_tools: bool) -> RendererCapabilities {
+        let _ = has_tools;
+        self.renderer_capabilities()
     }
 
     /// Whether the Messages API must pass its explicit thinking toggle in the renderer's boolean

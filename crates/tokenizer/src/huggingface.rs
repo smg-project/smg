@@ -4640,8 +4640,15 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// The profile's, or the Jinja template's with the media handling and
     /// tool-call argument policies resolved for this checkpoint.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.template_answers()
-            .renderer_capabilities(self.media_handling, self.tool_call_arguments_policies)
+        self.renderer_capabilities_for_request(true)
+    }
+
+    fn renderer_capabilities_for_request(&self, has_tools: bool) -> RendererCapabilities {
+        self.template_answers().renderer_capabilities(
+            self.media_handling,
+            self.tool_call_arguments_policies,
+            has_tools,
+        )
     }
 
     fn messages_thinking_overrides_effort(&self) -> bool {

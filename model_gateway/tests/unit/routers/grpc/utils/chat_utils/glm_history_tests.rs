@@ -273,7 +273,8 @@ fn swapping_glm_template_to_tojson_drops_back_to_strict_json() {
     );
 }
 
-/// Check the selected template with and without a reserved context override.
+/// A reserved kwarg may send rendering through Jinja. The request field
+/// still controls whether the official template appends a generation header.
 fn assert_slot_render(
     request: &mut ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
@@ -281,29 +282,38 @@ fn assert_slot_render(
 ) {
     use ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
 
-    for kwargs in [
-        None,
-        Some(HashMap::from([(
-            "add_generation_prompt".into(),
-            json!(false),
-        )])),
+    for (prompt, kwarg, expect_header) in [
+        (None, None, true),
+        (None, Some(false), true),
+        (Some(false), None, false),
+        (Some(false), Some(true), false),
     ] {
-        request.chat_template_kwargs = kwargs;
+        request.add_generation_prompt = prompt;
+        request.chat_template_kwargs =
+            kwarg.map(|value| HashMap::from([("add_generation_prompt".into(), json!(value))]));
         let rendered = render_history(request, tokenizer);
         match expected {
             StrictJson => assert_eq!(rendered, "tool=weather_lookup;args={};"),
-            GlmObjectFallback => assert!(
-                rendered.contains(
-                    "<tool_call>weather_lookup<arg_key>arguments</arg_key><arg_value>[]</arg_value></tool_call>"
-                ),
-                "official template should preserve [] with tools={:?} and kwargs={:?}, got {rendered}", request.tools, request.chat_template_kwargs
-            ),
+            GlmObjectFallback => {
+                assert!(
+                    rendered.contains(
+                        "<tool_call>weather_lookup<arg_key>arguments</arg_key><arg_value>[]</arg_value></tool_call>"
+                    ),
+                    "official template should preserve [] with tools={:?}, got {rendered}",
+                    request.tools
+                );
+                assert_eq!(
+                    rendered.ends_with("<|assistant|><think>"),
+                    expect_header,
+                    "unexpected generation header with prompt={prompt:?}, kwarg={kwarg:?}, got {rendered}"
+                );
+            }
         }
     }
 }
 
-/// Only the selected official template should receive wrapped arguments, even
-/// when a template kwarg overrides the generation prompt.
+/// Only the selected official template should receive wrapped arguments,
+/// regardless of whether the request asks for a generation prompt.
 #[test]
 fn historical_arguments_follow_the_selected_glm_template_slot() {
     use ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
@@ -337,6 +347,13 @@ fn historical_arguments_follow_the_selected_glm_template_slot() {
                 GlmObjectFallback,
             ),
             (None, official, StrictJson, GlmObjectFallback),
+            // Matching slots take the native path unless a reserved kwarg selects Jinja.
+            (
+                Some(official),
+                official,
+                GlmObjectFallback,
+                GlmObjectFallback,
+            ),
             (
                 Some(official),
                 TOJSON_TEMPLATE,
@@ -378,6 +395,43 @@ fn historical_arguments_follow_the_selected_glm_template_slot() {
                     request.tools = tools.map(|value| serde_json::from_value(value).unwrap());
                     assert_slot_render(&mut request, tokenizer.as_ref(), expected);
                 }
+            }
+        }
+    }
+}
+
+/// Raw text belongs only to the concatenating template. A historical call
+/// can also reach the default template when the request omits `tools`.
+#[test]
+fn raw_arguments_follow_the_selected_template_in_both_directions() {
+    const RAW: &str = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                       {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+    let official = glm53_fixture("chat_template.jinja");
+    for (default, tool_use) in [(official.as_str(), RAW), (RAW, official.as_str())] {
+        let templates = json!({"chat_template": [
+            {"name": "default", "template": default},
+            {"name": "tool_use", "template": tool_use},
+        ]});
+        let tokenizer = maybe_cached(
+            load_checkpoint(
+                json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                "tokenizer_config.json",
+                &templates.to_string(),
+            ),
+            true,
+        );
+        for (tools, selected) in [(None, default), (Some(Arc::from([])), tool_use)] {
+            let mut request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+            request.tools = tools;
+            let rendered = render_history(&request, tokenizer.as_ref());
+            if selected == RAW {
+                assert_eq!(rendered, "args=not-json");
+            } else {
+                assert!(
+                    rendered
+                        .contains("<arg_key>arguments</arg_key><arg_value>not-json</arg_value>"),
+                    "expected wrapped arguments in the official template, got {rendered}"
+                );
             }
         }
     }

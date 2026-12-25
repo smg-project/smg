@@ -309,6 +309,7 @@ impl TemplateAnswers<'_> {
         &self,
         media_handling: MediaHandling,
         tool_call_arguments_policies: ToolCallArgumentsPolicies,
+        has_tools: bool,
     ) -> RendererCapabilities {
         if let Some(renderer) = self.template.python_chat_renderer() {
             return RendererCapabilities {
@@ -320,7 +321,7 @@ impl TemplateAnswers<'_> {
         self.profile.map_or_else(
             || RendererCapabilities {
                 media_handling,
-                raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
+                raw_tool_call_arguments: self.template.raw_tool_call_arguments_for_tools(has_tools),
                 tool_call_arguments_policies,
                 enable_thinking_alias: self.template.takes_enable_thinking_alias(),
                 thinking_mode_words: self.template.takes_thinking_mode_words(),

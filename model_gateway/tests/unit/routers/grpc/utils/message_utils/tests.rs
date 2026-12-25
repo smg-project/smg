@@ -1915,13 +1915,24 @@ fn messages_api_stays_on_strict_json_for_glm_checkpoints() {
         json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}).to_string(),
     )
     .unwrap();
-    std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
-
-    let tok = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    let load = |templates: Value| {
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"chat_template": templates}).to_string(),
+        )
+        .unwrap();
+        llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    };
+    let tok = load(json!(template));
     assert_eq!(
         tok.renderer_capabilities().tool_call_arguments_policies,
         ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::GlmObjectFallback)
     );
+    let mixed = load(json!([
+        {"name": "default", "template": template},
+        {"name": "tool_use", "template": "{% for m in messages %}{% for c in m.tool_calls or [] %}{{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}"},
+    ]));
+    assert!(mixed.renderer_capabilities().raw_tool_call_arguments);
 
     for input in [json!("not-json"), json!([1, 2])] {
         let request: CreateMessageRequest = serde_json::from_value(json!({
@@ -1938,15 +1949,17 @@ fn messages_api_stays_on_strict_json_for_glm_checkpoints() {
             ]
         }))
         .unwrap();
-        let rendered = render(&request, &tok);
-        assert!(
-            rendered.contains("<tool_call>weather_lookup</tool_call>"),
-            "messages path should render non-object input as empty object, got:\n{rendered}"
-        );
-        assert!(
-            !rendered.contains("<arg_key>arguments</arg_key>"),
-            "messages path must stay on StrictJson instead of wrapping under arguments, got:\n{rendered}"
-        );
+        for tokenizer in [&tok, &mixed] {
+            let rendered = render(&request, tokenizer);
+            assert!(
+                rendered.contains("<tool_call>weather_lookup</tool_call>"),
+                "messages path should render non-object input as empty object, got:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("<arg_key>arguments</arg_key>"),
+                "unexpected argument wrapper on the Messages path, got {rendered}"
+            );
+        }
     }
 }
 

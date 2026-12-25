@@ -154,8 +154,9 @@ fn process_messages_prompt(
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
-    let content_format = tokenizer.chat_template_content_format_for_request(chat_tools.is_some());
-    let capabilities = tokenizer.renderer_capabilities();
+    let has_tools = chat_tools.is_some();
+    let content_format = tokenizer.chat_template_content_format_for_request(has_tools);
+    let capabilities = tokenizer.renderer_capabilities_for_request(has_tools);
 
     let mut transformed_messages = process_message_content_format_keyed(
         request.messages,
@@ -224,10 +225,8 @@ fn process_messages_prompt(
     // A renderer without native continuation gets a text-only trailing prefill popped and appended
     // after the generation prompt; any other prefill stays a closed turn.
     let continues_final_assistant = messages::continues_final_assistant(request.messages);
-    let native_continuation = continues_final_assistant
-        && tokenizer
-            .renderer_capabilities()
-            .native_assistant_continuation;
+    let native_continuation =
+        continues_final_assistant && capabilities.native_assistant_continuation;
     let text_only = transformed_messages
         .last()
         .and_then(Value::as_object)

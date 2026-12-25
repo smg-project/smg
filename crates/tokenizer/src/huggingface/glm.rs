@@ -129,24 +129,24 @@ fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &Specia
         "name": "probe", "description": "A probe.",
         "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}}
     }})];
-    // A tool message answers the assistant's call, whose arguments reach the
-    // template as the gateway hands them over (as text, or parsed).
-    let arguments = serde_json::json!({"probe": "probe"});
-    let arguments = if template.raw_tool_call_arguments() {
-        serde_json::Value::String(arguments.to_string())
-    } else {
-        arguments
-    };
-    // A call without content reaches the template as no parts, as the
-    // gateway hands over an assistant message with no body.
-    let call = serde_json::json!({"role": "assistant", "content": [], "tool_calls": [{
-        "id": "call_0", "type": "function",
-        "function": {"name": "probe", "arguments": arguments},
-    }]});
     // One instant for every render: a template that writes the time
     // (`strftime_now`) must not tell two renders apart by the clock alone.
     let now = render_instant();
     for tools in [None, Some(&[][..]), Some(&one_tool[..])] {
+        // A tool message answers the assistant's call, whose arguments reach the
+        // template as the gateway hands them over (as text, or parsed).
+        let arguments = serde_json::json!({"probe": "probe"});
+        let arguments = if template.raw_tool_call_arguments_for_tools(tools.is_some()) {
+            serde_json::Value::String(arguments.to_string())
+        } else {
+            arguments
+        };
+        // A call without content reaches the template as no parts, as the
+        // gateway hands over an assistant message with no body.
+        let call = serde_json::json!({"role": "assistant", "content": [], "tool_calls": [{
+            "id": "call_0", "type": "function",
+            "function": {"name": "probe", "arguments": arguments},
+        }]});
         let params = || ChatTemplateParams {
             tools,
             special_tokens: Some(special_tokens),
@@ -691,6 +691,15 @@ mod tests {
             Checkpoint::Text.media_handling(&concatenating, &none),
             TemplateText
         );
+        let mixed = ChatTemplateState::from_config(crate::chat_template::ConfigChatTemplates {
+            default: Some(TEMPLATE.to_owned()),
+            tool_use: Some(format!(
+                "{concatenates}{}",
+                REMINDERS.replace("CONDITION", "true")
+            )),
+        })
+        .unwrap();
+        assert_eq!(Checkpoint::Text.media_handling(&mixed, &none), TemplateText);
         // A tool result that answers no call in the history keeps its media too.
         let answered_only = ChatTemplateState::new(Some(
             REMINDERS
