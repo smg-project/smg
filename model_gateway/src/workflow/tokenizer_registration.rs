@@ -26,6 +26,7 @@ use smg_worker::{
     worker::{EngineDial, WorkerStatus},
 };
 use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -1669,7 +1670,7 @@ async fn install_bundle(
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
-    let (tokenizer, mm_config) = on_the_pool(move || {
+    let (tokenizer, mm_config) = with_bundle_parse_lock(app_context, model_id, move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await?;
@@ -1693,9 +1694,56 @@ async fn install_bundle(
     Ok(tokenizer)
 }
 
+struct BundleParseLockCleanup {
+    locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    key: String,
+}
+
+impl Drop for BundleParseLockCleanup {
+    fn drop(&mut self) {
+        self.locks
+            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
+struct BundleParseLockHold {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _cleanup: BundleParseLockCleanup,
+}
+
+async fn lock_bundle_parse(app_context: &AppContext, name: &str) -> BundleParseLockHold {
+    let locks = Arc::clone(&app_context.tokenizer_bundle_parses);
+    let lock = locks
+        .entry(name.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let cleanup = BundleParseLockCleanup {
+        locks,
+        key: name.to_string(),
+    };
+    let guard = lock.lock_owned().await;
+    BundleParseLockHold {
+        _guard: guard,
+        _cleanup: cleanup,
+    }
+}
+
+async fn with_bundle_parse_lock<T: Send + 'static>(
+    app_context: &AppContext,
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let hold = lock_bundle_parse(app_context, name).await;
+    on_the_pool(move || {
+        let _hold = hold;
+        work()
+    })
+    .await
+}
+
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.
 async fn on_the_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work)
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(work))
         .await
         .unwrap_or_else(|ended| std::panic::resume_unwind(ended.into_panic()))
 }

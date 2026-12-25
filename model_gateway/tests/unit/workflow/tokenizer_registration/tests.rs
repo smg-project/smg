@@ -4139,3 +4139,93 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
         assert_eq!(loaded.config_source, factory::ModelConfigSource::ConfigJson);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_bundle_parse_survives_its_attempt_and_holds_the_name() {
+    let app_context = app_context(WorkerRegistry::new());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let running = Arc::new(AtomicUsize::new(0));
+    let first = {
+        let app_context = Arc::clone(&app_context);
+        let running = Arc::clone(&running);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test aborts and awaits the task it spawns"
+        )]
+        tokio::spawn(async move {
+            with_bundle_parse_lock(&app_context, "m", move || {
+                running.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                running.fetch_sub(1, Ordering::SeqCst);
+            })
+            .await;
+        })
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first parse starts");
+    first.abort();
+    let _ = first.await;
+
+    let (retry_ran_tx, retry_ran_rx) = std::sync::mpsc::channel();
+    let retry = {
+        let app_context = Arc::clone(&app_context);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test awaits the task it spawns"
+        )]
+        tokio::spawn(async move {
+            with_bundle_parse_lock(&app_context, "m", move || {
+                let _ = retry_ran_tx.send(());
+            })
+            .await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(running.load(Ordering::SeqCst), 1);
+    assert!(
+        retry_ran_rx.try_recv().is_err(),
+        "the retry must wait while the first parse still runs"
+    );
+    release_tx.send(()).unwrap();
+    retry.await.unwrap();
+    assert!(retry_ran_rx.try_recv().is_ok());
+}
+
+#[test]
+fn a_queued_job_never_runs_when_its_attempt_is_dropped() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = runtime.spawn_blocking(move || {
+        let _ = busy_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    busy_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking pool busy");
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    runtime.block_on(async {
+        let queued = on_the_pool(move || {
+            let _ = queued_tx.send(());
+        });
+        tokio::pin!(queued);
+        tokio::select! {
+            _ = &mut queued => panic!("the job ran while the only blocking thread was busy"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    });
+    release_tx.send(()).unwrap();
+    runtime.block_on(blocker).unwrap();
+    assert!(
+        queued_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the queued job ran after its caller was dropped"
+    );
+}
