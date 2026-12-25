@@ -6894,6 +6894,25 @@ mod tests {
             ));
         }
 
+        let par_7_calls: Vec<Value> = (0..7)
+            .map(|c| json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": {}}}))
+            .collect();
+        let mut conv_par_7_zero_arg =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_calls})];
+        for c in 0..7 {
+            conv_par_7_zero_arg.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("p{c}"),
+                "name": "f",
+                "content": ""
+            }));
+        }
+        let p_chat_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(false),
+            ..Default::default()
+        };
+
         for (label, msgs, p, prefix, want_len, want_cap) in [
             ("a", &conv_a, &p_plain, None, 38usize, 64usize),
             ("b", &conv_b, &p_plain, None, 50, 64),
@@ -6930,6 +6949,14 @@ mod tests {
                 512,
             ),
             ("thirty_five_turns", &conv_35, &p_plain, None, 650, 1024),
+            (
+                "par_7_zero_arg_calls",
+                &conv_par_7_zero_arg,
+                &p_chat_nogen,
+                None,
+                254,
+                256,
+            ),
         ] {
             let thinking = resolve_thinking(p.template_kwargs, p.thinking);
             let tool_turns = count_paired_tool_turns(msgs);
@@ -7355,6 +7382,11 @@ mod tests {
                 thinking: Some(false),
                 ..Default::default()
             };
+            assert_eq!(
+                count_paired_tool_turns(&msgs),
+                1,
+                "1 call with {extra_res} results must pair only 1"
+            );
             check_case(
                 &format!("unpaired_1call_{extra_res}res"),
                 &msgs,
@@ -7363,6 +7395,29 @@ mod tests {
                 true,
             );
         }
+        let twelve_calls: Vec<Value> = (0..12)
+            .map(|c| json!({"id": format!("m{c}"), "function": {"name": "f", "arguments": {}}}))
+            .collect();
+        let mirror_12c_1r = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": twelve_calls}),
+            json!({"role": "tool", "tool_call_id": "m0", "name": "f", "content": ""}),
+        ];
+        assert_eq!(
+            count_paired_tool_turns(&mirror_12c_1r),
+            1,
+            "12 calls with 1 result must pair only 1"
+        );
+        check_case(
+            "unpaired_12calls_1res",
+            &mirror_12c_1r,
+            &ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(false),
+                ..Default::default()
+            },
+            None,
+            true,
+        );
         for n_calls in [1usize, 4, 8] {
             let calls: Vec<Value> = (0..n_calls)
                 .map(
@@ -7482,7 +7537,7 @@ mod tests {
         assert!(fit_or_under > 1_000, "fit_or_under={fit_or_under}");
         assert!(overshoot > 20, "overshoot={overshoot}");
         assert!(realistic_checked > 500, "realistic={realistic_checked}");
-        assert_eq!(fit_or_under + overshoot, 2_493);
+        assert_eq!(fit_or_under + overshoot, 2_494);
     }
 
     #[test]
