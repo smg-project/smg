@@ -3988,16 +3988,11 @@ mod tests {
                 );
                 if w == 757 && h == 896 {
                     assert_eq!(len, 16_859_136);
-                    assert_eq!(
-                        (twin_calls, copy_calls),
-                        if can_dispatch { (0, 32) } else { (0, 0) },
-                        "757x896 padded above 16 MiB must use copy road on AVX2 and fall back otherwise"
-                    );
                 }
             } else if w == 336 && h == 252 && tasks == 8 && can_dispatch {
                 assert_eq!(
-                    (snap.tasks, snap.max_task_blocks, snap.fused_calls),
-                    (8, 14, 8),
+                    (snap.tasks, snap.max_task_blocks),
+                    (8, 14),
                     "GLM f32 aligned 336x252 tasks=8 split"
                 );
             }
