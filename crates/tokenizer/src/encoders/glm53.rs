@@ -463,16 +463,27 @@ pub(crate) fn render(
 
 /// Splits legacy assistant `content` containing `</think>` into explicit
 /// `reasoning_content` and `content` before marked GLM Flash rendering,
-/// stripping dangling marks across consumed delimiters and running before
+/// repairing boundary marks across consumed delimiters and running before
 /// `continue_final_message` for lossless continuations.
 pub(crate) fn prepare_marked_messages<'a>(
     messages: Cow<'a, [Value]>,
     continue_final_message: bool,
+    controls: Option<&AddedTokens>,
 ) -> Cow<'a, [Value]> {
     let mut out = messages;
-    let last_idx = out.len().saturating_sub(1);
+    let final_idx = continue_final_message
+        .then(|| {
+            let roles: Vec<&str> = out
+                .iter()
+                .map(|msg| msg.get("role").and_then(Value::as_str).unwrap_or_default())
+                .collect();
+            chat_template::rendered_message_order(&roles, SYSTEM_REWRITES, true)
+                .and_then(|order| order.last().copied())
+                .or_else(|| out.len().checked_sub(1))
+        })
+        .flatten();
     for idx in 0..out.len() {
-        let require_lossless = continue_final_message && idx == last_idx;
+        let require_lossless = final_idx == Some(idx);
         let needs_split = {
             let msg = &out[idx];
             msg.get("role").and_then(Value::as_str) == Some("assistant")
@@ -494,7 +505,7 @@ pub(crate) fn prepare_marked_messages<'a>(
         let Some(text) = obj.get("content").and_then(legacy_text_with_think_close) else {
             continue;
         };
-        let Some((reasoning, answer)) = split_legacy_reasoning(&text) else {
+        let Some((reasoning, answer)) = split_legacy_reasoning(&text, controls) else {
             continue;
         };
         obj.insert("reasoning_content".into(), Value::String(reasoning));
@@ -538,10 +549,10 @@ fn is_lossless_legacy_split(text: &str) -> bool {
     first_close == last_close
         && visible[..first_close]
             .rfind(THINK_OPEN)
-            .is_none_or(|open| open == 0)
+            .is_none_or(|open| visible[..open].chars().all(chat_template::python_isspace))
 }
 
-fn split_legacy_reasoning(text: &str) -> Option<(String, String)> {
+fn split_legacy_reasoning(text: &str, controls: Option<&AddedTokens>) -> Option<(String, String)> {
     let visible = marks::strip(text);
     let first_close = visible.find(THINK_CLOSE)?;
     let last_close = visible.rfind(THINK_CLOSE)?;
@@ -563,8 +574,8 @@ fn split_legacy_reasoning(text: &str) -> Option<(String, String)> {
         }
     };
     Some((
-        strip_dangling_boundary_marks(reasoning),
-        strip_dangling_boundary_marks(answer),
+        strip_dangling_boundary_marks(reasoning, controls),
+        strip_dangling_boundary_marks(answer, controls),
     ))
 }
 
@@ -599,7 +610,7 @@ fn raw_offset_after_visible(text: &str, visible_offset: usize) -> usize {
     text.len()
 }
 
-fn strip_dangling_boundary_marks(slice: &str) -> String {
+fn strip_dangling_boundary_marks(slice: &str, controls: Option<&AddedTokens>) -> String {
     if !marks::has_marks(slice) {
         return slice.to_owned();
     }
@@ -614,19 +625,25 @@ fn strip_dangling_boundary_marks(slice: &str) -> String {
     if leading_end.is_none() && trailing_start.is_none() {
         return slice.to_owned();
     }
+    let write_trusted = |out: &mut String, text: &str| match controls {
+        Some(controls) => marks::write_controls(out, text, controls),
+        None => out.push_str(text),
+    };
     let mut out = String::with_capacity(slice.len());
-    let mut cursor = 0;
-    for (at, mark) in [
-        leading_end.map(|pos| (pos, marks::END)),
-        trailing_start.map(|pos| (pos, marks::START)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        out.push_str(&slice[cursor..at]);
-        cursor = at + mark.len_utf8();
+    let middle_start = match leading_end {
+        Some(end) => {
+            write_trusted(&mut out, &slice[..end]);
+            end + marks::END.len_utf8()
+        }
+        None => 0,
+    };
+    match trailing_start {
+        Some(start) => {
+            out.push_str(&slice[middle_start..start]);
+            write_trusted(&mut out, &slice[start + marks::START.len_utf8()..]);
+        }
+        None => out.push_str(&slice[middle_start..]),
     }
-    out.push_str(&slice[cursor..]);
     out
 }
 
@@ -718,7 +735,7 @@ fn render_inner(
                 if reasoning.is_none() {
                     if context.controls.is_some() {
                         if let Some((split_reasoning, split_content)) =
-                            split_legacy_reasoning(&content)
+                            split_legacy_reasoning(&content, context.controls)
                         {
                             reasoning = Some(split_reasoning);
                             content = split_content;

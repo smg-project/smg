@@ -2846,7 +2846,11 @@ impl HuggingFaceTokenizer {
             marked_jinja.then(|| self.core.added()).flatten(),
         )?;
         let messages = if self.glm_flash_marked {
-            glm53::prepare_marked_messages(messages, params.continue_final_message)
+            glm53::prepare_marked_messages(
+                messages,
+                params.continue_final_message,
+                self.core.added(),
+            )
         } else {
             messages
         };
@@ -2943,7 +2947,11 @@ impl HuggingFaceTokenizer {
             control_spans,
             self.core.added(),
         )?;
-        let messages = glm53::prepare_marked_messages(messages, params.continue_final_message);
+        let messages = glm53::prepare_marked_messages(
+            messages,
+            params.continue_final_message,
+            self.core.added(),
+        );
         let params = inputs.split(params);
         if use_jinja {
             self.chat_template

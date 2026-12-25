@@ -1035,13 +1035,35 @@ mod tests {
         let think_open = tokenizer.token_to_id("<think>").unwrap();
         let think_close = tokenizer.token_to_id("</think>").unwrap();
 
-        for content in ["old</think>keep</think>end", "prefix<think>old</think>end"] {
+        for (label, messages, content) in [
+            (
+                "multi-close",
+                vec![
+                    json!({"role": "user", "content": "hello"}),
+                    json!({"role": "assistant", "content": "old</think>keep</think>end"}),
+                ],
+                "old</think>keep</think>end",
+            ),
+            (
+                "prefix-before-open",
+                vec![
+                    json!({"role": "user", "content": "hello"}),
+                    json!({"role": "assistant", "content": "prefix<think>old</think>end"}),
+                ],
+                "prefix<think>old</think>end",
+            ),
+            (
+                "trailing-developer-reordered",
+                vec![
+                    json!({"role": "user", "content": "hello"}),
+                    json!({"role": "assistant", "content": "old</think>keep</think>end"}),
+                    json!({"role": "developer", "content": "note"}),
+                ],
+                "old</think>keep</think>end",
+            ),
+        ] {
             let mut ids_pair = Vec::new();
             for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let messages = [
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": content}),
-                ];
                 let output = tokenizer
                     .apply_chat_template_with_encoding(
                         &messages,
@@ -1056,12 +1078,12 @@ mod tests {
                     .unwrap();
                 assert!(
                     !output.continued_final_message,
-                    "lossy legacy split for {content:?} must fall back instead of continuing"
+                    "lossy legacy split for {label} must fall back instead of continuing"
                 );
                 let expected_suffix = format!("<|assistant|><think>{content}");
                 assert!(
                     output.text.ends_with(&expected_suffix),
-                    "expected fallback to preserve {content:?}, got: {}",
+                    "expected fallback to preserve {content:?} ({label}), got: {}",
                     output.text
                 );
                 let ids = encode_output_ids(&tokenizer, output);
@@ -1069,7 +1091,134 @@ mod tests {
                 assert_eq!(ids.iter().filter(|&&id| id == think_close).count(), 0);
                 ids_pair.push(ids);
             }
-            assert_eq!(ids_pair[0], ids_pair[1], "renderer parity for {content:?}");
+            assert_eq!(ids_pair[0], ids_pair[1], "renderer parity for {label}");
+        }
+
+        let leading_ws = [
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "assistant", "content": "\n<think>r</think>\n\nanswer"}),
+        ];
+        let mut ws_ids = Vec::new();
+        for template_kwargs in [None, Some(&jinja_kwargs)] {
+            let output = tokenizer
+                .apply_chat_template_with_encoding(
+                    &leading_ws,
+                    ChatTemplateParams {
+                        add_generation_prompt: false,
+                        continue_final_message: true,
+                        template_kwargs,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(output.continued_final_message);
+            assert!(
+                output.text.ends_with("<|assistant|><think>r</think>answer"),
+                "unexpected text for leading-whitespace continuation: {}",
+                output.text
+            );
+            let ids = encode_output_ids(&tokenizer, output);
+            assert_eq!(ids.iter().filter(|&&id| id == think_open).count(), 1);
+            assert_eq!(ids.iter().filter(|&&id| id == think_close).count(), 1);
+            ws_ids.push(ids);
+        }
+        assert_eq!(ws_ids[0], ws_ids[1]);
+    }
+
+    #[test]
+    fn glm_flash_composite_delimiter_split_remarks_surviving_trusted_control() {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+
+        use crate::traits::ControlSpan;
+
+        let tokenizer = glm_flash_tokenizer_with_extras(
+            FLASH,
+            &[
+                json!({
+                    "content": "</think><|image|>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true,
+                }),
+                json!({
+                    "content": "<|image|></think>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true,
+                }),
+            ],
+        );
+        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+
+        for (content, range, expected_suffix, composite_spelling) in [
+            (
+                "old</think><|image|>",
+                3..20,
+                "<|assistant|><think>old</think><|image|>",
+                "</think><|image|>",
+            ),
+            (
+                "old<|image|></think>answer",
+                3..20,
+                "<|assistant|><think>old<|image|></think>answer",
+                "<|image|></think>",
+            ),
+        ] {
+            let span = ControlSpan { message: 1, range };
+            for continue_final_message in [false, true] {
+                let mut ids_pair = Vec::new();
+                for template_kwargs in [None, Some(&jinja_kwargs)] {
+                    let messages = vec![
+                        json!({"role": "user", "content": "hello"}),
+                        json!({"role": "assistant", "content": content}),
+                    ];
+                    let output = tokenizer
+                        .apply_chat_template_with_encoding_and_controls(
+                            messages,
+                            ChatTemplateParams {
+                                add_generation_prompt: false,
+                                continue_final_message,
+                                template_kwargs,
+                                ..Default::default()
+                            },
+                            None,
+                            std::slice::from_ref(&span),
+                        )
+                        .unwrap();
+                    assert_eq!(output.continued_final_message, continue_final_message);
+                    assert!(
+                        output.text.ends_with(expected_suffix),
+                        "unexpected text for {content:?}: {}",
+                        output.text
+                    );
+                    let ids = encode_output_ids(&tokenizer, output);
+                    for (spelling, count) in [
+                        ("<think>", 1),
+                        ("</think>", 1),
+                        ("<|image|>", 1),
+                        (composite_spelling, 0),
+                    ] {
+                        let control = tokenizer.token_to_id(spelling).unwrap();
+                        assert_eq!(
+                            ids.iter().filter(|&&id| id == control).count(),
+                            count,
+                            "expected {count} id(s) for {spelling} in {content:?}"
+                        );
+                    }
+                    ids_pair.push(ids);
+                }
+                assert_eq!(
+                    ids_pair[0], ids_pair[1],
+                    "renderer parity for {content:?} (continue={continue_final_message})"
+                );
+            }
         }
     }
 
