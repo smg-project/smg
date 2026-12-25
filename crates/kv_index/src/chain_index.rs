@@ -151,6 +151,7 @@ const ARRAY_FIT_SPAN: usize = 4;
 const MIN_TABLE_SLOTS: usize = 2;
 const TABLE_CLASSES: usize = 27;
 const MAX_WORDS: usize = 16;
+pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
 const PARTIAL_CAP: usize = 16;
 
@@ -207,6 +208,8 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+pub(crate) type SharedNonempty = CachePadded<AtomicUsize>;
+
 /// `blocks` is this worker's own count; `distinct` and `runs_died` track acting-lane deltas and
 /// carry across id reuse, so only sums across workers are meaningful.
 #[derive(Default)]
@@ -232,6 +235,8 @@ pub struct ChainIndex {
     ids_reused: AtomicU64,
     /// Stripes of 32 root shards: low 32 bits are occupancy, high 32 bits count 0->1 transitions.
     root_nonempty: Box<[CachePadded<AtomicU64>; ROOT_NONEMPTY_WORDS]>,
+    /// Shared across a `ShardedChainIndex` (`None` standalone): counts non-empty root shards.
+    shared_nonempty: Option<Arc<SharedNonempty>>,
     registry: CachePadded<Mutex<WorkerRegistry>>,
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
@@ -411,7 +416,7 @@ struct Removal {
 impl ChainIndex {
     /// An index for up to 256 workers.
     pub fn new() -> Self {
-        Self::with_max_workers(256)
+        Self::with_max_workers(DEFAULT_MAX_WORKERS)
     }
 
     #[cfg(test)]
@@ -419,8 +424,20 @@ impl ChainIndex {
         self.arena.cap_words = words;
     }
 
+    #[cfg(test)]
+    pub(crate) fn nonempty_root_count(&self) -> usize {
+        self.root_nonempty
+            .iter()
+            .map(|word| (word.load(Ordering::SeqCst) as u32).count_ones() as usize)
+            .sum()
+    }
+
     /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
+        Self::with_nonempty(max_workers, None)
+    }
+
+    pub(crate) fn with_nonempty(max_workers: usize, nonempty: Option<Arc<SharedNonempty>>) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -444,6 +461,7 @@ impl ChainIndex {
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
             ids_reused: AtomicU64::new(0),
             root_nonempty: Box::new(std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0)))),
+            shared_nonempty: nonempty,
             registry: CachePadded::new(Mutex::new(WorkerRegistry::default())),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
@@ -810,6 +828,10 @@ impl ChainIndex {
                         );
                         let prev = stripe.fetch_add(ROOT_NONEMPTY_SEQ + mask, Ordering::SeqCst);
                         debug_assert_eq!(prev & mask, 0, "root stripe bit already set");
+                        if let Some(shared) = &self.shared_nonempty {
+                            // Before `end_update`: Release orders `begin_update` for weak memory.
+                            shared.fetch_add(1, Ordering::Release);
+                        }
                         run.end_update();
                         return Ok(None);
                     }
@@ -855,6 +877,10 @@ impl ChainIndex {
         }
     }
 
+    fn clear_stripe_bit(stripe: &AtomicU64, mask: u64) -> bool {
+        (stripe.fetch_and(!mask, Ordering::SeqCst) & mask) != 0
+    }
+
     fn unlink_child(&self, run_id: u32, run: &Run, writer: &RunWriter, child: u32) {
         let table = run.children.load(Ordering::Relaxed);
         if table == NONE {
@@ -865,8 +891,15 @@ impl ChainIndex {
                     run.begin_update();
                     root.single_key.store(0, Ordering::Relaxed);
                     root.single_val.store(0, Ordering::Relaxed);
-                    stripe.fetch_and(!mask, Ordering::SeqCst);
+                    let was_set = Self::clear_stripe_bit(stripe, mask);
+                    debug_assert!(was_set, "root stripe bit already clear");
                     run.end_update();
+                    if was_set {
+                        if let Some(shared) = &self.shared_nonempty {
+                            // After `end_update`: Release pairs with `is_empty` Acquire on weak memory.
+                            shared.fetch_sub(1, Ordering::Release);
+                        }
+                    }
                 }
             }
             return;
@@ -883,10 +916,17 @@ impl ChainIndex {
             writer.wait_inflight();
             if self.arena.word(table + 1).load(Ordering::Relaxed) == 0 {
                 run.children.store(NONE, Ordering::Relaxed);
-                if let Some((stripe, mask)) = root_bit {
-                    stripe.fetch_and(!mask, Ordering::SeqCst);
-                }
+                let was_set = root_bit.is_some_and(|(stripe, mask)| {
+                    let set = Self::clear_stripe_bit(stripe, mask);
+                    debug_assert!(set, "root stripe bit already clear");
+                    set
+                });
                 run.end_update();
+                if was_set {
+                    if let Some(shared) = &self.shared_nonempty {
+                        shared.fetch_sub(1, Ordering::Release);
+                    }
+                }
                 self.arena.free_table(table);
             } else {
                 run.end_update();
@@ -2010,7 +2050,7 @@ impl ChainIndex {
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
+        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len().min(map.len()));
         map.remove_all(hashes, |at| refs.push(at));
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);

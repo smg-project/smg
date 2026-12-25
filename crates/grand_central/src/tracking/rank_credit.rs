@@ -729,7 +729,7 @@ impl RankCredit {
     /// before taking any lane lock and re-checking under all lane locks. A reload changing
     /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
     /// An older generation keeps `told_delay` and `told_gen`, advancing only newer publications.
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn count_behind(
         &self,
         publication: u64,

@@ -17,7 +17,7 @@
 //! reasoning, tool arguments, internal system messages — as ordinary BPE. A
 //! marker string inside message text therefore never becomes a control id,
 //! and attribute pieces (`" role"`, `="`, value, `"`) are separate BPE units.
-//! `render_kimi_k3_xtml_prompt` reproduces that segmentation piece by piece
+//! `render_kimi_k3_xtml_prompt_cow` reproduces that segmentation piece by piece
 //! for the tiktoken backend, which encodes it and hands the caller a deferred
 //! encode; [`apply_kimi_k3_xtml_with_effort_default`] is that prompt joined
 //! flat (without the prefill), and [`apply_kimi_k3_xtml`] the bare
@@ -50,8 +50,9 @@ use super::RendererProfile;
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
-        developer_messages_as_system, serialize_with_python_json, ChatTemplateContentFormat,
-        ChatTemplateParams, JsonSeparators, SystemRewrites, ThinkingKeyName, ThinkingToggle,
+        developer_messages_as_system, serialize_with_python_json_plain, ChatTemplateContentFormat,
+        ChatTemplateParams, JsonSeparators, NativeToolsFormat, SystemRewrites, ThinkingKeyName,
+        ThinkingToggle,
     },
     json_dumps, small_map,
     traits::RendererCapabilities,
@@ -346,6 +347,17 @@ pub fn apply_kimi_k3_xtml_with_effort_default(
     ))
 }
 
+/// Borrowed test wrapper around [`render_kimi_k3_xtml_prompt_cow`].
+#[cfg(test)]
+pub(crate) fn render_kimi_k3_xtml_prompt(
+    model: KimiXtml,
+    messages: &[Value],
+    params: &ChatTemplateParams,
+    assistant_prefix: Option<&str>,
+) -> Result<RenderedXtml> {
+    render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(messages), params, assistant_prefix)
+}
+
 /// The served prompt as segments: [`apply_kimi_k3_xtml_with_effort_default`]
 /// plus the caller's `continue_final_message` prefill, appended as one control
 /// piece so marker strings in the prefill keep their control ids. That is
@@ -355,13 +367,13 @@ pub fn apply_kimi_k3_xtml_with_effort_default(
 /// crosses the seam and the prefill's ids equal the flat encode of the same
 /// prefill byte for byte. A prefill of ordinary text encodes the same either
 /// way.
-pub(crate) fn render_kimi_k3_xtml_prompt(
+pub(crate) fn render_kimi_k3_xtml_prompt_cow(
     model: KimiXtml,
-    messages: &[Value],
+    messages: Cow<'_, [Value]>,
     params: &ChatTemplateParams,
     assistant_prefix: Option<&str>,
 ) -> Result<RenderedXtml> {
-    let mut out = render_xtml(model, messages, params, Some(DEFAULT_THINKING_EFFORT))?;
+    let mut out = render_xtml_cow(model, messages, params, Some(DEFAULT_THINKING_EFFORT))?;
     if let Some(prefix) = assistant_prefix {
         push_control(&mut out.segments, prefix);
     }
@@ -400,7 +412,7 @@ pub fn resolve_thinking(
         .unwrap_or(true)
 }
 
-/// The role rewrite [`render_xtml`] runs before it writes the prompt, for
+/// The role rewrite [`render_xtml_cow`] runs before it writes the prompt, for
 /// the order the prompt holds the request messages in (see
 /// [`crate::chat_template::rendered_message_order`]).
 pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
@@ -414,26 +426,36 @@ fn render_xtml(
     params: &ChatTemplateParams,
     default_effort: Option<&str>,
 ) -> Result<RenderedXtml> {
+    render_xtml_cow(model, Cow::Borrowed(messages), params, default_effort)
+}
+
+fn render_xtml_cow(
+    model: KimiXtml,
+    messages: Cow<'_, [Value]>,
+    params: &ChatTemplateParams,
+    default_effort: Option<&str>,
+) -> Result<RenderedXtml> {
     // The engine's renderer rewrites a `developer` message as a `system` one
     // (and merges the system messages when one is not first) before the
     // vendor encoding sees the conversation, whose loop has no branch for the
     // role and would skip it; the same rule here.
-    let developer = developer_messages_as_system(messages);
-    let messages = developer.as_deref().unwrap_or(messages);
+    let messages = match developer_messages_as_system(&messages) {
+        Some(dev) => Cow::Owned(dev),
+        None => messages,
+    };
     // Re-sort tool results by `tool_call_id` only when a run actually changes
     // order or resolved tool name; tool-call arguments normalize on the fly.
-    let reordered = find_dirty_tool_run(messages).map(|at| normalize_from(messages, at));
-    let messages = reordered.as_deref().unwrap_or(messages);
-
-    // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
-    let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
+    let mut messages = match find_dirty_tool_run(&messages) {
+        Some(at) => Cow::Owned(normalize_from(&messages, at)),
+        None => messages,
+    };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
     let mut out: Vec<PromptSegment> = Vec::new();
 
-    if let Some(tools) = tools {
-        push_tool_declare(&mut out, tools, false)?;
+    if params.tools.is_some_and(|t| !t.is_empty()) {
+        push_request_tool_declare(&mut out, params)?;
     }
 
     // Effort directive (`thinking-effort` internal system message). Only emitted
@@ -448,30 +470,33 @@ fn render_xtml(
         )?;
     }
 
-    // Tracks the most recent assistant `tool_calls` so tool messages can resolve
-    // a missing name by position, mirroring the Python module-local state.
-    let mut cursor = ToolCallCursor::default();
-
-    for message in messages {
-        let obj = match message.as_object() {
-            Some(o) => o,
-            None => continue,
-        };
-        match MessageFields::read(obj, thinking) {
-            MessageFields::Role(role, name, content) => {
-                push_role_message(&mut out, role, name, content);
+    match &mut messages {
+        Cow::Owned(msgs) => emit_messages_owned(&mut out, msgs, thinking)?,
+        Cow::Borrowed(msgs) => {
+            #[cfg(test)]
+            tests::BORROWED_EMIT_CALLS.with(|c| c.set(c.get() + 1));
+            // Tracks the most recent assistant `tool_calls` so tool messages can resolve
+            // a missing name by position, mirroring the Python module-local state.
+            let mut cursor = ToolCallCursor::default();
+            for (idx, message) in msgs.iter().enumerate() {
+                let Some(obj) = message.as_object() else {
+                    continue;
+                };
+                match MessageFields::read(obj, thinking) {
+                    MessageFields::Role(role, name, content) => {
+                        push_role_message(&mut out, role, name, content);
+                    }
+                    MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools)?,
+                    MessageFields::Tool(name, content) => {
+                        push_tool_message(&mut out, &msgs[..idx], name, content, &mut cursor)?;
+                    }
+                    MessageFields::Assistant(name, content, tool_calls, think) => {
+                        cursor.start_turn(idx);
+                        push_assistant_message(&mut out, name, content, tool_calls, think)?;
+                    }
+                    MessageFields::Other => {}
+                }
             }
-            MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
-            MessageFields::Tool(name, content) => {
-                push_tool_message(&mut out, name, content, &mut cursor)?;
-            }
-            MessageFields::Assistant(name, content, tool_calls, think) => {
-                cursor.start_turn(tool_calls);
-                push_assistant_message(&mut out, name, content, tool_calls, think)?;
-            }
-            // Unknown roles produce no output, matching the Python loop's lack
-            // of a matching branch.
-            MessageFields::Other => {}
         }
     }
 
@@ -548,8 +573,14 @@ fn push_effort_directive(
     Ok(())
 }
 
-/// Per-role borrowed view of a Kimi K3 message; narrow and wide paths fill the
-/// same fields for every variant. `think` is `Some(reasoning)` when `<think>`
+/// Borrowed or movable message JSON value; moving `Value::String` avoids copying body text.
+enum ContentRef<'a> {
+    Borrowed(&'a Value),
+    Owned(&'a mut Value),
+}
+
+/// Per-role view of a Kimi K3 message; narrow and wide paths fill the same
+/// fields for every variant. `think` is `Some(reasoning)` when `<think>`
 /// is emitted and `None` when thinking is off.
 enum MessageFields<'a> {
     Role(StaticAttr, Option<&'a str>, Option<&'a Value>),
@@ -565,6 +596,27 @@ enum MessageFields<'a> {
 }
 
 impl<'a> MessageFields<'a> {
+    fn build(
+        role: &str,
+        name: Option<&'a str>,
+        content: Option<&'a Value>,
+        tools: Option<&'a Vec<Value>>,
+        tool: Option<&'a str>,
+        tool_calls: Option<&'a Vec<Value>>,
+        think: Option<Option<&'a Value>>,
+    ) -> Self {
+        match role {
+            "user" => Self::Role(static_attr!("user"), name, content),
+            "system" => match tools.filter(|t| !t.is_empty()) {
+                Some(tools) => Self::SystemTools(tools),
+                None => Self::Role(static_attr!("system"), name, content),
+            },
+            "tool" => Self::Tool(tool.or(name), content),
+            "assistant" => Self::Assistant(name, content, tool_calls, think),
+            _ => Self::Other,
+        }
+    }
+
     fn read(obj: &'a Map<String, Value>, thinking: bool) -> Self {
         if obj.len() > SMALL_OBJECT_MAX {
             return Self::read_wide(obj, thinking);
@@ -586,24 +638,12 @@ impl<'a> MessageFields<'a> {
                 _ => {}
             }
         }
-        match role {
-            "user" => Self::Role(static_attr!("user"), name, content),
-            "system" => match tools.filter(|t| !t.is_empty()) {
-                Some(tools) => Self::SystemTools(tools),
-                None => Self::Role(static_attr!("system"), name, content),
-            },
-            "tool" => Self::Tool(tool.or(name), content),
-            "assistant" => Self::Assistant(
-                name,
-                content,
-                tool_calls,
-                // Mirrors Python's `reasoning_content or reasoning`: fall back only when falsy.
-                thinking.then(|| rc.filter(|v| is_truthy(v)).or(reasoning)),
-            ),
-            _ => Self::Other,
-        }
+        // Mirrors Python's `reasoning_content or reasoning`: fall back only when falsy.
+        let think = thinking.then(|| rc.filter(|v| is_truthy(v)).or(reasoning));
+        Self::build(role, name, content, tools, tool, tool_calls, think)
     }
 
+    #[inline(always)]
     fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
         let str_field = |k| obj.get(k).and_then(Value::as_str);
         match str_field("role").unwrap_or("") {
@@ -639,6 +679,129 @@ impl<'a> MessageFields<'a> {
     }
 }
 
+enum OwnedFields<'a> {
+    Role(StaticAttr, Option<&'a str>, Option<ContentRef<'a>>),
+    SystemTools(&'a [Value]),
+    Tool(Option<&'a str>, Option<ContentRef<'a>>),
+    Assistant(
+        Option<&'a str>,
+        Option<ContentRef<'a>>,
+        Option<&'a Vec<Value>>,
+        Option<Option<ContentRef<'a>>>,
+    ),
+    Other,
+}
+
+/// Emits owned `msgs` after caller role/tool-run normalization, draining narrow `content` and
+/// reasoning strings in place while leaving `tool_calls` intact for positional tool-name look-back.
+#[inline(never)]
+fn emit_messages_owned(
+    out: &mut Vec<PromptSegment>,
+    msgs: &mut [Value],
+    thinking: bool,
+) -> Result<()> {
+    #[cfg(test)]
+    tests::OWNED_EMIT_CALLS.with(|c| c.set(c.get() + 1));
+    let mut cursor = ToolCallCursor::default();
+    for idx in 0..msgs.len() {
+        let (prev, rest) = msgs.split_at_mut(idx);
+        let Some(obj) = rest[0].as_object_mut() else {
+            continue;
+        };
+        let fields = if obj.len() > SMALL_OBJECT_MAX {
+            match MessageFields::read_wide(obj, thinking) {
+                MessageFields::Role(r, n, c) => {
+                    OwnedFields::Role(r, n, c.map(ContentRef::Borrowed))
+                }
+                MessageFields::SystemTools(t) => OwnedFields::SystemTools(t),
+                MessageFields::Tool(n, c) => OwnedFields::Tool(n, c.map(ContentRef::Borrowed)),
+                MessageFields::Assistant(n, c, tc, th) => OwnedFields::Assistant(
+                    n,
+                    c.map(ContentRef::Borrowed),
+                    tc,
+                    th.map(|v| v.map(ContentRef::Borrowed)),
+                ),
+                MessageFields::Other => OwnedFields::Other,
+            }
+        } else {
+            #[cfg(test)]
+            small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
+            let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
+            let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
+            for (k, v) in obj.iter_mut() {
+                match k.as_str() {
+                    "role" => role = v.as_str().unwrap_or(""),
+                    "name" => name = v.as_str(),
+                    "content" => content = Some(ContentRef::Owned(v)),
+                    "tools" => tools = v.as_array(),
+                    "tool" => tool = v.as_str(),
+                    "tool_calls" => tool_calls = v.as_array(),
+                    "reasoning_content" => rc = Some(v),
+                    "reasoning" => reasoning = Some(v),
+                    _ => {}
+                }
+            }
+            // Role rules intentionally stay separate from `MessageFields::build` and `read_wide`
+            // for codegen; `owned_and_borrowed_role_rules_stay_equal` and
+            // `owned_and_borrowed_match_across_seeded_wide_and_narrow_conversations` pin parity.
+            match role {
+                "user" => OwnedFields::Role(static_attr!("user"), name, content),
+                "system" => match tools.filter(|t| !t.is_empty()) {
+                    Some(tools) => OwnedFields::SystemTools(tools),
+                    None => OwnedFields::Role(static_attr!("system"), name, content),
+                },
+                "tool" => OwnedFields::Tool(tool.or(name), content),
+                "assistant" => OwnedFields::Assistant(
+                    name,
+                    content,
+                    tool_calls,
+                    thinking.then(|| {
+                        rc.filter(|v| is_truthy(v))
+                            .or(reasoning)
+                            .map(ContentRef::Owned)
+                    }),
+                ),
+                _ => OwnedFields::Other,
+            }
+        };
+        match fields {
+            OwnedFields::Role(role, name, content) => {
+                push_open_message(out, role, name);
+                push_content_ref(out, content);
+            }
+            OwnedFields::SystemTools(tools) => {
+                push_tool_declare(out, tools)?;
+                continue;
+            }
+            OwnedFields::Tool(name, content) => {
+                push_tool_open(out, prev, name, &mut cursor)?;
+                push_content_ref(out, content);
+            }
+            OwnedFields::Assistant(name, content, tool_calls, think) => {
+                cursor.start_turn(idx);
+                push_open_message(out, static_attr!("assistant"), name);
+                if let Some(reasoning) = think {
+                    push_open_tag(out, "think", &[]);
+                    if let Some(rc) = reasoning {
+                        push_plain_ref(out, rc);
+                    }
+                    push_close_tag(out, "think");
+                }
+                push_open_tag(out, "response", &[]);
+                push_content_ref(out, content);
+                push_close_tag(out, "response");
+                if let Some(calls) = tool_calls.filter(|a| !a.is_empty()) {
+                    push_assistant_tool_calls(out, calls)?;
+                }
+            }
+            OwnedFields::Other => continue,
+        }
+        push_close_tag(out, "message");
+        push_end_of_msg(out);
+    }
+    Ok(())
+}
+
 /// Opens a `message` tag with its role and optional non-empty `name` attribute.
 fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, name: Option<&str>) {
     if let Some(name) = name.filter(|s| !s.is_empty()) {
@@ -668,46 +831,29 @@ fn push_role_message(
     push_end_of_msg(out);
 }
 
-/// A whole `message` element: the open tag with `attrs`, the content, the
-/// close tag and the end-of-message marker.
-fn push_message(
-    out: &mut Vec<PromptSegment>,
-    attrs: &[(&str, AttrVal<'_>)],
-    content: Option<&Value>,
-) {
-    push_open_tag(out, "message", attrs);
-    push_content(out, content);
-    push_close_tag(out, "message");
-    push_end_of_msg(out);
-}
-
-/// The most recent assistant turn's `tool_calls` and how many tool results
+/// The most recent assistant turn's index and how many tool results
 /// have followed it, so a tool message without a name resolves one by
-/// position (the Python module-local state).
+/// position without holding a borrow across iterations (`emit_messages_owned`
+/// leaves `tool_calls` names intact so `name_by_position` reads the original turn).
 #[derive(Default)]
-struct ToolCallCursor<'a> {
-    current_tool_calls: Option<&'a Vec<Value>>,
+struct ToolCallCursor {
+    assistant_idx: Option<usize>,
     tool_index: usize,
 }
 
-impl<'a> ToolCallCursor<'a> {
-    /// An assistant turn: its tool calls are the current ones, the result
-    /// count starts over.
-    fn start_turn(&mut self, tool_calls: Option<&'a Vec<Value>>) {
-        self.current_tool_calls = tool_calls;
+impl ToolCallCursor {
+    fn start_turn(&mut self, idx: usize) {
+        self.assistant_idx = Some(idx);
         self.tool_index = 0;
     }
 
-    /// The next tool result's index among the turn's results, from one.
     fn next_index(&mut self) -> usize {
         self.tool_index += 1;
         self.tool_index
     }
 
-    /// The name of the call the result at `index` answers, by position, when
-    /// the current turn made that many calls and the call names a function.
-    fn name_by_position(&self, index: usize) -> Option<&'a str> {
-        name_by_position(self.current_tool_calls?, index)
+    fn name_by_position<'a>(&self, prev: &'a [Value], index: usize) -> Option<&'a str> {
+        name_by_position(assistant_tool_calls(prev.get(self.assistant_idx?)?)?, index)
     }
 }
 
@@ -754,18 +900,15 @@ fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
         .map_or_else(|| AttrVal::Dynamic(format_usize(n, buf)), AttrVal::Static)
 }
 
-/// A tool message: a `message` element with the tool's name (its own `tool`
-/// or `name`, else the call it answers by position) and its index among the
-/// turn's results.
-fn push_tool_message(
+fn push_tool_open(
     out: &mut Vec<PromptSegment>,
+    prev: &[Value],
     name: Option<&str>,
-    content: Option<&Value>,
-    cursor: &mut ToolCallCursor<'_>,
+    cursor: &mut ToolCallCursor,
 ) -> Result<()> {
     let tool_index = cursor.next_index();
     let tool_name = name
-        .or_else(|| cursor.name_by_position(tool_index))
+        .or_else(|| cursor.name_by_position(prev, tool_index))
         .ok_or_else(|| {
             anyhow!(
                 "Kimi K3 tool messages need a resolvable tool name: carry `tool`/`name`, \
@@ -774,15 +917,32 @@ fn push_tool_message(
         })?;
     let mut buf = [0u8; 20];
     let idx = attr_index(tool_index, &mut buf);
-    push_message(
+    push_open_tag(
         out,
+        "message",
         &[
             ("role", AttrVal::Static(static_attr!("tool"))),
             ("tool", AttrVal::Dynamic(tool_name)),
             ("index", idx),
         ],
-        content,
     );
+    Ok(())
+}
+
+/// A tool message: a `message` element with the tool's name (its own `tool`
+/// or `name`, else the call it answers by position) and its index among the
+/// turn's results.
+fn push_tool_message(
+    out: &mut Vec<PromptSegment>,
+    prev: &[Value],
+    name: Option<&str>,
+    content: Option<&Value>,
+    cursor: &mut ToolCallCursor,
+) -> Result<()> {
+    push_tool_open(out, prev, name, cursor)?;
+    push_content(out, content);
+    push_close_tag(out, "message");
+    push_end_of_msg(out);
     Ok(())
 }
 
@@ -899,6 +1059,10 @@ fn push_message_text(out: &mut Vec<PromptSegment>, text: &str) {
     push_text(out, text);
 }
 
+fn push_message_text_owned(out: &mut Vec<PromptSegment>, text: String) {
+    push_text_owned(out, text);
+}
+
 fn escape_attr_value(value: &str) -> Cow<'_, str> {
     if value.as_bytes().iter().any(|&b| b == b'&' || b == b'"') {
         Cow::Owned(value.replace('&', "&amp;").replace('"', "&quot;"))
@@ -999,6 +1163,52 @@ fn is_image_part_type(ty: Option<&Value>) -> bool {
     matches!(ty.and_then(Value::as_str), Some("image" | "image_url"))
 }
 
+#[inline(always)]
+fn push_content_ref(out: &mut Vec<PromptSegment>, content: Option<ContentRef<'_>>) {
+    match content {
+        Some(ContentRef::Borrowed(v)) => push_content(out, Some(v)),
+        Some(ContentRef::Owned(v)) => push_content_owned(out, Some(v)),
+        None => {}
+    }
+}
+
+fn push_content_owned(out: &mut Vec<PromptSegment>, content: Option<&mut Value>) {
+    #[cfg(test)]
+    tests::OWNED_HELPER_CALLS.with(|c| c.set(c.get() + 1));
+    match content {
+        Some(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
+        Some(Value::Array(parts)) => {
+            for part in parts.iter_mut() {
+                let Some(obj) = part.as_object_mut() else {
+                    continue;
+                };
+                if obj.len() <= SMALL_OBJECT_MAX {
+                    #[cfg(test)]
+                    small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
+                    let (mut is_image, mut text) = (false, None);
+                    for (k, v) in obj.iter_mut() {
+                        match k.as_str() {
+                            "type" => is_image = is_image_part_type(Some(v)),
+                            "text" => text = Some(v),
+                            _ => {}
+                        }
+                    }
+                    if is_image {
+                        push_static_control(out, MEDIA_ANCHOR);
+                    } else if let Some(Value::String(s)) = text {
+                        push_message_text_owned(out, std::mem::take(s));
+                    }
+                } else if is_image_part_type(obj.get("type")) {
+                    push_static_control(out, MEDIA_ANCHOR);
+                } else if let Some(Value::String(s)) = obj.get_mut("text") {
+                    push_message_text_owned(out, std::mem::take(s));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Render `content` (string, or an OpenAI content-part array) into `out`.
 ///
 /// Parts render positionally with no separator, as the reference does; each
@@ -1025,29 +1235,55 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
     }
 }
 
-fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: bool) -> Result<()> {
+const STATIC_TOOL_DECLARE_HEAD: &str = "# Tools\n\
+     Here are the available tools, described in JSONSchema.\n\n\
+     ```json\n";
+const DYNAMIC_TOOL_DECLARE_HEAD: &str = "## New Tools Available\n\
+     The system dynamically extends the toolset via lazy-loading.\n\
+     You have access to all existing and extended tools.\n\
+     Here are the specs for the extended tools.\n\n\
+     ```json\n";
+const TOOL_DECLARE_TAIL: &str = "\n```";
+
+/// Renders Kimi K3's compact sorted-key JSON tool list for
+/// [`crate::chat_template::PreparedTools`] and dynamic system tool declarations,
+/// independent of thread-local `PRESERVE_MARKS`.
+pub(crate) fn render_tool_declare_json(tools: &[Value]) -> Result<String> {
     let spelled_apart = Cell::new(false);
     let sorted: Vec<SortedKeys<'_>> = tools
         .iter()
         .map(|tool| SortedKeys::new(tool, &spelled_apart))
         .collect();
-    let compact = json_compact(&sorted, &spelled_apart)?;
-    let body = if dynamic {
-        format!(
-            "## New Tools Available\n\
-             The system dynamically extends the toolset via lazy-loading.\n\
-             You have access to all existing and extended tools.\n\
-             Here are the specs for the extended tools.\n\n\
-             ```json\n{compact}\n```"
-        )
-    } else {
-        format!(
-            "# Tools\n\
-             Here are the available tools, described in JSONSchema.\n\n\
-             ```json\n{compact}\n```"
-        )
-    };
+    json_compact(&sorted, &spelled_apart)
+}
+
+fn push_tool_declare_body(out: &mut Vec<PromptSegment>, head: &str, compact: &str) {
+    let mut body = String::with_capacity(head.len() + compact.len() + TOOL_DECLARE_TAIL.len());
+    body.push_str(head);
+    body.push_str(compact);
+    body.push_str(TOOL_DECLARE_TAIL);
     push_internal_system_owned(out, static_attr!("tool-declare"), body);
+}
+
+#[inline(never)]
+fn push_request_tool_declare(
+    out: &mut Vec<PromptSegment>,
+    params: &ChatTemplateParams<'_>,
+) -> Result<()> {
+    let Some(tools) = params.tools.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let compact = match params.prepared_tools {
+        Some(prepared) => prepared.native_tools_text(tools, NativeToolsFormat::KimiK3Declare)?,
+        None => Cow::Owned(render_tool_declare_json(tools)?),
+    };
+    push_tool_declare_body(out, STATIC_TOOL_DECLARE_HEAD, &compact);
+    Ok(())
+}
+
+fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value]) -> Result<()> {
+    let compact = render_tool_declare_json(tools)?;
+    push_tool_declare_body(out, DYNAMIC_TOOL_DECLARE_HEAD, &compact);
     Ok(())
 }
 
@@ -1122,6 +1358,22 @@ fn push_response_format(
     Ok(())
 }
 
+fn push_plain_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
+    match value {
+        ContentRef::Owned(Value::String(s)) => {
+            #[cfg(test)]
+            tests::OWNED_HELPER_CALLS.with(|c| c.set(c.get() + 1));
+            push_message_text_owned(out, std::mem::take(s));
+        }
+        ContentRef::Owned(other) => {
+            #[cfg(test)]
+            tests::OWNED_HELPER_CALLS.with(|c| c.set(c.get() + 1));
+            push_text_cow(out, plain_string(other));
+        }
+        ContentRef::Borrowed(v) => push_text_cow(out, plain_string(v)),
+    }
+}
+
 fn render_assistant_segments(
     out: &mut Vec<PromptSegment>,
     content: Option<&Value>,
@@ -1145,53 +1397,58 @@ fn render_assistant_segments(
     push_close_tag(out, "response");
 
     if let Some(tool_calls) = tool_calls.filter(|a| !a.is_empty()) {
-        push_open_tag(out, "tools", &[]);
-        for (idx, tool_call) in tool_calls.iter().enumerate() {
-            let fnobj = function_or_self(tool_call);
-            let (name, arguments) = match fnobj.as_object() {
-                Some(obj) => small_map::get_pair(obj, "name", "arguments", SMALL_OBJECT_MAX, |n| {
-                    n.and_then(Value::as_str).is_some()
-                }),
-                None => (None, None),
-            };
-            let name = name
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
-            let mut buf = [0u8; 20];
-            let idx = attr_index(idx + 1, &mut buf);
-            push_open_tag(
-                out,
-                "call",
-                &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
-            );
-            let resolved = resolve_tool_arguments(arguments);
-            if let NormalizedArgs::JsonBlock(block) = resolved {
-                push_open_tag(
-                    out,
-                    "json",
-                    &[("type", AttrVal::Static(static_attr!("object")))],
-                );
-                push_message_text(out, block);
-                push_close_tag(out, "json");
-            } else if let NormalizedArgs::Args(args) = resolved {
-                for (key, value) in args.as_ref() {
-                    push_open_tag(
-                        out,
-                        "argument",
-                        &[
-                            ("key", AttrVal::Dynamic(key.as_str())),
-                            ("type", AttrVal::Static(xtml_type(value))),
-                        ],
-                    );
-                    push_xtml_value(out, value);
-                    push_close_tag(out, "argument");
-                }
-            }
-            push_close_tag(out, "call");
-        }
-        push_close_tag(out, "tools");
+        push_assistant_tool_calls(out, tool_calls)?;
     }
 
+    Ok(())
+}
+
+fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value]) -> Result<()> {
+    push_open_tag(out, "tools", &[]);
+    for (idx, tool_call) in tool_calls.iter().enumerate() {
+        let fnobj = function_or_self(tool_call);
+        let (name, arguments) = match fnobj.as_object() {
+            Some(obj) => small_map::get_pair(obj, "name", "arguments", SMALL_OBJECT_MAX, |n| {
+                n.and_then(Value::as_str).is_some()
+            }),
+            None => (None, None),
+        };
+        let name = name
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
+        let mut buf = [0u8; 20];
+        let idx = attr_index(idx + 1, &mut buf);
+        push_open_tag(
+            out,
+            "call",
+            &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
+        );
+        let resolved = resolve_tool_arguments(arguments);
+        if let NormalizedArgs::JsonBlock(block) = resolved {
+            push_open_tag(
+                out,
+                "json",
+                &[("type", AttrVal::Static(static_attr!("object")))],
+            );
+            push_message_text(out, block);
+            push_close_tag(out, "json");
+        } else if let NormalizedArgs::Args(mut args) = resolved {
+            match &mut args {
+                Cow::Owned(map) => {
+                    for (key, value) in map.iter_mut() {
+                        push_tool_argument(out, key, ContentRef::Owned(value));
+                    }
+                }
+                Cow::Borrowed(map) => {
+                    for (key, value) in *map {
+                        push_tool_argument(out, key, ContentRef::Borrowed(value));
+                    }
+                }
+            }
+        }
+        push_close_tag(out, "call");
+    }
+    push_close_tag(out, "tools");
     Ok(())
 }
 
@@ -1223,9 +1480,37 @@ fn xtml_type(value: &Value) -> StaticAttr {
     }
 }
 
+#[inline(always)]
+fn push_tool_argument(out: &mut Vec<PromptSegment>, key: &str, value: ContentRef<'_>) {
+    let ty = match &value {
+        ContentRef::Borrowed(v) => xtml_type(v),
+        ContentRef::Owned(v) => xtml_type(v),
+    };
+    push_open_tag(
+        out,
+        "argument",
+        &[
+            ("key", AttrVal::Dynamic(key)),
+            ("type", AttrVal::Static(ty)),
+        ],
+    );
+    push_xtml_value_ref(out, value);
+    push_close_tag(out, "argument");
+}
+
+#[inline(always)]
+fn push_xtml_value_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
+    match value {
+        ContentRef::Owned(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
+        ContentRef::Owned(other) => push_xtml_value(out, other),
+        ContentRef::Borrowed(v) => push_xtml_value(out, v),
+    }
+}
+
 /// `_xtml_value`: strings pass through verbatim; everything else is written as
 /// the reference's `json.dumps(value, ensure_ascii=False)` writes it (spaced
 /// `", "` / `": "`, key order kept), so `true`, `false` and `null` borrow that spelling.
+#[inline(always)]
 fn push_xtml_value(out: &mut Vec<PromptSegment>, value: &Value) {
     match value {
         Value::String(s) => push_text(out, s),
@@ -1237,6 +1522,7 @@ fn push_xtml_value(out: &mut Vec<PromptSegment>, value: &Value) {
 }
 
 /// `str(value)` for text emission: strings verbatim, everything else JSON.
+#[inline(always)]
 fn plain_string(value: &Value) -> Cow<'_, str> {
     match value {
         Value::String(s) => Cow::Borrowed(s.as_str()),
@@ -1281,7 +1567,7 @@ fn scalar_str(value: &Value) -> Cow<'_, str> {
 fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<String> {
     let text = serde_json::to_string(value)?;
     if spelled_apart.get() {
-        return serialize_with_python_json(value, None, JsonSeparators::compact(), false)
+        return serialize_with_python_json_plain(value, None, JsonSeparators::compact(), false)
             .map_err(Into::into);
     }
     Ok(text)
@@ -1598,6 +1884,7 @@ fn role_of(message: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         collections::HashMap,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -1608,6 +1895,310 @@ mod tests {
     };
 
     use serde_json::json;
+
+    use crate::chat_template::PreparedTools;
+
+    thread_local! {
+        pub(super) static BORROWED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static OWNED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static OWNED_HELPER_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn borrowed_and_owned_roads_stay_isolated_across_narrow_and_wide_messages() {
+        let p = params(Some(true), None);
+        let narrow = vec![
+            json!({"role": "system", "name": "sys", "content": "rules"}),
+            json!({
+                "role": "user",
+                "name": "u",
+                "content": [{"type": "text", "text": "hi"}, {"type": "image"}]
+            }),
+            json!({
+                "role": "assistant",
+                "name": "bot",
+                "reasoning_content": "plan",
+                "content": "calling",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "tool": "lookup", "content": "res"}),
+        ];
+        let wide: Vec<Value> = narrow
+            .iter()
+            .map(|m| pad_object(m.clone(), SMALL_OBJECT_MAX + 1, false))
+            .collect();
+
+        let reset = || {
+            BORROWED_EMIT_CALLS.with(|c| c.set(0));
+            OWNED_EMIT_CALLS.with(|c| c.set(0));
+            OWNED_HELPER_CALLS.with(|c| c.set(0));
+        };
+        let counts = || {
+            (
+                BORROWED_EMIT_CALLS.with(Cell::get),
+                OWNED_EMIT_CALLS.with(Cell::get),
+                OWNED_HELPER_CALLS.with(Cell::get),
+            )
+        };
+
+        reset();
+        let b_narrow =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&narrow), &p, None).unwrap();
+        assert_eq!(counts(), (1, 0, 0), "borrowed narrow");
+
+        reset();
+        let b_wide =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&wide), &p, None).unwrap();
+        assert_eq!(counts(), (1, 0, 0), "borrowed wide");
+
+        reset();
+        let o_narrow =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(narrow), &p, None).unwrap();
+        assert_eq!(counts(), (0, 1, 5), "owned narrow");
+        assert_eq!(o_narrow.segments, b_narrow.segments);
+        assert_eq!(o_narrow.pending, b_narrow.pending);
+
+        reset();
+        let o_wide =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(wide), &p, None).unwrap();
+        assert_eq!(counts(), (0, 1, 0), "owned wide");
+        assert_eq!(o_wide.segments, b_wide.segments);
+        assert_eq!(o_wide.pending, b_wide.pending);
+
+        // Borrowed inputs rewritten by normalization become `Cow::Owned` and enter the owned loop.
+        let dev_msgs = vec![
+            json!({"role": "developer", "name": "sys", "content": "rules"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let sys_equiv = vec![
+            json!({"role": "system", "name": "sys", "content": "rules"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        reset();
+        let dev_out =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&dev_msgs), &p, None)
+                .unwrap();
+        assert_eq!(
+            counts(),
+            (0, 1, 2),
+            "borrowed developer normalized to owned"
+        );
+        reset();
+        let sys_out =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&sys_equiv), &p, None)
+                .unwrap();
+        assert_eq!(counts(), (1, 0, 0), "borrowed system baseline");
+        assert_eq!(dev_out.segments, sys_out.segments);
+        assert_eq!(dev_out.pending, sys_out.pending);
+
+        let dirty_msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "alpha", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "beta", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "tool": "beta", "content": "r2"}),
+            json!({"role": "tool", "tool_call_id": "c1", "tool": "alpha", "content": "r1"}),
+        ];
+        reset();
+        let dirty_b =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&dirty_msgs), &p, None)
+                .unwrap();
+        assert_eq!(
+            counts(),
+            (0, 1, 3),
+            "borrowed dirty tool run normalized to owned"
+        );
+        let dirty_o =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(dirty_msgs), &p, None).unwrap();
+        assert_eq!(dirty_b.segments, dirty_o.segments);
+        assert_eq!(dirty_b.pending, dirty_o.pending);
+    }
+
+    #[test]
+    fn owned_loop_edge_branches_and_positional_lookback_match_borrowed() {
+        let p = params(Some(true), None);
+        let base_edges = vec![
+            Value::Null,
+            json!({"role": "unknown", "content": "skip-me"}),
+            json!({"content": "missing-role"}),
+            json!({
+                "role": "user",
+                "content": [
+                    Value::Null,
+                    {"type": "image", "text": "ignored-image-text"},
+                    {"type": "text", "text": "kept-text"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "reasoning_content": Value::Null,
+                "content": "empty-calls-reply",
+                "tool_calls": []
+            }),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "moved-thought",
+                "content": "moved-body",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]
+            }),
+            Value::Null,
+            json!({"role": "tool", "content": "positional-after-move"}),
+        ];
+
+        for (label, msgs) in [
+            ("narrow", base_edges.clone()),
+            (
+                "wide",
+                base_edges
+                    .into_iter()
+                    .map(|m| {
+                        if m.is_object() {
+                            pad_object(m, SMALL_OBJECT_MAX + 1, false)
+                        } else {
+                            m
+                        }
+                    })
+                    .collect(),
+            ),
+        ] {
+            BORROWED_EMIT_CALLS.with(|c| c.set(0));
+            let borrowed =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p, None)
+                    .unwrap();
+            assert_eq!(
+                BORROWED_EMIT_CALLS.with(Cell::get),
+                1,
+                "{label}: baseline did not run on Cow::Borrowed"
+            );
+            OWNED_EMIT_CALLS.with(|c| c.set(0));
+            let owned =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None).unwrap();
+            assert_eq!(
+                OWNED_EMIT_CALLS.with(Cell::get),
+                1,
+                "{label}: owned render did not run on Cow::Owned"
+            );
+            assert_eq!(owned.segments, borrowed.segments, "{label}: segments");
+            assert_eq!(owned.pending, borrowed.pending, "{label}: pending");
+            let joined = join_segments(&owned.segments);
+            assert!(!joined.contains("skip-me"), "{label}");
+            assert!(!joined.contains("missing-role"), "{label}");
+            assert!(!joined.contains("ignored-image-text"), "{label}");
+            assert!(
+                joined.contains("<|open|>think<|sep|><|close|>think<|sep|>"),
+                "{label}: Some(None) think channel missing"
+            );
+            assert!(
+                joined.contains("tool=\"lookup\" index=\"1\"<|sep|>positional-after-move"),
+                "{label}: positional lookback after move failed"
+            );
+        }
+
+        // A plain assistant turn clears the prior cursor so a later nameless tool fails on both roads.
+        let cleared_cursor = vec![
+            json!({
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}]
+            }),
+            json!({"role": "assistant", "content": "plain reply"}),
+            json!({"role": "tool", "content": "orphan"}),
+        ];
+        BORROWED_EMIT_CALLS.with(|c| c.set(0));
+        let b_err =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&cleared_cursor), &p, None)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(
+            BORROWED_EMIT_CALLS.with(Cell::get),
+            1,
+            "cleared_cursor: baseline did not run on Cow::Borrowed"
+        );
+        OWNED_EMIT_CALLS.with(|c| c.set(0));
+        let o_err =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(cleared_cursor), &p, None)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(
+            OWNED_EMIT_CALLS.with(Cell::get),
+            1,
+            "cleared_cursor: owned render did not run on Cow::Owned"
+        );
+        assert_eq!(o_err, b_err);
+    }
+
+    #[test]
+    fn owned_and_borrowed_role_rules_stay_equal() {
+        let p = params(Some(true), None);
+        let decl = json!({"type": "function", "function": {"name": "ping", "parameters": {}}});
+        let base_cases: &[(&str, Vec<Value>)] = &[
+            (
+                "system_tools_non_empty",
+                vec![
+                    json!({"role": "system", "tools": [decl.clone()], "content": "ignored"}),
+                    json!({"role": "system", "tools": [], "content": "plain-sys"}),
+                ],
+            ),
+            (
+                "tool_or_name_fallback",
+                vec![
+                    json!({"role": "tool", "tool": "explicit_tool", "name": "fallback_name", "content": "r1"}),
+                    json!({"role": "tool", "name": "fallback_only", "content": "r2"}),
+                ],
+            ),
+            (
+                "reasoning_content_or_reasoning",
+                vec![
+                    json!({"role": "assistant", "reasoning_content": "primary", "reasoning": "backup", "content": "a1"}),
+                    json!({"role": "assistant", "reasoning_content": "", "reasoning": "backup", "content": "a2"}),
+                ],
+            ),
+        ];
+
+        for (case_name, base_msgs) in base_cases {
+            for (width, msgs) in [
+                ("narrow", base_msgs.clone()),
+                (
+                    "wide",
+                    base_msgs
+                        .iter()
+                        .map(|m| pad_object(m.clone(), SMALL_OBJECT_MAX + 1, false))
+                        .collect(),
+                ),
+            ] {
+                BORROWED_EMIT_CALLS.with(|c| c.set(0));
+                let borrowed =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p, None)
+                        .unwrap();
+                assert_eq!(
+                    BORROWED_EMIT_CALLS.with(Cell::get),
+                    1,
+                    "{case_name}/{width}: baseline did not run on Cow::Borrowed"
+                );
+                OWNED_EMIT_CALLS.with(|c| c.set(0));
+                let owned =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None)
+                        .unwrap();
+                assert_eq!(
+                    OWNED_EMIT_CALLS.with(Cell::get),
+                    1,
+                    "{case_name}/{width}: owned render did not run on Cow::Owned"
+                );
+                assert_eq!(
+                    owned.segments, borrowed.segments,
+                    "{case_name}/{width}: segments"
+                );
+                assert_eq!(
+                    owned.pending, borrowed.pending,
+                    "{case_name}/{width}: pending"
+                );
+            }
+        }
+    }
 
     use super::*;
 
@@ -1748,6 +2339,1028 @@ mod tests {
             rendered.contains(r#"{"maximum":1e+16,"minimum":1e-05,"type":"number"}"#),
             "got: {rendered}"
         );
+    }
+
+    #[test]
+    fn kimi_k3_native_tools_text_bounds_errors_and_64_thread_race() {
+        use std::sync::Arc;
+
+        use crate::chat_template::MAX_NATIVE_TOOLS_TEXT_BYTES;
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<PreparedTools>(), 96);
+
+        let empty_prep = PreparedTools::new(vec![]);
+        let empty_out = empty_prep
+            .native_tools_text(&[], NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(empty_out, Cow::Borrowed("")));
+        assert!(!empty_prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+
+        fn fail_builder(tools: &[Value]) -> Result<String> {
+            if tools
+                .iter()
+                .any(|t| t.get("type").and_then(Value::as_str) == Some("bad"))
+            {
+                return Err(anyhow!("refused tool schema"));
+            }
+            render_tool_declare_json(tools)
+        }
+
+        let valid_tool = json!({
+            "type": "function",
+            "function": {"name": "ok_fn", "parameters": {"type": "object"}}
+        });
+        let bad_tool = json!({"type": "bad", "z": 1});
+        for (label, list) in [
+            ("alone", vec![bad_tool.clone()]),
+            ("after_valid", vec![valid_tool.clone(), bad_tool]),
+        ] {
+            let prep_err = PreparedTools::new(list);
+            for call_idx in 1usize..=2 {
+                let err = prep_err
+                    .native_tools_text_with_for_test(
+                        prep_err.tools(),
+                        NativeToolsFormat::KimiK3Declare,
+                        fail_builder,
+                    )
+                    .expect_err("failing builder must propagate error");
+                assert_eq!(
+                    err.to_string(),
+                    "refused tool schema",
+                    "{label} #{call_idx}"
+                );
+                assert_eq!(prep_err.native_builds(), call_idx, "{label} #{call_idx}");
+                assert!(
+                    !prep_err.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                    "{label} #{call_idx} must leave slot unset"
+                );
+                assert_eq!(prep_err.budget_used(), 0, "{label} #{call_idx} budget");
+            }
+            let want_recovered = render_tool_declare_json(prep_err.tools()).unwrap();
+            let recovered = prep_err
+                .native_tools_text(prep_err.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(recovered, Cow::Borrowed(_)), "{label} recovered");
+            assert_eq!(&*recovered, want_recovered, "{label} recovered text");
+            assert!(
+                prep_err.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "{label} slot populated after recovery"
+            );
+        }
+
+        // Cross-thread cache builder must ignore thread-local PRESERVE_MARKS even when
+        // combining a Python-spelled float (1e-6) with mark code points and escapes.
+        let marked_float_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "mark_float",
+                "description": "a \u{FDD0}\n\u{FDD1} b",
+                "parameters": {"minimum": 1e-6, "type": "number"}
+            }
+        })];
+        let prep_marks_off = PreparedTools::new(marked_float_tools.clone());
+        let prep_marks_on = PreparedTools::new(marked_float_tools.clone());
+        let text_marks_off = crate::chat_template::with_preserve_marks_for_test(false, || {
+            prep_marks_off
+                .native_tools_text(prep_marks_off.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap()
+                .into_owned()
+        });
+        let text_marks_on = crate::chat_template::with_preserve_marks_for_test(true, || {
+            prep_marks_on
+                .native_tools_text(prep_marks_on.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap()
+                .into_owned()
+        });
+        assert_eq!(text_marks_on, text_marks_off);
+        assert!(text_marks_on.contains("1e-06"));
+        assert_eq!(
+            prep_marks_on.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(text_marks_on.len())
+        );
+        assert_eq!(prep_marks_on.budget_used(), text_marks_on.len());
+
+        // Dynamic SystemTools and response_format also ignore thread-local PRESERVE_MARKS.
+        let dyn_msgs = [
+            json!({"role": "system", "tools": marked_float_tools}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let mut rf_kwargs = HashMap::new();
+        rf_kwargs.insert(
+            "response_format".to_string(),
+            json!({
+                "type": "json_schema",
+                "json_schema": {"schema": {"description": "a \u{FDD0}\n\u{FDD1} b", "min": 1e-6}}
+            }),
+        );
+        let dyn_off = crate::chat_template::with_preserve_marks_for_test(false, || {
+            apply_kimi_k3_xtml(&dyn_msgs, &params_kw(None, &rf_kwargs, true)).unwrap()
+        });
+        let dyn_on = crate::chat_template::with_preserve_marks_for_test(true, || {
+            apply_kimi_k3_xtml(&dyn_msgs, &params_kw(None, &rf_kwargs, true)).unwrap()
+        });
+        assert_eq!(dyn_on, dyn_off);
+
+        let make_n = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "parameters": {
+                                "required": ["q"],
+                                "properties": {"q": {"type": "string"}},
+                                "type": "object"
+                            },
+                            "name": format!("tool_{i}"),
+                            "description": format!("Tool {i} executes indexed operations.")
+                        }
+                    })
+                })
+                .collect()
+        };
+        for (count, expected_len) in [(4usize, 745usize), (64, 12_013)] {
+            let tools = make_n(count);
+            let want = render_tool_declare_json(&tools).unwrap();
+            assert_eq!(want.len(), expected_len, "{count} tools length");
+            let prep = PreparedTools::new(tools);
+            let got = prep
+                .native_tools_text(prep.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(got, Cow::Borrowed(_)), "{count} tools");
+            assert_eq!(&*got, want, "{count} tools text");
+            assert!(
+                prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "{count} tools slot filled"
+            );
+            assert_eq!(
+                prep.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+                Some(want.len()),
+                "{count} tools retained bytes"
+            );
+            assert_eq!(prep.budget_used(), want.len(), "{count} tools budget");
+            assert!(
+                prep.budget_used() <= prep.budget_cap_for_native(),
+                "{count} tools within budget cap"
+            );
+        }
+
+        let sized_tool = |desc_len: usize| -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "sized",
+                    "description": "z".repeat(desc_len),
+                    "parameters": {"type": "object"}
+                }
+            })]
+        };
+        let overhead = render_tool_declare_json(&sized_tool(0)).unwrap().len();
+        let at_slot_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead);
+        let at_slot_want = render_tool_declare_json(&at_slot_tools).unwrap();
+        assert_eq!(at_slot_want.len(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+        let prep_at_slot = PreparedTools::new(at_slot_tools);
+        let got_at_slot = prep_at_slot
+            .native_tools_text(prep_at_slot.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(got_at_slot, Cow::Borrowed(_)));
+        assert_eq!(&*got_at_slot, at_slot_want);
+        assert!(prep_at_slot.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(
+            prep_at_slot.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(MAX_NATIVE_TOOLS_TEXT_BYTES)
+        );
+        assert_eq!(prep_at_slot.budget_used(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        for (label, extra) in [
+            ("one_over_slot", MAX_NATIVE_TOOLS_TEXT_BYTES - overhead + 1),
+            ("200kib_tool", 200 * 1024),
+        ] {
+            let big_tools = sized_tool(extra);
+            let big_want = render_tool_declare_json(&big_tools).unwrap();
+            assert!(big_want.len() > MAX_NATIVE_TOOLS_TEXT_BYTES, "{label}");
+            let prep_big = PreparedTools::new(big_tools.clone());
+            let got_cold = prep_big
+                .native_tools_text(prep_big.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(got_cold, Cow::Owned(_)), "{label} cold");
+            assert_eq!(&*got_cold, big_want, "{label} cold text");
+            assert!(
+                !prep_big.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "{label} slot must stay uncached"
+            );
+            assert_eq!(
+                prep_big.budget_used(),
+                0,
+                "{label} slot limit before budget"
+            );
+
+            let want_flat = apply_kimi_k3_xtml(
+                &msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&big_tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let prep_render = PreparedTools::new(big_tools);
+            for pass in ["cold", "warm"] {
+                let got_flat = apply_kimi_k3_xtml(
+                    &msgs,
+                    &ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(prep_render.tools()),
+                        prepared_tools: Some(&prep_render),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(got_flat, want_flat, "{label} render {pass}");
+                assert!(
+                    !prep_render.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                    "{label} render slot uncached {pass}"
+                );
+                assert_eq!(prep_render.budget_used(), 0, "{label} render budget {pass}");
+            }
+        }
+
+        let boundary_tools = make_n(4);
+        let want_boundary = render_tool_declare_json(&boundary_tools).unwrap();
+        let prep_at_cap = PreparedTools::new(boundary_tools.clone());
+        let cap = prep_at_cap.budget_cap_for_native();
+        assert!(cap > want_boundary.len());
+        assert!(prep_at_cap.precharge_budget_for_test(cap - want_boundary.len()));
+        let got_at_cap = prep_at_cap
+            .native_tools_text(prep_at_cap.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(got_at_cap, Cow::Borrowed(_)));
+        assert_eq!(&*got_at_cap, want_boundary);
+        assert!(prep_at_cap.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(
+            prep_at_cap.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(want_boundary.len())
+        );
+        assert_eq!(prep_at_cap.budget_used(), cap);
+
+        let pre_over = cap - want_boundary.len() + 1;
+        let prep_over = PreparedTools::new(boundary_tools.clone());
+        assert!(prep_over.precharge_budget_for_test(pre_over));
+        let got_over = prep_over
+            .native_tools_text(prep_over.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert!(matches!(got_over, Cow::Owned(_)));
+        assert_eq!(&*got_over, want_boundary);
+        assert!(!prep_over.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_over.budget_used(), pre_over);
+
+        let want_over_flat = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&boundary_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prep_over_render = PreparedTools::new(boundary_tools.clone());
+        assert!(prep_over_render.precharge_budget_for_test(pre_over));
+        assert_eq!(prep_over_render.native_builds(), 0);
+        for pass in ["cold", "warm"] {
+            let got = apply_kimi_k3_xtml(
+                &msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(prep_over_render.tools()),
+                    prepared_tools: Some(&prep_over_render),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(got, want_over_flat, "over-budget render {pass}");
+            assert_eq!(
+                prep_over_render.native_builds(),
+                1,
+                "over-budget builds {pass}"
+            );
+            assert!(
+                !prep_over_render.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "over-budget slot uncached {pass}"
+            );
+            assert_eq!(
+                prep_over_render.budget_used(),
+                pre_over,
+                "over-budget used {pass}"
+            );
+        }
+
+        let prep_race = Arc::new(PreparedTools::new(boundary_tools.clone()));
+        let gate_in = RaceGate::new(64, GATE_TIMEOUT, "kimi k3 under-budget 64-thread race");
+        let direct: Vec<(usize, String)> = gate_in.run(|_, gate| {
+            gate.wait_start().unwrap();
+            let text = prep_race
+                .native_tools_text(prep_race.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(text, Cow::Borrowed(_)));
+            (text.as_ptr() as usize, text.into_owned())
+        });
+        assert_eq!(prep_race.native_builds(), 1);
+        assert_eq!(
+            prep_race.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+            Some(want_boundary.len())
+        );
+        assert_eq!(prep_race.budget_used(), want_boundary.len());
+        let (first_ptr, ref first_str) = direct[0];
+        assert_eq!(first_str, &want_boundary);
+        for (tid, (ptr, txt)) in direct.iter().enumerate() {
+            assert_eq!(*ptr, first_ptr, "thread {tid} pointer mismatch");
+            assert_eq!(txt, first_str, "thread {tid} text mismatch");
+        }
+        let warm_after_race = prep_race
+            .native_tools_text(prep_race.tools(), NativeToolsFormat::KimiK3Declare)
+            .unwrap();
+        assert_eq!(&*warm_after_race, want_boundary);
+        assert_eq!(prep_race.budget_used(), want_boundary.len());
+
+        let prep_race_over = Arc::new(PreparedTools::new(boundary_tools));
+        assert!(prep_race_over.precharge_budget_for_test(pre_over));
+        let gate_over = RaceGate::new(64, GATE_TIMEOUT, "kimi k3 over-budget 64-thread race");
+        let over_texts: Vec<String> = gate_over.run(|_, gate| {
+            gate.wait_start().unwrap();
+            let text = prep_race_over
+                .native_tools_text(prep_race_over.tools(), NativeToolsFormat::KimiK3Declare)
+                .unwrap();
+            assert!(matches!(text, Cow::Owned(_)));
+            text.into_owned()
+        });
+        assert_eq!(prep_race_over.native_builds(), 1);
+        assert!(!prep_race_over.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_race_over.budget_used(), pre_over);
+        for (tid, txt) in over_texts.iter().enumerate() {
+            assert_eq!(txt, &want_boundary, "over-budget race thread {tid}");
+        }
+    }
+
+    #[test]
+    fn kimi_k3_prepared_tools_cache_matches_uncached_guards_slices_and_isolates_slots() {
+        use crate::encoders::deepseek_v32::{self, EncodeParams, ThinkingMode};
+
+        let mk_fn = |name: &str, desc: &str| {
+            json!({
+                "type": "function",
+                "function": {
+                    "parameters": {
+                        "required": ["q"],
+                        "properties": {"q": {"type": "string"}},
+                        "type": "object"
+                    },
+                    "name": name,
+                    "description": desc
+                }
+            })
+        };
+        let unsorted_tool = json!({"z": 1, "a": 2, "m": {"y": 1e-6, "b": 2}});
+        let lookalike_tool = mk_fn(
+            "m\u{FDD0}ar\u{FDD1}ked",
+            "lit <|open|> <|end_of_msg|> <|media_pad|> \u{FDD0}hi\u{FDD1} \u{4e2d}\u{6587}",
+        );
+        let tool_lists: [(&str, Vec<Value>); 5] = [
+            ("empty", vec![]),
+            ("unsorted_float", vec![unsorted_tool]),
+            ("one", vec![mk_fn("alpha", "First tool")]),
+            (
+                "four",
+                (0..4)
+                    .map(|i| mk_fn(&format!("t_{i}"), &format!("Tool {i}")))
+                    .collect(),
+            ),
+            ("lookalike", vec![lookalike_tool]),
+        ];
+        let msgs_table: [(&str, Vec<Value>); 2] = [
+            ("user_only", vec![json!({"role": "user", "content": "hi"})]),
+            (
+                "system_and_history",
+                vec![
+                    json!({"role": "system", "content": "Be brief."}),
+                    json!({"role": "user", "content": "q1"}),
+                    json!({"role": "assistant", "content": "a1"}),
+                    json!({"role": "user", "content": "q2"}),
+                ],
+            ),
+        ];
+
+        for (tlabel, list) in &tool_lists {
+            let prep = PreparedTools::new(list.clone());
+            for model in [KimiXtml::K3, KimiXtml::K31] {
+                for thinking in [Some(true), Some(false)] {
+                    for (mlabel, msgs) in &msgs_table {
+                        let raw_p = ChatTemplateParams {
+                            add_generation_prompt: true,
+                            tools: Some(list),
+                            thinking,
+                            ..Default::default()
+                        };
+                        let prep_p = ChatTemplateParams {
+                            add_generation_prompt: true,
+                            tools: Some(prep.tools()),
+                            prepared_tools: Some(&prep),
+                            thinking,
+                            ..Default::default()
+                        };
+                        let want = render_kimi_k3_xtml_prompt(model, msgs, &raw_p, None).unwrap();
+                        let cold = render_kimi_k3_xtml_prompt(model, msgs, &prep_p, None).unwrap();
+                        let warm = render_kimi_k3_xtml_prompt_cow(
+                            model,
+                            Cow::Owned(msgs.clone()),
+                            &prep_p,
+                            None,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            cold.segments, want.segments,
+                            "cold segments {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            warm.segments, want.segments,
+                            "warm segments {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                            !list.is_empty(),
+                            "slot fill {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        assert_eq!(
+                            prep.native_builds(),
+                            usize::from(!list.is_empty()),
+                            "shared PreparedTools rebuilt across {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                        let flat_want = rendered(model, msgs, &raw_p).unwrap();
+                        let flat_warm = rendered(model, msgs, &prep_p).unwrap();
+                        assert_eq!(
+                            flat_warm, flat_want,
+                            "flat {tlabel}/{mlabel}/{model:?}/{thinking:?}"
+                        );
+                    }
+                }
+            }
+            if *tlabel == "unsorted_float" {
+                let msgs = [json!({"role": "user", "content": "hi"})];
+                let out = render_kimi_k3_xtml_prompt(
+                    KimiXtml::K3,
+                    &msgs,
+                    &ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(prep.tools()),
+                        prepared_tools: Some(&prep),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    prep.native_slot_retained_bytes(NativeToolsFormat::KimiK3Declare),
+                    Some(37)
+                );
+                assert_eq!(prep.budget_used(), 37);
+                let body_idx = out
+                    .segments
+                    .iter()
+                    .position(|s| s.text.as_str().starts_with("# Tools\n"))
+                    .expect("tool-declare body segment");
+                assert!(!out.segments[body_idx].allow_special);
+                assert_eq!(
+                    out.segments[body_idx].text.as_str(),
+                    concat!(
+                        "# Tools\nHere are the available tools, described in JSONSchema.\n\n",
+                        "```json\n[{\"a\":2,\"m\":{\"b\":2,\"y\":1e-06},\"z\":1}]\n```"
+                    )
+                );
+            }
+        }
+
+        // Prefix sub-slice shares as_ptr() with prep_four.tools() and differs only in len().
+        let four_tools = &tool_lists[3].1;
+        let prep_four = PreparedTools::new(four_tools.clone());
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        let want_prefix = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&four_tools[..1]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cold_prefix = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&prep_four.tools()[..1]),
+                prepared_tools: Some(&prep_four),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cold_prefix, want_prefix, "cold prefix sub-slice");
+        assert!(!prep_four.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let _ = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_four.tools()),
+                prepared_tools: Some(&prep_four),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(prep_four.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let warm_prefix = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&prep_four.tools()[..1]),
+                prepared_tools: Some(&prep_four),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(warm_prefix, want_prefix, "warm prefix sub-slice");
+        assert!(!warm_prefix.contains("\"name\":\"t_1\""));
+
+        let prep_cold = PreparedTools::new(vec![mk_fn("tool_a", "A")]);
+        let tools_b = vec![mk_fn("tool_b", "B")];
+        let cold_guarded = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&tools_b),
+                prepared_tools: Some(&prep_cold),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cold_guarded.contains("\"name\":\"tool_b\""));
+        assert!(!cold_guarded.contains("\"name\":\"tool_a\""));
+        assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+
+        let prep_a = PreparedTools::new(vec![mk_fn("tool_a", "A")]);
+        let _ = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_a.tools()),
+                prepared_tools: Some(&prep_a),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let guarded = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&tools_b),
+                prepared_tools: Some(&prep_a),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(guarded.contains("\"name\":\"tool_b\""));
+        assert!(!guarded.contains("\"name\":\"tool_a\""));
+
+        let embedded_msgs = [
+            json!({"role": "system", "tools": [mk_fn("embedded_fn", "Emb")]}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        for req_slice in [None, Some([].as_slice())] {
+            let prep_req = PreparedTools::new(vec![mk_fn("req_only", "Req")]);
+            let out = apply_kimi_k3_xtml(
+                &embedded_msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: req_slice,
+                    prepared_tools: Some(&prep_req),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                out.contains("## New Tools Available") && out.contains("\"name\":\"embedded_fn\""),
+                "embedded tools missing for req_slice={req_slice:?}"
+            );
+            assert!(
+                !out.contains("# Tools\n") && !out.contains("\"name\":\"req_only\""),
+                "request tools leaked for req_slice={req_slice:?}"
+            );
+            assert!(
+                !prep_req.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "cache filled for req_slice={req_slice:?}"
+            );
+        }
+
+        let prep_both = PreparedTools::new(vec![mk_fn("req_both", "Req")]);
+        let both_want = apply_kimi_k3_xtml(
+            &embedded_msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_both.tools()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let both_got = apply_kimi_k3_xtml(
+            &embedded_msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_both.tools()),
+                prepared_tools: Some(&prep_both),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(both_got, both_want);
+        let static_pos = both_got.find("# Tools\n").expect("static block");
+        let dyn_pos = both_got
+            .find("## New Tools Available")
+            .expect("dynamic block");
+        assert!(static_pos < dyn_pos);
+
+        let shared_tools = vec![mk_fn("shared_fn", "Shared")];
+        let v32_ep = EncodeParams::default();
+        let (v32_want, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(&shared_tools),
+            None,
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        let k3_want = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&shared_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let k3_len = render_tool_declare_json(&shared_tools).unwrap().len();
+        let v32_schemas = crate::encoders::render_request_tools_schemas(&shared_tools);
+        assert_eq!(
+            v32_schemas.capacity(),
+            v32_schemas.len(),
+            "DeepSeek schemas builder must return exact capacity"
+        );
+        let v32_len = v32_schemas.len();
+
+        let prep_k3_first = PreparedTools::new(shared_tools.clone());
+        let k3_out1 = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_k3_first.tools()),
+                prepared_tools: Some(&prep_k3_first),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_out1, k3_want);
+        assert!(prep_k3_first.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert!(!prep_k3_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        let (v32_after_k3, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_k3_first.tools()),
+            Some(&prep_k3_first),
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_after_k3.text(), v32_want.text());
+        assert!(prep_k3_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_k3_first.budget_used(), k3_len + v32_len);
+        let k3_again = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_k3_first.tools()),
+                prepared_tools: Some(&prep_k3_first),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_again, k3_want);
+        assert_eq!(prep_k3_first.budget_used(), k3_len + v32_len);
+
+        let prep_v32_first = PreparedTools::new(shared_tools.clone());
+        let (v32_out1, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_v32_first.tools()),
+            Some(&prep_v32_first),
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_out1.text(), v32_want.text());
+        assert!(prep_v32_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(!prep_v32_first.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        let k3_after_v32 = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_v32_first.tools()),
+                prepared_tools: Some(&prep_v32_first),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_after_v32, k3_want);
+        assert!(prep_v32_first.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_v32_first.budget_used(), k3_len + v32_len);
+
+        let prep_starved = PreparedTools::new(shared_tools.clone());
+        let cap_shared = prep_starved.budget_cap_for_native();
+        assert!(prep_starved.precharge_budget_for_test(cap_shared - v32_len));
+        let (v32_starved, _) = deepseek_v32::render_spans(
+            &msgs,
+            Some(prep_starved.tools()),
+            Some(&prep_starved),
+            ThinkingMode::Chat,
+            &v32_ep,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v32_starved.text(), v32_want.text());
+        assert!(prep_starved.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_starved.budget_used(), cap_shared);
+        let k3_starved = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_starved.tools()),
+                prepared_tools: Some(&prep_starved),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(k3_starved, k3_want);
+        assert!(!prep_starved.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_starved.budget_used(), cap_shared);
+
+        let seq1 = {
+            let p1 = PreparedTools::new(vec![mk_fn("seq_one", "1")]);
+            apply_kimi_k3_xtml(
+                &msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(p1.tools()),
+                    prepared_tools: Some(&p1),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let p2 = PreparedTools::new(vec![mk_fn("seq_two", "2")]);
+        let seq2 = apply_kimi_k3_xtml(
+            &msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(p2.tools()),
+                prepared_tools: Some(&p2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(seq1.contains("\"name\":\"seq_one\""));
+        assert!(seq2.contains("\"name\":\"seq_two\""));
+        assert!(!seq2.contains("\"name\":\"seq_one\""));
+
+        let bad_turn_msgs = [
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "function": {"arguments": "{}"}}]}),
+        ];
+        let prep_bad_turn = PreparedTools::new(vec![mk_fn("bad_turn_tool", "b")]);
+        let bad_len = render_tool_declare_json(prep_bad_turn.tools())
+            .unwrap()
+            .len();
+        let want_err = apply_kimi_k3_xtml(
+            &bad_turn_msgs,
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prep_bad_turn.tools()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!prep_bad_turn.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
+        assert_eq!(prep_bad_turn.native_builds(), 0);
+        assert_eq!(prep_bad_turn.budget_used(), 0);
+        for pass in ["cold", "warm"] {
+            let got_err = apply_kimi_k3_xtml(
+                &bad_turn_msgs,
+                &ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(prep_bad_turn.tools()),
+                    prepared_tools: Some(&prep_bad_turn),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(got_err, want_err, "failing turn error parity {pass}");
+            assert!(
+                prep_bad_turn.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+                "slot must stay filled after failing turn {pass}"
+            );
+            assert_eq!(
+                prep_bad_turn.native_builds(),
+                1,
+                "failing turn must build slot once {pass}"
+            );
+            assert_eq!(
+                prep_bad_turn.budget_used(),
+                bad_len,
+                "failing turn must charge budget once {pass}"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_move_matches_borrowed_across_empty_multipart_wide_escaped_and_tool_pos() {
+        let mut wide_user = Map::new();
+        wide_user.insert("role".into(), json!("user"));
+        wide_user.insert("name".into(), json!("a&b\"c"));
+        wide_user.insert(
+            "content".into(),
+            json!([
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "part-one <|open|>"},
+                {"type": "image"},
+                {"type": "text", "text": "part-two <|media_pad|>"},
+                {"type": "text", "text": "part-last"}
+            ]),
+        );
+        for i in 0..20 {
+            wide_user.insert(format!("extra_{i}"), json!(i));
+        }
+
+        let mut wide_assistant = Map::new();
+        wide_assistant.insert("role".into(), json!("assistant"));
+        wide_assistant.insert("reasoning_content".into(), json!(""));
+        wide_assistant.insert("reasoning".into(), json!("fallback-reason <|sep|>"));
+        wide_assistant.insert("content".into(), json!("reply-body <|op"));
+        wide_assistant.insert(
+            "tool_calls".into(),
+            json!([{
+                "id": "call_1",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"val-one\",\"n\":2}"}
+            }]),
+        );
+        for i in 0..20 {
+            wide_assistant.insert(format!("extra_{i}"), json!(i));
+        }
+
+        let narrow_msgs = vec![
+            json!({"role": "system", "content": ""}),
+            json!({
+                "role": "user",
+                "name": "a&b\"c",
+                "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "first-piece <|open|>"},
+                    {"type": "image"},
+                    {"type": "text", "text": "second-piece <|media_pad|>"},
+                    {"type": "text", "text": "last-piece"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "thought-body <|close|>",
+                "content": "en|> assistant-body",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "function": {"name": "search", "arguments": "{\"q\":\"arg-val\"}"}
+                }]
+            }),
+            json!({"role": "tool", "content": "tool-output <|end_of_msg|>"}),
+            Value::Object(wide_user),
+            Value::Object(wide_assistant),
+            json!({"role": "tool", "content": "wide-tool-output"}),
+            json!({
+                "role": "user",
+                "content": [
+                    pad_object(json!({"type": "text", "text": "wide-part-text <|open|>"}), SMALL_OBJECT_MAX + 1, false),
+                    pad_object(json!({"type": "image"}), SMALL_OBJECT_MAX + 1, false),
+                    pad_object(json!({"type": "image_url", "image_url": {"url": "u"}}), SMALL_OBJECT_MAX + 1, false),
+                ]
+            }),
+        ];
+
+        let p = params(Some(true), None);
+        let borrowed =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&narrow_msgs), &p, None)
+                .unwrap();
+
+        let owned = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(narrow_msgs), &p, None)
+            .unwrap();
+        assert_eq!(owned.segments, borrowed.segments);
+        assert_eq!(owned.pending, borrowed.pending);
+        assert!(
+            owned.segments.iter().all(|s| !s.text.is_empty()),
+            "empty content/reasoning must emit no empty segment"
+        );
+
+        let joined = join_segments(&owned.segments);
+        assert!(
+            joined.contains(" name=\"a&amp;b&quot;c\""),
+            "escaped attr must stay escaped: {joined}"
+        );
+        assert!(
+            !joined.contains(" name=\"a&b\"c\""),
+            "raw unescaped attr leaked"
+        );
+        assert!(joined
+            .contains("first-piece <|open|><|media_pad|>second-piece <|media_pad|>last-piece"));
+        assert!(joined.contains("part-one <|open|><|media_pad|>part-two <|media_pad|>part-last"));
+        assert!(joined.contains(" tool=\"search\" index=\"1\"<|sep|>tool-output <|end_of_msg|>"));
+        assert!(joined.contains(" tool=\"lookup\" index=\"1\"<|sep|>wide-tool-output"));
+        assert!(joined.contains("wide-part-text <|open|><|media_pad|><|media_pad|>"));
+        assert!(joined.contains("thought-body <|close|>"));
+        assert!(joined.contains("fallback-reason <|sep|>"));
+        assert!(joined.contains("arg-val"));
+        assert!(joined.contains("val-one"));
+
+        for seg in &owned.segments {
+            if seg.allow_special {
+                assert!(
+                    matches!(
+                        seg.text.as_str(),
+                        OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
+                    ),
+                    "client text marked control: {:?}",
+                    seg.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn part_way_render_error_matches_borrowed_after_taking_earlier_messages() {
+        let p = params(Some(true), None);
+        let unresolvable_tool = vec![
+            json!({"role": "system", "content": "first-msg-text"}),
+            json!({"role": "user", "content": "second-msg-text"}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "reason-text",
+                "content": "third-msg-text",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "content": "ok-first-result"}),
+            json!({"role": "tool", "content": "orphan-second-result"}),
+        ];
+        let b_err = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&unresolvable_tool),
+            &p,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        let o_err =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(unresolvable_tool), &p, None)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(o_err, b_err);
+        assert_eq!(
+            o_err,
+            "Kimi K3 tool messages need a resolvable tool name: carry `tool`/`name`, \
+             or match a preceding assistant tool_call by order."
+        );
+
+        let missing_fn = vec![
+            json!({"role": "system", "content": "sys-body"}),
+            json!({"role": "user", "content": "usr-body"}),
+            json!({"role": "assistant", "content": "ok-turn"}),
+            json!({
+                "role": "assistant",
+                "content": "bad-turn",
+                "tool_calls": [{"id": "c2", "function": {"arguments": "{}"}}]
+            }),
+        ];
+        let b_fn =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&missing_fn), &p, None)
+                .unwrap_err()
+                .to_string();
+        let o_fn = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(missing_fn), &p, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(o_fn, b_fn);
+        assert_eq!(o_fn, "Kimi K3 tool call is missing a function name");
     }
 
     #[test]
@@ -3552,7 +5165,195 @@ mod tests {
             } else {
                 assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
             }
+
+            for think in [true, false] {
+                let p = params(Some(think), None);
+                let borrowed =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&shaped), &p, None)
+                        .unwrap();
+                let (owned, owned_lin, owned_hash) = small_map::count_lookups(|| {
+                    render_kimi_k3_xtml_prompt_cow(
+                        KimiXtml::K3,
+                        Cow::Owned(shaped.clone()),
+                        &p,
+                        None,
+                    )
+                    .unwrap()
+                });
+                assert_eq!(owned.segments, borrowed.segments, "len={len} think={think}");
+                assert_eq!(owned.pending, borrowed.pending, "len={len} think={think}");
+                if expect_wide {
+                    assert_eq!(
+                        (owned_lin, owned_hash),
+                        (0, 33),
+                        "owned len={len} think={think}"
+                    );
+                } else {
+                    assert!(
+                        owned_lin > 0 && owned_hash == 0,
+                        "owned len={len} think={think} lin={owned_lin} hash={owned_hash}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn owned_and_borrowed_match_across_seeded_wide_and_narrow_conversations() {
+        let texts = [
+            "",
+            "plain text",
+            "lookalike <|open|> <|close|> <|sep|> <|end_of_msg|> <|media_pad|>",
+            "half <|op",
+            "en|> rest",
+            "escaped attr a&b\"c",
+        ];
+        let mut wide_part_narrow_msg_seeds = 0usize;
+        for seed in 0..400u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as usize
+            };
+            let pad_len = match next() % 4 {
+                0 => 0,
+                1 => SMALL_OBJECT_MAX,
+                2 => SMALL_OBJECT_MAX + 1,
+                _ => SMALL_OBJECT_MAX + 12,
+            };
+            let pad = |v: Value| {
+                if pad_len == 0 {
+                    v
+                } else {
+                    pad_message_deep(v, pad_len, false)
+                }
+            };
+            let mut msgs = Vec::new();
+            let mut first_is_developer = false;
+            if next() % 2 == 0 {
+                let role = if next() % 3 == 0 {
+                    first_is_developer = true;
+                    "developer"
+                } else {
+                    "system"
+                };
+                msgs.push(pad(json!({
+                    "role": role,
+                    "name": texts[next() % texts.len()],
+                    "content": texts[next() % texts.len()]
+                })));
+            }
+            if next() % 2 == 0 {
+                let wide_parts_only = pad_len <= SMALL_OBJECT_MAX && next() % 2 == 0;
+                let mut parts = Vec::new();
+                for _ in 0..1 + (next() % 4) {
+                    let part = match next() % 3 {
+                        0 => json!({"type": "image"}),
+                        1 => json!({"type": "image_url", "image_url": {"url": "u"}}),
+                        _ => json!({"type": "text", "text": texts[next() % texts.len()]}),
+                    };
+                    if wide_parts_only {
+                        parts.push(pad_object(part, SMALL_OBJECT_MAX + 1, false));
+                    } else {
+                        parts.push(pad(part));
+                    }
+                }
+                let user = json!({"role": "user", "content": parts});
+                if wide_parts_only {
+                    wide_part_narrow_msg_seeds += 1;
+                    msgs.push(if pad_len == 0 {
+                        user
+                    } else {
+                        pad_object(user, pad_len, false)
+                    });
+                } else {
+                    msgs.push(pad(user));
+                }
+            } else {
+                msgs.push(pad(json!({
+                    "role": "user",
+                    "name": texts[next() % texts.len()],
+                    "content": texts[next() % texts.len()]
+                })));
+            }
+            let rc_val = match next() % 4 {
+                0 => json!("truthy-reason <|sep|>"),
+                1 => json!(""),
+                2 => json!(12345),
+                _ => json!({"nested": true}),
+            };
+            let args_val = if next() % 2 == 0 {
+                json!("{\"q\":\"str-arg <|open|>\",\"n\":7}")
+            } else {
+                json!({"q": "obj-arg", "flag": true})
+            };
+            msgs.push(pad(json!({
+                "role": "assistant",
+                "reasoning_content": rc_val,
+                "reasoning": "fallback-reason",
+                "content": texts[next() % texts.len()],
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {"name": "lookup", "arguments": args_val}
+                }]
+            })));
+            // Tool result without inline name exercises cross-turn look-back after narrow take (and wide borrow).
+            msgs.push(pad(json!({
+                "role": "tool",
+                "content": texts[next() % texts.len()]
+            })));
+            let failing = next() % 8 == 0;
+            if failing {
+                msgs.push(pad(json!({"role": "tool", "content": "orphan-after-take"})));
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: next() % 2 == 0,
+                thinking: Some(next() % 2 == 0),
+                ..Default::default()
+            };
+            // Developer first messages convert `Cow::Borrowed` to `Cow::Owned`; rewrite that
+            // seed's baseline role to `"system"` so every seed tests borrowed against owned.
+            let borrowed_msgs = if first_is_developer {
+                let mut m = msgs.clone();
+                m[0].as_object_mut()
+                    .unwrap()
+                    .insert("role".into(), json!("system"));
+                Cow::Owned(m)
+            } else {
+                Cow::Borrowed(msgs.as_slice())
+            };
+            BORROWED_EMIT_CALLS.with(|c| c.set(0));
+            let b = render_kimi_k3_xtml_prompt_cow(
+                KimiXtml::K3,
+                Cow::Borrowed(borrowed_msgs.as_ref()),
+                &p,
+                None,
+            );
+            assert_eq!(
+                BORROWED_EMIT_CALLS.with(std::cell::Cell::get),
+                1,
+                "seed={seed}: baseline did not run on Cow::Borrowed"
+            );
+            let o = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None);
+            match (b, o) {
+                (Ok(rb), Ok(ro)) => {
+                    assert!(!failing, "seed={seed}: expected error");
+                    assert_eq!(ro.segments, rb.segments, "seed={seed} pad_len={pad_len}");
+                    assert_eq!(ro.pending, rb.pending, "seed={seed} pad_len={pad_len}");
+                }
+                (Err(eb), Err(eo)) => {
+                    assert!(failing, "seed={seed}: unexpected error {eb}");
+                    assert_eq!(eo.to_string(), eb.to_string(), "seed={seed}");
+                }
+                (b, o) => panic!("seed={seed}: ok/err mismatch {b:?} vs {o:?}"),
+            }
+        }
+        assert!(
+            wide_part_narrow_msg_seeds >= 40,
+            "expected >= 40 narrow-message wide-part seeds, got {wide_part_narrow_msg_seeds}"
+        );
     }
 
     #[test]

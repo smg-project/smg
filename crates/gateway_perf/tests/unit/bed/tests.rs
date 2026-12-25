@@ -317,24 +317,103 @@ fn script_counts_report_the_reads_that_failed_instead_of_zero_misses() {
 
 #[test]
 fn enqueue_bodies_are_bounded_by_count_and_by_bytes() {
-    let small: Vec<Value> = (0..1200)
-        .map(|_| serde_json::json!({"output_text": "a"}))
-        .collect();
-    let sizes: Vec<usize> = enqueue_chunks(&small).iter().map(|c| c.len()).collect();
-    assert_eq!(sizes, [500, 500, 200]);
+    let small = serde_json::json!({"output_text": "a"});
+    assert!(enqueue_plan(&small, 0).is_empty());
+    assert_eq!(enqueue_plan(&small, 1), [1]);
+    assert_eq!(enqueue_plan(&small, ENQUEUE_CHUNK), [ENQUEUE_CHUNK]);
+    assert_eq!(enqueue_plan(&small, ENQUEUE_CHUNK + 1), [ENQUEUE_CHUNK, 1]);
+    assert_eq!(enqueue_plan(&small, 1200), [500, 500, 200]);
 
-    let long: Vec<Value> = (0..300)
-        .map(|_| serde_json::json!({"output_text": "w".repeat(12_000)}))
-        .collect();
-    let chunks = enqueue_chunks(&long);
-    assert!(chunks.len() > 1, "{} chunk(s)", chunks.len());
-    assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 300);
-    for chunk in &chunks {
-        let bytes: usize = chunk.iter().map(|v| v.to_string().len() + 1).sum();
+    let long = serde_json::json!({"output_text": "w".repeat(12_000)});
+    let long_size = long.to_string().len() + 1;
+    let per_body = ENQUEUE_BYTES / long_size;
+    assert!(per_body > 1 && per_body < ENQUEUE_CHUNK);
+    assert_eq!(enqueue_plan(&long, per_body), [per_body]);
+    assert_eq!(enqueue_plan(&long, per_body + 1), [per_body, 1]);
+    let plan = enqueue_plan(&long, 300);
+    assert!(plan.len() > 1, "{} body(ies)", plan.len());
+    assert_eq!(plan.iter().sum::<usize>(), 300);
+    for &n in &plan {
+        assert!(n <= ENQUEUE_CHUNK, "{n} answers in one body");
+        let bytes = n * long_size;
         assert!(bytes <= ENQUEUE_BYTES, "{bytes} bytes in one body");
     }
 
-    let one: Vec<Value> = vec![serde_json::json!({"output_text": "w".repeat(3_000_000)})];
-    assert_eq!(enqueue_chunks(&one).len(), 1);
-    assert!(enqueue_chunks(&[]).is_empty());
+    let huge = serde_json::json!({"output_text": "w".repeat(3_000_000)});
+    assert!(enqueue_plan(&huge, 0).is_empty());
+    assert_eq!(enqueue_plan(&huge, 1), [1]);
+    assert_eq!(enqueue_plan(&huge, 3), [1, 1, 1]);
+
+    let gen_long = crate::paths::answer(
+        crate::paths::path_named("generate_stream_spaced_long").unwrap(),
+        "http",
+    );
+    let gen_size = gen_long.to_string().len() + 1;
+    let gen_plan = enqueue_plan(&gen_long, 10_258);
+    assert!(gen_plan.len() > 1);
+    assert_eq!(gen_plan.iter().sum::<usize>(), 10_258);
+    for &n in &gen_plan {
+        assert!(n <= ENQUEUE_CHUNK);
+        assert!(n * gen_size <= ENQUEUE_BYTES);
+    }
+
+    let routes = BTreeMap::from([
+        (
+            "DELETE /admin/script/all".to_string(),
+            (200, "{}".to_string()),
+        ),
+        (
+            "POST /admin/script/all".to_string(),
+            (200, "{}".to_string()),
+        ),
+    ]);
+    let empty_server = serve(routes.clone(), false);
+    enqueue_at(&empty_server.url, &small, 0).unwrap();
+    assert_eq!(
+        *empty_server.seen.lock().unwrap(),
+        vec!["DELETE /admin/script/all"]
+    );
+
+    let batch_server = serve(routes.clone(), false);
+    enqueue_at(&batch_server.url, &small, 1200).unwrap();
+    assert_eq!(
+        *batch_server.seen.lock().unwrap(),
+        vec![
+            "DELETE /admin/script/all",
+            "POST /admin/script/all",
+            "POST /admin/script/all",
+            "POST /admin/script/all",
+        ]
+    );
+    let bodies = batch_server.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[0].is_empty(), "DELETE body: {:?}", bodies[0]);
+    for (body, expected_len) in bodies[1..].iter().zip([500, 500, 200]) {
+        let items: Vec<Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(items.len(), expected_len);
+        assert!(items.iter().all(|v| v == &small));
+    }
+
+    let byte_server = serve(routes, false);
+    enqueue_at(&byte_server.url, &long, per_body + 1).unwrap();
+    assert_eq!(
+        *byte_server.seen.lock().unwrap(),
+        vec![
+            "DELETE /admin/script/all",
+            "POST /admin/script/all",
+            "POST /admin/script/all",
+        ]
+    );
+    let byte_bodies = byte_server.bodies.lock().unwrap();
+    assert_eq!(byte_bodies.len(), 3);
+    assert!(
+        byte_bodies[0].is_empty(),
+        "DELETE body: {:?}",
+        byte_bodies[0]
+    );
+    for (body, expected_len) in byte_bodies[1..].iter().zip([per_body, 1]) {
+        let items: Vec<Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(items.len(), expected_len);
+        assert!(items.iter().all(|v| v == &long));
+    }
 }

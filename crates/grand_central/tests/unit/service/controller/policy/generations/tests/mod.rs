@@ -1,4 +1,5 @@
 mod dry_run;
+mod event_signals;
 mod follow;
 mod lead;
 mod overload_switch;

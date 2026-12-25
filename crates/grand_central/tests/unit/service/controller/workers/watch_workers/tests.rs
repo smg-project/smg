@@ -1578,3 +1578,83 @@ async fn a_resumed_watch_reports_caught_up_before_the_role_notification_lands() 
         "closed fence must withhold caught-up even before role updates"
     );
 }
+
+#[tokio::test]
+async fn policy_reload_tells_live_watch_and_replays_to_resumed_watch_on_signal_change() {
+    use tokio::time::timeout;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::WireModes,
+        service::controller::policy::generations::{Format, Generations},
+        stages::registry::StageRegistry,
+        worker_host::DISCOVERY,
+    };
+
+    let leader = leader();
+    let url = key(1);
+    let facts = WorkerFacts {
+        key: url.clone(),
+        engine: url.clone(),
+        models: vec!["model-a".to_owned()],
+        wire_modes: WireModes::GRPC,
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider(DISCOVERY, &url).expect("provider");
+    leader
+        .objects
+        .upsert(&leader.store, facts, maker)
+        .expect("worker registered");
+    let before_rev = leader.objects.read_row_under(&url).expect("row").revision;
+
+    let mut live = leader.watch(Start::Snapshot, &[]);
+    let snap = next(&mut live).await;
+    let before_reload = Position {
+        seq: snap.seq,
+        term: snap.term,
+    };
+    let Event::Snapshot(page) = snap.event.expect("snapshot event") else {
+        panic!("expected snapshot page");
+    };
+    assert!(page.last && page.workers.len() == 1);
+    assert!(!page.workers[0].signals.as_ref().expect("signals").events);
+
+    let lag = Lag::new(Duration::ZERO).1;
+    let generations = Generations::stating(
+        Arc::clone(&leader.store),
+        Arc::new(StageRegistry::builtin()),
+        Arc::clone(&leader.objects),
+        Some(leader.elector.fence()),
+        lag,
+        None,
+    );
+    let mut spec = PolicySpec::preset("cache_aware").expect("preset");
+    spec.generation = 0;
+    let yaml = serde_yaml::to_string(&spec).expect("yaml").into_bytes();
+    generations.apply(yaml, Format::Yaml).expect("apply");
+
+    let told = timeout(Duration::from_secs(5), next(&mut live))
+        .await
+        .expect("live watch must receive signal change");
+    let Event::Relabelled(row) = told.event.expect("relabelled event") else {
+        panic!("expected Relabelled on live watch");
+    };
+    assert_eq!(row.url, url);
+    assert_eq!(row.revision, before_rev + 1);
+    assert!(row.signals.expect("signals").events);
+
+    let mut resumed = leader.watch(Start::After(before_reload), &[]);
+    assert!(
+        !resumed.caught_up(),
+        "resumed watch from before reload must not report caught up"
+    );
+    let replayed = timeout(Duration::from_secs(5), next(&mut resumed))
+        .await
+        .expect("resumed watch must replay signal change");
+    let Event::Relabelled(replayed_row) = replayed.event.expect("replayed event") else {
+        panic!("expected Relabelled on resumed watch");
+    };
+    assert_eq!(replayed_row.url, url);
+    assert_eq!(replayed_row.revision, before_rev + 1);
+    assert!(replayed_row.signals.expect("signals").events);
+}

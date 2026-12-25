@@ -6062,3 +6062,1231 @@ fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedg
         "subsequent sweep on live drained MLX replacement clears inherited Wedged"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_worker_needing_recovery_gets_primary_load_poll() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let load = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 4,
+            ..Default::default()
+        }],
+        dp_rank_count: 1,
+        ..Default::default()
+    };
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://suppressed-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(Arc::clone(&polls), load))
+            .build(),
+    ) as Arc<dyn Worker>;
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = tokio::time::Instant::now().into_std();
+    let interval = Duration::from_secs(10);
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), t0);
+    monitor.flush_pushed_for_test();
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Suppressed
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(1)).await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "healthy suppressed worker must not be polled"
+    );
+
+    let rt = worker.runtime_state().expect("runtime");
+    worker.set_stall(Some(StallReason::Unreachable));
+    assert!(!rt.transport_failure_pending());
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(2), interval),
+        PollMode::Suppressed
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(2)).await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "Unreachable suppressed worker must receive a primary recovery load poll"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "successful recovery load poll must clear Unreachable"
+    );
+    assert_eq!(
+        monitor
+            .load_snapshot()
+            .sample_for(&worker)
+            .map(|s| s.load.total_running_reqs()),
+        Some(4),
+        "non-empty recovery load poll must deliver its fresh load reading"
+    );
+    let totals = monitor.poll_totals();
+    assert_eq!(
+        (totals.polls, totals.fallbacks, totals.suppressed),
+        (0, 1, 1),
+        "healthy tick counts as suppressed and recovery poll counts as fallback"
+    );
+
+    rt.note_transport_failure();
+    assert_eq!(worker.stall_reason(), None);
+    assert!(rt.transport_failure_pending());
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(3)).await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "suppressed worker with transport_failure_pending must receive a primary recovery load poll"
+    );
+    assert!(
+        !rt.transport_failure_pending(),
+        "successful recovery load poll must clear transport_failure_pending"
+    );
+
+    worker.set_stall(Some(StallReason::Wedged));
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(4)).await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "Wedged suppressed worker without primary failure must not receive a recovery poll"
+    );
+}
+
+#[derive(Debug)]
+struct GatedLoadsConnection {
+    polls: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    release: Option<Arc<Notify>>,
+    answer: Result<WorkerLoadResponse, tonic::Code>,
+}
+
+#[async_trait::async_trait]
+impl EngineConnection for GatedLoadsConnection {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        let call = self.polls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        if call == 0 {
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+        }
+        match &self.answer {
+            Ok(load) => Ok(load.clone()),
+            Err(code) => Err(tonic::Status::new(*code, "scripted gated load failure")),
+        }
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<common::KvEventBatch>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_empty_recovery_poll_preserves_fresh_pushed_load_and_overload_veto() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let failing_polls = Arc::new(AtomicUsize::new(0));
+    let empty_polls = Arc::new(AtomicUsize::new(0));
+    let thresholds = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let failing_worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovery-failed-overload.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .overload_defaults(thresholds)
+            .engine_connection(CountingLoadsConnection::failing(
+                Arc::clone(&failing_polls),
+                tonic::Code::Unavailable,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    let empty_worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovery-empty-overload.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .overload_defaults(thresholds)
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&empty_polls),
+                WorkerLoadResponse::default(),
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    failing_worker.set_status(WorkerStatus::Ready);
+    empty_worker.set_status(WorkerStatus::Ready);
+    registry
+        .register(Arc::clone(&failing_worker))
+        .expect("register failing");
+    registry
+        .register(Arc::clone(&empty_worker))
+        .expect("register empty");
+
+    let t0 = tokio::time::Instant::now().into_std();
+    let overloaded = pushed(1).with_requests(1, 10);
+    monitor.apply_pushed_load(&failing_worker, 0, &overloaded, t0);
+    monitor.apply_pushed_load(&empty_worker, 0, &overloaded, t0);
+    monitor.flush_pushed_for_test();
+    assert!(failing_worker.is_overloaded());
+    assert!(empty_worker.is_overloaded());
+
+    let failing_rt = failing_worker.runtime_state().expect("failing runtime");
+    failing_rt.note_contact();
+    failing_rt.note_transport_failure();
+    assert_eq!(failing_worker.stall_reason(), None);
+
+    let empty_rt = empty_worker.runtime_state().expect("empty runtime");
+    empty_rt.note_transport_failure();
+    empty_worker.set_stall(Some(StallReason::Unreachable));
+
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    poll_group_once(
+        &monitor,
+        &group,
+        Duration::from_secs(10),
+        t0 + Duration::from_secs(1),
+    )
+    .await;
+
+    assert_eq!(failing_polls.load(Ordering::SeqCst), 1);
+    assert!(failing_rt.transport_failure_pending());
+    assert!(
+        failing_worker.is_overloaded(),
+        "failed recovery poll must keep fresh pushed overload veto"
+    );
+    let snap = monitor.load_snapshot();
+    assert_eq!(
+        snap.sample_for(&failing_worker)
+            .map(|s| s.load.total_waiting_reqs()),
+        Some(10),
+        "failed recovery poll must keep fresh pushed load"
+    );
+
+    assert_eq!(empty_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        empty_worker.stall_reason(),
+        None,
+        "empty recovery poll answered on primary and must clear Unreachable"
+    );
+    assert!(!empty_rt.transport_failure_pending());
+    assert!(
+        empty_worker.is_overloaded(),
+        "empty recovery poll must keep fresh pushed overload veto"
+    );
+    assert_eq!(
+        snap.sample_for(&empty_worker)
+            .map(|s| s.load.total_waiting_reqs()),
+        Some(10),
+        "empty recovery poll must keep fresh pushed load"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_poll_probes_each_dp_rank_primary_independently() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let interval = Duration::from_secs(10);
+    let thresholds = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let both_ranks = WorkerLoadResponse {
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 1,
+                ..Default::default()
+            },
+        ],
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-both-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&r0_polls),
+                both_ranks.clone(),
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-both-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .overload_defaults(thresholds)
+            .engine_connection(CountingLoadsConnection::failing(
+                Arc::clone(&r1_polls),
+                tonic::Code::Unavailable,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    let t0 = tokio::time::Instant::now().into_std();
+    monitor.apply_pushed_load(&r0, 0, &pushed(1), t0);
+    monitor.apply_pushed_load(&r1, 1, &pushed(1).with_requests(1, 10), t0);
+    monitor.flush_pushed_for_test();
+
+    let r0_rt = r0.runtime_state().expect("r0 runtime");
+    let r1_rt = r1.runtime_state().expect("r1 runtime");
+    r0_rt.note_transport_failure();
+    r0.set_stall(Some(StallReason::Unreachable));
+    r1_rt.note_transport_failure();
+    r1.set_stall(Some(StallReason::Unreachable));
+
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(1)).await;
+
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        1,
+        "rank 1 must be probed on its own primary connection"
+    );
+    assert_eq!(r0.stall_reason(), None);
+    assert!(!r0_rt.transport_failure_pending());
+    assert_eq!(
+        r1.stall_reason(),
+        Some(StallReason::Unreachable),
+        "healthy rank 0 must not clear rank 1's Unreachable veto"
+    );
+    assert!(
+        r1_rt.transport_failure_pending(),
+        "healthy rank 0 must not clear rank 1's pending transport failure"
+    );
+    assert!(r1.is_overloaded());
+
+    // Mixed mode: rank 0 runs an ordinary poll while suppressed rank 1 needs recovery.
+    let m0_polls = Arc::new(AtomicUsize::new(0));
+    let m1_polls = Arc::new(AtomicUsize::new(0));
+    let m0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-mixed-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&m0_polls),
+                both_ranks,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    let m1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-mixed-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .overload_defaults(thresholds)
+            .engine_connection(CountingLoadsConnection::failing(
+                Arc::clone(&m1_polls),
+                tonic::Code::Unavailable,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    m0.set_status(WorkerStatus::Ready);
+    m1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&m0)).expect("register m0");
+    registry.register(Arc::clone(&m1)).expect("register m1");
+
+    monitor.apply_pushed_load(&m1, 1, &pushed(1).with_requests(1, 10), t0);
+    monitor.flush_pushed_for_test();
+    let m1_rt = m1.runtime_state().expect("m1 runtime");
+    m1_rt.note_transport_failure();
+    m1.set_stall(Some(StallReason::Unreachable));
+    assert_eq!(
+        monitor.poll_mode_for(&m0, t0 + Duration::from_secs(2), interval),
+        PollMode::Poll
+    );
+    assert_eq!(
+        monitor.poll_mode_for(&m1, t0 + Duration::from_secs(2), interval),
+        PollMode::Suppressed
+    );
+
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(2)).await;
+
+    assert_eq!(m0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(m1_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        m1.stall_reason(),
+        Some(StallReason::Unreachable),
+        "ordinary poll on rank 0 must not clear suppressed rank 1's Unreachable veto"
+    );
+    assert!(m1_rt.transport_failure_pending());
+    assert!(m1.is_overloaded());
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_recovery_poll_does_not_block_or_double_poll_sibling_dp_rank() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let interval = Duration::from_secs(10);
+
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r0_started = Arc::new(Notify::new());
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r1_started = Arc::new(Notify::new());
+    let r1_release = Arc::new(Notify::new());
+
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-open-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r0_polls),
+                started: Arc::clone(&r0_started),
+                release: None,
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-open-recovery.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r1_polls),
+                started: Arc::clone(&r1_started),
+                release: Some(Arc::clone(&r1_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    let t0_tokio = tokio::time::Instant::now();
+    let t0 = t0_tokio.into_std();
+    monitor.apply_pushed_load(&r0, 0, &pushed(1), t0);
+    monitor.apply_pushed_load(&r1, 1, &pushed(1), t0);
+    r1.set_stall(Some(StallReason::Unreachable));
+
+    let mut open = OpenFetches::new(&monitor);
+    let tick1_end = t0_tokio + Duration::from_secs(1);
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t0,
+        &mut open,
+        Some(tick1_end),
+        None,
+    )
+    .await;
+    assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 0);
+    assert!(open.asked.is_empty());
+
+    r0.set_stall(Some(StallReason::Unreachable));
+    let t1_tokio = tokio::time::Instant::now();
+    let t1 = t1_tokio.into_std();
+    let tick2_end = t1_tokio + Duration::from_secs(1);
+    let r0_entered = r0_started.notified();
+    let releaser = async {
+        r0_entered.await;
+        r1_release.notify_one();
+    };
+    tokio::join!(
+        poll_group(
+            &monitor,
+            &group,
+            interval,
+            t1,
+            &mut open,
+            Some(tick2_end),
+            None,
+        ),
+        releaser,
+    );
+
+    assert_eq!(
+        r0_polls.load(Ordering::SeqCst),
+        1,
+        "rank 0 must poll once on tick 2 without being blocked or double-polled by late rank 1"
+    );
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        2,
+        "late rank 1 recovery poll must be re-asked on tick 2"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_poll_completion_preserves_open_ordinary_engine_fetch() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let interval = Duration::from_secs(1);
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r0_started = Arc::new(Notify::new());
+    let r0_release = Arc::new(Notify::new());
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r1_started = Arc::new(Notify::new());
+    let r1_release = Arc::new(Notify::new());
+
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-ordinary-open.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r0_polls),
+                started: Arc::clone(&r0_started),
+                release: Some(Arc::clone(&r0_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-ordinary-open.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r1_polls),
+                started: Arc::clone(&r1_started),
+                release: Some(Arc::clone(&r1_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    // Case A: fast recovery poll finishes while rank 0's ordinary fetch stays open.
+    let t0_tokio = tokio::time::Instant::now();
+    let t0 = t0_tokio.into_std();
+    monitor.apply_pushed_load(&r1, 1, &pushed(1), t0);
+    r1.set_stall(Some(StallReason::Unreachable));
+    let mut open = OpenFetches::new(&monitor);
+    let r1_entered = r1_started.notified();
+    let release_fast = async {
+        r1_entered.await;
+        r1_release.notify_one();
+    };
+    tokio::join!(
+        poll_group(
+            &monitor,
+            &group,
+            interval,
+            t0,
+            &mut open,
+            Some(t0_tokio + Duration::from_secs(1)),
+            None,
+        ),
+        release_fast,
+    );
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        open.asked.len(),
+        1,
+        "finishing a recovery-only poll must not clear the open ordinary engine fetch"
+    );
+    assert!(Arc::ptr_eq(&open.asked[0], &r0));
+
+    // On tick 2 rank 1's push has expired to Fallback, yet open.asked keeps it from double-polling.
+    let t1_tokio = tokio::time::Instant::now();
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t1_tokio.into_std(),
+        &mut open,
+        Some(t1_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        1,
+        "open ordinary fetch on rank 0 must prevent a duplicate ordinary fetch on rank 1"
+    );
+    r0_release.notify_one();
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        tokio::time::Instant::now().into_std(),
+        &mut open,
+        None,
+        None,
+    )
+    .await;
+
+    // Case B: late recovery poll finishes on tick 2 while rank 0's ordinary fetch is still open.
+    let b0_polls = Arc::new(AtomicUsize::new(0));
+    let b0_started = Arc::new(Notify::new());
+    let b0_release = Arc::new(Notify::new());
+    let b1_polls = Arc::new(AtomicUsize::new(0));
+    let b1_started = Arc::new(Notify::new());
+    let b1_release = Arc::new(Notify::new());
+    let group_b = WorkerGroupKey {
+        model_id: "m-late".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let b0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-late-ordinary-open.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m-late"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&b0_polls),
+                started: Arc::clone(&b0_started),
+                release: Some(Arc::clone(&b0_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    let b1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-late-ordinary-open.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m-late"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&b1_polls),
+                started: Arc::clone(&b1_started),
+                release: Some(Arc::clone(&b1_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    b0.set_status(WorkerStatus::Ready);
+    b1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&b0)).expect("register b0");
+    registry.register(Arc::clone(&b1)).expect("register b1");
+
+    let tb0_tokio = tokio::time::Instant::now();
+    let tb0 = tb0_tokio.into_std();
+    monitor.apply_pushed_load(&b1, 1, &pushed(1), tb0);
+    b1.set_stall(Some(StallReason::Unreachable));
+    let mut open_b = OpenFetches::new(&monitor);
+    poll_group(
+        &monitor,
+        &group_b,
+        interval,
+        tb0,
+        &mut open_b,
+        Some(tb0_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(b0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(b1_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(open_b.asked.len(), 1);
+
+    let tb1_tokio = tokio::time::Instant::now();
+    b1_release.notify_one();
+    poll_group(
+        &monitor,
+        &group_b,
+        interval,
+        tb1_tokio.into_std(),
+        &mut open_b,
+        Some(tb1_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(
+        b1_polls.load(Ordering::SeqCst),
+        1,
+        "late recovery poll whose mode became Fallback must not start a second ordinary fetch while rank 0 is open"
+    );
+    b0_release.notify_one();
+    poll_group(
+        &monitor,
+        &group_b,
+        interval,
+        tokio::time::Instant::now().into_std(),
+        &mut open_b,
+        None,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_zmq_worker_needing_recovery_is_not_polled() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let load = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 2,
+            ..Default::default()
+        }],
+        dp_rank_count: 1,
+        ..Default::default()
+    };
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("tcp://zmq-suppressed-recovery.invalid:31000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(Arc::clone(&polls), load))
+            .build(),
+    ) as Arc<dyn Worker>;
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = tokio::time::Instant::now().into_std();
+    let interval = Duration::from_secs(10);
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Zmq,
+    };
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), t0);
+    monitor.flush_pushed_for_test();
+    let rt = worker.runtime_state().expect("runtime");
+    rt.note_transport_failure();
+    worker.set_stall(Some(StallReason::Unreachable));
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Suppressed
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    poll_group_once(&monitor, &group, interval, t0 + Duration::from_secs(1)).await;
+
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "suppressed direct ZMQ worker must not receive a recovery load poll"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "suppressed direct ZMQ worker must keep its Unreachable stall"
+    );
+    assert!(rt.transport_failure_pending());
+    let totals = monitor.poll_totals();
+    assert_eq!(
+        (totals.polls, totals.fallbacks, totals.suppressed),
+        (0, 0, 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_recovery_retry_runs_while_sibling_ordinary_fetch_is_open() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let interval = Duration::from_secs(10);
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r0_started = Arc::new(Notify::new());
+    let r0_release = Arc::new(Notify::new());
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r1_started = Arc::new(Notify::new());
+    let r1_release = Arc::new(Notify::new());
+
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-open-ordinary-retry.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r0_polls),
+                started: Arc::clone(&r0_started),
+                release: Some(Arc::clone(&r0_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-open-ordinary-retry.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(GatedLoadsConnection {
+                polls: Arc::clone(&r1_polls),
+                started: Arc::clone(&r1_started),
+                release: Some(Arc::clone(&r1_release)),
+                answer: Err(tonic::Code::Unavailable),
+            })
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    tokio::time::advance(interval).await;
+    let t0_tokio = tokio::time::Instant::now();
+    let t0 = t0_tokio.into_std();
+    monitor.apply_pushed_load(&r0, 0, &pushed(1), t0 - Duration::from_secs(9));
+    monitor.apply_pushed_load(&r1, 1, &pushed(1), t0);
+    r1.set_stall(Some(StallReason::Unreachable));
+
+    let mut open = OpenFetches::new(&monitor);
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t0,
+        &mut open,
+        Some(t0_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 0);
+    assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
+    assert!(open.asked.is_empty());
+
+    let t1_tokio = tokio::time::Instant::now();
+    let t1 = t1_tokio.into_std();
+    assert_eq!(monitor.poll_mode_for(&r0, t1, interval), PollMode::Fallback);
+    assert_eq!(
+        monitor.poll_mode_for(&r1, t1, interval),
+        PollMode::Suppressed
+    );
+
+    let r0_entered = r0_started.notified();
+    let releaser = async {
+        r0_entered.await;
+        r1_release.notify_one();
+    };
+    tokio::join!(
+        poll_group(
+            &monitor,
+            &group,
+            interval,
+            t1,
+            &mut open,
+            Some(t1_tokio + Duration::from_secs(1)),
+            None,
+        ),
+        releaser,
+    );
+
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        2,
+        "late rank 1 recovery poll must retry in the same tick while rank 0 ordinary fetch is open"
+    );
+    assert_eq!(open.asked.len(), 1);
+    assert!(Arc::ptr_eq(&open.asked[0], &r0));
+
+    let t2_tokio = tokio::time::Instant::now();
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t2_tokio.into_std(),
+        &mut open,
+        Some(t2_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        3,
+        "rank 1 recovery poll must run on a later tick while rank 0 ordinary fetch is still open"
+    );
+    assert_eq!(open.asked.len(), 1);
+    assert!(Arc::ptr_eq(&open.asked[0], &r0));
+
+    r0_release.notify_one();
+    let t3_tokio = tokio::time::Instant::now();
+    poll_group(
+        &monitor,
+        &group,
+        interval,
+        t3_tokio.into_std(),
+        &mut open,
+        Some(t3_tokio + Duration::from_secs(1)),
+        None,
+    )
+    .await;
+    assert_eq!(r0_polls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        r1_polls.load(Ordering::SeqCst),
+        4,
+        "late rank 0 answer must not trigger a second recovery poll for rank 1 in the same tick"
+    );
+    assert_eq!(
+        monitor.poll_totals().poll_failures.deadline,
+        0,
+        "gated fetches must finish with the scripted Unavailable error, not LOAD_POLL_DEADLINE"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_engine_does_not_claim_non_recovery_rank_across_groups() {
+    struct AgeSink {
+        pushed_rank: usize,
+        pushed_at: Instant,
+        on_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl LoadSink for AgeSink {
+        fn record(
+            &self,
+            _: &Arc<dyn Worker>,
+            _: i32,
+            _: &WorkerLoadResponse,
+            _: Instant,
+            _: Instant,
+        ) {
+        }
+
+        fn poll_mode(
+            &self,
+            worker: &Arc<dyn Worker>,
+            now: Instant,
+            interval: Duration,
+        ) -> PollMode {
+            if worker.dp_rank() != Some(self.pushed_rank) {
+                return PollMode::Poll;
+            }
+            let decision = self.on_decision.lock().take();
+            if let Some(run) = decision {
+                run();
+            }
+            if now.saturating_duration_since(self.pushed_at) < interval {
+                PollMode::Suppressed
+            } else {
+                PollMode::Fallback
+            }
+        }
+
+        fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+            PolledRanks::default()
+        }
+
+        fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+            Vec::new()
+        }
+
+        fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+
+        fn forget(&self, _: &Arc<dyn Worker>) {}
+
+        fn reset(&self) {}
+    }
+
+    let t0 = tokio::time::Instant::now().into_std();
+    let sink = Arc::new(AgeSink {
+        pushed_rank: 1,
+        pushed_at: t0,
+        on_decision: Mutex::new(None),
+    });
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::clone(&sink) as Arc<dyn LoadSink>,
+        1,
+        false,
+        false,
+    ));
+
+    let load = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_running_reqs: 1,
+            ..Default::default()
+        }],
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+    let r0_polls = Arc::new(AtomicUsize::new(0));
+    let r1_polls = Arc::new(AtomicUsize::new(0));
+    let r0 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-cross-group-claim.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .models(vec![ModelCard::new("fast"), ModelCard::new("slow")])
+            .dp_config(0, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&r0_polls),
+                load.clone(),
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    let r1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://dp-cross-group-claim.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .models(vec![ModelCard::new("fast"), ModelCard::new("slow")])
+            .dp_config(1, 2)
+            .health_config(crate::test_support::no_health_check())
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&r1_polls),
+                load,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    r0.set_status(WorkerStatus::Ready);
+    r1.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&r0)).expect("register r0");
+    registry.register(Arc::clone(&r1)).expect("register r1");
+
+    let fast_group = WorkerGroupKey {
+        model_id: "fast".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let slow_group = WorkerGroupKey {
+        model_id: "slow".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let members = [Arc::clone(&r0), Arc::clone(&r1)];
+
+    let mut fast_open = OpenFetches::new(&monitor);
+    fast_open.ask(
+        &monitor,
+        &fast_group,
+        Duration::from_secs(1),
+        t0,
+        0,
+        &members,
+    );
+    assert_eq!(fast_open.asked.len(), 1);
+    assert!(Arc::ptr_eq(&fast_open.asked[0], &r0));
+    assert_eq!(fast_open.answers.len(), 1);
+    assert!(!fast_open.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
+
+    let now = t0 + Duration::from_millis(1500);
+    let r1_rt = r1.runtime_state().expect("r1 runtime");
+    r1_rt.note_transport_failure();
+    let slow_open = Arc::new(Mutex::new(OpenFetches::new(&monitor)));
+    use std::sync::atomic::AtomicBool;
+    let ran = Arc::new(AtomicBool::new(false));
+    {
+        let slow_open = Arc::clone(&slow_open);
+        let ran = Arc::clone(&ran);
+        let monitor = Arc::clone(&monitor);
+        let slow_group = slow_group.clone();
+        let members = members.clone();
+        *sink.on_decision.lock() = Some(Box::new(move || {
+            ran.store(true, Ordering::SeqCst);
+            slow_open.lock().ask(
+                &monitor,
+                &slow_group,
+                Duration::from_secs(10),
+                now,
+                0,
+                &members,
+            );
+        }));
+    }
+
+    fast_open.ask(
+        &monitor,
+        &fast_group,
+        Duration::from_secs(1),
+        now,
+        0,
+        &members,
+    );
+
+    assert!(ran.load(Ordering::SeqCst));
+    assert_eq!(fast_open.answers.len(), 1);
+    assert!(!fast_open.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
+    let mut slow = Arc::try_unwrap(slow_open)
+        .ok()
+        .expect("callback dropped")
+        .into_inner();
+    assert_eq!(
+        slow.answers.len(),
+        1,
+        "open 1s group must not claim Fallback rank 1 and block the 10s group's recovery poll"
+    );
+    assert!(slow.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
+    let answer = futures::StreamExt::next(&mut slow.answers)
+        .await
+        .expect("recovery answer");
+    assert!(answer.recovery_only);
+    assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
+    assert!(!r1_rt.transport_failure_pending());
+}

@@ -1036,6 +1036,26 @@ impl Store {
         })
     }
 
+    fn has_any_for(&self, worker: &str) -> bool {
+        [worker, ALL].iter().any(|scope| {
+            self.queues.get(*scope).is_some_and(|q| !q.is_empty())
+                || self.marked.get(*scope).is_some_and(|m| !m.is_empty())
+        }) || self
+            .keyed
+            .iter()
+            .any(|(key, (listed, _))| !names_an_ask(key) && !listed.is_empty())
+    }
+
+    fn refuses_batch_or_misses(&mut self, worker: &str) -> bool {
+        if self.has_any_for(worker) {
+            return true;
+        }
+        if self.active {
+            *self.misses.entry(worker.to_string()).or_insert(0) += 1;
+        }
+        false
+    }
+
     fn marked_for(&self, worker: &str, prompt_text: &str) -> Option<(String, usize)> {
         [worker, ALL].iter().find_map(|scope| {
             self.marked
@@ -1250,6 +1270,10 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn refuses_batch_or_misses(worker: &str) -> bool {
+    store().refuses_batch_or_misses(worker)
 }
 
 pub(crate) fn recorded() -> bool {
@@ -1835,6 +1859,105 @@ mod tests {
             store.take(worker, &script_key(&[9]), None).is_none(),
             "cleared"
         );
+    }
+
+    #[test]
+    fn store_refuses_batch_for_each_source_and_misses_when_empty() {
+        let mut store = Store::default();
+        let worker = "http:18001";
+        let other = "http:18002";
+        store.start(worker);
+        store.start(other);
+        let misses = |s: &Store| s.status(worker)["misses"].as_u64();
+
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(0), "inactive store records no miss");
+
+        store.enqueue(worker, Vec::new());
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(1), "empty enqueue still misses");
+
+        store.enqueue(worker, vec![parse(r#"{"output_text": "own"}"#).unwrap()]);
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(worker)["queued"], 1);
+        assert_eq!(misses(&store), Some(1));
+        store.clear(worker);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(2));
+
+        store.enqueue(worker, vec![parse(r#"{"output_text": "drain"}"#).unwrap()]);
+        assert!(store.take(worker, &script_key(&[1]), None).is_some());
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(3));
+
+        store.enqueue(ALL, vec![parse(r#"{"output_text": "shared"}"#).unwrap()]);
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(ALL)["queued"], 1);
+        assert_eq!(misses(&store), Some(3));
+        store.clear(ALL);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(4));
+
+        store.enqueue(
+            worker,
+            vec![parse(r#"{"prompt_contains": "apricot", "output_text": "m"}"#).unwrap()],
+        );
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(worker)["marked"], 1);
+        assert_eq!(misses(&store), Some(4));
+        store.clear(worker);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(5));
+
+        store.enqueue(
+            ALL,
+            vec![parse(r#"{"prompt_contains": "bramble", "output_text": "sm"}"#).unwrap()],
+        );
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(ALL)["marked"], 1);
+        assert_eq!(misses(&store), Some(5));
+        store.clear(ALL);
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(6));
+
+        store.enqueue(
+            other,
+            vec![
+                parse(r#"{"output_text": "other-q"}"#).unwrap(),
+                parse(r#"{"prompt_contains": "quince", "output_text": "other-m"}"#).unwrap(),
+            ],
+        );
+        assert!(!store.refuses_batch_or_misses(worker));
+        assert_eq!(misses(&store), Some(7));
+        assert_eq!(
+            (
+                store.status(other)["queued"].as_u64(),
+                store.status(other)["marked"].as_u64()
+            ),
+            (Some(1), Some(1))
+        );
+
+        store.enqueue(
+            worker,
+            vec![parse(
+                r#"{"input_ids": [9, 9], "output_ids": [1], "recorded": {"asked": {"stream": false}}}"#,
+            )
+            .unwrap()],
+        );
+        assert!(
+            !store.refuses_batch_or_misses(worker),
+            "an ask-named recording cannot be taken without an ask"
+        );
+        assert_eq!(store.status(worker)["keyed"], 1);
+        assert_eq!(misses(&store), Some(8));
+
+        store.enqueue(
+            worker,
+            vec![parse(r#"{"input_ids": [9, 9], "output_text": "keyed"}"#).unwrap()],
+        );
+        assert!(store.refuses_batch_or_misses(worker));
+        assert_eq!(store.status(worker)["keyed"], 2);
+        assert_eq!(misses(&store), Some(8));
     }
 
     #[test]

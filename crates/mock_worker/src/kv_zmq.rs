@@ -16,22 +16,22 @@
 //!   an END marker with eight 0xff bytes ((-1) signed); `buffer_steps` batches kept.
 //!
 //! vLLM wire (`Wire::Vllm`): events in vLLM's field order with its
-//! `omit_defaults`: a `BlockStored` carries `block_hashes`,
-//! `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`,
-//! `lora_name` (required, nil when unset) and then `group_idx`,
-//! `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`
-//! (a sparse group's store carries the step's whole token span while its
-//! hashes name only the blocks the group retains, as the engine's
-//! `cache_full_blocks` writes a masked group)
-//! (a hybrid engine publishes one store per cache group, see
-//! `crate::engine::KvCacheGroup`); a `BlockRemoved` carries `block_hashes`,
-//! `medium`, `group_idx`; hashes are unsigned 64-bit integers; replay replies are
-//! `[routing…, topic, seq, payload]` and `[routing…, b"", END, b""]`.
+//! `omit_defaults`: a `BlockStored` carries `block_hashes`, `parent_block_hash`,
+//! `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name` (nil when unset),
+//! `extra_keys` when any block carries non-empty text keys (the salt on block 0,
+//! nil for later blocks), `group_idx`, `kv_cache_spec_kind`, and for a window
+//! group `kv_cache_spec_sliding_window` (a sparse group's store carries the
+//! step's prompt full-block span while its hashes name only the blocks the
+//! group retains, as `cache_full_blocks` writes a masked group; a hybrid
+//! engine publishes one store per cache group, see `crate::engine::KvCacheGroup`);
+//! a `BlockRemoved` carries `block_hashes`, `medium`, `group_idx`; hashes are
+//! unsigned 64-bit integers; replay replies are `[routing…, topic, seq, payload]`
+//! and `[routing…, b"", END, b""]`.
 //!
 //! SGLang wire (`Wire::Sglang`): hashes are signed 64-bit integers (SGLang
 //! takes the first eight digest bytes signed); a `BlockStored` carries
-//! `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
-//! and nothing else (no medium, group or spec fields), one per radix node
+//! `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`,
+//! `cache_salt` if salted, and no medium, group or spec fields, one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
 //! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
@@ -606,10 +606,26 @@ fn block_size(stored: &common::KvBlocksStored) -> i64 {
     stored.blocks.first().map_or(0, |b| i64::from(b.block_size))
 }
 
+fn block_text_keys(block: &common::KvBlock) -> impl Iterator<Item = &str> {
+    block.extra_keys.iter().filter_map(|k| match &k.key {
+        Some(common::kv_block_extra_key::Key::Text(text)) if !text.is_empty() => {
+            Some(text.as_str())
+        }
+        _ => None,
+    })
+}
+
 fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option<&[u32]>) {
-    // vLLM omits the window field unless the group has one.
+    // vLLM omits optional fields (extra_keys, window) unless set.
     let window = stored.kv_cache_spec_sliding_window;
-    msgpack::map_head(buf, if window.is_some() { 11 } else { 10 });
+    let has_extra_keys = stored
+        .blocks
+        .iter()
+        .any(|block| block_text_keys(block).next().is_some());
+    msgpack::map_head(
+        buf,
+        10 + usize::from(has_extra_keys) + usize::from(window.is_some()),
+    );
     msgpack::string(buf, "type");
     msgpack::string(buf, "BlockStored");
     msgpack::string(buf, "block_hashes");
@@ -640,6 +656,21 @@ fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option
     msgpack::string(buf, "GPU");
     msgpack::string(buf, "lora_name");
     msgpack::nil(buf);
+    if has_extra_keys {
+        msgpack::string(buf, "extra_keys");
+        msgpack::array_head(buf, stored.blocks.len());
+        for block in &stored.blocks {
+            let count = block_text_keys(block).count();
+            if count == 0 {
+                msgpack::nil(buf);
+            } else {
+                msgpack::array_head(buf, count);
+                for text in block_text_keys(block) {
+                    msgpack::string(buf, text);
+                }
+            }
+        }
+    }
     msgpack::string(buf, "group_idx");
     msgpack::uint(buf, u64::from(stored.group_idx.unwrap_or(0)));
     msgpack::string(buf, "kv_cache_spec_kind");
@@ -672,7 +703,8 @@ fn write_removed(buf: &mut Vec<u8>, removed: &common::KvBlocksRemoved) {
 }
 
 fn write_sglang_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
-    msgpack::map_head(buf, 6);
+    let salt = stored.cache_salt.as_deref().filter(|s| !s.is_empty());
+    msgpack::map_head(buf, 6 + usize::from(salt.is_some()));
     msgpack::string(buf, "type");
     msgpack::string(buf, "BlockStored");
     msgpack::string(buf, "block_hashes");
@@ -691,6 +723,10 @@ fn write_sglang_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
     msgpack::int(buf, block_size(stored));
     msgpack::string(buf, "lora_id");
     msgpack::nil(buf);
+    if let Some(salt) = salt {
+        msgpack::string(buf, "cache_salt");
+        msgpack::string(buf, salt);
+    }
 }
 
 fn write_sglang_removed(buf: &mut Vec<u8>, hash: i64) {
@@ -1090,6 +1126,948 @@ mod tests {
     }
 
     #[test]
+    fn unsalted_wire_bytes_match_pinned_main_encoding() {
+        const PINNED_VLLM_PLAIN: &[u8] = &[
+            147, 203, 65, 217, 84, 252, 64, 16, 0, 0, 147, 138, 164, 116, 121, 112, 101, 171, 66,
+            108, 111, 99, 107, 83, 116, 111, 114, 101, 100, 172, 98, 108, 111, 99, 107, 95, 104,
+            97, 115, 104, 101, 115, 146, 11, 207, 255, 255, 255, 255, 255, 255, 255, 254, 177, 112,
+            97, 114, 101, 110, 116, 95, 98, 108, 111, 99, 107, 95, 104, 97, 115, 104, 10, 169, 116,
+            111, 107, 101, 110, 95, 105, 100, 115, 152, 1, 2, 3, 4, 5, 6, 7, 8, 170, 98, 108, 111,
+            99, 107, 95, 115, 105, 122, 101, 4, 167, 108, 111, 114, 97, 95, 105, 100, 192, 166,
+            109, 101, 100, 105, 117, 109, 163, 71, 80, 85, 169, 108, 111, 114, 97, 95, 110, 97,
+            109, 101, 192, 169, 103, 114, 111, 117, 112, 95, 105, 100, 120, 0, 178, 107, 118, 95,
+            99, 97, 99, 104, 101, 95, 115, 112, 101, 99, 95, 107, 105, 110, 100, 174, 102, 117,
+            108, 108, 95, 97, 116, 116, 101, 110, 116, 105, 111, 110, 132, 164, 116, 121, 112, 101,
+            172, 66, 108, 111, 99, 107, 82, 101, 109, 111, 118, 101, 100, 172, 98, 108, 111, 99,
+            107, 95, 104, 97, 115, 104, 101, 115, 145, 11, 166, 109, 101, 100, 105, 117, 109, 163,
+            71, 80, 85, 169, 103, 114, 111, 117, 112, 95, 105, 100, 120, 0, 129, 164, 116, 121,
+            112, 101, 176, 65, 108, 108, 66, 108, 111, 99, 107, 115, 67, 108, 101, 97, 114, 101,
+            100, 3,
+        ];
+        const PINNED_VLLM_WINDOW: &[u8] = &[
+            147, 203, 65, 217, 84, 252, 64, 16, 0, 0, 147, 139, 164, 116, 121, 112, 101, 171, 66,
+            108, 111, 99, 107, 83, 116, 111, 114, 101, 100, 172, 98, 108, 111, 99, 107, 95, 104,
+            97, 115, 104, 101, 115, 146, 11, 207, 255, 255, 255, 255, 255, 255, 255, 254, 177, 112,
+            97, 114, 101, 110, 116, 95, 98, 108, 111, 99, 107, 95, 104, 97, 115, 104, 10, 169, 116,
+            111, 107, 101, 110, 95, 105, 100, 115, 152, 1, 2, 3, 4, 5, 6, 7, 8, 170, 98, 108, 111,
+            99, 107, 95, 115, 105, 122, 101, 4, 167, 108, 111, 114, 97, 95, 105, 100, 192, 166,
+            109, 101, 100, 105, 117, 109, 163, 71, 80, 85, 169, 108, 111, 114, 97, 95, 110, 97,
+            109, 101, 192, 169, 103, 114, 111, 117, 112, 95, 105, 100, 120, 1, 178, 107, 118, 95,
+            99, 97, 99, 104, 101, 95, 115, 112, 101, 99, 95, 107, 105, 110, 100, 174, 115, 108,
+            105, 100, 105, 110, 103, 95, 119, 105, 110, 100, 111, 119, 188, 107, 118, 95, 99, 97,
+            99, 104, 101, 95, 115, 112, 101, 99, 95, 115, 108, 105, 100, 105, 110, 103, 95, 119,
+            105, 110, 100, 111, 119, 8, 132, 164, 116, 121, 112, 101, 172, 66, 108, 111, 99, 107,
+            82, 101, 109, 111, 118, 101, 100, 172, 98, 108, 111, 99, 107, 95, 104, 97, 115, 104,
+            101, 115, 145, 11, 166, 109, 101, 100, 105, 117, 109, 163, 71, 80, 85, 169, 103, 114,
+            111, 117, 112, 95, 105, 100, 120, 0, 129, 164, 116, 121, 112, 101, 176, 65, 108, 108,
+            66, 108, 111, 99, 107, 115, 67, 108, 101, 97, 114, 101, 100, 3,
+        ];
+        const PINNED_SGLANG_PLAIN: &[u8] = &[
+            147, 203, 65, 217, 84, 252, 64, 16, 0, 0, 147, 134, 164, 116, 121, 112, 101, 171, 66,
+            108, 111, 99, 107, 83, 116, 111, 114, 101, 100, 172, 98, 108, 111, 99, 107, 95, 104,
+            97, 115, 104, 101, 115, 146, 11, 254, 177, 112, 97, 114, 101, 110, 116, 95, 98, 108,
+            111, 99, 107, 95, 104, 97, 115, 104, 10, 169, 116, 111, 107, 101, 110, 95, 105, 100,
+            115, 152, 1, 2, 3, 4, 5, 6, 7, 8, 170, 98, 108, 111, 99, 107, 95, 115, 105, 122, 101,
+            4, 167, 108, 111, 114, 97, 95, 105, 100, 192, 130, 164, 116, 121, 112, 101, 172, 66,
+            108, 111, 99, 107, 82, 101, 109, 111, 118, 101, 100, 172, 98, 108, 111, 99, 107, 95,
+            104, 97, 115, 104, 101, 115, 145, 11, 129, 164, 116, 121, 112, 101, 176, 65, 108, 108,
+            66, 108, 111, 99, 107, 115, 67, 108, 101, 97, 114, 101, 100, 192,
+        ];
+
+        for salt in [None, Some(String::new())] {
+            let mut plain = sample_batch();
+            plain.timestamp = 1_700_000_000.25;
+            if let Some(common::kv_cache_event::Data::Stored(s)) = &mut plain.events[0].data {
+                s.cache_salt = salt.clone();
+            }
+            assert_eq!(
+                encode_batch(&plain, Some(3), Wire::Vllm, &[]),
+                PINNED_VLLM_PLAIN,
+                "vLLM plain salt={salt:?}"
+            );
+            assert_eq!(
+                encode_batch(&plain, None, Wire::Sglang, &[]),
+                PINNED_SGLANG_PLAIN,
+                "SGLang plain salt={salt:?}"
+            );
+            let mut windowed = plain;
+            if let Some(common::kv_cache_event::Data::Stored(s)) = &mut windowed.events[0].data {
+                s.group_idx = Some(1);
+                s.kv_cache_spec_kind = Some("sliding_window".to_string());
+                s.kv_cache_spec_sliding_window = Some(8);
+            }
+            assert_eq!(
+                encode_batch(&windowed, Some(3), Wire::Vllm, &[]),
+                PINNED_VLLM_WINDOW,
+                "vLLM window salt={salt:?}"
+            );
+        }
+
+        let mut root_none = sample_batch();
+        root_none.timestamp = 1_700_000_000.25;
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_none.events[0].data {
+            s.parent_block_hash = None;
+            s.cache_salt = None;
+        }
+        let mut root_empty = root_none.clone();
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_empty.events[0].data {
+            s.cache_salt = Some(String::new());
+        }
+        assert_eq!(
+            encode_batch(&root_empty, Some(3), Wire::Vllm, &[]),
+            encode_batch(&root_none, Some(3), Wire::Vllm, &[]),
+            "vLLM root store with empty salt equals unsalted root store"
+        );
+        assert_eq!(
+            encode_batch(&root_empty, None, Wire::Sglang, &[]),
+            encode_batch(&root_none, None, Wire::Sglang, &[]),
+            "SGLang root store with empty salt equals unsalted root store"
+        );
+    }
+
+    #[test]
+    fn vllm_wire_encodes_cache_salt_in_extra_keys_and_relays_through_normalizer() {
+        use common::kv_block_extra_key::Key;
+
+        let text_key = |s: &str| common::KvBlockExtraKey {
+            key: Some(Key::Text(s.to_string())),
+        };
+        let mut batch = sample_batch();
+        batch.timestamp = 1_700_000_000.25;
+        batch.events.truncate(1);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut batch.events[0].data {
+            s.parent_block_hash = None;
+            s.cache_salt = Some("tenant-a".to_string());
+            s.blocks[0].extra_keys = vec![text_key("tenant-a")];
+        }
+        let payload = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+        let Value::Array(root) =
+            rmpv::decode::read_value(&mut payload.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let events = root[1].as_array().expect("events");
+        assert_eq!(
+            keys(&events[0]),
+            [
+                "type",
+                "block_hashes",
+                "parent_block_hash",
+                "token_ids",
+                "block_size",
+                "lora_id",
+                "medium",
+                "lora_name",
+                "extra_keys",
+                "group_idx",
+                "kv_cache_spec_kind",
+            ]
+        );
+        let extra = field(&events[0], "extra_keys")
+            .as_array()
+            .expect("extra_keys");
+        assert_eq!(extra.len(), 2, "one extra_keys slot per block");
+        let first_items = extra[0].as_array().expect("block 0 key list");
+        assert_eq!(first_items.len(), 1);
+        assert_eq!(first_items[0].as_str(), Some("tenant-a"));
+        assert!(
+            extra[1].is_nil(),
+            "vLLM names cache_salt on block 0 only; later slots are nil"
+        );
+
+        let mut windowed = batch.clone();
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut windowed.events[0].data {
+            s.kv_cache_spec_kind = Some("sliding_window".to_string());
+            s.kv_cache_spec_sliding_window = Some(8);
+        }
+        let win_payload = encode_batch(&windowed, Some(0), Wire::Vllm, &[]);
+        let Value::Array(win_root) =
+            rmpv::decode::read_value(&mut win_payload.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let win_ev = &win_root[1].as_array().expect("events")[0];
+        assert_eq!(
+            keys(win_ev),
+            [
+                "type",
+                "block_hashes",
+                "parent_block_hash",
+                "token_ids",
+                "block_size",
+                "lora_id",
+                "medium",
+                "lora_name",
+                "extra_keys",
+                "group_idx",
+                "kv_cache_spec_kind",
+                "kv_cache_spec_sliding_window",
+            ]
+        );
+        let win_extra = field(win_ev, "extra_keys").as_array().expect("extra_keys");
+        assert_eq!(
+            win_extra,
+            &[Value::Array(vec![Value::from("tenant-a")]), Value::Nil]
+        );
+
+        let mut child_with_salt =
+            stored(&[20, 22], Some(-2), &[&[9, 10, 11, 12], &[13, 14, 15, 16]]);
+        let child_plain_bytes = encode_batch(
+            &common::KvEventBatch {
+                events: vec![child_with_salt.clone()],
+                ..batch.clone()
+            },
+            Some(0),
+            Wire::Vllm,
+            &[],
+        );
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut child_with_salt.data {
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        let child_salted_bytes = encode_batch(
+            &common::KvEventBatch {
+                events: vec![child_with_salt.clone()],
+                ..batch.clone()
+            },
+            Some(0),
+            Wire::Vllm,
+            &[],
+        );
+        assert_eq!(
+            child_salted_bytes, child_plain_bytes,
+            "a child store without block extra_keys omits extra_keys on the vLLM wire"
+        );
+
+        let child_inherited = stored(&[21], Some(22), &[&[17, 18, 19, 20]]);
+        let mut chain_batch = batch.clone();
+        chain_batch.events.push(child_with_salt);
+        chain_batch.events.push(child_inherited);
+
+        let chain_payload = encode_batch(&chain_batch, Some(0), Wire::Vllm, &[]);
+        let wire: WireBatch = rmp_serde::from_slice(&chain_payload).expect("relay decodes");
+        let mut relay = Normalizer::new();
+        let mut event_id = 0;
+        let relayed = relay.normalize_batch(wire, 1, &mut event_id);
+        assert_eq!(relay.counts().dropped, [0; 9]);
+        assert_eq!(relayed.events.len(), 3);
+        for (idx, ev) in relayed.events.iter().enumerate() {
+            let Some(common::kv_cache_event::Data::Stored(s)) = &ev.data else {
+                panic!("event {idx} is stored");
+            };
+            assert_eq!(s.cache_salt.as_deref(), Some("tenant-a"), "event {idx}");
+            assert_eq!(s.lora_name, None, "event {idx}");
+            for (b_idx, block) in s.blocks.iter().enumerate() {
+                if idx == 0 && b_idx == 0 {
+                    assert_eq!(block.extra_keys, vec![text_key("tenant-a")]);
+                } else {
+                    assert!(
+                        block.extra_keys.is_empty(),
+                        "event {idx} block {b_idx} must carry no extra_keys"
+                    );
+                }
+            }
+        }
+
+        let child_wire: WireBatch =
+            rmp_serde::from_slice(&child_salted_bytes).expect("child decodes");
+        let mut cold_relay = Normalizer::new();
+        let mut cold_eid = 0;
+        let cold_norm = cold_relay.normalize_batch(child_wire, 1, &mut cold_eid);
+        let Some(common::kv_cache_event::Data::Stored(cold_child)) = &cold_norm.events[0].data
+        else {
+            panic!("cold child stored");
+        };
+        assert_eq!(
+            cold_child.cache_salt, None,
+            "a relay that never saw the root forwards child stores without a salt"
+        );
+
+        let mut root_no_block_keys = batch.clone();
+        if let Some(common::kv_cache_event::Data::Stored(s)) =
+            &mut root_no_block_keys.events[0].data
+        {
+            s.blocks[0].extra_keys.clear();
+        }
+        let no_keys_bytes = encode_batch(&root_no_block_keys, Some(0), Wire::Vllm, &[]);
+        let Value::Array(nk_root) =
+            rmpv::decode::read_value(&mut no_keys_bytes.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let nk_keys = keys(&nk_root[1].as_array().expect("events")[0]);
+        assert!(
+            !nk_keys.iter().any(|k| k == "extra_keys"),
+            "write_stored reads block extra_keys, not event cache_salt: {nk_keys:?}"
+        );
+
+        let mut sparse_root_dropped_b0 = batch.clone();
+        sparse_root_dropped_b0.events = vec![stored(&[30], None, &[&[5, 6, 7, 8]])];
+        if let Some(common::kv_cache_event::Data::Stored(s)) =
+            &mut sparse_root_dropped_b0.events[0].data
+        {
+            s.group_idx = Some(1);
+            s.kv_cache_spec_kind = Some("sliding_window".to_string());
+            s.kv_cache_spec_sliding_window = Some(4);
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        let sparse_bytes = encode_batch(
+            &sparse_root_dropped_b0,
+            Some(0),
+            Wire::Vllm,
+            &[(0, vec![1, 2, 3, 4, 5, 6, 7, 8])],
+        );
+        let Value::Array(sp_root) =
+            rmpv::decode::read_value(&mut sparse_bytes.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let sp_keys = keys(&sp_root[1].as_array().expect("events")[0]);
+        assert!(
+            !sp_keys.iter().any(|k| k == "extra_keys"),
+            "a sparse root store without block 0 omits extra_keys: {sp_keys:?}"
+        );
+        let sp_wire: WireBatch = rmp_serde::from_slice(&sparse_bytes).expect("sparse decodes");
+        let mut sp_relay = Normalizer::new();
+        let mut sp_eid = 0;
+        let sp_norm = sp_relay.normalize_batch(sp_wire, 1, &mut sp_eid);
+        let Some(common::kv_cache_event::Data::Stored(sp_stored)) = &sp_norm.events[0].data else {
+            panic!("sparse stored");
+        };
+        assert_eq!(
+            sp_stored.cache_salt, None,
+            "a sparse root store without block 0 relays without a salt"
+        );
+
+        let long_salt = "s".repeat(128);
+        let non_ascii = "tenant-αβγ-🔑";
+        let mm_salt = format!("mm:{}", "ab".repeat(32));
+        for salt in [long_salt.as_str(), non_ascii, mm_salt.as_str()] {
+            let mut b = batch.clone();
+            if let Some(common::kv_cache_event::Data::Stored(s)) = &mut b.events[0].data {
+                s.cache_salt = Some(salt.to_string());
+                s.blocks[0].extra_keys = vec![text_key(salt)];
+            }
+            let raw = encode_batch(&b, Some(0), Wire::Vllm, &[]);
+            let w: WireBatch = rmp_serde::from_slice(&raw).expect("decodes");
+            let mut r = Normalizer::new();
+            let mut eid = 0;
+            let norm = r.normalize_batch(w, 1, &mut eid);
+            let Some(common::kv_cache_event::Data::Stored(s)) = &norm.events[0].data else {
+                panic!("stored");
+            };
+            assert_eq!(s.cache_salt.as_deref(), Some(salt));
+            assert_eq!(s.blocks[0].extra_keys, vec![text_key(salt)]);
+        }
+
+        let mut root_plain = batch.clone();
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_plain.events[0].data {
+            s.cache_salt = None;
+            s.blocks[0].extra_keys.clear();
+        }
+        let plain = encode_batch(&root_plain, Some(3), Wire::Vllm, &[]);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_plain.events[0].data {
+            s.cache_salt = Some(String::new());
+            s.blocks[0].extra_keys = vec![
+                text_key(""),
+                common::KvBlockExtraKey {
+                    key: Some(Key::Number(7)),
+                },
+            ];
+        }
+        assert_eq!(
+            encode_batch(&root_plain, Some(3), Wire::Vllm, &[]),
+            plain,
+            "empty text and non-text extra keys write byte-identical unsalted vLLM wire"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_salted_events_relay_stores_parent_links_and_removals_over_vllm_wire() {
+        let params = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 24,
+            ..EngineParams::default()
+        };
+        let engine = Engine::spawn(params);
+        let mut kv = engine.subscribe_kv(0);
+
+        async fn run_one(
+            engine: &Engine,
+            id: &str,
+            prompt: Vec<u32>,
+            max_new: u32,
+            salt: Option<&str>,
+        ) {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            engine.submit_salted(
+                NewRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: prompt,
+                    max_new,
+                    choice: 0,
+                    events: tx,
+                },
+                salt.map(str::to_string),
+            );
+            while let Some(ev) = timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("engine completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+
+        let p8: Vec<u32> = (0..8).collect();
+        let p12: Vec<u32> = (0..12).collect();
+        run_one(&engine, "r1", p8, 1, Some("tenant-a")).await;
+        run_one(&engine, "r2", p12.clone(), 5, Some("tenant-a")).await;
+        run_one(&engine, "r3", (200..224).collect(), 1, Some("tenant-b")).await;
+        run_one(&engine, "r4", p12, 1, None).await;
+
+        let target = u64::try_from(engine.load().num_kv_batches).unwrap_or(0);
+        let mut relay = Normalizer::new();
+        let mut event_id = 0;
+        let mut raw_batches = Vec::new();
+        let mut stored_out = Vec::new();
+        let mut removed_hashes = Vec::new();
+        let mut seen = 0;
+        while seen < target {
+            let batch = timeout(Duration::from_secs(10), kv.next())
+                .await
+                .expect("batch arrives")
+                .expect("open")
+                .expect("ok");
+            seen = batch.sequence_number;
+            let bytes = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+            raw_batches.push((batch.sequence_number, bytes.clone()));
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
+            for ev in norm.events {
+                match ev.data {
+                    Some(common::kv_cache_event::Data::Stored(s)) => stored_out.push(s),
+                    Some(common::kv_cache_event::Data::Removed(r)) => {
+                        removed_hashes.extend(r.block_hashes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(relay.counts().dropped, [0; 9]);
+        assert_eq!(
+            stored_out.len(),
+            5,
+            "root, partial-hit prompt, decode, b, plain"
+        );
+        assert_eq!(stored_out[0].cache_salt.as_deref(), Some("tenant-a"));
+        assert_eq!(stored_out[0].blocks[0].extra_keys.len(), 1);
+        assert!(stored_out[0].blocks[1].extra_keys.is_empty());
+        assert_eq!(
+            stored_out[1].cache_salt.as_deref(),
+            Some("tenant-a"),
+            "partial-hit child prompt store inherits salt"
+        );
+        assert!(stored_out[1].blocks[0].extra_keys.is_empty());
+        assert_eq!(
+            stored_out[1].parent_block_hash,
+            Some(stored_out[0].blocks[1].block_hash)
+        );
+        assert_eq!(
+            stored_out[2].cache_salt.as_deref(),
+            Some("tenant-a"),
+            "decode store inherits salt"
+        );
+        assert!(stored_out[2].blocks[0].extra_keys.is_empty());
+        assert_eq!(
+            stored_out[2].parent_block_hash,
+            Some(stored_out[1].blocks[0].block_hash)
+        );
+        assert_eq!(stored_out[3].cache_salt.as_deref(), Some("tenant-b"));
+        assert_eq!(stored_out[3].parent_block_hash, None);
+        assert_eq!(stored_out[4].cache_salt, None);
+        assert_eq!(stored_out[4].parent_block_hash, None);
+        let a_hashes: Vec<i64> = stored_out[0..3]
+            .iter()
+            .flat_map(|s| s.blocks.iter().map(|b| b.block_hash))
+            .collect();
+        assert!(
+            a_hashes.iter().any(|h| removed_hashes.contains(h)),
+            "removals carry the salted block hashes: removed={removed_hashes:?} a={a_hashes:?}"
+        );
+
+        let mut cold_relay = Normalizer::new();
+        let mut cold_eid = 0;
+        let child_wire: WireBatch =
+            rmp_serde::from_slice(&raw_batches[1].1).expect("child batch decodes");
+        let cold_norm = cold_relay.normalize_batch(child_wire, raw_batches[1].0, &mut cold_eid);
+        let Some(common::kv_cache_event::Data::Stored(cold_s)) = &cold_norm.events[0].data else {
+            panic!("child stored");
+        };
+        assert_eq!(
+            cold_s.cache_salt, None,
+            "a relay that skipped the root forwards the engine's child store with no salt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vllm_relay_inherits_salts_across_preemption_and_three_concurrent_salts() {
+        use crate::engine::{SchedKind, TimingModel};
+
+        let slow = TimingModel::Linear {
+            prefill_tps: 1_000.0,
+            decode_base_ms: 5.0,
+            decode_per_req_ms: 0.0,
+        };
+
+        for (tag, kv_blocks, r1_max, r2_max, want_roots) in [
+            ("surviving-prefix", 7u64, 9u32, 12u32, 1usize),
+            ("evicted-root", 7u64, 20u32, 12u32, 2usize),
+        ] {
+            let engine = Engine::spawn(EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: kv_blocks * 4,
+                max_running: 4,
+                max_batched_tokens: 64,
+                reserve_full_isl: false,
+                timing: slow.clone(),
+                ..EngineParams::default()
+            });
+            let mut kv = engine.subscribe_kv(0);
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            engine.submit_salted(
+                NewRequest {
+                    request_id: format!("{tag}-plain"),
+                    prompt_token_ids: (100..108).collect(),
+                    max_new: r1_max,
+                    choice: 0,
+                    events: tx1,
+                },
+                None,
+            );
+            engine.submit_salted(
+                NewRequest {
+                    request_id: format!("{tag}-salted"),
+                    prompt_token_ids: (200..208).collect(),
+                    max_new: r2_max,
+                    choice: 0,
+                    events: tx2,
+                },
+                Some("pre-salt".to_string()),
+            );
+
+            let mut r2_preempted = false;
+            let mut r2_tokens: Vec<u32> = (200..208).collect();
+            while let Some(ev) = timeout(Duration::from_secs(60), rx1.recv())
+                .await
+                .expect("r1 completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            while let Some(ev) = timeout(Duration::from_secs(60), rx2.recv())
+                .await
+                .expect("r2 completes")
+            {
+                match ev {
+                    GenEvent::Token {
+                        token_id,
+                        scheduling,
+                        ..
+                    } => {
+                        r2_tokens.push(token_id);
+                        r2_preempted |= scheduling.iter().any(|e| e.kind == SchedKind::Preempted);
+                    }
+                    GenEvent::Done { scheduling, .. } => {
+                        r2_preempted |= scheduling.iter().any(|e| e.kind == SchedKind::Preempted);
+                        break;
+                    }
+                }
+            }
+            assert!(r2_preempted, "{tag}: salted request must be preempted");
+
+            let target = u64::try_from(engine.load().num_kv_batches).unwrap_or(0);
+            let mut relay = Normalizer::new();
+            let mut event_id = 0;
+            let mut seen = 0;
+            let mut salted_stores = 0usize;
+            let mut salted_roots = 0usize;
+            while seen < target {
+                let batch = timeout(Duration::from_secs(60), kv.next())
+                    .await
+                    .expect("batch")
+                    .expect("open")
+                    .expect("ok");
+                seen = batch.sequence_number;
+                let bytes = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+                let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
+                for ev in norm.events {
+                    if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                        let is_r2 = s
+                            .blocks
+                            .iter()
+                            .all(|b| r2_tokens.windows(4).any(|w| w == b.token_ids.as_slice()));
+                        if is_r2 {
+                            assert_eq!(
+                                s.cache_salt.as_deref(),
+                                Some("pre-salt"),
+                                "{tag}: relayed store lost pre-salt"
+                            );
+                            if s.parent_block_hash.is_none() {
+                                salted_roots += 1;
+                            }
+                            salted_stores += 1;
+                        } else {
+                            assert_eq!(
+                                s.cache_salt, None,
+                                "{tag}: plain request must stay unsalted"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(relay.counts().dropped, [0; 9], "{tag}");
+            assert_eq!(salted_roots, want_roots, "{tag}: root store count");
+            assert!(
+                salted_stores >= 3,
+                "{tag}: saw {salted_stores} salted stores"
+            );
+        }
+
+        let conc = Engine::spawn(EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 256,
+            max_running: 4,
+            max_batched_tokens: 64,
+            timing: slow,
+            ..EngineParams::default()
+        });
+        let mut kv = conc.subscribe_kv(0);
+        let mut rxs = Vec::new();
+        for (id, base, salt) in [
+            ("c-a", 1_000u32, Some("salt-a")),
+            ("c-b", 2_000u32, Some("salt-b")),
+            ("c-p", 3_000u32, None),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            conc.submit_salted(
+                NewRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: (base..base + 9).collect(),
+                    max_new: 4,
+                    choice: 0,
+                    events: tx,
+                },
+                salt.map(str::to_string),
+            );
+            rxs.push(rx);
+        }
+        for rx in &mut rxs {
+            while let Some(ev) = timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("concurrent completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+        let target = u64::try_from(conc.load().num_kv_batches).unwrap_or(0);
+        let mut relay = Normalizer::new();
+        let mut event_id = 0;
+        let mut seen = 0;
+        let mut counts = [0usize; 3];
+        while seen < target {
+            let batch = timeout(Duration::from_secs(60), kv.next())
+                .await
+                .expect("batch")
+                .expect("open")
+                .expect("ok");
+            seen = batch.sequence_number;
+            let bytes = encode_batch(&batch, Some(0), Wire::Vllm, &[]);
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, batch.sequence_number, &mut event_id);
+            for ev in norm.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    let first = s.blocks[0].token_ids[0];
+                    let (slot, want) = if (1_000..1_009).contains(&first) {
+                        (0, Some("salt-a"))
+                    } else if (2_000..2_009).contains(&first) {
+                        (1, Some("salt-b"))
+                    } else {
+                        (2, None)
+                    };
+                    assert_eq!(s.cache_salt.as_deref(), want, "first={first}");
+                    counts[slot] += 1;
+                }
+            }
+        }
+        assert_eq!(relay.counts().dropped, [0; 9]);
+        assert_eq!(counts, [2, 2, 2], "prompt and decode store per request");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vllm_window_group_store_carries_salt_only_when_block_zero_is_retained() {
+        use common::kv_block_extra_key::Key;
+
+        let engine = Engine::spawn(EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 4,
+            }],
+            ..EngineParams::default()
+        });
+        let mut published = engine.subscribe_published();
+
+        async fn run_one(engine: &Engine, id: &str, prompt: Vec<u32>, max_new: u32, salt: &str) {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            engine.submit_salted(
+                NewRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: prompt,
+                    max_new,
+                    choice: 0,
+                    events: tx,
+                },
+                Some(salt.to_string()),
+            );
+            while let Some(ev) = timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+
+        run_one(&engine, "win-keep-b0", (1..=8).collect(), 1, "tenant-a").await;
+        let item1 = timeout(Duration::from_secs(60), published.next())
+            .await
+            .expect("published 1")
+            .expect("open");
+        assert!(
+            item1.spans.is_empty(),
+            "(1..=8) keeps all prompt blocks densely"
+        );
+        let Some(common::kv_cache_event::Data::Stored(eng1)) = &item1.batch.events[0].data else {
+            panic!("stored 1");
+        };
+        assert_eq!(eng1.blocks.len(), 2);
+        assert_eq!(
+            eng1.blocks[0].extra_keys,
+            vec![common::KvBlockExtraKey {
+                key: Some(Key::Text("tenant-a".to_string())),
+            }]
+        );
+        assert!(eng1.blocks[1].extra_keys.is_empty());
+        let bytes1 = encode_batch(&item1.batch, Some(0), Wire::Vllm, &item1.spans);
+        let Value::Array(root1) =
+            rmpv::decode::read_value(&mut bytes1.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let ev1 = &root1[1].as_array().expect("events")[0];
+        assert_eq!(
+            field(ev1, "extra_keys"),
+            &Value::Array(vec![
+                Value::Array(vec![Value::from("tenant-a")]),
+                Value::Nil
+            ]),
+            "store keeping block 0 writes extra_keys on block 0 only"
+        );
+        let wire1: WireBatch = rmp_serde::from_slice(&bytes1).expect("decodes");
+        let mut relay1 = Normalizer::new();
+        let mut eid1 = 0;
+        let norm1 = relay1.normalize_batch(wire1, 1, &mut eid1);
+        assert_eq!(relay1.counts().dropped, [0; 9]);
+        let Some(common::kv_cache_event::Data::Stored(rel1)) = &norm1.events[0].data else {
+            panic!("relayed 1");
+        };
+        assert_eq!(rel1.cache_salt, eng1.cache_salt);
+        assert_eq!(rel1.cache_salt.as_deref(), Some("tenant-a"));
+        assert_eq!(rel1.blocks.len(), eng1.blocks.len());
+        assert_eq!(rel1.blocks[0].extra_keys, eng1.blocks[0].extra_keys);
+        assert!(rel1.blocks[1].extra_keys.is_empty());
+        for (eng_b, rel_b) in eng1.blocks.iter().zip(&rel1.blocks) {
+            assert_eq!(rel_b.block_hash, eng_b.block_hash);
+            assert_eq!(rel_b.token_ids, eng_b.token_ids);
+        }
+
+        run_one(&engine, "win-drop-b0", (101..=112).collect(), 1, "tenant-b").await;
+        let item2 = timeout(Duration::from_secs(60), published.next())
+            .await
+            .expect("published 2")
+            .expect("open");
+        assert!(!item2.spans.is_empty(), "(101..=112) carries a span");
+        let Some(common::kv_cache_event::Data::Stored(eng2)) = &item2.batch.events[0].data else {
+            panic!("stored 2");
+        };
+        assert_eq!(eng2.blocks.len(), 2);
+        assert!(eng2.blocks.iter().all(|b| b.extra_keys.is_empty()));
+        let bytes2 = encode_batch(&item2.batch, Some(0), Wire::Vllm, &item2.spans);
+        let Value::Array(root2) =
+            rmpv::decode::read_value(&mut bytes2.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let ev2_keys = keys(&root2[1].as_array().expect("events")[0]);
+        assert!(
+            !ev2_keys.iter().any(|k| k == "extra_keys"),
+            "sparse store dropping block 0 omits extra_keys: {ev2_keys:?}"
+        );
+        let wire2: WireBatch = rmp_serde::from_slice(&bytes2).expect("decodes");
+        let mut relay2 = Normalizer::new();
+        let mut eid2 = 0;
+        let norm2 = relay2.normalize_batch(wire2, 2, &mut eid2);
+        assert_eq!(relay2.counts().dropped, [0; 9]);
+        let Some(common::kv_cache_event::Data::Stored(rel2)) = &norm2.events[0].data else {
+            panic!("relayed 2");
+        };
+        assert_eq!(rel2.cache_salt, None);
+        assert_eq!(rel2.blocks.len(), eng2.blocks.len());
+        assert!(rel2.blocks.iter().all(|b| b.extra_keys.is_empty()));
+        for (eng_b, rel_b) in eng2.blocks.iter().zip(&rel2.blocks) {
+            assert_eq!(rel_b.block_hash, eng_b.block_hash);
+            assert_eq!(rel_b.token_ids, eng_b.token_ids);
+        }
+
+        let full_engine = Engine::spawn(EngineParams {
+            block_size: 4,
+            ..EngineParams::default()
+        });
+        let mut full_pub = full_engine.subscribe_published();
+        run_one(&full_engine, "short-decode-b0", vec![9, 10], 3, "short-s").await;
+        let item3 = timeout(Duration::from_secs(60), full_pub.next())
+            .await
+            .expect("published 3")
+            .expect("open");
+        let Some(common::kv_cache_event::Data::Stored(eng3)) = &item3.batch.events[0].data else {
+            panic!("stored 3");
+        };
+        let bytes3 = encode_batch(&item3.batch, Some(0), Wire::Vllm, &item3.spans);
+        let wire3: WireBatch = rmp_serde::from_slice(&bytes3).expect("decodes");
+        let mut relay3 = Normalizer::new();
+        let mut eid3 = 0;
+        let norm3 = relay3.normalize_batch(wire3, 1, &mut eid3);
+        assert_eq!(relay3.counts().dropped, [0; 9]);
+        let Some(common::kv_cache_event::Data::Stored(rel3)) = &norm3.events[0].data else {
+            panic!("relayed 3");
+        };
+        assert_eq!(rel3.cache_salt, eng3.cache_salt);
+        assert_eq!(rel3.cache_salt.as_deref(), Some("short-s"));
+        assert_eq!(rel3.blocks[0].extra_keys, eng3.blocks[0].extra_keys);
+    }
+
+    #[test]
+    fn vllm_sparse_group_stores_align_with_relay_tail_rule() {
+        let grp = |kind: &str, sliding_window| KvCacheGroup {
+            kind: kind.to_string(),
+            sliding_window,
+        };
+        fn pairs(s: &common::KvBlocksStored) -> Vec<(u64, &[u32])> {
+            s.blocks
+                .iter()
+                .map(|b| (b.block_hash as u64, b.token_ids.as_slice()))
+                .collect()
+        }
+        let check_case = |name: &str,
+                          groups: &[KvCacheGroup],
+                          p_len: u32,
+                          max_new: u32,
+                          salt: Option<&str>,
+                          chunk: u32,
+                          failures: &mut Vec<String>| {
+            let p = EngineParams {
+                block_size: 4,
+                max_batched_tokens: chunk,
+                kv_cache_groups: groups.to_vec(),
+                ..EngineParams::default()
+            };
+            let batches = crate::engine::step_batches_for_test(
+                &p,
+                (1..=p_len).collect(),
+                max_new,
+                salt.map(str::to_string),
+            );
+            let ctx = format!("{name} P={p_len} max_new={max_new} salt={salt:?} chunk={chunk}");
+            let (mut relay, mut eid, mut stores) = (Normalizer::new(), 0_u64, 0_usize);
+            for (seq, (batch, spans)) in batches.iter().enumerate() {
+                let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+                let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                let norm = relay.normalize_batch(wire, seq as u64 + 1, &mut eid);
+                if relay.counts().dropped != [0; 9] || norm.events.len() != batch.events.len() {
+                    failures.push(format!(
+                        "{ctx} seq={seq}: dropped={:?} events={}/{}",
+                        relay.counts().dropped,
+                        norm.events.len(),
+                        batch.events.len()
+                    ));
+                    continue;
+                }
+                for (eng_ev, rel_ev) in batch.events.iter().zip(&norm.events) {
+                    let (
+                        Some(common::kv_cache_event::Data::Stored(eng)),
+                        Some(common::kv_cache_event::Data::Stored(rel)),
+                    ) = (&eng_ev.data, &rel_ev.data)
+                    else {
+                        continue;
+                    };
+                    stores += 1;
+                    if pairs(rel) != pairs(eng) {
+                        failures.push(format!(
+                            "{ctx} group={:?}: got {:?}, want {:?}",
+                            eng.group_idx,
+                            pairs(rel),
+                            pairs(eng)
+                        ));
+                    }
+                }
+            }
+            if stores == 0 {
+                failures.push(format!("{ctx}: no stores emitted"));
+            }
+        };
+
+        let configs = [
+            ("window4", vec![grp("sliding_window", 4)]),
+            ("window8", vec![grp("sliding_window", 8)]),
+            ("window_mla4", vec![grp("sliding_window_mla", 4)]),
+            (
+                "window4_mamba",
+                vec![grp("sliding_window", 4), grp("mamba", 0)],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, groups) in &configs {
+            for p_len in 5..=20 {
+                for max_new in [0, 1] {
+                    for salt in [None, Some("tenant-a")] {
+                        for chunk in [8192, 6, 10] {
+                            check_case(name, groups, p_len, max_new, salt, chunk, &mut failures);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches (first 10):\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    #[test]
     fn the_relay_forwards_every_group_of_a_hybrid_batch_the_sparse_ones_hashes_only() {
         let mut batch = sample_batch();
         batch.events.clear();
@@ -1434,6 +2412,93 @@ mod tests {
     }
 
     #[test]
+    fn sglang_wire_encodes_cache_salt_and_relays_through_normalizer() {
+        let mut batch = sample_batch();
+        batch.events.truncate(1);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut batch.events[0].data {
+            s.parent_block_hash = None;
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        let mut child = stored(&[20], Some(-2), &[&[9, 10, 11, 12]]);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut child.data {
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        batch.events.push(child);
+        batch.events.push(removed(&[11]));
+
+        let payload = encode_batch(&batch, None, Wire::Sglang, &[]);
+        let Value::Array(root) =
+            rmpv::decode::read_value(&mut payload.as_slice()).expect("msgpack")
+        else {
+            panic!("array");
+        };
+        let events = root[1].as_array().expect("events");
+        assert_eq!(
+            keys(&events[0]),
+            [
+                "type",
+                "block_hashes",
+                "parent_block_hash",
+                "token_ids",
+                "block_size",
+                "lora_id",
+                "cache_salt",
+            ]
+        );
+        assert_eq!(field(&events[0], "cache_salt").as_str(), Some("tenant-a"));
+
+        let wire: WireBatch = rmp_serde::from_slice(&payload).expect("relay decodes");
+        let mut relay = Normalizer::new();
+        let mut event_id = 0;
+        let relayed = relay.normalize_batch(wire, 1, &mut event_id);
+        assert_eq!(relay.counts().dropped, [0; 9]);
+        for idx in [0, 1] {
+            let Some(common::kv_cache_event::Data::Stored(s)) = &relayed.events[idx].data else {
+                panic!("event {idx} is stored");
+            };
+            assert_eq!(s.cache_salt.as_deref(), Some("tenant-a"));
+            assert_eq!(s.lora_name, None);
+            assert!(s.blocks.iter().all(|b| b.extra_keys.is_empty()));
+        }
+        let Some(common::kv_cache_event::Data::Removed(r)) = &relayed.events[2].data else {
+            panic!("third event is removal");
+        };
+        assert_eq!(r.block_hashes, [11]);
+
+        let long_salt = "s".repeat(128);
+        let non_ascii = "tenant-αβγ-🔑";
+        let mm_salt = format!("mm:{}", "ab".repeat(32));
+        for salt in [long_salt.as_str(), non_ascii, mm_salt.as_str()] {
+            let mut b = sample_batch();
+            b.events.truncate(1);
+            if let Some(common::kv_cache_event::Data::Stored(s)) = &mut b.events[0].data {
+                s.cache_salt = Some(salt.to_string());
+            }
+            let raw = encode_batch(&b, None, Wire::Sglang, &[]);
+            let w: WireBatch = rmp_serde::from_slice(&raw).expect("decodes");
+            let mut r = Normalizer::new();
+            let mut eid = 0;
+            let norm = r.normalize_batch(w, 1, &mut eid);
+            let Some(common::kv_cache_event::Data::Stored(s)) = &norm.events[0].data else {
+                panic!("stored");
+            };
+            assert_eq!(s.cache_salt.as_deref(), Some(salt));
+        }
+
+        let mut empty_salt = sample_batch();
+        empty_salt.timestamp = 1_700_000_000.25;
+        let plain = encode_batch(&empty_salt, None, Wire::Sglang, &[]);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut empty_salt.events[0].data {
+            s.cache_salt = Some(String::new());
+        }
+        assert_eq!(
+            encode_batch(&empty_salt, None, Wire::Sglang, &[]),
+            plain,
+            "empty cache_salt writes byte-identical unsalted SGLang wire"
+        );
+    }
+
+    #[test]
     fn sglang_replay_frames_carry_no_topic() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 10, None, Wire::Sglang);
         publisher.publish(&startup_cleared(), &[]);
@@ -1701,6 +2766,81 @@ mod tests {
             groups.events.push(gone);
         }
         groups.events.push(removed(&vec![-2; 70_000]));
+        let mut salted = sample_batch();
+        salted.events.clear();
+        for (group, kind, window, parent, salt) in [
+            (
+                0,
+                "full_attention".to_string(),
+                None,
+                None,
+                Some("tenant-a".to_string()),
+            ),
+            (
+                1,
+                "sliding_window".to_string(),
+                Some(8),
+                None,
+                Some("tenant-a".to_string()),
+            ),
+            (
+                2,
+                "full_attention".to_string(),
+                None,
+                None,
+                Some("s".repeat(40)),
+            ),
+            (
+                3,
+                "sliding_window".to_string(),
+                Some(1_024),
+                None,
+                Some("s".repeat(128)),
+            ),
+            (
+                4,
+                "full_attention".to_string(),
+                None,
+                Some(i64::MIN),
+                Some("tenant-a".to_string()),
+            ),
+            (
+                5,
+                "full_attention".to_string(),
+                None,
+                None,
+                Some(String::new()),
+            ),
+            (
+                6,
+                "sliding_window".to_string(),
+                Some(8),
+                None,
+                Some(String::new()),
+            ),
+        ] {
+            let blocks = vec![tokens.as_slice(); widths.len()];
+            let mut event = stored(&widths, parent, &blocks);
+            if let Some(common::kv_cache_event::Data::Stored(stored)) = &mut event.data {
+                stored.group_idx = Some(group);
+                stored.kv_cache_spec_kind = Some(kind);
+                stored.kv_cache_spec_sliding_window = window;
+                if parent.is_none() {
+                    if let Some(text) = &salt {
+                        stored.blocks[0].extra_keys = vec![common::KvBlockExtraKey {
+                            key: Some(common::kv_block_extra_key::Key::Text(text.clone())),
+                        }];
+                    }
+                }
+                stored.cache_salt = salt;
+            }
+            salted.events.push(event);
+        }
+        let mut empty_blocks = stored(&[], None, &[]);
+        if let Some(common::kv_cache_event::Data::Stored(s)) = &mut empty_blocks.data {
+            s.cache_salt = Some("tenant-a".to_string());
+        }
+        salted.events.push(empty_blocks);
         let long_span: Vec<u32> = (0..70_000).collect();
         let shapes = [
             (sample, vec![]),
@@ -1709,6 +2849,8 @@ mod tests {
             (repeated, vec![(4, vec![400]), (2, vec![200, 201])]),
             (groups.clone(), vec![]),
             (groups, vec![(0, (100..124).collect()), (2, long_span)]),
+            (salted.clone(), vec![]),
+            (salted, vec![(0, (100..124).collect())]),
         ];
         for (mut batch, spans) in shapes {
             if batch.timestamp <= 0.0 {
@@ -1834,6 +2976,34 @@ mod tests {
                 (key("lora_id"), Value::Nil),
                 (key("medium"), Value::String("GPU".into())),
                 (key("lora_name"), Value::Nil),
+            ];
+            let per_block: Vec<Vec<&str>> = stored
+                .blocks
+                .iter()
+                .map(|block| block_text_keys(block).collect())
+                .collect();
+            if per_block.iter().any(|keys| !keys.is_empty()) {
+                entries.push((
+                    key("extra_keys"),
+                    Value::Array(
+                        per_block
+                            .into_iter()
+                            .map(|keys| {
+                                if keys.is_empty() {
+                                    Value::Nil
+                                } else {
+                                    Value::Array(
+                                        keys.into_iter()
+                                            .map(|text| Value::String(text.into()))
+                                            .collect(),
+                                    )
+                                }
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            entries.extend([
                 (key("group_idx"), Value::from(stored.group_idx.unwrap_or(0))),
                 (
                     key("kv_cache_spec_kind"),
@@ -1845,7 +3015,7 @@ mod tests {
                             .into(),
                     ),
                 ),
-            ];
+            ]);
             if let Some(window) = stored.kv_cache_spec_sliding_window {
                 entries.push((key("kv_cache_spec_sliding_window"), Value::from(window)));
             }
@@ -1884,7 +3054,7 @@ mod tests {
                 .iter()
                 .flat_map(|b| b.token_ids.iter().map(|t| Value::from(*t)))
                 .collect();
-            Value::Map(vec![
+            let mut entries = vec![
                 (key("type"), Value::String("BlockStored".into())),
                 (
                     key("block_hashes"),
@@ -1906,7 +3076,11 @@ mod tests {
                 (key("token_ids"), Value::Array(token_ids)),
                 (key("block_size"), Value::from(block_size)),
                 (key("lora_id"), Value::Nil),
-            ])
+            ];
+            if let Some(salt) = stored.cache_salt.as_deref().filter(|s| !s.is_empty()) {
+                entries.push((key("cache_salt"), Value::String(salt.into())));
+            }
+            Value::Map(entries)
         }
 
         fn sglang_removed_map(hash: i64) -> Value {

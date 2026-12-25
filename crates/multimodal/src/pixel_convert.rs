@@ -151,11 +151,47 @@ pub(crate) mod patch_grid_probe {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     thread_local! {
         static CALLS: Cell<usize> = const { Cell::new(0) };
+        static F32_CALLS: Cell<usize> = const { Cell::new(0) };
+        static F32_TWIN_CALLS: Cell<usize> = const { Cell::new(0) };
+        static F32_COPY_CALLS: Cell<usize> = const { Cell::new(0) };
+        static AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     pub(super) fn record() {
         CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record_f32() {
+        F32_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record_f32_twin() {
+        F32_TWIN_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record_f32_copy() {
+        F32_COPY_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn avx2_hidden() -> bool {
+        AVX2_HIDDEN.with(Cell::get)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(crate) fn without_avx2<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AVX2_HIDDEN.with(|c| c.set(self.0));
+            }
+        }
+        let _reset = Reset(AVX2_HIDDEN.with(|c| c.replace(true)));
+        run()
     }
 
     pub(crate) fn count() -> usize {
@@ -167,6 +203,148 @@ pub(crate) mod patch_grid_probe {
         {
             0
         }
+    }
+
+    pub(crate) fn f32_count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            F32_CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn f32_twin_count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            F32_TWIN_CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn f32_copy_count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            F32_COPY_CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod kernel_probes {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct SplitCounts {
+        pub(super) fma: usize,
+        pub(super) avx2: usize,
+        pub(super) scalar: usize,
+    }
+
+    impl SplitCounts {
+        pub(super) const fn sub(self, earlier: Self) -> Self {
+            Self {
+                fma: self.fma - earlier.fma,
+                avx2: self.avx2 - earlier.avx2,
+                scalar: self.scalar - earlier.scalar,
+            }
+        }
+
+        pub(super) const fn add(self, other: Self) -> Self {
+            Self {
+                fma: self.fma + other.fma,
+                avx2: self.avx2 + other.avx2,
+                scalar: self.scalar + other.scalar,
+            }
+        }
+
+        pub(super) const fn times(self, n: usize) -> Self {
+            Self {
+                fma: self.fma * n,
+                avx2: self.avx2 * n,
+                scalar: self.scalar * n,
+            }
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    thread_local! {
+        static F16_AFFINE: Cell<SplitCounts> = const { Cell::new(SplitCounts { fma: 0, avx2: 0, scalar: 0 }) };
+    }
+
+    thread_local! {
+        static F32_BCAST_RUN: Cell<SplitCounts> = const { Cell::new(SplitCounts { fma: 0, avx2: 0, scalar: 0 }) };
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    pub(super) fn record_f16_fma() {
+        F16_AFFINE.with(|c| {
+            let mut v = c.get();
+            v.fma += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    pub(super) fn record_f16_avx2() {
+        F16_AFFINE.with(|c| {
+            let mut v = c.get();
+            v.avx2 += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    pub(super) fn record_f16_scalar() {
+        F16_AFFINE.with(|c| {
+            let mut v = c.get();
+            v.scalar += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    pub(super) fn record_f32_fma() {
+        F32_BCAST_RUN.with(|c| {
+            let mut v = c.get();
+            v.fma += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    pub(super) fn record_f32_avx2() {
+        F32_BCAST_RUN.with(|c| {
+            let mut v = c.get();
+            v.avx2 += 1;
+            c.set(v);
+        });
+    }
+
+    pub(super) fn record_f32_scalar() {
+        F32_BCAST_RUN.with(|c| {
+            let mut v = c.get();
+            v.scalar += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    pub(super) fn f16_counts() -> SplitCounts {
+        F16_AFFINE.with(Cell::get)
+    }
+
+    pub(super) fn f32_counts() -> SplitCounts {
+        F32_BCAST_RUN.with(Cell::get)
     }
 }
 
@@ -301,6 +479,15 @@ impl WireWriter {
     /// The fused twin writer loses its win once its dual strided write streams spill L3, so images
     /// above this, a margin below that point, take the write-then-copy path.
     pub(crate) const BF16_AFFINE_TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+
+    #[cfg(any(test, all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    pub(crate) const F32_TWIN_MAX_WIRE_BYTES: usize = Self::BF16_AFFINE_TWIN_MAX_WIRE_BYTES;
+
+    #[cfg(any(test, all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    #[inline]
+    pub(crate) fn uses_f32_twin(patch: usize, temporal: usize, wire_bytes: usize) -> bool {
+        patch == 14 && temporal == 2 && wire_bytes <= Self::F32_TWIN_MAX_WIRE_BYTES
+    }
 
     #[inline]
     #[cfg_attr(
@@ -1705,7 +1892,11 @@ pub(crate) mod avx2 {
     use super::PatchGrid;
     use crate::vision::rgb_runs::avx2::kernel_or_plain;
 
-    pub(super) fn detected() -> bool {
+    pub(crate) fn detected() -> bool {
+        #[cfg(all(test, not(target_feature = "avx2")))]
+        if super::patch_grid_probe::avx2_hidden() {
+            return false;
+        }
         std::arch::is_x86_feature_detected!("avx2")
     }
 
@@ -2111,6 +2302,156 @@ pub(crate) mod avx2 {
             }
             _ => {
                 let _ = (raw, width, merge_size, pc_blocks, block_start, band, params);
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    fn write_f32_patch_grid_avx2<const PATCH: usize, const TEMPORAL: usize, const TWIN: bool>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        formula: super::F32Formula,
+    ) {
+        const {
+            assert!(
+                PATCH == 14 || PATCH == 16,
+                "supported patch sizes are 14 and 16"
+            );
+        };
+        const {
+            assert!(
+                TEMPORAL == 1 || TEMPORAL == 2,
+                "supported temporal sizes are 1 and 2"
+            );
+        };
+        const {
+            assert!(
+                !TWIN || TEMPORAL == 2,
+                "twin store requires temporal size 2"
+            );
+        };
+        use crate::vision::rgb_runs::avx2::deinterleave16;
+
+        let (scale, offset, divisor) = formula.params();
+        let sc = _mm256_set1_ps(scale);
+        let off = [
+            _mm256_set1_ps(offset[0]),
+            _mm256_set1_ps(offset[1]),
+            _mm256_set1_ps(offset[2]),
+        ];
+        let div = [
+            _mm256_set1_ps(divisor[0]),
+            _mm256_set1_ps(divisor[1]),
+            _mm256_set1_ps(divisor[2]),
+        ];
+        let merged_patch = merge_size * PATCH;
+        let row_bytes = PATCH * 4;
+        let plane_bytes = PATCH * row_bytes;
+        let chan_bytes = TEMPORAL * plane_bytes;
+        let sub_bytes = 3 * chan_bytes;
+        let block_bytes = merge_size * merge_size * sub_bytes;
+        let row_stride = width * 3;
+        assert_eq!(
+            band.len() % block_bytes,
+            0,
+            "band length must be a multiple of block_bytes"
+        );
+        for (bi, chunk) in band.chunks_exact_mut(block_bytes).enumerate() {
+            let blk = block_start + bi;
+            let y0 = (blk / pc_blocks) * merged_patch;
+            let x0 = (blk % pc_blocks) * merged_patch;
+            for mh in 0..merge_size {
+                for mw in 0..merge_size {
+                    let sub_y = y0 + mh * PATCH;
+                    let col_byte = (x0 + mw * PATCH) * 3;
+                    let sub_start = (mh * merge_size + mw) * sub_bytes;
+                    let (r_ch, rest) =
+                        chunk[sub_start..sub_start + sub_bytes].split_at_mut(chan_bytes);
+                    let (g_ch, b_ch) = rest.split_at_mut(chan_bytes);
+                    let (r0, r1) = r_ch.split_at_mut(plane_bytes);
+                    let (g0, g1) = g_ch.split_at_mut(plane_bytes);
+                    let (b0, b1) = b_ch.split_at_mut(plane_bytes);
+                    for dy in 0..PATCH {
+                        let row_start = (sub_y + dy) * row_stride;
+                        let row_slice = &raw[row_start + col_byte..row_start + row_stride];
+                        let rgb48 = if let Some(c) = row_slice.first_chunk::<48>() {
+                            *c
+                        } else {
+                            load_head::<48>(&row_slice[..PATCH * 3])
+                        };
+                        let [pr, pg, pb] = deinterleave16(rgb48);
+                        let ro = dy * row_bytes;
+                        let rw = f32_words(pr, sc, off[0], div[0]);
+                        let gw = f32_words(pg, sc, off[1], div[1]);
+                        let bw = f32_words(pb, sc, off[2], div[2]);
+                        r0[ro..ro + row_bytes].copy_from_slice(&rw[..row_bytes]);
+                        g0[ro..ro + row_bytes].copy_from_slice(&gw[..row_bytes]);
+                        b0[ro..ro + row_bytes].copy_from_slice(&bw[..row_bytes]);
+                        if TEMPORAL == 2 && TWIN {
+                            r1[ro..ro + row_bytes].copy_from_slice(&rw[..row_bytes]);
+                            g1[ro..ro + row_bytes].copy_from_slice(&gw[..row_bytes]);
+                            b1[ro..ro + row_bytes].copy_from_slice(&bw[..row_bytes]);
+                        }
+                    }
+                    if TEMPORAL == 2 && !TWIN {
+                        r1.copy_from_slice(r0);
+                        g1.copy_from_slice(g0);
+                        b1.copy_from_slice(b0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes `merge_size`x`merge_size` RGB sub-patches (`PATCH` 14/16, `TEMPORAL` 1/2, `TWIN`) to
+    /// `f32` wire bytes; caller ensures `raw` fits `width` and `pc_blocks >= 1`, and `band.len()`
+    /// is a block multiple (else panics). Returns `false` leaving `band` untouched without AVX2.
+    #[cfg(not(target_feature = "avx2"))]
+    #[must_use]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(crate) fn write_f32_patch_grid<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        formula: super::F32Formula,
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => {
+                #[cfg(test)]
+                if super::patch_grid_probe::avx2_hidden() {
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    super::patch_grid_probe::record_f32();
+                    if TEMPORAL == 2 {
+                        if TWIN {
+                            super::patch_grid_probe::record_f32_twin();
+                        } else {
+                            super::patch_grid_probe::record_f32_copy();
+                        }
+                    }
+                }
+                write_f32_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, formula,
+                );
+                true
+            }
+            _ => {
+                let _ = (raw, width, merge_size, pc_blocks, block_start, band, formula);
                 false
             }
         }
@@ -2599,36 +2940,41 @@ pub(crate) mod avx2 {
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     macro_rules! write_f16_affine_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
-            let n = $src.len().min($dst.len() / 2);
-            let (src, dst) = (&$src[..n], &mut $dst[..n * 2]);
+            let (dst_words, _) = $dst.as_chunks_mut::<2>();
+            let n = $src.len().min(dst_words.len());
+            let (src, dst_words) = (&$src[..n], &mut dst_words[..n]);
             let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            // Indexed over word chunks: avoids `Zip::new` loop overhead.
             let (chunks32, rest32) = src.as_chunks::<32>();
-            let (out64, out_rest64) = dst.as_chunks_mut::<64>();
-            for (chunk, out) in chunks32.iter().zip(out64.iter_mut()) {
-                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
-                *out = bytemuck::must_cast([
+            let (out32_w, out_rest32_w) = dst_words.as_chunks_mut::<32>();
+            let n32 = chunks32.len().min(out32_w.len());
+            let (chunks32, out32_w) = (&chunks32[..n32], &mut out32_w[..n32]);
+            for i in 0..n32 {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(chunks32[i]);
+                out32_w[i] = bytemuck::must_cast([
                     f16_words!(c0, sl, ic, $mul_add),
                     f16_words!(c1, sl, ic, $mul_add),
                 ]);
             }
             let (chunks16, rest) = rest32.as_chunks::<16>();
-            let (out32, out_rest) = out_rest64.as_chunks_mut::<32>();
-            for (chunk, out) in chunks16.iter().zip(out32.iter_mut()) {
-                *out = f16_words!(*chunk, sl, ic, $mul_add);
+            let (out16_w, out_rest_w) = out_rest32_w.as_chunks_mut::<16>();
+            if let (Some(chunk), Some(out)) = (chunks16.first(), out16_w.first_mut()) {
+                *out = bytemuck::must_cast(f16_words!(*chunk, sl, ic, $mul_add));
             }
             if !rest.is_empty() {
-                if rest.len() <= 8 {
-                    let raw: __m128i = bytemuck::must_cast(load_head::<16>(rest));
+                let tail_in = load_head::<16>(rest);
+                let words: [u8; 32] = if rest.len() <= 8 {
+                    let raw: __m128i = bytemuck::must_cast(tail_in);
                     let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
                     let h0: [u8; 16] =
                         bytemuck::must_cast(_mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(
                             $mul_add!(lo, sl, ic),
                         ));
-                    copy_head(out_rest, &h0);
+                    bytemuck::must_cast([h0, [0u8; 16]])
                 } else {
-                    let w = f16_words!(load_head::<16>(rest), sl, ic, $mul_add);
-                    store_head(out_rest, &w);
-                }
+                    f16_words!(tail_in, sl, ic, $mul_add)
+                };
+                store_head(out_rest_w.as_flattened_mut(), &words);
             }
         }};
     }
@@ -2652,17 +2998,23 @@ pub(crate) mod avx2 {
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[target_feature(enable = "avx2,fma,f16c")]
     fn write_f16_affine_fma_f16c(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        #[cfg(test)]
+        super::kernel_probes::record_f16_fma();
         write_f16_affine_body!(dst, src, slope, intercept, fma_op);
     }
 
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[target_feature(enable = "avx2,f16c")]
     fn write_f16_affine_avx2_f16c(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        #[cfg(test)]
+        super::kernel_probes::record_f16_avx2();
         write_f16_affine_body!(dst, src, slope, intercept, mul_add_op);
     }
 
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     pub(super) fn write_f16_affine_scalar(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        #[cfg(test)]
+        super::kernel_probes::record_f16_scalar();
         for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
             *out = super::f32_to_f16_bits(f32::from(v) * slope + intercept).to_le_bytes();
         }
@@ -3629,8 +3981,9 @@ pub(crate) mod avx2 {
 
     macro_rules! write_f32_broadcast_run_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $op:ident) => {{
-            let n = $src.len().min($dst.len() / 4);
-            let (src, dst) = (&$src[..n], &mut $dst[..n * 4]);
+            let (dst_words, _) = $dst.as_chunks_mut::<4>();
+            let n = $src.len().min(dst_words.len());
+            let (src, dst_words) = (&$src[..n], &mut dst_words[..n]);
             let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
             let (one, [lo_m, hi_m]): (_, [__m256i; 2]) =
                 (_mm256_set1_epi32(1), bytemuck::must_cast(BCAST_RUN));
@@ -3644,17 +3997,23 @@ pub(crate) mod avx2 {
                     ])
                 }};
             }
-            let ((c32, r32), (o128, or128)) = (src.as_chunks::<32>(), dst.as_chunks_mut::<128>());
-            for (c, o) in c32.iter().zip(o128) {
-                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c);
-                *o = bytemuck::must_cast([run16!(c0), run16!(c1)]);
+            // Indexed over word chunks: avoids `Zip::new` loop overhead.
+            let ((c32, r32), (o32_w, or32_w)) =
+                (src.as_chunks::<32>(), dst_words.as_chunks_mut::<32>());
+            let n32 = c32.len().min(o32_w.len());
+            let (c32, o32_w) = (&c32[..n32], &mut o32_w[..n32]);
+            for i in 0..n32 {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(c32[i]);
+                o32_w[i] = bytemuck::must_cast([run16!(c0), run16!(c1)]);
             }
-            let ((c16, rest), (o64, orest)) = (r32.as_chunks::<16>(), or128.as_chunks_mut::<64>());
-            for (c, o) in c16.iter().zip(o64) {
-                *o = run16!(*c);
+            let ((c16, rest), (o16_w, or_w)) =
+                (r32.as_chunks::<16>(), or32_w.as_chunks_mut::<16>());
+            if let (Some(c), Some(o)) = (c16.first(), o16_w.first_mut()) {
+                *o = bytemuck::must_cast(run16!(*c));
             }
             if !rest.is_empty() {
-                store_f32_head(orest, &run16!(load_head::<16>(rest)));
+                let words = run16!(load_head::<16>(rest));
+                store_f32_head(or_w.as_flattened_mut(), &words);
             }
         }};
     }
@@ -3714,12 +4073,25 @@ pub(crate) mod avx2 {
 
     #[target_feature(enable = "avx2,fma")]
     fn f32_bcast_run_fma(d: &mut [u8], s: &[u8], sl: f32, ic: f32) {
+        #[cfg(all(test, not(target_feature = "avx2")))]
+        super::kernel_probes::record_f32_fma();
         write_f32_broadcast_run_body!(d, s, sl, ic, fma_op);
     }
 
     #[target_feature(enable = "avx2")]
     fn f32_bcast_run_avx2(d: &mut [u8], s: &[u8], sl: f32, ic: f32) {
+        #[cfg(all(test, not(target_feature = "avx2")))]
+        super::kernel_probes::record_f32_avx2();
         write_f32_broadcast_run_body!(d, s, sl, ic, mul_add_op);
+    }
+
+    #[inline(always)]
+    fn write_f32_broadcast_run_scalar(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        #[cfg(test)]
+        super::kernel_probes::record_f32_scalar();
+        for (o, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *o = f32_broadcast_scalar(v, slope, intercept);
+        }
     }
 
     #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
@@ -3727,10 +4099,22 @@ pub(crate) mod avx2 {
         affine_dispatch!(
             f32_bcast_run_fma(dst, src, slope, intercept),
             f32_bcast_run_avx2(dst, src, slope, intercept),
-            for (o, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                *o = f32_broadcast_scalar(v, slope, intercept);
-            }
+            write_f32_broadcast_run_scalar(dst, src, slope, intercept)
         );
+    }
+
+    #[cfg(all(test, not(target_feature = "avx2")))]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_f32_broadcast_run_nofma_for_test(
+        dst: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => f32_bcast_run_avx2(dst, src, slope, intercept),
+            _ => write_f32_broadcast_run_scalar(dst, src, slope, intercept),
+        }
     }
 
     #[inline]
@@ -5796,6 +6180,204 @@ pub(crate) mod tests {
         assert!(bad_len.is_err(), "partial trailing band must panic");
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    fn f32_patch_grid_matches_scalar_across_patch_temporal_and_rejects_partial_band() {
+        let clip_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [
+                0.481_454_66_f64 as f32,
+                0.457_827_5,
+                0.408_210_73_f64 as f32,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32,
+                0.261_302_58_f64 as f32,
+                0.275_777_11_f64 as f32,
+            ],
+            channel_block: 196,
+        };
+        let writer = WireWriter::new(&clip_norm, EncoderDtype::Float32).unwrap();
+        let Some(formula) = writer.f32_formula() else {
+            return;
+        };
+        let tables = clip_norm.table_f32().map(|ch| ch.map(f32::to_le_bytes));
+
+        let scalar_ref = |raw: &[u8],
+                          width: usize,
+                          patch: usize,
+                          merge_size: usize,
+                          temporal: usize,
+                          pc_blocks: usize,
+                          block_start: usize,
+                          n_blocks: usize|
+         -> Vec<u8> {
+            let plane = patch * patch;
+            let chan = temporal * plane;
+            let sub = 3 * chan;
+            let block_bytes = merge_size * merge_size * sub * 4;
+            let mut out = vec![0x5Au8; n_blocks * block_bytes];
+            for bi in 0..n_blocks {
+                let blk = block_start + bi;
+                let y0 = (blk / pc_blocks) * merge_size * patch;
+                let x0 = (blk % pc_blocks) * merge_size * patch;
+                let chunk = &mut out[bi * block_bytes..(bi + 1) * block_bytes];
+                for mh in 0..merge_size {
+                    for mw in 0..merge_size {
+                        let sub_off = (mh * merge_size + mw) * sub * 4;
+                        for (ch, ch_table) in tables.iter().enumerate() {
+                            for dy in 0..patch {
+                                for dx in 0..patch {
+                                    let px = ((y0 + mh * patch + dy) * width
+                                        + (x0 + mw * patch + dx))
+                                        * 3
+                                        + ch;
+                                    let w = ch_table[usize::from(raw[px])];
+                                    for t in 0..temporal {
+                                        let pos =
+                                            sub_off + (ch * chan + t * plane + dy * patch + dx) * 4;
+                                        chunk[pos..pos + 4].copy_from_slice(&w);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        for (merge, pc, pr, start, count) in [
+            (1usize, 1usize, 1usize, 0usize, 1usize),
+            (2, 1, 1, 0, 1),
+            (2, 3, 2, 1, 5),
+        ] {
+            let (w14, h14) = (pc * merge * 14, pr * merge * 14);
+            let raw14 = lcg_bytes(w14 * h14 * 3, (w14 * 31 + h14) as u32);
+            let want_14_2 = scalar_ref(&raw14, w14, 14, merge, 2, pc, start, count);
+            for use_twin in [true, false] {
+                let mut got = vec![0xA5u8; want_14_2.len()];
+                let (b_all, b_twin, b_copy) = (
+                    patch_grid_probe::f32_count(),
+                    patch_grid_probe::f32_twin_count(),
+                    patch_grid_probe::f32_copy_count(),
+                );
+                let ok = if use_twin {
+                    avx2::write_f32_patch_grid::<14, 2, true>(
+                        &raw14, w14, merge, pc, start, &mut got, formula,
+                    )
+                } else {
+                    avx2::write_f32_patch_grid::<14, 2, false>(
+                        &raw14, w14, merge, pc, start, &mut got, formula,
+                    )
+                };
+                assert!(ok, "f32 <14,2,twin={use_twin}> declined");
+                assert_eq!(patch_grid_probe::f32_count() - b_all, 1);
+                assert_eq!(
+                    patch_grid_probe::f32_twin_count() - b_twin,
+                    usize::from(use_twin)
+                );
+                assert_eq!(
+                    patch_grid_probe::f32_copy_count() - b_copy,
+                    usize::from(!use_twin)
+                );
+                crate::test_support::assert_same_bytes(
+                    &got,
+                    &want_14_2,
+                    &format!("f32 <14,2,{use_twin}> merge={merge} start={start}"),
+                );
+            }
+
+            let want_14_1 = scalar_ref(&raw14, w14, 14, merge, 1, pc, start, count);
+            let mut got_14_1 = vec![0xA5u8; want_14_1.len()];
+            let before = patch_grid_probe::f32_count();
+            assert!(avx2::write_f32_patch_grid::<14, 1, false>(
+                &raw14,
+                w14,
+                merge,
+                pc,
+                start,
+                &mut got_14_1,
+                formula,
+            ));
+            assert_eq!(patch_grid_probe::f32_count() - before, 1);
+            crate::test_support::assert_same_bytes(
+                &got_14_1,
+                &want_14_1,
+                &format!("f32 <14,1> merge={merge} start={start}"),
+            );
+
+            let (w16, h16) = (pc * merge * 16, pr * merge * 16);
+            let raw16 = lcg_bytes(w16 * h16 * 3, (w16 * 17 + h16) as u32);
+            let want_16_2 = scalar_ref(&raw16, w16, 16, merge, 2, pc, start, count);
+            for use_twin in [true, false] {
+                let mut got = vec![0xA5u8; want_16_2.len()];
+                let before = patch_grid_probe::f32_count();
+                let ok = if use_twin {
+                    avx2::write_f32_patch_grid::<16, 2, true>(
+                        &raw16, w16, merge, pc, start, &mut got, formula,
+                    )
+                } else {
+                    avx2::write_f32_patch_grid::<16, 2, false>(
+                        &raw16, w16, merge, pc, start, &mut got, formula,
+                    )
+                };
+                assert!(ok, "f32 <16,2,twin={use_twin}> declined");
+                assert_eq!(patch_grid_probe::f32_count() - before, 1);
+                crate::test_support::assert_same_bytes(
+                    &got,
+                    &want_16_2,
+                    &format!("f32 <16,2,{use_twin}> merge={merge} start={start}"),
+                );
+            }
+
+            let want_16_1 = scalar_ref(&raw16, w16, 16, merge, 1, pc, start, count);
+            let mut got_16_1 = vec![0xA5u8; want_16_1.len()];
+            let before = patch_grid_probe::f32_count();
+            assert!(avx2::write_f32_patch_grid::<16, 1, false>(
+                &raw16,
+                w16,
+                merge,
+                pc,
+                start,
+                &mut got_16_1,
+                formula,
+            ));
+            assert_eq!(patch_grid_probe::f32_count() - before, 1);
+            crate::test_support::assert_same_bytes(
+                &got_16_1,
+                &want_16_1,
+                &format!("f32 <16,1> merge={merge} start={start}"),
+            );
+        }
+
+        let raw14 = lcg_bytes(14 * 14 * 3, 71);
+        let mut untouched = vec![0xA5u8; 14 * 14 * 3 * 2 * 4];
+        let before = patch_grid_probe::f32_count();
+        let ran = patch_grid_probe::without_avx2(|| {
+            avx2::write_f32_patch_grid::<14, 2, true>(&raw14, 14, 1, 1, 0, &mut untouched, formula)
+        });
+        assert!(!ran, "without_avx2 must decline");
+        assert_eq!(patch_grid_probe::f32_count() - before, 0);
+        assert!(untouched.iter().all(|&b| b == 0xA5));
+
+        let bad_len = std::panic::catch_unwind(|| {
+            let mut short = vec![0u8; 14 * 14 * 3 * 2 * 4 - 4];
+            let _ =
+                avx2::write_f32_patch_grid::<14, 2, true>(&raw14, 14, 1, 1, 0, &mut short, formula);
+        });
+        let payload = bad_len.expect_err("partial trailing band must panic");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("band length must be a multiple of block_bytes"),
+            "unexpected panic message: {msg:?}"
+        );
+    }
+
     #[test]
     fn f32_steps_patches_matches_table_across_sizes_and_padding() {
         let distinct_channels = Bf16Steps {
@@ -6202,6 +6784,585 @@ pub(crate) mod tests {
                         assert!(guard[off + len * 2..].iter().all(|&b| b == 0xA5));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    fn write_f16_affine_matches_scalar_across_lengths_guards_and_mismatched_slices() {
+        let want_word = |b: u8, slope: f32, intercept: f32, fma: bool| -> [u8; 2] {
+            let val = if fma {
+                f32::from(b).mul_add(slope, intercept)
+            } else {
+                f32::from(b) * slope + intercept
+            };
+            f32_to_f16_bits(val).to_le_bytes()
+        };
+        let cases = [
+            (
+                "clip_r",
+                1.0_f32 / 255.0,
+                0.481_454_66_f32,
+                0.268_629_54_f32,
+            ),
+            ("clip_g", 1.0_f32 / 255.0, 0.457_827_5_f32, 0.261_302_6_f32),
+            ("scaled", 0.5_f32 / 255.0, 0.37_f32, 0.61_f32),
+            ("fma_split", 1.0_f32 / 255.0, 0.2_f32, 0.003_f32),
+        ];
+        let has_avx2_f16c = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c");
+        let use_fma = has_avx2_f16c
+            && (cfg!(target_feature = "fma") || std::arch::is_x86_feature_detected!("fma"));
+
+        let mut disp_calls = 0usize;
+        let mut disp_counts = kernel_probes::SplitCounts::default();
+        let mut nofma_calls = 0usize;
+        let mut nofma_counts = kernel_probes::SplitCounts::default();
+
+        // Byte 51 in `fma_split` distinguishes fused from unfused in every chunk and tail lane.
+        let (_, fma_scale, fma_offset, fma_divisor) = cases[3];
+        let fma_recip = 1.0_f32 / fma_divisor;
+        let (fma_slope, fma_intercept) = (fma_scale * fma_recip, -fma_offset * fma_recip);
+        assert_eq!(
+            want_word(51, fma_slope, fma_intercept, true),
+            0x0034_u16.to_le_bytes(),
+            "fma_split byte 51 fused word"
+        );
+        assert_eq!(
+            want_word(51, fma_slope, fma_intercept, false),
+            0x0000_u16.to_le_bytes(),
+            "fma_split byte 51 unfused word"
+        );
+        let one_disp = if use_fma {
+            kernel_probes::SplitCounts {
+                fma: 1,
+                avx2: 0,
+                scalar: 0,
+            }
+        } else if has_avx2_f16c {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+        let one_nofma = if has_avx2_f16c {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+        {
+            let src17: Vec<u8> = (0..17_usize)
+                .map(|i| ((i * 131 + 17) % 256) as u8)
+                .collect();
+            let want17_disp: Vec<u8> = src17
+                .iter()
+                .flat_map(|&b| want_word(b, fma_slope, fma_intercept, use_fma))
+                .collect();
+            let want17_sep: Vec<u8> = src17
+                .iter()
+                .flat_map(|&b| want_word(b, fma_slope, fma_intercept, false))
+                .collect();
+            let mut exact = vec![0x5a_u8; 17 * 2];
+            let before = kernel_probes::f16_counts();
+            avx2::write_f16_affine(&mut exact, &src17, fma_slope, fma_intercept);
+            let delta = kernel_probes::f16_counts().sub(before);
+            assert_eq!(delta, one_disp, "write_f16_affine exact-size 17 dispatch");
+            assert_eq!(exact, want17_disp, "write_f16_affine exact-size 17 parity");
+            disp_counts = disp_counts.add(delta);
+            disp_calls += 1;
+
+            let mut exact_nofma = vec![0x5a_u8; 17 * 2];
+            let before = kernel_probes::f16_counts();
+            avx2::write_f16_affine_nofma_for_test(
+                &mut exact_nofma,
+                &src17,
+                fma_slope,
+                fma_intercept,
+            );
+            let delta = kernel_probes::f16_counts().sub(before);
+            assert_eq!(
+                delta, one_nofma,
+                "write_f16_affine_nofma exact-size 17 dispatch"
+            );
+            assert_eq!(
+                exact_nofma, want17_sep,
+                "write_f16_affine_nofma exact-size 17 parity"
+            );
+            nofma_counts = nofma_counts.add(delta);
+            nofma_calls += 1;
+        }
+        for n in 0..=63_usize {
+            let src = vec![51_u8; n];
+            let want_disp: Vec<u8> = src
+                .iter()
+                .flat_map(|&b| want_word(b, fma_slope, fma_intercept, use_fma))
+                .collect();
+            let want_sep: Vec<u8> = src
+                .iter()
+                .flat_map(|&b| want_word(b, fma_slope, fma_intercept, false))
+                .collect();
+
+            let mut got = vec![0x5a_u8; n * 2 + 16];
+            let before = kernel_probes::f16_counts();
+            avx2::write_f16_affine(&mut got, &src, fma_slope, fma_intercept);
+            disp_counts = disp_counts.add(kernel_probes::f16_counts().sub(before));
+            disp_calls += 1;
+            assert_eq!(
+                &got[..n * 2],
+                want_disp.as_slice(),
+                "write_f16_affine byte-51 disp len={n}"
+            );
+            assert!(
+                got[n * 2..].iter().all(|&b| b == 0x5a),
+                "write_f16_affine byte-51 disp suffix len={n}"
+            );
+
+            let mut nofma = vec![0x5a_u8; n * 2 + 16];
+            let before = kernel_probes::f16_counts();
+            avx2::write_f16_affine_nofma_for_test(&mut nofma, &src, fma_slope, fma_intercept);
+            nofma_counts = nofma_counts.add(kernel_probes::f16_counts().sub(before));
+            nofma_calls += 1;
+            assert_eq!(
+                &nofma[..n * 2],
+                want_sep.as_slice(),
+                "write_f16_affine byte-51 nofma len={n}"
+            );
+            assert!(
+                nofma[n * 2..].iter().all(|&b| b == 0x5a),
+                "write_f16_affine byte-51 nofma suffix len={n}"
+            );
+        }
+
+        for (name, scale, offset, divisor) in cases {
+            let recip = 1.0_f32 / divisor;
+            let (slope, intercept) = (scale * recip, -offset * recip);
+            for n in 0..=300_usize {
+                let src: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+                let want_disp: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, use_fma))
+                    .collect();
+                let mut want_sep = vec![0u8; n * 2];
+                avx2::write_f16_affine_scalar(&mut want_sep, &src, slope, intercept);
+
+                for off in 0..4_usize {
+                    let mut slack = vec![0x5a_u8; off + n * 2 + 68];
+                    let before = kernel_probes::f16_counts();
+                    avx2::write_f16_affine(&mut slack[off..], &src, slope, intercept);
+                    disp_counts = disp_counts.add(kernel_probes::f16_counts().sub(before));
+                    disp_calls += 1;
+                    assert_eq!(
+                        &slack[off..off + n * 2],
+                        want_disp.as_slice(),
+                        "write_f16_affine slack parity {name} len={n} off={off}"
+                    );
+                    assert!(
+                        slack[off + n * 2..].iter().all(|&b| b == 0x5a),
+                        "write_f16_affine slack suffix {name} len={n} off={off}"
+                    );
+
+                    let mut nofma = vec![0x5a_u8; off + n * 2 + 68];
+                    let before = kernel_probes::f16_counts();
+                    avx2::write_f16_affine_nofma_for_test(
+                        &mut nofma[off..],
+                        &src,
+                        slope,
+                        intercept,
+                    );
+                    nofma_counts = nofma_counts.add(kernel_probes::f16_counts().sub(before));
+                    nofma_calls += 1;
+                    assert_eq!(
+                        &nofma[off..off + n * 2],
+                        want_sep.as_slice(),
+                        "write_f16_affine_nofma parity {name} len={n} off={off}"
+                    );
+                    assert!(
+                        nofma[off + n * 2..].iter().all(|&b| b == 0x5a),
+                        "write_f16_affine_nofma suffix {name} len={n} off={off}"
+                    );
+                }
+            }
+
+            for (src_len, dst_len) in [
+                (1_usize, 3_usize),
+                (1, 60),
+                (1, 68),
+                (16, 30),
+                (17, 1),
+                (17, 2),
+                (17, 30),
+                (17, 31),
+                (33, 62),
+                (37, 70),
+                (37, 71),
+            ] {
+                let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                let elems = src_len.min(dst_len / 2);
+
+                let mut got = vec![0x5a_u8; dst_len];
+                let before = kernel_probes::f16_counts();
+                avx2::write_f16_affine(&mut got, &src, slope, intercept);
+                disp_counts = disp_counts.add(kernel_probes::f16_counts().sub(before));
+                disp_calls += 1;
+                let mut want = vec![0x5a_u8; dst_len];
+                for (i, &b) in src[..elems].iter().enumerate() {
+                    want[i * 2..i * 2 + 2]
+                        .copy_from_slice(&want_word(b, slope, intercept, use_fma));
+                }
+                assert_eq!(
+                    got, want,
+                    "write_f16_affine mismatched {name} src_len={src_len} dst_len={dst_len}"
+                );
+
+                let mut got_nofma = vec![0x5a_u8; dst_len];
+                let before = kernel_probes::f16_counts();
+                avx2::write_f16_affine_nofma_for_test(&mut got_nofma, &src, slope, intercept);
+                nofma_counts = nofma_counts.add(kernel_probes::f16_counts().sub(before));
+                nofma_calls += 1;
+                let mut want_nofma = vec![0x5a_u8; dst_len];
+                for (i, &b) in src[..elems].iter().enumerate() {
+                    want_nofma[i * 2..i * 2 + 2]
+                        .copy_from_slice(&want_word(b, slope, intercept, false));
+                }
+                assert_eq!(
+                    got_nofma, want_nofma,
+                    "write_f16_affine_nofma mismatched {name} src_len={src_len} dst_len={dst_len}"
+                );
+            }
+        }
+
+        assert!(disp_calls > 0 && nofma_calls > 0);
+        assert_eq!(
+            disp_counts,
+            one_disp.times(disp_calls),
+            "write_f16_affine dispatched road counts mismatch"
+        );
+        assert_eq!(
+            nofma_counts,
+            one_nofma.times(nofma_calls),
+            "write_f16_affine_nofma_for_test road counts mismatch"
+        );
+        let edge_cases = [
+            ("nan", f32::NAN, 0.0_f32),
+            ("pos_inf", f32::INFINITY, 1.0_f32),
+            ("neg_inf", f32::NEG_INFINITY, -1.0_f32),
+            ("subnormal", f32::from_bits(0x3380_0000), 0.0_f32),
+            ("f16_tie_norm", f32::from_bits(0x3a00_0000), 1.0_f32),
+            ("f16_tie_sub", f32::from_bits(0x3300_0000), 0.0_f32),
+            ("overflow_inf", 1024.0_f32, 65_500.0_f32),
+        ];
+        for (ename, slope, intercept) in edge_cases {
+            for n in 0..=47_usize {
+                let src: Vec<u8> = (0..n).map(|i| ((i * 37 + 1) % 256) as u8).collect();
+                let want: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, use_fma))
+                    .collect();
+                let mut got = vec![0x5a_u8; n * 2 + 16];
+                avx2::write_f16_affine(&mut got, &src, slope, intercept);
+                assert_eq!(
+                    &got[..n * 2],
+                    want.as_slice(),
+                    "write_f16_affine edge {ename} len={n}"
+                );
+                assert!(
+                    got[n * 2..].iter().all(|&b| b == 0x5a),
+                    "write_f16_affine edge guard {ename} len={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn write_f32_broadcast_run_matches_scalar_across_lengths_guards_and_mismatched_slices() {
+        let want_word = |b: u8, slope: f32, intercept: f32, fma: bool| -> [u8; 4] {
+            let f = (((u32::from(b) * 0x0101_0101) >> 2) + 1) as f32;
+            let v = if fma {
+                f.mul_add(slope, intercept)
+            } else {
+                f * slope + intercept
+            };
+            v.to_le_bytes()
+        };
+        let cases = [
+            ("half_asym", 1.0_f64, 0.5_f64, 0.3_f64),
+            ("clip_r", 1.0_f64, 0.481_454_66_f64, 0.268_629_54_f64),
+            ("scaled", 0.75_f64, 0.37_f64, 0.61_f64),
+        ];
+        let expect_avx2 =
+            cfg!(not(target_feature = "avx2")) && std::arch::is_x86_feature_detected!("avx2");
+        let use_fma = expect_avx2 && std::arch::is_x86_feature_detected!("fma");
+        let one_disp = if use_fma {
+            kernel_probes::SplitCounts {
+                fma: 1,
+                avx2: 0,
+                scalar: 0,
+            }
+        } else if expect_avx2 {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+        #[cfg(not(target_feature = "avx2"))]
+        let one_nofma = if expect_avx2 {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 1,
+                scalar: 0,
+            }
+        } else {
+            kernel_probes::SplitCounts {
+                fma: 0,
+                avx2: 0,
+                scalar: 1,
+            }
+        };
+
+        let mut fma_diff_bytes = 0usize;
+        let mut disp_calls = 0usize;
+        let mut disp_counts = kernel_probes::SplitCounts::default();
+        #[cfg(not(target_feature = "avx2"))]
+        let mut nofma_calls = 0usize;
+        #[cfg(not(target_feature = "avx2"))]
+        let mut nofma_counts = kernel_probes::SplitCounts::default();
+
+        for (name, gain, offset, divisor) in cases {
+            let slope = (gain * 2.0_f64.powi(-30) / divisor) as f32;
+            let intercept = (-offset / divisor) as f32;
+            {
+                let src17: Vec<u8> = (0..17_usize)
+                    .map(|i| ((i * 131 + 17) % 256) as u8)
+                    .collect();
+                let want17_disp: Vec<u8> = src17
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, use_fma))
+                    .collect();
+                let mut exact = vec![0x5a_u8; 17 * 4];
+                let before = kernel_probes::f32_counts();
+                avx2::write_f32_broadcast_run(&mut exact, &src17, slope, intercept);
+                let delta = kernel_probes::f32_counts().sub(before);
+                assert_eq!(
+                    delta, one_disp,
+                    "write_f32_broadcast_run exact-size 17 dispatch {name}"
+                );
+                assert_eq!(
+                    exact, want17_disp,
+                    "write_f32_broadcast_run exact-size 17 parity {name}"
+                );
+                disp_counts = disp_counts.add(delta);
+                disp_calls += 1;
+
+                #[cfg(not(target_feature = "avx2"))]
+                {
+                    let want17_sep: Vec<u8> = src17
+                        .iter()
+                        .flat_map(|&b| want_word(b, slope, intercept, false))
+                        .collect();
+                    let mut exact_nofma = vec![0x5a_u8; 17 * 4];
+                    let before = kernel_probes::f32_counts();
+                    avx2::write_f32_broadcast_run_nofma_for_test(
+                        &mut exact_nofma,
+                        &src17,
+                        slope,
+                        intercept,
+                    );
+                    let delta = kernel_probes::f32_counts().sub(before);
+                    assert_eq!(
+                        delta, one_nofma,
+                        "write_f32_broadcast_run_nofma exact-size 17 dispatch {name}"
+                    );
+                    assert_eq!(
+                        exact_nofma, want17_sep,
+                        "write_f32_broadcast_run_nofma exact-size 17 parity {name}"
+                    );
+                    nofma_counts = nofma_counts.add(delta);
+                    nofma_calls += 1;
+                }
+            }
+            for b in 0..=255_u8 {
+                if want_word(b, slope, intercept, true) != want_word(b, slope, intercept, false) {
+                    fma_diff_bytes += 1;
+                }
+            }
+            for n in 0..=300_usize {
+                let src: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+                let want_disp: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, use_fma))
+                    .collect();
+                #[cfg(not(target_feature = "avx2"))]
+                let want_sep: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, false))
+                    .collect();
+
+                for off in 0..4_usize {
+                    let mut slack = vec![0x5a_u8; off + n * 4 + 68];
+                    let before = kernel_probes::f32_counts();
+                    avx2::write_f32_broadcast_run(&mut slack[off..], &src, slope, intercept);
+                    disp_counts = disp_counts.add(kernel_probes::f32_counts().sub(before));
+                    disp_calls += 1;
+                    assert_eq!(
+                        &slack[off..off + n * 4],
+                        want_disp.as_slice(),
+                        "write_f32_broadcast_run slack parity {name} len={n} off={off}"
+                    );
+                    assert!(
+                        slack[off + n * 4..].iter().all(|&b| b == 0x5a),
+                        "write_f32_broadcast_run slack suffix {name} len={n} off={off}"
+                    );
+
+                    #[cfg(not(target_feature = "avx2"))]
+                    {
+                        let mut nofma = vec![0x5a_u8; off + n * 4 + 68];
+                        let before = kernel_probes::f32_counts();
+                        avx2::write_f32_broadcast_run_nofma_for_test(
+                            &mut nofma[off..],
+                            &src,
+                            slope,
+                            intercept,
+                        );
+                        nofma_counts = nofma_counts.add(kernel_probes::f32_counts().sub(before));
+                        nofma_calls += 1;
+                        assert_eq!(
+                            &nofma[off..off + n * 4],
+                            want_sep.as_slice(),
+                            "write_f32_broadcast_run_nofma parity {name} len={n} off={off}"
+                        );
+                        assert!(
+                            nofma[off + n * 4..].iter().all(|&b| b == 0x5a),
+                            "write_f32_broadcast_run_nofma suffix {name} len={n} off={off}"
+                        );
+                    }
+                }
+            }
+
+            for (src_len, dst_len) in [
+                (1_usize, 7_usize),
+                (1, 60),
+                (1, 132),
+                (16, 60),
+                (17, 3),
+                (17, 4),
+                (33, 124),
+                (37, 70),
+                (37, 142),
+                (65, 134),
+            ] {
+                let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                let elems = src_len.min(dst_len / 4);
+
+                let mut got = vec![0x5a_u8; dst_len];
+                let before = kernel_probes::f32_counts();
+                avx2::write_f32_broadcast_run(&mut got, &src, slope, intercept);
+                disp_counts = disp_counts.add(kernel_probes::f32_counts().sub(before));
+                disp_calls += 1;
+                let mut want = vec![0x5a_u8; dst_len];
+                for (i, &b) in src[..elems].iter().enumerate() {
+                    want[i * 4..i * 4 + 4]
+                        .copy_from_slice(&want_word(b, slope, intercept, use_fma));
+                }
+                assert_eq!(
+                    got, want,
+                    "write_f32_broadcast_run mismatched {name} src_len={src_len} dst_len={dst_len}"
+                );
+
+                #[cfg(not(target_feature = "avx2"))]
+                {
+                    let mut got_nofma = vec![0x5a_u8; dst_len];
+                    let before = kernel_probes::f32_counts();
+                    avx2::write_f32_broadcast_run_nofma_for_test(
+                        &mut got_nofma,
+                        &src,
+                        slope,
+                        intercept,
+                    );
+                    nofma_counts = nofma_counts.add(kernel_probes::f32_counts().sub(before));
+                    nofma_calls += 1;
+                    let mut want_nofma = vec![0x5a_u8; dst_len];
+                    for (i, &b) in src[..elems].iter().enumerate() {
+                        want_nofma[i * 4..i * 4 + 4]
+                            .copy_from_slice(&want_word(b, slope, intercept, false));
+                    }
+                    assert_eq!(
+                        got_nofma, want_nofma,
+                        "write_f32_broadcast_run_nofma mismatched {name} src_len={src_len} dst_len={dst_len}"
+                    );
+                }
+            }
+        }
+        assert!(
+            fma_diff_bytes > 0,
+            "write_f32_broadcast_run test cases must distinguish FMA from separate mul+add"
+        );
+        assert!(disp_calls > 0);
+        assert_eq!(
+            disp_counts,
+            one_disp.times(disp_calls),
+            "write_f32_broadcast_run dispatched road counts mismatch"
+        );
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            assert!(nofma_calls > 0);
+            assert_eq!(
+                nofma_counts,
+                one_nofma.times(nofma_calls),
+                "write_f32_broadcast_run_nofma_for_test road counts mismatch"
+            );
+        }
+        let edge_cases = [
+            ("nan", f32::NAN, 0.0_f32),
+            ("pos_inf", f32::INFINITY, 1.0_f32),
+            ("neg_inf", f32::NEG_INFINITY, -1.0_f32),
+            ("subnormal", f32::from_bits(1), f32::from_bits(1)),
+            ("neg_zero", -0.0_f32, -0.0_f32),
+        ];
+        for (ename, slope, intercept) in edge_cases {
+            for n in 0..=47_usize {
+                let src: Vec<u8> = (0..n).map(|i| ((i * 37 + 1) % 256) as u8).collect();
+                let want: Vec<u8> = src
+                    .iter()
+                    .flat_map(|&b| want_word(b, slope, intercept, use_fma))
+                    .collect();
+                let mut got = vec![0x5a_u8; n * 4 + 16];
+                avx2::write_f32_broadcast_run(&mut got, &src, slope, intercept);
+                assert_eq!(
+                    &got[..n * 4],
+                    want.as_slice(),
+                    "write_f32_broadcast_run edge {ename} len={n}"
+                );
+                assert!(
+                    got[n * 4..].iter().all(|&b| b == 0x5a),
+                    "write_f32_broadcast_run edge guard {ename} len={n}"
+                );
             }
         }
     }
