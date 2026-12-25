@@ -121,7 +121,7 @@ fn kimi_k3_prepared_tools_warm_skips_declare_and_cold_matches_uncached() {
     );
     assert_eq!(
         (uncached_calls, cold_calls, warm_calls),
-        (64, 65, 13),
+        (59, 60, 8),
         "warm Kimi K3 render must skip tool sorting and serialization (uncached={uncached_calls}A/{uncached_bytes}B cold={cold_calls}A/{cold_bytes}B warm={warm_calls}A/{warm_bytes}B)"
     );
     assert_eq!(
