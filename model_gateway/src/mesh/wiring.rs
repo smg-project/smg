@@ -76,14 +76,10 @@ impl MeshAdapters {
                 routing: StreamRouting::Targeted,
             },
         );
-        let worker = WorkerSyncAdapter::new(
-            worker_ns,
-            worker_registry.clone(),
-            node_name.clone(),
+        let peers: Arc<dyn PeerList> = Arc::new(ClusterStatePeerList::new(
             cluster_state.clone(),
-        );
-        let peers: Arc<dyn PeerList> =
-            Arc::new(ClusterStatePeerList::new(cluster_state, node_name.clone()));
+            node_name.clone(),
+        ));
         let tree_handle: Arc<dyn TreeHandle> =
             Arc::new(PolicyRegistryTreeHandle::new(policy_registry.clone()));
         let tree = TreeSyncAdapter::new(
@@ -92,7 +88,14 @@ impl MeshAdapters {
             repair_page_ns,
             tree_handle,
             peers,
+            node_name.clone(),
+        );
+        let worker = WorkerSyncAdapter::new_with_hints(
+            worker_ns,
+            worker_registry.clone(),
             node_name,
+            cluster_state,
+            tree.hints.clone(),
         );
         worker.start();
         tree.start();

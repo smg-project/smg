@@ -65,7 +65,7 @@ fn placement_round_trip_rejects_bad_wire_skew_future_delay_and_duplicate() {
     let h = d
         .lookup(&p, &input, 0, 0.6, ["grpc://not-on-the-wire"].into_iter())
         .unwrap();
-    assert_eq!(h.origin(Some("grpc://not-on-the-wire")), "peer");
+    assert_eq!(h.origin(Some("grpc://not-on-the-wire")), Some("peer"));
     assert_eq!(h.units, 4096);
     assert!(get(&d, &input).is_none(), "no fabricated URL");
 }
@@ -178,8 +178,10 @@ fn placement_multiple_holders_and_deepest_eligible_verified_tip() {
     let h = get(&d, &tokens).unwrap();
     assert_eq!(h.units, 3888);
     assert_eq!(h.holders, [TenantId::from("b"), TenantId::from("c")]);
-    assert_eq!(h.origin(Some("b")), "peer");
-    assert_eq!(h.origin(Some("c")), "local");
+    assert_eq!(h.origin(Some("b")), Some("peer"));
+    assert_eq!(h.origin(Some("c")), Some("local"));
+    assert_eq!(h.origin(Some("a")), None);
+    assert_eq!(h.origin(None), None);
     let h = d
         .lookup(&probe(&tokens), &tokens, 0, 0.6, ["a"].into_iter())
         .unwrap();
@@ -197,7 +199,7 @@ fn placement_expiry_duplicate_and_removal_do_not_resurrect() {
     let p = probe(&tokens);
     let msg = pack(&p, "a");
     let wire = bincode::serialize(&msg).unwrap();
-    assert!(d.store(msg, false, Instant::now() - TTL));
+    assert!(d.store(msg, Some(msg.sent_ms), Instant::now() - TTL));
     assert!(d.receive(&wire).is_none());
     assert!(get(&d, &tokens).is_none());
     d.record(&p, "a", None);
@@ -214,6 +216,32 @@ fn placement_expiry_duplicate_and_removal_do_not_resurrect() {
 }
 
 #[test]
+fn placement_fast_peer_cannot_bypass_the_removal_window() {
+    let tokens = [7; 512];
+    let p = probe(&tokens);
+    for model in [None, Some("m")] {
+        let d = Directory::new();
+        let mut msg = pack(&p, "a");
+        d.forget(model, "a");
+        let removed = d
+            .barrier(model.map(|_| p.tip.scope.model), msg.worker)
+            .load(Ordering::Acquire);
+        let cutoff = removed + MAX_TRANSIT_MS;
+        msg.sent_ms = cutoff + 1_000;
+        let now = Instant::now();
+        assert!(!d.store(msg, Some(removed + 2_000), now));
+        assert!(!d.store(msg, Some(cutoff), now));
+        assert!(get(&d, &tokens).is_none());
+        assert!(d.store(msg, Some(cutoff + 1), now));
+        assert!(!d.store(msg, Some(cutoff + 2), now));
+        assert_eq!(get(&d, &tokens).unwrap().origin(Some("a")), Some("peer"));
+        msg.sent_ms = removed + 1;
+        assert!(d.store(msg, None, now));
+        assert_eq!(get(&d, &tokens).unwrap().origin(Some("a")), Some("local"));
+    }
+}
+
+#[test]
 fn placement_bounded_under_shared_head_churn_and_reads_never_promote() {
     let d = Directory::new();
     assert_eq!(d.rows.len() * WAYS, 16_384);
@@ -225,7 +253,7 @@ fn placement_bounded_under_shared_head_churn_and_reads_never_promote() {
         tokens[1024] = i as u32;
         assert!(d.store(
             pack(&probe(&tokens), "b"),
-            true,
+            None,
             now - Duration::from_secs((WAYS - i) as u64)
         ));
         if i == WAYS - 1 {
@@ -248,13 +276,13 @@ fn placement_hot_record_is_coalesced_and_busy_bucket_is_best_effort() {
     let p = probe(&tokens);
     let now = Instant::now();
     let wire = pack(&p, "a");
-    assert!(d.store(wire, true, now));
+    assert!(d.store(wire, None, now));
     for i in 1..100 {
-        assert!(!d.store(wire, true, now + Duration::from_millis(i * 10)));
+        assert!(!d.store(wire, None, now + Duration::from_millis(i * 10)));
     }
-    assert!(d.store(wire, true, now + REPUBLISH));
+    assert!(d.store(wire, None, now + REPUBLISH));
     let _guard = d.rows[p.tip.band as usize % ROWS].lock();
-    assert!(!d.store(wire, true, now));
+    assert!(!d.store(wire, None, now));
     assert!(get(&d, &tokens).is_none());
 }
 

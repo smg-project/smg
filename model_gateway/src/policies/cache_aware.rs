@@ -2839,7 +2839,7 @@ impl CacheAwarePolicy {
             .map_or((matched_units, matched_tenants), |hit| {
                 (hit.units, hit.holders.as_slice())
             });
-        let hint_origin = hint.map(|hit| hit.origin(selected_url));
+        let hint_origin = hint.and_then(|hit| hit.origin(selected_url));
         // Keep the histogram on raw tree coverage, using f64 for exact decile boundaries.
         let (matched_ratio, histogram_ratio) = if input_units == 0 {
             (0.0, 0.0)
@@ -2873,6 +2873,8 @@ impl CacheAwarePolicy {
             });
             if let Some(origin) = hint_origin {
                 prediction["hint_origin"] = origin.into();
+            }
+            if hint.is_some() {
                 prediction["tree_matched_units"] = tree_matched_units.into();
             }
             cache_trace::prediction(prediction);

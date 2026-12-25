@@ -148,17 +148,17 @@ pub(crate) struct Hit {
 }
 
 impl Hit {
-    pub(crate) fn origin(&self, selected: Option<&str>) -> &'static str {
+    pub(crate) fn origin(&self, selected: Option<&str>) -> Option<&'static str> {
+        let selected = selected?;
         let i = self
             .holders
             .iter()
-            .position(|url| Some(url.as_ref()) == selected)
-            .unwrap_or(0);
-        if (self.local >> i) & 1 == 1 {
+            .position(|url| url.as_ref() == selected)?;
+        Some(if (self.local >> i) & 1 == 1 {
             "local"
         } else {
             "peer"
-        }
+        })
     }
 }
 
@@ -192,21 +192,22 @@ impl Directory {
         barrier.fetch_max(now_ms(), Ordering::Release);
     }
 
-    fn current(&self, wire: Wire, local: bool) -> bool {
+    fn cutoff(&self, wire: Wire, local: bool) -> u64 {
         let cut = |model| self.barrier(model, wire.worker).load(Ordering::Acquire);
         let removed = cut(None).max(cut(Some(wire.tip.scope.model)));
-        // A sender clock more than MAX_TRANSIT_MS ahead can make a delayed
-        // pre-removal hint look new, even within the receive-time window.
-        wire.sent_ms
-            > if local {
-                removed
-            } else {
-                removed.saturating_add(MAX_TRANSIT_MS)
-            }
+        if local {
+            removed
+        } else {
+            removed.saturating_add(MAX_TRANSIT_MS)
+        }
     }
 
-    fn store(&self, wire: Wire, local: bool, now: Instant) -> bool {
-        if !self.current(wire, local) {
+    fn store(&self, wire: Wire, peer_received_ms: Option<u64>, now: Instant) -> bool {
+        let local = peer_received_ms.is_none();
+        let cutoff = self.cutoff(wire, local);
+        // Drop even fresh peer arrivals for one transit window after removal.
+        // An older hint can pass only if both clock lead and delay exceed the window.
+        if wire.sent_ms <= cutoff || peer_received_ms.is_some_and(|t| t <= cutoff) {
             return false;
         }
         let Some(mut row) = self.rows[wire.tip.band as usize % ROWS].try_lock() else {
@@ -263,7 +264,7 @@ impl Directory {
         let Some(_publishing) = self.publication.try_read() else {
             return;
         };
-        if !self.store(wire, true, Instant::now()) {
+        if !self.store(wire, None, Instant::now()) {
             return;
         }
         if let Some(ns) = stream.filter(|ns| ns.has_hint_receivers()) {
@@ -280,15 +281,16 @@ impl Directory {
         }
         let wire: Wire = bincode::deserialize(data).ok()?;
         let tip = wire.tip;
+        let received_ms = now_ms();
         if tip.scope.page == 0
             || tip.scope.role > 2
             || tip.len < MIN_TOKENS as u32
             || !tip.len.is_multiple_of(tip.scope.page)
-            || wire.sent_ms.abs_diff(now_ms()) > MAX_TRANSIT_MS
+            || wire.sent_ms.abs_diff(received_ms) > MAX_TRANSIT_MS
         {
             return None;
         }
-        self.store(wire, false, Instant::now())
+        self.store(wire, Some(received_ms), Instant::now())
             .then_some((low(&tip.digest).max(1), tip.len))
     }
 
@@ -321,7 +323,7 @@ impl Directory {
                     && tip.len <= probe.tip.len
                     && qualifies(tip.len as usize)
                     && now.saturating_duration_since(r.seen) < TTL
-                    && self.current(r.wire, r.local)
+                    && r.wire.sent_ms > self.cutoff(r.wire, r.local)
                 {
                     records.push(*r);
                 }

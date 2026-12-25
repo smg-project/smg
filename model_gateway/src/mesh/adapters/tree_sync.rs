@@ -324,7 +324,7 @@ impl RepairProgress {
 
 pub struct TreeSyncAdapter {
     tenant_deltas: Arc<StreamNamespace>,
-    pub(crate) hints: Option<placement::Directory>,
+    pub(crate) hints: Option<Arc<placement::Directory>>,
     hint_stream: OnceLock<(Arc<StreamNamespace>, Arc<WorkerRegistry>)>,
     tree_repair_requests: Arc<StreamNamespace>,
     tree_repair_pages: Arc<StreamNamespace>,
@@ -417,7 +417,7 @@ impl TreeSyncAdapter {
             pending_deltas: DashMap::new(),
             hints: (std::env::var_os("SMG_DISABLE_TOKEN_HINTS").as_deref()
                 != Some(std::ffi::OsStr::new("1")))
-            .then(placement::Directory::new),
+            .then(|| Arc::new(placement::Directory::new())),
             hint_stream: OnceLock::new(),
             tree,
             peers,
