@@ -419,12 +419,17 @@ experiments against it transfer to engines:
   hit on an idle block references it again.
 - **KV events** (`SubscribeKvEvents`) — per request within a pass, `Removed`
   for the blocks evicted by its allocation, then one `Stored` per contiguous
-  run of blocks it completed (parent-chained, with token ids). `Removed` fires
-  only when the last copy of a hash leaves the pool, `Stored` only when a hash
-  first appears; completion and preemption emit nothing. Every event of a pass
-  becomes visible at the pass end, so a request arriving mid-pass cannot see
-  that pass's blocks. A reset (`POST /admin/reset`) publishes
-  `AllBlocksCleared`.
+  run of blocks it completed (parent-chained, with token ids). Prompt blocks
+  store in the prefill pass that finishes them; a block completed by an output
+  token (including the first output token) is registered and stored by the next
+  pass that computes a token for the same request, and a block completed by a
+  request's last output token (or before an abort or disconnect) is never
+  stored, while one still unstored at a preemption is dropped and computed
+  again on resume, where the resumed prefill stores it. `Removed` fires only
+  when the last copy of a hash leaves the pool, `Stored` only when a hash first
+  appears; completion and preemption emit nothing. Every event of a pass becomes
+  visible at the pass end, so a request arriving mid-pass cannot see that pass's
+  blocks. A reset (`POST /admin/reset`) publishes `AllBlocksCleared`.
 - **timing** — `--timing polynomial` (default) uses AISimulate's baseline:
   prefill `16.50142 + 1.518344e-2·T + 4.209989e-7·T²` ms over the uncached
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
@@ -464,7 +469,8 @@ experiments against it transfer to engines:
   the complete prompt token sequence, including its partial last block. Equal
   token inputs then produce equal output regardless of transport request ID,
   worker placement, cache warmth, or preemption. Repeated prompts can share
-  decode blocks too. Request IDs still identify cancellation and records.
+  decode blocks too (stored on the next pass for that request, never for the
+  last output token). Request IDs still identify cancellation and records.
   The default `request-id` mode preserves existing stress workloads. This option
   applies to the realistic engine; canned and scripted responses are unchanged.
   Synthetic output remains in the existing token range 100–30099. Where
