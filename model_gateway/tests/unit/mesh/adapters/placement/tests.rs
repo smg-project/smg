@@ -299,3 +299,21 @@ fn placement_dispatch_skips_a_removal_in_progress() {
     d.record(&p, "a", None);
     assert!(get(&d, &tokens).is_some());
 }
+
+#[test]
+fn placement_lookup_skips_a_remote_removal_in_progress() {
+    let d = Directory::new();
+    let tokens = [7; 512];
+    let p = probe(&tokens);
+    d.record(&p, "a", None);
+    assert!(get(&d, &tokens).is_some());
+    let removed = d.remove_and_forget(|| {
+        assert!(get(&d, &tokens).is_none());
+        None
+    });
+    assert!(removed.is_none());
+    assert!(get(&d, &tokens).is_some(), "failed removal keeps the hint");
+
+    let stale = ["a"].into_iter().inspect(|url| d.forget(None, url));
+    assert!(d.lookup(&p, &tokens, 0, 0.6, stale).is_none());
+}

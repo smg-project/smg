@@ -253,11 +253,11 @@ impl WorkerSyncAdapter {
     }
 
     fn remove_remote(&self, id: &WorkerId) -> Option<Arc<dyn Worker>> {
-        let worker = self.worker_registry.remove_remote(id)?;
-        if let Some(hints) = &self.hints {
-            hints.forget(None, worker.url());
+        let remove = || self.worker_registry.remove_remote(id);
+        match &self.hints {
+            Some(hints) => hints.remove_and_forget(remove),
+            None => remove(),
         }
-        Some(worker)
     }
 
     /// Read the store because a queued snapshot could revive a removed worker or regress health.

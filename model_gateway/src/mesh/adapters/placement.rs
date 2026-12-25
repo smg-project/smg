@@ -1,7 +1,10 @@
 //! Recent dispatches are candidates for approximate token routing. They convey no KV guarantee.
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,6 +13,7 @@ use kv_index::TenantId;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use smg_mesh::StreamNamespace;
+use smg_worker::identity::basic::Worker;
 
 use crate::policies::WorkerRole;
 
@@ -165,7 +169,7 @@ impl Hit {
 /// One fixed directory per mesh. Reads skip contended buckets and never promote entries.
 pub(crate) struct Directory {
     rows: Box<[Mutex<[Option<Record>; WAYS]>]>,
-    // Order local hint publication against removal without blocking concurrent publishers.
+    // Lookups and local dispatches skip hints while a worker is being removed.
     publication: RwLock<()>,
     // Barrier collisions can suppress another worker's hint but never revive a stale one.
     removed: Box<[AtomicU64]>,
@@ -186,9 +190,23 @@ impl Directory {
     }
 
     pub(crate) fn forget(&self, model: Option<&str>, worker: &str) {
+        let _exclusive = self.publication.write();
+        self.mark_removed(model, worker);
+    }
+
+    pub(super) fn remove_and_forget(
+        &self,
+        remove: impl FnOnce() -> Option<Arc<dyn Worker>>,
+    ) -> Option<Arc<dyn Worker>> {
+        let _exclusive = self.publication.write();
+        let worker = remove()?;
+        self.mark_removed(None, worker.url());
+        Some(worker)
+    }
+
+    fn mark_removed(&self, model: Option<&str>, worker: &str) {
         let model = model.map(|key| id(blake3::hash(key.as_bytes())));
         let barrier = self.barrier(model, id(blake3::hash(worker.as_bytes())));
-        let _exclusive = self.publication.write();
         barrier.fetch_max(now_ms(), Ordering::Release);
     }
 
@@ -390,7 +408,15 @@ impl Directory {
                 }
             }
         }
-        (hit.units > 0).then_some(hit)
+        if hit.units == 0 {
+            return None;
+        }
+        // Recheck after matching so removal never waits for hashing or the caller's iterator.
+        let _reading = self.publication.try_read()?;
+        records
+            .iter()
+            .all(|r| r.wire.sent_ms > self.cutoff(r.wire, r.local))
+            .then_some(hit)
     }
 }
 
