@@ -237,6 +237,14 @@ impl Scanner {
     /// Takes note of a delta before it is fed; `spans` is `None` once a delta came without them.
     #[inline]
     pub(crate) fn note(&mut self, text: &str, spans: Option<&[TokenSpan]>) {
+        if self.written.is_some() {
+            self.note_written(text, spans);
+        }
+    }
+
+    /// Kept out of the way of the tables that read every marker by its spelling.
+    #[inline(never)]
+    fn note_written(&mut self, text: &str, spans: Option<&[TokenSpan]>) {
         let Some(written) = &mut self.written else {
             return;
         };
@@ -247,7 +255,7 @@ impl Scanner {
         let at = written.received;
         written.received += text.len();
         for span in spans {
-            if written.ids.contains(&span.token_id) {
+            if span.start < span.end && written.ids.contains(&span.token_id) {
                 written.pass(at - self.held.len());
                 written.tokens.push_back(TokenSpan {
                     start: at + span.start,
@@ -529,18 +537,23 @@ mod tests {
         const SENTINEL: &str = "｜DSML｜";
         let mut scanner = Scanner::new(["<｜DSML｜ calls>"]);
         scanner.read_by_token(&[(SENTINEL, 1)]);
-        let span = |start, end, token_id| TokenSpan {
-            token_id,
+        let span = |start, end| TokenSpan {
+            token_id: 1,
             start,
             end,
             continued: false,
         };
+        let kept = |scanner: &Scanner| scanner.written.as_ref().map(|written| written.tokens.len());
         for _ in 0..1000 {
-            scanner.note(SENTINEL, Some(&[span(0, SENTINEL.len(), 1)]));
-            fed(&mut scanner, SENTINEL);
-            let kept = scanner.written.as_ref().map(|written| written.tokens.len());
-            assert_eq!(kept, Some(1));
+            scanner.note(SENTINEL, Some(&[span(0, SENTINEL.len())]));
         }
+        assert!(kept(&scanner).is_some_and(|kept| kept <= 1));
+        scanner.note("<", Some(&[]));
+        fed(&mut scanner, "<");
+        for _ in 0..1000 {
+            scanner.note("", Some(&[span(0, 0)]));
+        }
+        assert!(kept(&scanner).is_some_and(|kept| kept <= 1));
     }
 
     fn finished(scanner: &mut Scanner) -> Vec<Piece<'static>> {

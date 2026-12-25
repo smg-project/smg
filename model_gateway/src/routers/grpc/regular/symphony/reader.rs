@@ -617,13 +617,8 @@ impl Reader {
         delta: &mut Delta,
     ) -> Result<bool, SymphonyError> {
         if self.last_token.is_none() {
-            self.engine.read_markers_by_token(|token| {
-                if decoder.stops_on_text_with(token) {
-                    None
-                } else {
-                    decoder.token_to_id(token)
-                }
-            });
+            self.engine
+                .read_markers_by_token(|token| decoder.id_released_with(token));
         }
         let mut stopped = false;
         for &token_id in token_ids {

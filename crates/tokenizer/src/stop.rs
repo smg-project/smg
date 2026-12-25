@@ -273,12 +273,16 @@ impl StopSequenceDecoder {
         self.sequence.token_to_id(text)
     }
 
-    /// Whether a stop sequence contains `text`, which may then be released with a later token's.
-    pub fn stops_on_text_with(&self, text: &str) -> bool {
-        self.rules
-            .matcher
-            .as_ref()
-            .is_some_and(|m| m.patterns.iter().any(|pattern| pattern.contains(text)))
+    /// The id of the vocabulary token `text` where that text is released with it: the token
+    /// decodes to `text` alone, and no stop sequence contains it, which could hold it back.
+    pub fn id_released_with(&self, text: &str) -> Option<TokenIdType> {
+        let mut stops = self.rules.matcher.iter().flat_map(|m| m.patterns.iter());
+        if stops.any(|pattern| pattern.contains(text)) {
+            return None;
+        }
+        let decodes_to_it =
+            |id: &_| matches!(self.sequence.decode_token(*id), Ok(own) if own == text);
+        self.token_to_id(text).filter(decodes_to_it)
     }
 
     /// How many decode steps of this stream found the decoder had rewritten
@@ -882,16 +886,26 @@ mod tests {
     mod rest;
 
     #[test]
-    fn a_stop_sequence_that_contains_a_text_is_found_whether_hidden_or_visible() {
-        let decoder = origin_decoder(
-            StopSequenceConfig::default()
-                .with_stop_sequence("Observation:")
-                .with_visible_stop_sequence("</think>\nfoo"),
+    fn a_text_is_released_with_its_token_unless_a_stop_or_the_decoder_changes_it() {
+        let id = |config, text| origin_decoder(config).id_released_with(text);
+        let stops = StopSequenceConfig::default;
+        assert_eq!(id(stops(), "<|close|>"), Some(5000));
+        assert_eq!(
+            id(stops().with_stop_sequence("<|open|>"), "<|close|>"),
+            Some(5000)
         );
-        assert!(decoder.stops_on_text_with("</think>"));
-        assert!(decoder.stops_on_text_with("Observation:"));
-        assert!(!decoder.stops_on_text_with("<think>"));
-        assert!(!origin_decoder(StopSequenceConfig::default()).stops_on_text_with("</think>"));
+        assert_eq!(
+            id(stops().with_stop_sequence("a<|close|>"), "<|close|>"),
+            None
+        );
+        let visible = stops().with_visible_stop_sequence("<|close|>b");
+        assert_eq!(id(visible, "<|close|>"), None);
+        assert_eq!(id(stops(), "no such token"), None);
+        for (hides_special_tokens, expected) in [(false, true), (true, false)] {
+            let tokenizer = Arc::new(MockTokenizer::new());
+            let decoder = StopSequenceDecoder::new(tokenizer, stops(), hides_special_tokens);
+            assert_eq!(decoder.id_released_with("<eos>").is_some(), expected);
+        }
     }
 
     #[test]

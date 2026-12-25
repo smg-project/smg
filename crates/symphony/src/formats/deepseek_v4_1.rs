@@ -1422,11 +1422,21 @@ mod tests {
 
     #[test]
     fn a_quoted_tag_released_under_the_real_ones_token_is_text() {
-        let mut released = delta(&["</think>\u{FFFD}</think>", "c"]);
-        released.1[0].token_id = token_id("</think>");
-        let events = read_deltas(TAGS, &[delta(&["a"]), released]);
+        let released = |text| {
+            let mut released = delta(&[text]);
+            released.1[0].token_id = token_id("</think>");
+            released
+        };
+        let whole = [
+            delta(&["a"]),
+            released("</think>\u{FFFD}</think>"),
+            delta(&["c"]),
+        ];
+        let events = read_deltas(TAGS, &whole);
         assert_eq!(reasoning(&events), "a</think>\u{FFFD}");
         assert_eq!(content(&events), "c");
+        let its_end = [delta(&["a", "</thin"]), released("k>")];
+        assert_eq!(reasoning(&read_deltas(TAGS, &its_end)), "a</think>");
     }
 
     #[test]
