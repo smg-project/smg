@@ -1615,11 +1615,11 @@ impl StreamingProcessor {
     /// stays a bounded burst; a step whose frames fit makes one call and
     /// builds and moves no future.
     #[expect(clippy::too_many_arguments)]
-    fn write_events(
+    fn write_events<'d>(
         buffer: &mut BytesMut,
         frame: &ChatChunkFrame,
         index: u32,
-        events: &mut std::vec::Drain<'_, Event<'_>>,
+        events: &mut impl Iterator<Item = Event<'d>>,
         logprobs: &mut Option<StreamLogprobs<'_>>,
         tokenizer: &Arc<dyn Tokenizer>,
         top_logprobs: Option<u32>,
@@ -2783,6 +2783,9 @@ struct ChatStream<'a> {
     /// The first delta's shape: a forced tool call opens as the public API
     /// opens a tool-call stream; anything else as a text stream.
     opens_tool_call: bool,
+    /// A clean close of the first accepted call can end this request.
+    /// A malformed fragment disables early stopping across chunks.
+    stop_after_call: bool,
 
     /// The per-choice state, one entry per choice the request expects
     /// (`spec.expected_choices`), indexed by the choice index the engine
@@ -2825,6 +2828,7 @@ impl<'a> ChatStream<'a> {
         );
 
         // The wire's rules for this stream, decided once here.
+        let opens_tool_call = forces_tool_call(spec);
         let shape = spec.wire.stream(spec.stream_options.as_ref());
         let mut continuous_usage = shape
             .continuous_usage
@@ -2855,7 +2859,13 @@ impl<'a> ChatStream<'a> {
             shape,
             emit_usage_null: shape.usage_null_placeholder,
             continuous_usage,
-            opens_tool_call: forces_tool_call(spec),
+            opens_tool_call,
+            stop_after_call: opens_tool_call
+                && spec.first_tool_call_only
+                && spec.expected_choices == 1
+                && !spec.ignore_eos
+                // Logprobs cover the whole chunk, including any text after the call.
+                && !spec.logprobs,
             choices: std::iter::repeat_with(ChoiceState::default)
                 .take(spec.expected_choices as usize)
                 .collect(),
@@ -3120,9 +3130,49 @@ impl<'a> ChatStream<'a> {
         };
         let prior = stop_decoder.tokens_read();
         let should_stop = reader.read(stop_decoder, chunk.token_ids(), &mut delta, &mut events)?;
-        let through = chunk_ends.read(chunk, counted, stop_decoder, &mut self.tail_tokens);
+        // Scores can go out before the stop decoder releases the corresponding
+        // text. Once a worker sends scores, keep the normal finish path.
+        if self.stop_after_call
+            && chunk
+                .output_logprobs()
+                .is_some_and(|scores| !scores.is_empty())
+        {
+            self.stop_after_call = false;
+        }
+        // The reader has filtered forbidden calls. Trust its close event:
+        // formats such as JSON may close a call without a separate marker.
+        let mut visible = events.len();
+        if self.stop_after_call && !should_stop {
+            for (at, event) in events.iter().enumerate() {
+                match event {
+                    Event::Malformed { .. } => {
+                        self.stop_after_call = false;
+                        break;
+                    }
+                    Event::ToolCallEnd {
+                        index: 0, ended, ..
+                    } if ended.is_closed() && counted >= self.spec.min_tokens => {
+                        visible = at + 1;
+                        self.engine_outlived = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let through = if self.engine_outlived {
+            // No Complete will correct a running count that lags the received IDs.
+            let received = stop_decoder.tokens_read();
+            Some(ChunkEnd::at_chunk(
+                chunk,
+                counted.max(received as u32),
+                received,
+            ))
+        } else {
+            chunk_ends.read(chunk, counted, stop_decoder, &mut self.tail_tokens)
+        };
 
-        if should_stop {
+        if should_stop || self.engine_outlived {
             // The local stop precedes a later "length" from the engine.
             if finish_reason.is_none() {
                 *finish_reason = Some("stop".to_string());
@@ -3134,7 +3184,7 @@ impl<'a> ChatStream<'a> {
         }
 
         // Continuous usage includes the reasoning released in this chunk.
-        let chunk_reasoning_tokens = reasoning_text_tokens(events.as_slice());
+        let chunk_reasoning_tokens = reasoning_text_tokens(&events.as_slice()[..visible]);
         if chunk_reasoning_tokens > 0 {
             *parsed_reasoning_tokens += chunk_reasoning_tokens;
             if let Some(tracker) = &mut self.continuous_usage {
@@ -3153,7 +3203,7 @@ impl<'a> ChatStream<'a> {
             self.record_usage(index, end);
         }
         let usage = self.usage_snapshot();
-        let mut pending = events.consume();
+        let mut pending = events.consume().take(visible);
         while StreamingProcessor::write_events(
             &mut self.sse_buffer,
             &self.chunk_frame,
@@ -3173,7 +3223,7 @@ impl<'a> ChatStream<'a> {
         self.spare = events.recycle();
         self.delta = delta;
         // End after emitting the text that preceded the stop.
-        if should_stop {
+        if should_stop || self.engine_outlived {
             self.end_reader(index, None).await?;
         }
         Ok(())
@@ -3275,6 +3325,12 @@ impl<'a> ChatStream<'a> {
             choice: index,
         };
         reader.end(finish, who, &mut events)?;
+        if self.engine_outlived {
+            // The call ended mid-chunk. Keep the reasoning count through
+            // that call and discard anything the reader flushed after it.
+            *has_tool_calls = true;
+            return Ok(());
+        }
         if let Some(finished) = finished(events.as_slice()) {
             *has_tool_calls = finished.tool_calls > 0;
             *parsed_reasoning_tokens = finished.reasoning_tokens;
