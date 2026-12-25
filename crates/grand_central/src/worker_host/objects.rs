@@ -851,7 +851,8 @@ impl<G: Generation> Objects<G> {
                 term,
                 leads,
             ) {
-                continue;
+                // Stop on the first refusal so rank 0 cannot enable ahead of a skipped upper rank.
+                break;
             }
             self.restate(&next);
             if !wanted && rank == 0 {

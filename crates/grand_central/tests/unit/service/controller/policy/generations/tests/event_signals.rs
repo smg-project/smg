@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     mem,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -248,36 +248,43 @@ impl Replica {
         let (sink, row) = host
             .open(host.enroll(&lowest, MODEL), &lowest, MODEL)
             .expect("rank 0 feed");
-        sink.resync(row, None, ResyncReason::Snapshot);
-        [0_u16, 1].map(|rank| {
-            let block = KvBlock {
-                block_hash: i64::from(rank) + 1,
-                token_ids: vec![7, u32::from(rank) + 1],
-                block_size: 16,
-                ..KvBlock::default()
-            };
-            let batch = KvEventBatch {
-                events: vec![KvCacheEvent {
-                    data: Some(Data::Stored(KvBlocksStored {
-                        blocks: vec![block],
-                        ..KvBlocksStored::default()
-                    })),
-                    ..KvCacheEvent::default()
-                }],
-                ..KvEventBatch::default()
-            };
-            sink.admit(
-                row,
-                rank,
-                BatchFacts {
-                    sequence: 1,
-                    snapshot: Some(SnapshotChunk::default()),
-                    ..BatchFacts::default()
-                },
-                &batch,
-            )
-        })
+        snapshot_through(sink.as_ref(), row)
     }
+}
+
+fn snapshot_through<S: KvEventSink<Batch = KvEventBatch, Id = WorkerId>>(
+    sink: &S,
+    row: WorkerId,
+) -> [BatchOutcome; 2] {
+    sink.resync(row, None, ResyncReason::Snapshot);
+    [0_u16, 1].map(|rank| {
+        let block = KvBlock {
+            block_hash: i64::from(rank) + 1,
+            token_ids: vec![7, u32::from(rank) + 1],
+            block_size: 16,
+            ..KvBlock::default()
+        };
+        let batch = KvEventBatch {
+            events: vec![KvCacheEvent {
+                data: Some(Data::Stored(KvBlocksStored {
+                    blocks: vec![block],
+                    ..KvBlocksStored::default()
+                })),
+                ..KvCacheEvent::default()
+            }],
+            ..KvEventBatch::default()
+        };
+        sink.admit(
+            row,
+            rank,
+            BatchFacts {
+                sequence: 1,
+                snapshot: Some(SnapshotChunk::default()),
+                ..BatchFacts::default()
+            },
+            &batch,
+        )
+    })
 }
 
 #[test]
@@ -578,14 +585,14 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
     let engine = "grpc://127.0.0.1:49032";
     let r0 = rank_url(engine, 0);
     let r1 = rank_url(engine, 1);
-    r.lay_grpc(single, Role::Single);
-    r.lay_dp_rank(engine, 0, Role::Single);
+    let single_id = r.lay_grpc(single, Role::Single);
+    let r0_id = r.lay_dp_rank(engine, 0, Role::Single);
     r.lay_dp_rank(engine, 1, Role::Single);
 
     let before_single = r.objects.registry().get_by_url(single).expect("single");
     let before_r0 = r.objects.registry().get_by_url(&r0).expect("r0");
 
-    let feed = KvFeed::new(Arc::clone(&r.objects));
+    let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(r.objects.registry()),
         Arc::new(LoadReaders::Blind),
@@ -618,13 +625,15 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             })
             .await
             .expect("dp opens loads stream");
+            assert!(!host.sink().has_feed(single_id));
+            assert!(!host.sink().has_feed(r0_id));
 
             // Switch Loads -> Events in place.
             yaml(&r.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
             let events_single = timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(single).await {
-                        if id != loads_single {
+                        if id != loads_single && host.sink().has_feed(single_id) {
                             break id;
                         }
                     }
@@ -636,7 +645,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             let events_r0 = timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
-                        if id != loads_r0 {
+                        if id != loads_r0 && host.sink().has_feed(r0_id) {
                             break id;
                         }
                     }
@@ -661,7 +670,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
                 Some(SubscriptionKind::Loads)
             );
             assert_eq!(
-                r.snapshot(engine),
+                snapshot_through(host.sink().as_ref(), r0_id),
                 [BatchOutcome::Applied, BatchOutcome::Applied]
             );
 
@@ -671,7 +680,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             let restarted_r0 = timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
-                        if id != events_r0 {
+                        if id != events_r0 && host.sink().has_feed(r0_id) {
                             break id;
                         }
                     }
@@ -683,7 +692,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             let restarted_single = timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(single).await {
-                        if id != events_single {
+                        if id != events_single && host.sink().has_feed(single_id) {
                             break id;
                         }
                     }
@@ -693,7 +702,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             .await
             .expect("single restarts for fresh snapshot on off-then-on bounce");
             assert_eq!(
-                r.snapshot(engine),
+                snapshot_through(host.sink().as_ref(), r0_id),
                 [BatchOutcome::Applied, BatchOutcome::Applied]
             );
             let said = logs.text();
@@ -707,7 +716,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(single).await {
-                        if id != restarted_single {
+                        if id != restarted_single && !host.sink().has_feed(single_id) {
                             break;
                         }
                     }
@@ -719,7 +728,7 @@ async fn kv_feed_reconciles_signals_switches_loads_events_restarts_bounce_and_cl
             timeout(WAIT, async {
                 loop {
                     if let (Some(id), None) = feed.collector().slot_ids(&r0).await {
-                        if id != restarted_r0 {
+                        if id != restarted_r0 && !host.sink().has_feed(r0_id) {
                             break;
                         }
                     }
@@ -987,8 +996,6 @@ async fn slow_removal_does_not_block_unrelated_signal_reconcile() {
 
 #[test]
 fn restate_releases_held_write_lock_between_rows_so_readers_proceed() {
-    use std::sync::atomic::AtomicUsize;
-
     use parking_lot::Mutex as SyncMutex;
 
     struct Interposed {
@@ -1205,4 +1212,199 @@ async fn reconcile_signals_restarts_stream_when_events_return_mid_pass_after_res
     .expect("pass 2 opens fresh Events stream after downgrade");
     assert_ne!(slot_final, slot_before);
     feed.collector().stop().await;
+}
+
+#[tokio::test]
+async fn kv_feed_run_wakes_again_when_events_return_mid_reconcile_pass() {
+    let r = Replica::new();
+    let url_a = "grpc://127.0.0.1:49081";
+    let url_b = "grpc://127.0.0.1:49082";
+    let row_a = r.lay_grpc(url_a, Role::Single);
+    let row_b = r.lay_grpc(url_b, Role::Single);
+    yaml(&r.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
+
+    let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(r.objects.registry()),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    feed.set_loads_wanted(&monitor);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let slot_a = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_a).await {
+                        if host.sink().has_feed(row_a) {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine A opens events stream and sink feed");
+            let slot_b = timeout(WAIT, async {
+                loop {
+                    if let (Some(id), None) = feed.collector().slot_ids(url_b).await {
+                        if host.sink().has_feed(row_b) {
+                            break id;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("engine B opens events stream and sink feed");
+
+            // Park the first engine mid-pass after take_signals_reset() ran.
+            let permits = SINK_REMOVAL_PERMITS
+                .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+                .await
+                .expect("removal permits");
+            yaml(&r.generations, LEAST_LOAD).expect("gen 2 least_load");
+
+            timeout(WAIT, async {
+                loop {
+                    if feed.collector().slot_ids(url_a).await == (None, Some(slot_a))
+                        || feed.collector().slot_ids(url_b).await == (None, Some(slot_b))
+                    {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("first engine parked in Events -> Loads teardown mid-pass");
+
+            yaml(&r.generations, cache_aware_yaml()).expect("gen 3 cache_aware");
+            drop(permits);
+
+            // Automatic second signals.changed() wake must return both engines to fresh Events slots.
+            timeout(WAIT, async {
+                loop {
+                    let cur_a = feed.collector().slot_ids(url_a).await;
+                    let cur_b = feed.collector().slot_ids(url_b).await;
+                    if let ((Some(new_a), None), (Some(new_b), None)) = (cur_a, cur_b) {
+                        if new_a != slot_a
+                            && new_b != slot_b
+                            && host.sink().has_feed(row_a)
+                            && host.sink().has_feed(row_b)
+                        {
+                            break;
+                        }
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("both engines recover onto fresh Events slots after mid-pass wake");
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT * 3, both)
+        .await
+        .expect("mid-pass wake recovery test finishes");
+}
+
+#[test]
+fn restate_stops_on_first_refusal_preserving_committed_resets_and_not_enabling_rank_zero() {
+    let r = Replica::new();
+    yaml(&r.generations, pd_pair_yaml("least_load", "cache_aware"))
+        .expect("apply pd-pair decode cache_aware");
+
+    let prefill_url = "grpc://10.90.8.1:9000";
+    let prefill_id = r.lay(
+        WorkerFacts {
+            key: prefill_url.to_owned(),
+            engine: prefill_url.to_owned(),
+            role: Role::Prefill,
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        },
+        discovery(prefill_url),
+    );
+    let prefill_oid = r
+        .objects
+        .registry()
+        .get_id_by_url(prefill_url)
+        .expect("prefill oid");
+    let decode_engine = "grpc://10.90.8.2:9000";
+    let d0 = r.lay_dp_rank(decode_engine, 0, Role::Decode);
+    let d1 = r.lay_dp_rank(decode_engine, 1, Role::Decode);
+    let d0_url = rank_url(decode_engine, 0);
+    let d1_url = rank_url(decode_engine, 1);
+    assert!(r.tables.lane_metrics().contains_key(&prefill_id));
+    assert!(!r.tables.lane_metrics().contains_key(&d0));
+    assert!(!r.tables.lane_metrics().contains_key(&d1));
+
+    let mut signals = r.objects.subscribe_event_signals();
+    let _ = r.objects.take_signals_reset();
+
+    // Call 0 commits prefill disable; call 1 refuses decode rank 1; call 2+ would return true.
+    let calls = AtomicUsize::new(0);
+    let moved = r.objects.turn(|| {
+        r.objects
+            .restate_event_signals_locked(&r.store, Some(TERM), &|| {
+                calls.fetch_add(1, Ordering::SeqCst) != 1
+            })
+    });
+    assert!(
+        !r.asks(&d0_url) && !r.tables.lane_metrics().contains_key(&d0),
+        "rank 0 must not be enabled after rank 1 is refused"
+    );
+    assert!(!r.asks(&d1_url) && !r.tables.lane_metrics().contains_key(&d1));
+    assert_eq!(moved, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!r.asks(prefill_url) && !r.tables.lane_metrics().contains_key(&prefill_id));
+    assert!(
+        signals.has_changed().expect("watch open"),
+        "committed prefill disable must still notify signals_changed"
+    );
+    assert_eq!(
+        r.objects.take_signals_reset(),
+        HashSet::from([prefill_oid]),
+        "committed rank-0 disable must preserve its signals_reset entry"
+    );
+
+    // Refusal on the very first row (rank 1 returns false, then true) leaves both ranks off.
+    let _ = signals.borrow_and_update();
+    let first_calls = AtomicUsize::new(0);
+    let moved_none = r.objects.turn(|| {
+        r.objects
+            .restate_event_signals_locked(&r.store, Some(TERM), &|| {
+                first_calls.fetch_add(1, Ordering::SeqCst) != 0
+            })
+    });
+    assert_eq!(moved_none, 0);
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert!(!r.asks(&d0_url) && !r.asks(&d1_url));
+    assert!(!r.tables.lane_metrics().contains_key(&d0));
+    assert!(!r.tables.lane_metrics().contains_key(&d1));
+    assert!(!signals.has_changed().expect("watch open"));
+    assert!(r.objects.take_signals_reset().is_empty());
+
+    // Once leadership is steady, retry enables rank 1 ahead of rank 0 and both accept snapshots.
+    let moved_retry = r.objects.turn(|| {
+        r.objects
+            .restate_event_signals_locked(&r.store, Some(TERM), &|| true)
+    });
+    assert_eq!(moved_retry, 2);
+    assert!(r.asks(&d1_url) && r.asks(&d0_url));
+    assert!(r.tables.lane_metrics().contains_key(&d1));
+    assert!(r.tables.lane_metrics().contains_key(&d0));
+    assert!(signals.has_changed().expect("watch open"));
+    assert_eq!(
+        r.snapshot(decode_engine),
+        [BatchOutcome::Applied, BatchOutcome::Applied]
+    );
 }
