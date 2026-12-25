@@ -2845,14 +2845,14 @@ impl HuggingFaceTokenizer {
             if marked_jinja { control_spans } else { &[] },
             marked_jinja.then(|| self.core.added()).flatten(),
         )?;
-        let messages = if self.glm_flash_marked {
+        let (messages, force_fallback) = if self.glm_flash_marked {
             glm53::prepare_marked_messages(
                 messages,
                 params.continue_final_message,
                 self.core.added(),
             )
         } else {
-            messages
+            (messages, false)
         };
         let params = inputs.split(params);
         // A template that writes nothing for the request's tools gets them
@@ -2863,7 +2863,12 @@ impl HuggingFaceTokenizer {
             .flatten();
         let messages = with_block.map_or(messages, Cow::Owned);
         self.chat_template
-            .apply_messages(messages, params, WideOwnedMessage::Lazy)
+            .apply_messages_with_continuation_fallback(
+                messages,
+                params,
+                WideOwnedMessage::Lazy,
+                force_fallback,
+            )
     }
 
     /// Plain Jinja and GLM encode from flat text; Inkling2 emits typed segments;
@@ -2947,7 +2952,7 @@ impl HuggingFaceTokenizer {
             control_spans,
             self.core.added(),
         )?;
-        let messages = glm53::prepare_marked_messages(
+        let (messages, force_fallback) = glm53::prepare_marked_messages(
             messages,
             params.continue_final_message,
             self.core.added(),
@@ -2955,9 +2960,20 @@ impl HuggingFaceTokenizer {
         let params = inputs.split(params);
         if use_jinja {
             self.chat_template
-                .apply_messages(messages, params, WideOwnedMessage::Lazy)
+                .apply_messages_with_continuation_fallback(
+                    messages,
+                    params,
+                    WideOwnedMessage::Lazy,
+                    force_fallback,
+                )
         } else {
-            glm53::render_with_controls(&messages, params, template, self.core.added())
+            glm53::render_with_controls(
+                &messages,
+                params,
+                template,
+                self.core.added(),
+                force_fallback,
+            )
         }
     }
 }

@@ -1070,6 +1070,20 @@ mod tests {
                 ],
                 "old</think>keep</think>end",
             ),
+            (
+                "mixed-text-part-and-bare-string-header-prefix",
+                vec![
+                    json!({"role": "user", "content": "hello"}),
+                    json!({
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "<|assistant|>"},
+                            "<think>r</think>a",
+                        ]
+                    }),
+                ],
+                "<|assistant|><think>r</think>a",
+            ),
         ] {
             let mut ids_pair = Vec::new();
             for template_kwargs in [None, Some(&jinja_kwargs)] {
@@ -1192,6 +1206,63 @@ mod tests {
             ids_pair.push(ids);
         }
         assert_eq!(ids_pair[0], ids_pair[1]);
+
+        let split_closer_tokenizer = glm_flash_tokenizer_with_extras(
+            FLASH,
+            &[json!({
+                "content": "old</thi",
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": false,
+            })],
+        );
+        let split_content = "old</think>keep</think>end";
+        let split_span = ControlSpan {
+            message: 1,
+            range: 0..8,
+        };
+        assert_eq!(&split_content[split_span.range.clone()], "old</thi");
+        let mut split_ids_pair = Vec::new();
+        for template_kwargs in [None, Some(&jinja_kwargs)] {
+            let messages = vec![
+                json!({"role": "user", "content": "hello"}),
+                json!({"role": "assistant", "content": split_content}),
+            ];
+            let output = split_closer_tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    messages,
+                    ChatTemplateParams {
+                        add_generation_prompt: false,
+                        continue_final_message: true,
+                        template_kwargs,
+                        ..Default::default()
+                    },
+                    None,
+                    std::slice::from_ref(&split_span),
+                )
+                .unwrap();
+            assert!(!output.continued_final_message);
+            assert!(
+                output
+                    .text
+                    .ends_with("<|assistant|><think>old</think>keep</think>end"),
+                "unexpected fallback text: {}",
+                output.text
+            );
+            let ids = encode_output_ids(&split_closer_tokenizer, output);
+            for (spelling, count) in [("<think>", 1), ("</think>", 0), ("old</thi", 1)] {
+                let control = split_closer_tokenizer.token_to_id(spelling).unwrap();
+                assert_eq!(
+                    ids.iter().filter(|&&id| id == control).count(),
+                    count,
+                    "expected {count} id(s) for {spelling}"
+                );
+            }
+            split_ids_pair.push(ids);
+        }
+        assert_eq!(split_ids_pair[0], split_ids_pair[1]);
     }
 
     #[test]

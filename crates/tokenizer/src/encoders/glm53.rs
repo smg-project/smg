@@ -458,19 +458,20 @@ pub(crate) fn render(
     params: ChatTemplateParams,
     template: Template,
 ) -> Result<(String, bool)> {
-    render_with_controls(messages, params, template, None)
+    render_with_controls(messages, params, template, None, false)
 }
 
 /// Splits legacy assistant `content` containing `</think>` into explicit
-/// `reasoning_content` and `content` before marked GLM Flash rendering,
-/// repairing boundary marks across consumed delimiters and running before
-/// `continue_final_message` for lossless continuations.
+/// `reasoning_content` and `content` before marked GLM Flash rendering.
+/// Returns `force_fallback = true` when a lossy continued final message
+/// should skip the tentative cut and append its unsplit text after the header.
 pub(crate) fn prepare_marked_messages<'a>(
     messages: Cow<'a, [Value]>,
     continue_final_message: bool,
     controls: Option<&AddedTokens>,
-) -> Cow<'a, [Value]> {
+) -> (Cow<'a, [Value]>, bool) {
     let mut out = messages;
+    let mut force_fallback = false;
     let final_idx = continue_final_message
         .then(|| {
             let roles: Vec<&str> = out
@@ -496,14 +497,12 @@ pub(crate) fn prepare_marked_messages<'a>(
             } else if let Some(text) = msg.get("content").and_then(legacy_text_with_think_close) {
                 if !require_lossless || is_lossless_legacy_split(&text) {
                     Some(true)
-                } else if msg
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| parts.iter().any(Value::is_string))
-                {
-                    Some(false)
                 } else {
-                    None
+                    force_fallback = true;
+                    msg.get("content")
+                        .and_then(Value::as_array)
+                        .is_some()
+                        .then_some(false)
                 }
             } else {
                 None
@@ -528,7 +527,7 @@ pub(crate) fn prepare_marked_messages<'a>(
             obj.insert("content".into(), Value::String(text.into_owned()));
         }
     }
-    out
+    (out, force_fallback)
 }
 
 fn legacy_text_with_think_close(content: &Value) -> Option<Cow<'_, str>> {
@@ -640,11 +639,14 @@ fn reconstruct_marked_slice(
 }
 
 /// Renders through the native GLM-5.3 path, bracketing template-emitted controls when given.
+/// With `controls: Some(_)`, callers run [`prepare_marked_messages`] first because any legacy
+/// `</think>` left in marked content is split raw as the Jinja template splits it.
 pub(crate) fn render_with_controls(
     messages: &[Value],
     params: ChatTemplateParams,
     template: Template,
     controls: Option<&AddedTokens>,
+    force_continuation_fallback: bool,
 ) -> Result<(String, bool)> {
     let wrapped = chat_template::string_content_as_text_parts(messages);
     let messages = wrapped.as_deref().unwrap_or(messages);
@@ -664,7 +666,13 @@ pub(crate) fn render_with_controls(
         )
     };
     if params.continue_final_message {
-        chat_template::continue_final_message(messages, params, controls.is_some(), render)
+        chat_template::continue_final_message(
+            messages,
+            params,
+            controls.is_some(),
+            force_continuation_fallback,
+            render,
+        )
     } else {
         render(messages, params).map(|text| (text, false))
     }

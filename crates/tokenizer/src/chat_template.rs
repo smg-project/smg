@@ -5489,10 +5489,17 @@ fn render_continuing_final_message(
     params: ChatTemplateParams,
     output_len: &RenderedLength,
     marked: bool,
+    force_fallback: bool,
 ) -> Result<(String, bool)> {
-    continue_final_message(messages, params, marked, |messages, params| {
-        render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
-    })
+    continue_final_message(
+        messages,
+        params,
+        marked,
+        force_fallback,
+        |messages, params| {
+            render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
+        },
+    )
 }
 
 /// Continue a message with the same marker, cut and fallback rules for both
@@ -5501,6 +5508,7 @@ pub(crate) fn continue_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
     marked: bool,
+    force_fallback: bool,
     render: impl Fn(&[JsonValue], ChatTemplateParams) -> Result<String>,
 ) -> Result<(String, bool)> {
     if params.add_generation_prompt {
@@ -5511,24 +5519,28 @@ pub(crate) fn continue_final_message(
     let Some((last, head)) = messages.split_last() else {
         return Err(anyhow!("no final message to continue"));
     };
-    let marker = continuation_marker(messages, &params);
-    let continued = (|| {
-        let text =
-            final_text(last).ok_or_else(|| anyhow!("the final message has no text to continue"))?;
-        let mut tagged = last.clone();
-        tag_final_message(&mut tagged, &marker)?;
-        let params = ChatTemplateParams {
-            continue_final_message: false,
-            ..params
-        };
-        let mut tagged_messages = head.to_vec();
-        tagged_messages.push(tagged);
-        let rendered = render(&tagged_messages, params)?;
-        cut_at_final_message(rendered, text, &marker, marked)
-    })();
-    let reason = match continued {
-        Ok(prompt) => return Ok((prompt, true)),
-        Err(reason) => reason,
+    let reason = if force_fallback {
+        anyhow!("final message requires continuation fallback")
+    } else {
+        let marker = continuation_marker(messages, &params);
+        let continued = (|| {
+            let text = final_text(last)
+                .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
+            let mut tagged = last.clone();
+            tag_final_message(&mut tagged, &marker)?;
+            let params = ChatTemplateParams {
+                continue_final_message: false,
+                ..params
+            };
+            let mut tagged_messages = head.to_vec();
+            tagged_messages.push(tagged);
+            let rendered = render(&tagged_messages, params)?;
+            cut_at_final_message(rendered, text, &marker, marked)
+        })();
+        match continued {
+            Ok(prompt) => return Ok((prompt, true)),
+            Err(reason) => reason,
+        }
     };
     if last
         .get("reasoning_content")
@@ -5574,9 +5586,17 @@ fn render_chat_template(
     output_len: &RenderedLength,
     marked: bool,
     wide: WideOwnedMessage,
+    force_continuation_fallback: bool,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
-        return render_continuing_final_message(env, &messages, params, output_len, marked);
+        return render_continuing_final_message(
+            env,
+            &messages,
+            params,
+            output_len,
+            marked,
+            force_continuation_fallback,
+        );
     }
     match messages {
         Cow::Borrowed(messages) => render_messages(env, messages.iter(), params, output_len),
@@ -6301,6 +6321,7 @@ impl ChatTemplateProcessor {
             &self.output_len,
             false,
             WideOwnedMessage::Lazy,
+            false,
         )
         .map(|(prompt, _)| prompt)
     }
@@ -6878,9 +6899,26 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
         wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
+        self.apply_messages_with_continuation_fallback(messages, params, wide, false)
+    }
+
+    /// [`Self::apply_messages`] with `force_continuation_fallback` skipping the
+    /// tentative continuation cut when the caller already rejected it as lossy.
+    pub(crate) fn apply_messages_with_continuation_fallback(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        wide: WideOwnedMessage,
+        force_continuation_fallback: bool,
+    ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
-        self.template_for(&params)
-            .render_with_continuation(messages, params, switch, wide)
+        self.template_for(&params).render_with_continuation(
+            messages,
+            params,
+            switch,
+            wide,
+            force_continuation_fallback,
+        )
     }
 
     /// The template a request renders through (see
@@ -6939,6 +6977,7 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
         switch: Option<bool>,
         mut wide: WideOwnedMessage,
+        force_continuation_fallback: bool,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -7056,11 +7095,20 @@ impl ChatTemplateState {
                     &self.output_len,
                     self.marked,
                     wide,
+                    force_continuation_fallback,
                 );
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len, self.marked, wide)
+        render_chat_template(
+            env,
+            messages,
+            params,
+            &self.output_len,
+            self.marked,
+            wide,
+            force_continuation_fallback,
+        )
     }
 
     /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
